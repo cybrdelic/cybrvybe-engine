@@ -1,0 +1,250 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "common.glsl"
+#include "procedural_materials.glsl"
+#include "bsdf.glsl"
+#include "rt_shared.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform ReSTIRGIPC {
+    int pass; // 0 = Temporal GI Reuse, 1 = Spatial GI Reuse + Visibility + Diffuse Combine -> uRawRadiance
+} pc;
+
+layout(set = 1, binding = 0, rgba32f)  uniform writeonly image2D uRawRadiance;
+layout(set = 1, binding = 1, rgba16f)  uniform readonly image2D uAlbedo;
+layout(set = 1, binding = 2, rgba32f)  uniform readonly image2D uNormalDepth;
+layout(set = 1, binding = 3, rgba32f)  uniform readonly image2D uMotionId;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
+layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth;
+layout(set = 1, binding = 14, rgba32f) uniform readonly image2D uDirectRadiance;
+
+float computeGITargetPHat(vec3 surfN, vec3 geomN, vec3 dir, vec3 Lo, float thinTrans) {
+    float cosN = dot(surfN, dir);
+    float cosG = dot(geomN, dir);
+    if (cosN > 0.0 && cosG > 0.0) {
+        return luminance(Lo) * cosN * INV_PI;
+    }
+    if (thinTrans > 0.05 && cosG <= 0.0) {
+        return luminance(Lo) * abs(cosN) * thinTrans * INV_PI;
+    }
+    return 0.0;
+}
+
+// Reconnect neighbor reservoir secondary hit x_s from neighbor qPos to current shading point rPos with clamped Jacobian
+float evalReconnectedTarget(vec3 rPos, vec3 surfN, vec3 geomN, vec3 qPos, GIReservoirGPU src, float thinTrans,
+                            out float outInvJ, out vec3 outDirR, out float outDistR) {
+    outInvJ = 1.0;
+    bool isSky = (uint(src.meta.w + 0.5) & 1u) != 0u;
+
+    vec3 toXs = src.samplePosLen.xyz - rPos;
+    float distR2 = dot(toXs, toXs);
+    outDistR = sqrt(max(1e-6, distR2));
+    outDirR = toXs / outDistR;
+
+    float targetPHat = computeGITargetPHat(surfN, geomN, outDirR, src.radiancePHat.rgb, thinTrans);
+    if (targetPHat <= 1e-6) return 0.0;
+
+    if (!isSky) {
+        vec3 n_s = src.sampleNormalW.xyz;
+        float cosPhiR = dot(n_s, -outDirR);
+        if (cosPhiR <= 0.01) return 0.0;
+
+        vec3 oldVec = src.samplePosLen.xyz - qPos;
+        float distQ2 = max(1e-4, dot(oldVec, oldVec));
+        vec3 dirQ = oldVec * inversesqrt(distQ2);
+        float cosPhiQ = max(0.01, abs(dot(n_s, -dirQ)));
+
+        outInvJ = clamp((cosPhiR * distQ2) / max(1e-4, cosPhiQ * distR2), 0.35, 1.8);
+    }
+    return targetPHat;
+}
+
+void mergeGI(inout GIReservoirGPU dst, GIReservoirGPU src, float targetPHat, float invJ, inout uint rng) {
+    float weight = targetPHat * src.sampleNormalW.w * src.samplePosLen.w * invJ;
+    dst.meta.x += weight;
+    dst.samplePosLen.w += src.samplePosLen.w;
+    if (dst.meta.x > 0.0 && rand01(rng) * dst.meta.x < weight) {
+        dst.samplePosLen.xyz = src.samplePosLen.xyz;
+        dst.sampleNormalW.xyz = src.sampleNormalW.xyz;
+        dst.radiancePHat = vec4(src.radiancePHat.rgb, targetPHat);
+        dst.meta.z = src.meta.z;
+        dst.meta.w = src.meta.w;
+    }
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+
+    uint idx = uint(px.y) * uSettings.width + uint(px.x);
+    GIReservoirGPU r = giResCurr[idx];
+
+    // Primary sky miss passthrough
+    if ((uint(r.meta.w + 0.5) & 2u) != 0u) {
+        if (pc.pass == 1) {
+            giResPrev[idx] = r;
+            imageStore(uRawRadiance, px, vec4(r.radiancePHat.rgb, 1000.0));
+        }
+        return;
+    }
+
+    vec4 posDepth = imageLoad(uGPosDepth, px);
+    vec4 nd = imageLoad(uNormalDepth, px);
+    vec4 gnd = imageLoad(uGGeomNormal, px);
+    vec4 mot = imageLoad(uMotionId, px);
+    vec3 surfN = nd.xyz;
+    vec3 geomN = gnd.xyz;
+    uint matId; bool ff;
+    unpackPrimaryHitMeta(mot.w, matId, ff);
+    MaterialGPU mat = materials[matId];
+
+    uint seed = uint(px.x) * 4099u + uint(px.y) * 7919u + uSettings.frameIndex * 31337u + uint(pc.pass) * 541u + 29u;
+    pcgHash(seed);
+
+    bool isCloth = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.20);
+    float wCap = isCloth ? 10.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0);
+
+    if (pc.pass == 0) {
+        // PASS 0: Temporal GI Reservoir Reuse (moving 1-SPP only; static accumulation uses independent samples)
+        if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && r.samplePosLen.w > 0.0) {
+            vec2 prevPixel = (vec2(px) + 0.5) - mot.xy * vec2(uSettings.width, uSettings.height);
+            ivec2 prevPx = ivec2(round(prevPixel - 0.5));
+            if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
+                vec4 prevND = imageLoad(uPrevNormalDepth, prevPx);
+                float nDot = dot(geomN, normalize(prevND.xyz));
+                float dDiff = abs(nd.w - prevND.w) / max(0.25, nd.w);
+                float tempNDotMin = isCloth ? 0.80 : 0.92;
+                if (nDot >= tempNDotMin && dDiff <= 0.05) {
+                    uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
+                    GIReservoirGPU prevR = giResPrev[prevIdx];
+                    if (prevR.samplePosLen.w > 0.0 && prevR.sampleNormalW.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
+                        float maxPrevM = 5.0;
+                        prevR.samplePosLen.w = min(prevR.samplePosLen.w, maxPrevM);
+                        float invJ; vec3 dR; float distR;
+                        float pHatPrev = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, invJ, dR, distR);
+                        if (pHatPrev > 1e-6) {
+                            mergeGI(r, prevR, pHatPrev, 1.0, seed);
+                            float newW = (r.radiancePHat.w > 1e-6 && r.samplePosLen.w > 0.0)
+                                       ? (r.meta.x / (r.samplePosLen.w * r.radiancePHat.w)) : 0.0;
+                            r.sampleNormalW.w = min(newW, wCap);
+                            r.meta.x = r.sampleNormalW.w * r.samplePosLen.w * r.radiancePHat.w;
+                        }
+                    }
+                }
+            }
+        }
+        giResCurr[idx] = r;
+        giResPrev[idx] = r;
+    } else {
+        // PASS 1: Pre-Shadowed Tight Spatial Reuse + Demodulated Diffuse Combine (never overwrites giResPrev)
+        vec4 gAlb = imageLoad(uAlbedo, px);
+        vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
+
+        if (r.samplePosLen.w <= 0.0) {
+            vec3 outD = diffDirect / max(vec3(0.002), gAlb.rgb);
+            imageStore(uRawRadiance, px, vec4(isFiniteVec3(outD) ? outD : vec3(0.0), 100.0));
+            return;
+        }
+
+        if (mat.flags <= 0.20) {
+            int mergedCount = 0;
+            vec2 bn0 = blueNoise2D(px, uSettings.frameIndex, 2u);
+            float baseAng = bn0.x * TWO_PI;
+            int maxTries = (uSettings.accumFrameCount > 1u) ? 3 : 4;
+            int maxMerge = (uSettings.accumFrameCount > 1u) ? 2 : 3;
+
+            for (int tries = 0; tries < maxTries && mergedCount < maxMerge; ++tries) {
+                float ang = baseAng + float(tries) * (TWO_PI / float(maxTries));
+                float radScale = isCloth ? 3.5 : 2.5;
+                float radMin   = isCloth ? 1.5 : 1.0;
+                float rad = radMin + fract(bn0.y + float(tries) * 0.61803399) * radScale;
+                ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
+                if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+                if (q == px) continue;
+
+                vec4 qGeom = imageLoad(uGGeomNormal, q);
+                float geomDotMin = isCloth ? 0.62 : 0.78;
+                if (dot(geomN, qGeom.xyz) < geomDotMin) continue;
+                vec4 qPos = imageLoad(uGPosDepth, q);
+                float planeTol = max(isCloth ? 0.10 : 0.04, posDepth.w * (isCloth ? 0.035 : 0.014));
+                if (qPos.w <= 0.0 || abs(dot(qPos.xyz - posDepth.xyz, geomN)) > planeTol) continue;
+                if (isCloth && abs(posDepth.w - qPos.w) > max(0.12, posDepth.w * 0.035)) continue;
+
+                uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
+                GIReservoirGPU qr = giResCurr[qIdx];
+                if (qr.samplePosLen.w <= 0.0 || qr.sampleNormalW.w <= 0.0 || (uint(qr.meta.w + 0.5) & 2u) != 0u) continue;
+
+                qr.samplePosLen.w = min(qr.samplePosLen.w, 4.0);
+                qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
+                float invJ; vec3 dR; float distR;
+                float pHatQ = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPos.xyz, qr, mat.flags, invJ, dR, distR);
+                if (pHatQ > 1e-6) {
+                    bool sameCluster = distance(qr.samplePosLen.xyz, r.samplePosLen.xyz) <= 0.25;
+                    bool qIsSky = (uint(qr.meta.w + 0.5) & 1u) != 0u;
+                    float maxD = qIsSky ? 400.0 : max(0.02, distR - 0.03);
+                    if (sameCluster || traceShadow(posDepth.xyz + geomN * 0.002, dR, maxD)) {
+                        mergeGI(r, qr, pHatQ, invJ, seed);
+                        ++mergedCount;
+                    }
+                }
+            }
+        }
+
+        float rawW = (r.radiancePHat.w > 1e-6 && r.samplePosLen.w > 0.0)
+                   ? (r.meta.x / (r.samplePosLen.w * r.radiancePHat.w)) : 0.0;
+        r.sampleNormalW.w = min(rawW, wCap);
+
+        vec3 totalDiff = diffDirect;
+        float outHitT = r.meta.z;
+
+        if (r.sampleNormalW.w > 0.0) {
+            vec3 toXs = r.samplePosLen.xyz - posDepth.xyz;
+            float distR = length(toXs);
+            vec3 dirR = toXs / max(1e-5, distR);
+            bool isSky = (uint(r.meta.w + 0.5) & 1u) != 0u;
+
+            vec3 V = normalize(uCam.position.xyz - posDepth.xyz);
+            SurfaceSample surf;
+            surf.roughness = gnd.w;
+            surf.metallic = gAlb.a;
+            surf.normal = surfN;
+            surf.emissive = mat.emissive.rgb * mat.emissive.w;
+            bool isSpecularLike = (mat.transmission > 0.25)
+                               || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
+                               || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(mat.baseColor.rgb) < 0.15)
+                               || (length(surf.emissive) > 0.1)
+                               || (mat.subsurfaceColor.w > 0.25);
+            surf.albedo = isSpecularLike ? mat.baseColor.rgb : gAlb.rgb;
+            vec3 T, B; buildONB(surfN, T, B);
+
+            vec3 giContrib = vec3(0.0);
+            if (mat.flags > 0.05 && dot(geomN, dirR) < 0.0) {
+                float cosT = abs(dot(surfN, dirR));
+                vec3 tBRDF = surf.albedo * INV_PI * cosT * mat.flags;
+                giContrib = tBRDF * r.radiancePHat.rgb * r.sampleNormalW.w;
+            } else {
+                vec3 dBRDF, sBRDF; float pDummy;
+                evalOpaqueBSDFSplit(mat, surf, V, dirR, surfN, T, B, dBRDF, sBRDF, pDummy);
+                vec3 roughMetalGI = (mat.clearcoat <= 0.25 && surf.roughness >= 0.28) ? (sBRDF * surf.metallic) : vec3(0.0);
+                giContrib = (dBRDF + roughMetalGI) * r.radiancePHat.rgb * r.sampleNormalW.w;
+            }
+            float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+            float giCapMult = isCloth ? 10.0 : 20.0;
+            float giCap = min(uSettings.fireflyClamp, giCapMult * lMax);
+            float giLum = fireflyMetric(giContrib);
+            if (giLum > giCap) giContrib *= (giCap / giLum);
+            totalDiff += giContrib;
+            outHitT = isSky ? 500.0 : distR;
+        }
+
+        vec3 demodDiff = totalDiff / max(vec3(0.002), gAlb.rgb);
+        imageStore(uRawRadiance, px, vec4(isFiniteVec3(demodDiff) ? demodDiff : vec3(0.0), outHitT));
+    }
+}

@@ -1,0 +1,67 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform BloomPC {
+    int mipLevel;
+    int srcWidth;
+    int srcHeight;
+    float threshold;
+} pc;
+
+layout(set = 1, binding = 16) uniform sampler2D uAlbedoSampler;
+layout(set = 1, binding = 21) uniform sampler2D uSpecPongSampler;
+layout(set = 2, binding = 0)  uniform sampler2D uBloomSrc;
+layout(set = 2, binding = 1, rgba16f) uniform writeonly image2D uBloomDst;
+
+vec3 karisPrefilter(vec3 c) {
+    float l = luminance(c);
+    float knee = pc.threshold * 0.45 + 1e-4;
+    float soft = clamp(l - pc.threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / (4.0 * knee);
+    float contrib = max(soft, l - pc.threshold) / max(1e-4, l);
+    return c * clamp(contrib, 0.0, 1.0);
+}
+
+vec3 sampleSrc(vec2 uv) {
+    vec3 col = texture(uBloomSrc, uv).rgb;
+    if (pc.mipLevel == 0) {
+        col = col * texture(uAlbedoSampler, uv).rgb + texture(uSpecPongSampler, uv).rgb;
+    }
+    return col;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dstSize = imageSize(uBloomDst);
+    if (px.x >= dstSize.x || px.y >= dstSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(dstSize);
+    vec2 texel = 1.0 / vec2(max(1, pc.srcWidth), max(1, pc.srcHeight));
+
+    vec3 a = sampleSrc(uv + texel * vec2(-2.0,  2.0));
+    vec3 b = sampleSrc(uv + texel * vec2( 0.0,  2.0));
+    vec3 c = sampleSrc(uv + texel * vec2( 2.0,  2.0));
+    vec3 d = sampleSrc(uv + texel * vec2(-1.0,  1.0));
+    vec3 e = sampleSrc(uv + texel * vec2( 1.0,  1.0));
+    vec3 f = sampleSrc(uv + texel * vec2(-2.0,  0.0));
+    vec3 g = sampleSrc(uv);
+    vec3 h = sampleSrc(uv + texel * vec2( 2.0,  0.0));
+    vec3 i = sampleSrc(uv + texel * vec2(-1.0, -1.0));
+    vec3 j = sampleSrc(uv + texel * vec2( 1.0, -1.0));
+    vec3 k = sampleSrc(uv + texel * vec2(-2.0, -2.0));
+    vec3 l = sampleSrc(uv + texel * vec2( 0.0, -2.0));
+    vec3 m = sampleSrc(uv + texel * vec2( 2.0, -2.0));
+
+    vec3 outCol = g * 0.125
+                + (a + c + k + m) * 0.03125
+                + (b + f + h + l) * 0.0625
+                + (d + e + i + j) * 0.125;
+
+    if (pc.mipLevel == 0) {
+        outCol = karisPrefilter(outCol);
+    }
+    imageStore(uBloomDst, px, vec4(max(vec3(0.0), outCol), 1.0));
+}

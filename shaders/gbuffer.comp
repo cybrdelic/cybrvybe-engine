@@ -1,0 +1,81 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "common.glsl"
+#include "procedural_materials.glsl"
+#include "rt_shared.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 1, rgba16f)  uniform writeonly image2D uAlbedo;
+layout(set = 1, binding = 2, rgba32f)  uniform writeonly image2D uNormalDepth;
+layout(set = 1, binding = 3, rgba32f)  uniform writeonly image2D uMotionId;
+layout(set = 1, binding = 11, rgba32f) uniform writeonly image2D uGPosDepth;
+layout(set = 1, binding = 12, rgba16f) uniform writeonly image2D uGGeomNormal;
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+
+    uint seed = uint(px.x) * 1973u + uint(px.y) * 9277u + uSettings.frameIndex * 26699u + 17u;
+    pcgHash(seed);
+
+    vec3 ro, rd;
+    vec2 uv;
+    uint sampleIdx = (uSettings.accumFrameCount - 1u) * max(1u, uSettings.spp);
+    generatePrimaryCameraRay(px, sampleIdx, seed, ro, rd, uv);
+
+    HitSurface hit = traceRayQuery(ro, rd, 0.0012, 500.0, 0x01u);
+
+    if (!hit.hit) {
+        vec4 prevClip = uCam.prevViewProj * vec4(ro + rd * 200.0, 1.0);
+        vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+
+        imageStore(uGPosDepth, px, vec4(rd, -1.0));
+        imageStore(uNormalDepth, px, vec4(-rd, 1000.0));
+        imageStore(uGGeomNormal, px, vec4(-rd, 1.0));
+        imageStore(uAlbedo, px, vec4(1.0));
+        imageStore(uMotionId, px, vec4(uv - prevUV, 0.0, 0.0));
+        return;
+    }
+
+    MaterialGPU mat = materials[hit.materialId];
+    vec3 V = -rd;
+    SurfaceSample surf;
+    if (mat.baseColor.a < -0.001) {
+        vec4 dTex = (mat.albedoTex >= 0) ? textureLod(uTextures[nonuniformEXT(mat.albedoTex)], hit.uv, 0.0) : vec4(1.0);
+        float decalAlpha = clamp(dTex.a * min(1.0, (-mat.baseColor.a) * 1.85), 0.0, 0.92);
+        vec3 decalColor = mat.baseColor.rgb * dTex.rgb;
+        HitSurface behind = traceRayQueryNoBlend(ro, rd, hit.t + 0.0005, 500.0, 0x01u);
+        if (behind.hit) {
+            hit = behind;
+            mat = materials[hit.materialId];
+            surf = resolveSurface(mat, hit, V);
+            surf.albedo = mix(surf.albedo, decalColor, decalAlpha);
+        } else {
+            surf = resolveSurface(mat, hit, V);
+        }
+    } else {
+        surf = resolveSurface(mat, hit, V);
+    }
+
+    bool isSpecularLike = (mat.transmission > 0.25)
+                       || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
+                       || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(surf.albedo) < 0.15)
+                       || (length(surf.emissive) > 0.1)
+                       || (mat.subsurfaceColor.w > 0.25);
+    vec3 primaryAlbedo = isSpecularLike ? vec3(1.0) : max(vec3(0.002), surf.albedo);
+
+    vec4 prevClip = uCam.prevViewProj * vec4(hit.prevWorldPos, 1.0);
+    vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+
+    imageStore(uGPosDepth, px, vec4(hit.pos, hit.t));
+    imageStore(uNormalDepth, px, vec4(surf.normal, hit.t));
+    imageStore(uGGeomNormal, px, vec4(hit.geomN, surf.roughness));
+    imageStore(uAlbedo, px, vec4(primaryAlbedo, surf.metallic));
+    imageStore(uMotionId, px, vec4(uv - prevUV, float(hit.entityId), packPrimaryHitMeta(hit.materialId, hit.frontFace)));
+}

@@ -1,0 +1,224 @@
+#pragma once
+
+#include <cstdint>
+#include <cstddef>
+#include <glm/glm.hpp>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+namespace aether {
+
+using u8  = std::uint8_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using i32 = std::int32_t;
+using i64 = std::int64_t;
+using f32 = float;
+using f64 = double;
+
+enum class ProceduralMaterialType : u32 {
+    None = 0,
+    TravertineMarble = 1,
+    BrushedMetal = 2,
+    WalnutWood = 3,
+    ArchitecturalConcrete = 4,
+    WaterRipples = 5,
+    VelvetCloth = 6,
+    StudioFloor = 7
+};
+
+enum class ToneMapperMode : u32 {
+    AgX = 0,
+    ACES = 1,
+    Neutral = 2
+};
+
+enum class DebugViewMode : u32 {
+    Beauty = 0,
+    Albedo = 1,
+    WorldNormal = 2,
+    Depth = 3,
+    MotionVectors = 4,
+    Variance = 5,
+    RawNoisy = 6
+};
+
+// 48 bytes, scalar/std430 aligned
+struct alignas(16) VertexGPU {
+    glm::vec3 position{0.0f};
+    f32 u = 0.0f;
+    glm::vec3 normal{0.0f, 1.0f, 0.0f};
+    f32 v = 0.0f;
+    glm::vec4 tangent{1.0f, 0.0f, 0.0f, 1.0f};
+};
+static_assert(sizeof(VertexGPU) == 48, "VertexGPU must be 48 bytes");
+
+// 128 bytes
+struct alignas(16) MaterialGPU {
+    glm::vec4 baseColor{0.8f, 0.8f, 0.8f, 1.0f};
+    glm::vec4 emissive{0.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec4 absorptionSigma{0.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec4 subsurfaceColor{0.9f, 0.4f, 0.25f, 0.0f};
+
+    f32 roughness = 0.4f;
+    f32 metallic = 0.0f;
+    f32 ior = 1.5f;
+    f32 transmission = 0.0f;
+
+    f32 clearcoat = 0.0f;
+    f32 clearcoatRoughness = 0.05f;
+    f32 sheen = 0.0f;
+    f32 anisotropy = 0.0f;
+
+    i32 albedoTex = -1;
+    i32 normalTex = -1;
+    i32 mrTex = -1;
+    i32 emissiveTex = -1;
+
+    u32 proceduralType = 0;
+    f32 proceduralScale = 1.0f;
+    f32 normalStrength = 1.0f;
+    f32 flags = 0.0f;
+};
+static_assert(sizeof(MaterialGPU) == 128, "MaterialGPU must be 128 bytes");
+
+// 160 bytes
+struct alignas(16) InstanceGPU {
+    glm::mat4 model{1.0f};
+    glm::mat4 prevModel{1.0f};
+    u64 vertexAddress = 0;
+    u64 indexAddress = 0;
+    u32 materialId = 0;
+    u32 entityId = 0;
+    u32 flags = 0;
+    u32 pad = 0;
+};
+static_assert(sizeof(InstanceGPU) == 160, "InstanceGPU must be 160 bytes");
+
+// 64 bytes
+struct alignas(16) EmissiveTriGPU {
+    glm::vec4 v0{0.0f};       // xyz = p0, w = area
+    glm::vec4 v1{0.0f};       // xyz = p1, w = cumulative CDF
+    glm::vec4 v2{0.0f};       // xyz = p2, w = pad
+    glm::vec4 emission{0.0f}; // xyz = emissive radiance (nits), w = total power
+};
+static_assert(sizeof(EmissiveTriGPU) == 64, "EmissiveTriGPU must be 64 bytes");
+
+// 48 bytes — Spatiotemporal ReSTIR DI Reservoir
+struct alignas(16) DIReservoirGPU {
+    glm::vec4 lightPosType{0.0f}; // xyz = pos or sun dir, w = type (0=none, 1=sun, 2=tri)
+    glm::vec4 radianceW{0.0f};    // rgb = sample radiance, w = unbiased weight W
+    f32 wSum = 0.0f;
+    f32 pHat = 0.0f;
+    u32 M = 0;
+    u32 triIdx = 0;
+};
+static_assert(sizeof(DIReservoirGPU) == 48, "DIReservoirGPU must be 48 bytes");
+
+// 64 bytes — Spatiotemporal ReSTIR GI Reservoir (Ouyang et al. 2021)
+struct alignas(16) GIReservoirGPU {
+    glm::vec4 samplePosLen{0.0f};   // xyz = secondary hit worldPos (or virtual sky point), w = M
+    glm::vec4 sampleNormalW{0.0f};  // xyz = secondary hit geometric normal, w = unbiased weight W
+    glm::vec4 radiancePHat{0.0f};   // rgb = outgoing radiance L_o(x_s), w = target PDF pHat
+    glm::vec4 meta{0.0f};           // x = wSum, y = primary hitT, z = secondary hitT, w = flags (bit0: sky)
+};
+static_assert(sizeof(GIReservoirGPU) == 64, "GIReservoirGPU must be 64 bytes");
+
+// 48 bytes — World-Space Hash-Grid Radiance Cache Cell (NRC / RTXGI-style) with collision key tag
+struct alignas(16) RadianceCacheCellGPU {
+    u32 accumR = 0;
+    u32 accumG = 0;
+    u32 accumB = 0;
+    u32 sampleCount = 0;
+    glm::vec4 resolvedRad{0.0f}; // rgb = EMA radiance, w = confidence
+    u32 keyTag = 0;
+    u32 pad0 = 0;
+    u32 pad1 = 0;
+    u32 pad2 = 0;
+};
+static_assert(sizeof(RadianceCacheCellGPU) == 48, "RadianceCacheCellGPU must be 48 bytes");
+constexpr u32 RADIANCE_CACHE_SIZE = 262144u; // 8 MB hash table
+
+// 16 bytes — GPU Auto-Exposure Metering State
+struct alignas(16) ExposureStateGPU {
+    f32 avgLum = 100.0f;
+    f32 adaptedEV100 = 12.0f;
+    f32 targetEV100 = 12.0f;
+    f32 pad = 0.0f;
+};
+static_assert(sizeof(ExposureStateGPU) == 16, "ExposureStateGPU must be 16 bytes");
+
+// 384 bytes
+struct alignas(16) CameraUBO {
+    glm::mat4 view{1.0f};
+    glm::mat4 proj{1.0f};
+    glm::mat4 invView{1.0f};
+    glm::mat4 invProj{1.0f};
+    glm::mat4 prevViewProj{1.0f};
+
+    glm::vec4 position{0.0f, 2.0f, 6.0f, 0.0f}; // xyz = pos, w = focalLengthMm
+    glm::vec4 forward{0.0f, 0.0f, -1.0f, 0.0f}; // xyz = forward, w = fStop
+    glm::vec4 right{1.0f, 0.0f, 0.0f, 0.0f};    // xyz = right, w = focusDistance
+    glm::vec4 up{0.0f, 1.0f, 0.0f, 0.0f};       // xyz = up, w = sensorHeightMm
+};
+static_assert(sizeof(CameraUBO) == 384, "CameraUBO must be 384 bytes");
+
+// 176 bytes
+struct alignas(16) RenderSettingsUBO {
+    glm::vec4 sunDirIntensity{0.55f, 0.48f, 0.68f, 85000.0f};
+    glm::vec4 sunColorTurbidity{1.0f, 0.94f, 0.85f, 2.4f};
+    glm::vec4 fogParams{0.008f, 0.045f, 0.55f, 0.72f};
+
+    u32 width = 1280;          // internal render width
+    u32 height = 720;          // internal render height
+    u32 frameIndex = 0;
+    u32 accumFrameCount = 1;
+
+    u32 spp = 1;
+    u32 maxBounces = 8;
+    u32 emissiveCount = 0;
+    u32 flags = 1;
+
+    f32 time = 0.0f;
+    f32 exposureEV100 = 12.0f;
+    f32 bloomStrength = 0.08f;
+    f32 fireflyClamp = 240000.0f;
+
+    u32 toneMapper = 0;
+    u32 debugView = 0;
+    f32 skyExposure = 0.60f;
+    f32 mipBias = 0.0f;
+
+    f32 totalEmissivePower = 0.0f;
+    f32 exposureCompensation = 0.0f;
+    f32 deltaTime = 0.016f;
+    f32 renderScale = 1.0f;
+
+    glm::vec4 postFxA{0.0f, 0.0f, 0.28f, 0.0f};        // x=ca, y=grain, z=vignette, w=lensFlare
+    glm::vec4 postFxB{0.0f, 0.28f, 800.0f, 203.0f};    // x=motionBlur, y=sharpen, z=hdrPeakNits, w=hdrPaperWhite
+    glm::vec4 colorGrade{0.0f, 0.0f, 1.0f, 1.0f};      // x=temp, y=tint, z=contrast, w=saturation
+};
+static_assert(sizeof(RenderSettingsUBO) == 176, "RenderSettingsUBO must be 176 bytes");
+
+enum RenderFlags : u32 {
+    RF_DENOISER             = 1u << 0,
+    RF_DOF                  = 1u << 1,
+    RF_VOLUMETRIC           = 1u << 2,
+    RF_BLOOM                = 1u << 3,
+    RF_VIGNETTE             = 1u << 4,
+    RF_DISPERSION           = 1u << 5,
+    RF_RESTIR_DI            = 1u << 6,
+    RF_RADIANCE_CACHE       = 1u << 7,
+    RF_AUTO_EXPOSURE        = 1u << 8,
+    RF_RESTIR_GI            = 1u << 9,
+    RF_CHROMATIC_ABERRATION = 1u << 10,
+    RF_FILM_GRAIN           = 1u << 11,
+    RF_LENS_FLARE           = 1u << 12,
+    RF_MOTION_BLUR          = 1u << 13,
+    RF_COLOR_GRADING        = 1u << 14,
+    RF_HDR_PQ               = 1u << 15,
+    RF_HDR_SCRGB            = 1u << 16
+};
+
+} // namespace aether

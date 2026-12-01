@@ -1,0 +1,261 @@
+#pragma once
+
+#include "core/types.hpp"
+
+#include <algorithm>
+#include <cassert>
+#include <limits>
+#include <memory>
+#include <string>
+#include <typeindex>
+#include <unordered_map>
+#include <vector>
+
+namespace aether {
+
+using Entity = u32;
+constexpr Entity INVALID_ENTITY = std::numeric_limits<u32>::max();
+
+struct Transform {
+    glm::vec3 position{0.0f};
+    glm::quat rotation{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 scale{1.0f};
+
+    glm::mat4 matrix() const {
+        glm::mat4 t = glm::translate(glm::mat4(1.0f), position);
+        glm::mat4 r = glm::mat4_cast(rotation);
+        glm::mat4 s = glm::scale(glm::mat4(1.0f), scale);
+        return t * r * s;
+    }
+};
+
+struct PrevTransform {
+    glm::mat4 matrix{1.0f};
+};
+
+struct MeshRenderer {
+    u32 meshId = 0;
+    u32 materialId = 0;
+    bool visible = true;
+    bool castShadows = true;
+};
+
+struct RigidBody {
+    glm::vec3 velocity{0.0f};
+    glm::vec3 angularVelocity{0.0f};
+    f32 invMass = 1.0f;
+    glm::vec3 invInertia{1.0f};
+    f32 restitution = 0.45f;
+    f32 friction = 0.55f;
+    f32 linearDamping = 0.08f;
+    f32 angularDamping = 0.12f;
+    bool isStatic = false;
+    bool isKinematic = false;
+};
+
+enum class ColliderShape : u8 {
+    Sphere = 0,
+    Box = 1,
+    Plane = 2
+};
+
+struct Collider {
+    ColliderShape shape = ColliderShape::Sphere;
+    f32 radius = 0.5f;
+    glm::vec3 halfExtents{0.5f};
+    glm::vec3 planeNormal{0.0f, 1.0f, 0.0f};
+    f32 planeOffset = 0.0f;
+};
+
+struct ClothConstraint {
+    u32 a = 0;
+    u32 b = 0;
+    f32 restLength = 0.0f;
+    f32 compliance = 0.0f;
+};
+
+struct ClothBody {
+    u32 meshId = 0;
+    u32 gridW = 0;
+    u32 gridH = 0;
+    std::vector<glm::vec3> positions;
+    std::vector<glm::vec3> prevPositions;
+    std::vector<f32> invMasses;
+    std::vector<ClothConstraint> constraints;
+    f32 windScale = 1.0f;
+    f32 damping = 0.992f;
+};
+
+struct Tag {
+    std::string name;
+};
+
+class ISparsePool {
+public:
+    virtual ~ISparsePool() = default;
+    virtual void remove(Entity e) = 0;
+    virtual bool has(Entity e) const = 0;
+};
+
+template <typename T>
+class SparsePool final : public ISparsePool {
+public:
+    void insert(Entity e, T value) {
+        if (has(e)) {
+            m_data[m_sparse[e]] = std::move(value);
+            return;
+        }
+        if (e >= m_sparse.size()) {
+            m_sparse.resize(e + 1, INVALID_ENTITY);
+        }
+        m_sparse[e] = static_cast<u32>(m_dense.size());
+        m_dense.push_back(e);
+        m_data.push_back(std::move(value));
+    }
+
+    bool has(Entity e) const override {
+        return e < m_sparse.size() && m_sparse[e] != INVALID_ENTITY;
+    }
+
+    T& get(Entity e) {
+        assert(has(e));
+        return m_data[m_sparse[e]];
+    }
+
+    const T& get(Entity e) const {
+        assert(has(e));
+        return m_data[m_sparse[e]];
+    }
+
+    void remove(Entity e) override {
+        if (!has(e)) return;
+        u32 idx = m_sparse[e];
+        u32 lastIdx = static_cast<u32>(m_dense.size() - 1);
+        if (idx != lastIdx) {
+            Entity lastEntity = m_dense[lastIdx];
+            m_dense[idx] = lastEntity;
+            m_data[idx] = std::move(m_data[lastIdx]);
+            m_sparse[lastEntity] = idx;
+        }
+        m_dense.pop_back();
+        m_data.pop_back();
+        m_sparse[e] = INVALID_ENTITY;
+    }
+
+    const std::vector<Entity>& entities() const { return m_dense; }
+    std::vector<T>& data() { return m_data; }
+
+private:
+    std::vector<u32> m_sparse;
+    std::vector<Entity> m_dense;
+    std::vector<T> m_data;
+};
+
+class Registry {
+public:
+    Entity create() {
+        Entity e = m_nextId++;
+        m_alive.push_back(e);
+        return e;
+    }
+
+    void clear() {
+        m_pools.clear();
+        m_alive.clear();
+        m_nextId = 0;
+    }
+
+    template <typename T>
+    T& emplace(Entity e, T value = T{}) {
+        auto& p = pool<T>();
+        p.insert(e, std::move(value));
+        return p.get(e);
+    }
+
+    template <typename T>
+    bool has(Entity e) const {
+        const auto* p = findPool<T>();
+        return p && p->has(e);
+    }
+
+    template <typename T>
+    T& get(Entity e) {
+        return pool<T>().get(e);
+    }
+
+    template <typename T>
+    const T& get(Entity e) const {
+        const auto* p = findPool<T>();
+        assert(p);
+        return p->get(e);
+    }
+
+    template <typename T>
+    const std::vector<Entity>& view() const {
+        static const std::vector<Entity> empty;
+        const auto* p = findPool<T>();
+        return p ? p->entities() : empty;
+    }
+
+    template <typename T, typename Fn>
+    void each(Fn&& fn) {
+        auto* p = findPool<T>();
+        if (!p) return;
+        const auto& entities = p->entities();
+        auto& data = p->data();
+        for (std::size_t i = 0; i < entities.size(); ++i) {
+            fn(entities[i], data[i]);
+        }
+    }
+
+    void destroy(Entity e) {
+        for (auto& [k, p] : m_pools) {
+            (void)k;
+            p->remove(e);
+        }
+        auto it = std::find(m_alive.begin(), m_alive.end(), e);
+        if (it != m_alive.end()) {
+            *it = m_alive.back();
+            m_alive.pop_back();
+        }
+    }
+
+    const std::vector<Entity>& entities() const { return m_alive; }
+    std::size_t entityCount() const { return m_alive.size(); }
+
+private:
+    template <typename T>
+    SparsePool<T>& pool() {
+        std::type_index key(typeid(T));
+        auto it = m_pools.find(key);
+        if (it == m_pools.end()) {
+            auto ptr = std::make_unique<SparsePool<T>>();
+            auto* raw = ptr.get();
+            m_pools.emplace(key, std::move(ptr));
+            return *raw;
+        }
+        return *static_cast<SparsePool<T>*>(it->second.get());
+    }
+
+    template <typename T>
+    const SparsePool<T>* findPool() const {
+        std::type_index key(typeid(T));
+        auto it = m_pools.find(key);
+        if (it == m_pools.end()) return nullptr;
+        return static_cast<const SparsePool<T>*>(it->second.get());
+    }
+
+    template <typename T>
+    SparsePool<T>* findPool() {
+        std::type_index key(typeid(T));
+        auto it = m_pools.find(key);
+        if (it == m_pools.end()) return nullptr;
+        return static_cast<SparsePool<T>*>(it->second.get());
+    }
+
+    Entity m_nextId = 0;
+    std::vector<Entity> m_alive;
+    std::unordered_map<std::type_index, std::unique_ptr<ISparsePool>> m_pools;
+};
+
+} // namespace aether

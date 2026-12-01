@@ -1,0 +1,282 @@
+#include "gameplay/controller.hpp"
+#include "core/log.hpp"
+
+#include <imgui.h>
+#include <algorithm>
+#include <cmath>
+
+namespace aether {
+
+void GameplayController::launchProjectile(const PhysicalCamera& cam, Scene& scene, EngineActions& actions, f32 spreadX, f32 spreadY) {
+    u32 mat = scene.glassBallMaterialId();
+    if (projectileType == 1) mat = scene.goldBallMaterialId();
+    else if (projectileType == 2) mat = scene.emissiveBallMaterialId();
+
+    glm::vec3 aimDir = glm::normalize(cam.forward() + cam.right() * spreadX + cam.up() * spreadY);
+    glm::vec3 spawnPos = cam.position + aimDir * 1.15f + glm::vec3(0.0f, -0.10f, 0.0f);
+    glm::vec3 launchVel = aimDir * projectileSpeed + glm::vec3(0.0f, 1.4f, 0.0f);
+    scene.spawnPhysicsSphere(spawnPos, launchVel, projectileRadius, mat, 2.2f);
+    if (projectileType == 2) scene.rebuildEmissiveLights();
+    actions.sceneMutated = true;
+}
+
+void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, PhysicsWorld& physics,
+                                f32 dt, EngineActions& actions) {
+    if (!window) return;
+
+    const ImGuiIO& io = ImGui::GetIO();
+    bool uiMouse = io.WantCaptureMouse;
+    bool uiKbd = io.WantCaptureKeyboard;
+
+    auto keyPressedOnce = [&](int key, bool& state) -> bool {
+        bool down = glfwGetKey(window, key) == GLFW_PRESS;
+        bool trig = down && !state;
+        state = down;
+        return trig;
+    };
+
+    if (keyPressedOnce(GLFW_KEY_ESCAPE, m_escDown)) {
+        if (playMode || droneCursorLocked || cam.mode == CameraMode::Play) {
+            playMode = false;
+            droneCursorLocked = false;
+            cam.setMode(CameraMode::Orbit);
+            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            m_firstMouse = true;
+        }
+    }
+
+    if (keyPressedOnce(GLFW_KEY_F1, m_f1Down)) {
+        cam.setMode(CameraMode::Orbit);
+        playMode = false;
+        droneCursorLocked = false;
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        m_firstMouse = true;
+    }
+    if (keyPressedOnce(GLFW_KEY_F2, m_f2Down)) {
+        cam.setMode(CameraMode::Drone);
+        playMode = false;
+        droneCursorLocked = false;
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        m_firstMouse = true;
+    }
+    if (keyPressedOnce(GLFW_KEY_F3, m_f3Down)) {
+        cam.setMode(CameraMode::Play);
+        playMode = true;
+        droneCursorLocked = false;
+        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+        m_firstMouse = true;
+    }
+
+    if (keyPressedOnce(GLFW_KEY_TAB, m_tabDown)) {
+        if (cam.mode == CameraMode::Drone) {
+            droneCursorLocked = !droneCursorLocked;
+            glfwSetInputMode(window, GLFW_CURSOR, droneCursorLocked ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        } else {
+            playMode = !playMode;
+            if (playMode) {
+                cam.setMode(CameraMode::Play);
+                glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+            } else {
+                cam.setMode(CameraMode::Orbit);
+                glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+            }
+        }
+        m_firstMouse = true;
+    }
+
+    if (fireRequested) {
+        fireRequested = false;
+        launchProjectile(cam, scene, actions);
+    }
+    if (burstRequested) {
+        burstRequested = false;
+        launchProjectile(cam, scene, actions, -0.06f, 0.02f);
+        launchProjectile(cam, scene, actions,  0.00f, 0.00f);
+        launchProjectile(cam, scene, actions,  0.06f, 0.02f);
+    }
+    if (clearProjectilesRequested) {
+        clearProjectilesRequested = false;
+        scene.clearDynamicProjectiles();
+        actions.sceneMutated = true;
+    }
+
+    if (!uiKbd) {
+        if (keyPressedOnce(GLFW_KEY_P, m_pDown)) physics.paused = !physics.paused;
+        if (keyPressedOnce(GLFW_KEY_R, m_rDown)) actions.resetScene = true;
+        if (keyPressedOnce(GLFW_KEY_F5, m_f5Down)) actions.reloadShaders = true;
+        if (keyPressedOnce(GLFW_KEY_F12, m_f12Down)) actions.captureScreenshot = true;
+        if (keyPressedOnce(GLFW_KEY_C, m_cDown)) actions.autofocus = true;
+        if (keyPressedOnce(GLFW_KEY_G, m_gDown)) launchProjectile(cam, scene, actions);
+        if (keyPressedOnce(GLFW_KEY_F, m_fDown) && cam.mode == CameraMode::Orbit) {
+            cam.targetOrbitPoint = scene.environment().defaultOrbitTarget;
+            cam.targetOrbitDist = glm::length(scene.environment().defaultCamPos - cam.targetOrbitPoint);
+            cam.markMoved();
+        }
+    }
+
+    double mx = 0.0, my = 0.0;
+    glfwGetCursorPos(window, &mx, &my);
+    if (m_firstMouse) {
+        m_lastMouseX = mx;
+        m_lastMouseY = my;
+        m_firstMouse = false;
+    }
+    f32 dx = static_cast<f32>(mx - m_lastMouseX);
+    f32 dy = static_cast<f32>(my - m_lastMouseY);
+    m_lastMouseX = mx;
+    m_lastMouseY = my;
+
+    bool lmb = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    bool rmb = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    bool mmb = glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_MIDDLE) == GLFW_PRESS;
+    bool shift = (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS) ||
+                 (glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS);
+    bool alt = (glfwGetKey(window, GLFW_KEY_LEFT_ALT) == GLFW_PRESS) ||
+               (glfwGetKey(window, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS);
+
+    // 1. ORBIT MODE (with full WASD + QE gliding & LMB/RMB orbit & Space/G sphere shooter)
+    if (cam.mode == CameraMode::Orbit) {
+        if (!uiKbd) {
+            glm::vec3 flatFwd = glm::vec3(cam.forward().x, 0.0f, cam.forward().z);
+            if (glm::dot(flatFwd, flatFwd) < 1e-6f) flatFwd = glm::vec3(0.0f, 0.0f, -1.0f);
+            else flatFwd = glm::normalize(flatFwd);
+
+            glm::vec3 panMove(0.0f);
+            if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) panMove += flatFwd;
+            if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) panMove -= flatFwd;
+            if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) panMove += cam.right();
+            if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) panMove -= cam.right();
+            if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) panMove += glm::vec3(0.0f, 1.0f, 0.0f);
+            if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) panMove -= glm::vec3(0.0f, 1.0f, 0.0f);
+
+            if (glm::dot(panMove, panMove) > 1e-6f) {
+                f32 spd = cam.moveSpeed * (shift ? 2.4f : 1.0f);
+                glm::vec3 delta = glm::normalize(panMove) * (spd * std::min(dt, 0.05f));
+                cam.targetOrbitPoint += delta;
+                cam.orbitTarget += delta;
+                cam.position += delta;
+                cam.markMoved();
+            }
+            if (keyPressedOnce(GLFW_KEY_SPACE, m_spaceDown)) {
+                launchProjectile(cam, scene, actions);
+            }
+        }
+
+        if (!uiMouse) {
+            if (((lmb && !shift && !alt) || rmb) && (dx != 0.0f || dy != 0.0f)) {
+                cam.targetOrbitYawDeg -= dx * 0.25f;
+                cam.targetOrbitPitchDeg = std::clamp(cam.targetOrbitPitchDeg + dy * 0.25f, -82.0f, 82.0f);
+                cam.markMoved();
+            }
+            if ((mmb || (lmb && (shift || alt))) && (dx != 0.0f || dy != 0.0f)) {
+                f32 panScale = cam.targetOrbitDist * 0.0014f;
+                cam.targetOrbitPoint -= cam.right() * (dx * panScale);
+                cam.targetOrbitPoint += cam.up() * (dy * panScale);
+                cam.markMoved();
+            }
+            if (std::abs(io.MouseWheel) > 0.001f) {
+                f32 zoomFactor = std::pow(0.88f, io.MouseWheel);
+                cam.targetOrbitDist = std::clamp(cam.targetOrbitDist * zoomFactor, 0.8f, 60.0f);
+                cam.focusDistance = cam.targetOrbitDist;
+                cam.markMoved();
+            }
+        }
+        cam.stepOrbitDamping(dt);
+    }
+    // 2. CINEMA / FPV DRONE MODE (LMB or RMB drag look, Tab cursor lock, WASD + Arrow flight)
+    else if (cam.mode == CameraMode::Drone) {
+        if ((droneCursorLocked || (!uiMouse && (lmb || rmb))) && (dx != 0.0f || dy != 0.0f)) {
+            cam.yawDeg += dx * cam.mouseSensitivity;
+            cam.pitchDeg = std::clamp(cam.pitchDeg - dy * cam.mouseSensitivity, -89.0f, 89.0f);
+            cam.markMoved();
+        }
+        if (!uiMouse && std::abs(io.MouseWheel) > 0.001f) {
+            cam.droneCruiseSpeed = std::clamp(cam.droneCruiseSpeed * std::pow(1.12f, io.MouseWheel), 1.5f, 40.0f);
+        }
+
+        glm::vec3 thrust(0.0f);
+        f32 lateralInput = 0.0f;
+        f32 fwdInput = 0.0f;
+        if (!uiKbd) {
+            if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) { thrust += cam.forward(); fwdInput += 1.0f; }
+            if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) { thrust -= cam.forward(); fwdInput -= 1.0f; }
+            if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) { thrust += cam.right(); lateralInput += 1.0f; }
+            if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) { thrust -= cam.right(); lateralInput -= 1.0f; }
+            if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS) {
+                thrust += glm::vec3(0.0f, 1.0f, 0.0f);
+            }
+            if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) {
+                thrust -= glm::vec3(0.0f, 1.0f, 0.0f);
+            }
+        }
+
+        f32 maxSpd = cam.droneCruiseSpeed * (shift ? 2.5f : 1.0f);
+        if (glm::dot(thrust, thrust) > 1e-6f) {
+            thrust = glm::normalize(thrust) * (maxSpd * cam.droneDrag);
+        }
+        f32 safeDt = std::min(dt, 0.05f);
+        cam.droneVelocity += (thrust - cam.droneVelocity * cam.droneDrag) * safeDt;
+        if (glm::length(cam.droneVelocity) > 1e-4f) {
+            cam.position += cam.droneVelocity * safeDt;
+            cam.markMoved();
+        }
+
+        // Realistic lateral bank roll & pitch tilt
+        f32 targetRoll = cam.droneCinemaStabilizer ? (lateralInput * 12.0f) : (lateralInput * 22.0f);
+        f32 targetPitchTilt = cam.droneCinemaStabilizer ? (-fwdInput * 3.0f) : (-fwdInput * 7.5f);
+        f32 tiltAlpha = 1.0f - std::exp(-8.0f * safeDt);
+        f32 prevRoll = cam.droneRollDeg;
+        cam.droneRollDeg += (targetRoll - cam.droneRollDeg) * tiltAlpha;
+        cam.dronePitchTiltDeg += (targetPitchTilt - cam.dronePitchTiltDeg) * tiltAlpha;
+        if (std::abs(cam.droneRollDeg - prevRoll) > 1e-3f) cam.markMoved();
+    }
+    // 3. PLAY / PHYSICS MODE (LMB fires sphere, RMB grabs physics objects, WASD/Arrows move)
+    else {
+        if (playMode) {
+            if (dx != 0.0f || dy != 0.0f) {
+                cam.yawDeg += dx * cam.mouseSensitivity;
+                cam.pitchDeg = std::clamp(cam.pitchDeg - dy * cam.mouseSensitivity, -89.0f, 89.0f);
+                cam.markMoved();
+            }
+
+            f32 speed = cam.moveSpeed * (shift ? 2.4f : 1.0f);
+            glm::vec3 move(0.0f);
+            if (!uiKbd) {
+                if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) move += cam.forward();
+                if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) move -= cam.forward();
+                if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) move += cam.right();
+                if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) move -= cam.right();
+                if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS) move += glm::vec3(0.0f, 1.0f, 0.0f);
+                if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) move -= glm::vec3(0.0f, 1.0f, 0.0f);
+            }
+            if (glm::dot(move, move) > 1e-6f) {
+                cam.position += glm::normalize(move) * speed * dt;
+                cam.markMoved();
+            }
+
+            // LMB: Launch physical sphere projectile
+            if (lmb && !m_lmbDown) {
+                launchProjectile(cam, scene, actions);
+            }
+
+            // RMB: Spring-grab physics objects
+            if (rmb && !m_rmbDown) {
+                PhysicsRayHit hit = physics.raycast(scene, cam.position, cam.forward(), 30.0f);
+                if (hit.hit) {
+                    physics.grabbedEntity = hit.entity;
+                    physics.grabDistance = hit.distance;
+                }
+            } else if (rmb && physics.grabbedEntity != INVALID_ENTITY) {
+                glm::vec3 target = cam.position + cam.forward() * physics.grabDistance;
+                physics.applyGrabSpring(scene, target, dt);
+            } else if (!rmb) {
+                physics.grabbedEntity = INVALID_ENTITY;
+            }
+        }
+    }
+
+    m_lmbDown = lmb;
+    m_rmbDown = rmb;
+}
+
+} // namespace aether

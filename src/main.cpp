@@ -1,0 +1,628 @@
+#include "core/job_system.hpp"
+#include "core/log.hpp"
+#include "core/timer.hpp"
+#include "editor/ui.hpp"
+#include "gameplay/camera.hpp"
+#include "gameplay/controller.hpp"
+#include "physics/physics.hpp"
+#include "renderer/renderer.hpp"
+#include "scene/gltf_loader.hpp"
+#include "scene/scene.hpp"
+
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_vulkan.h>
+#include <stb_image.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <functional>
+#include <string>
+#include <thread>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
+namespace {
+
+using namespace aether;
+
+bool runSelfTest() {
+    AETHER_INFO("SelfTest", "=== Running Aether Engine Self-Test ===");
+
+    // 1. JobSystem test
+    {
+        JobSystem jobs(4);
+        std::vector<int> data(256, 0);
+        jobs.parallelFor(0, data.size(), [&](std::size_t i) { data[i] = static_cast<int>(i * 2); });
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            if (data[i] != static_cast<int>(i * 2)) return false;
+        }
+        AETHER_INFO("SelfTest", "JobSystem parallelFor passed");
+    }
+
+    // 2. Physical Camera ISO 2720 EV100 + Camera Rig calibration test
+    {
+        PhysicalCamera cam;
+        cam.fStop = 16.0f;
+        cam.shutterSpeedInv = 125.0f;
+        cam.iso = 100.0f;
+        const f32 sunny16EV = cam.computeManualEV100();
+        if (std::abs(sunny16EV - 14.96578f) > 0.02f) {
+            AETHER_ERROR("SelfTest", "Sunny-16 EV100 calibration mismatch: got %.4f", sunny16EV);
+            return false;
+        }
+        cam.setMode(CameraMode::Orbit);
+        cam.setMode(CameraMode::Drone);
+        cam.setMode(CameraMode::Play);
+        AETHER_INFO("SelfTest", "PhysicalCamera ISO 2720 EV100 (%.2f) & Orbit/Drone/Play modes passed", sunny16EV);
+    }
+
+    // 3. Scene + Procedural Mesh + ECS + Physics test
+    {
+        Scene scene;
+        scene.loadShowcase(ShowcaseSceneId::Courtyard);
+        if (scene.meshes().empty() || scene.materials().empty() || scene.emissiveTris().empty()) {
+            AETHER_ERROR("SelfTest", "Scene showcase failed to populate meshes/materials/emissive lights");
+            return false;
+        }
+        for (const auto& m : scene.meshes()) {
+            if (m.vertices.empty() || m.indices.empty()) return false;
+            for (const auto& v : m.vertices) {
+                if (!std::isfinite(v.normal.x) || !std::isfinite(v.tangent.x)) {
+                    AETHER_ERROR("SelfTest", "Non-finite vertex attributes in mesh %s", m.name.c_str());
+                    return false;
+                }
+            }
+        }
+        // Verify UVSphere outward triangle winding consistency
+        {
+            MeshData sph = procedural::createUVSphere(1.0f, 16, 12);
+            for (std::size_t i = 0; i + 2 < sph.indices.size(); i += 3) {
+                const auto& v0 = sph.vertices[sph.indices[i]];
+                const auto& v1 = sph.vertices[sph.indices[i + 1]];
+                const auto& v2 = sph.vertices[sph.indices[i + 2]];
+                glm::vec3 gn = glm::cross(v1.position - v0.position, v2.position - v0.position);
+                if (glm::dot(gn, gn) < 1e-10f) continue;
+                glm::vec3 vn = v0.normal + v1.normal + v2.normal;
+                if (glm::dot(gn, vn) < 0.0f) {
+                    AETHER_ERROR("SelfTest", "UVSphere triangle %zu has inverted winding", i / 3);
+                    return false;
+                }
+            }
+        }
+
+        PhysicsWorld physics;
+        for (int i = 0; i < 15; ++i) {
+            physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+        }
+
+        // Verify static triangle-mesh BVH collision in an isolated clean scene (sphere bounces cleanly off static wall)
+        {
+            Scene bvhScene;
+            bvhScene.loadShowcase(ShowcaseSceneId::Cornell); // clean room with open center
+            PhysicsWorld bvhPhys;
+            u32 wallMesh = bvhScene.addMesh(procedural::createBox({2.0f, 2.0f, 0.25f}));
+            u32 wallMat = bvhScene.addMaterial(materials::makeMatte("TestWall", {0.7f, 0.7f, 0.7f}, 0.6f));
+            Entity wall = bvhScene.registry().create();
+            Transform wTf{};
+            wTf.position = glm::vec3(0.0f, 1.5f, -1.5f);
+            bvhScene.registry().emplace<Transform>(wall, wTf);
+            bvhScene.registry().emplace<PrevTransform>(wall, PrevTransform{wTf.matrix()});
+            bvhScene.registry().emplace<MeshRenderer>(wall, MeshRenderer{wallMesh, wallMat, true, true});
+
+            Entity proj = bvhScene.spawnPhysicsSphere({0.0f, 1.5f, 0.0f}, {0.0f, 0.5f, -12.0f}, 0.25f, bvhScene.goldBallMaterialId(), 2.0f);
+            for (int f = 0; f < 16; ++f) {
+                bvhPhys.step(bvhScene, 1.0f / 60.0f, static_cast<f32>(f) / 60.0f);
+            }
+            const auto& pTf = bvhScene.registry().get<Transform>(proj);
+            const auto& pRb = bvhScene.registry().get<RigidBody>(proj);
+            if (!(pTf.position.z > -1.25f && pRb.velocity.z > 0.5f)) {
+                AETHER_ERROR("SelfTest", "Static mesh BVH sphere collision failed (z=%.3f, vz=%.3f)", pTf.position.z, pRb.velocity.z);
+                return false;
+            }
+            PhysicsRayHit staticHit = bvhPhys.raycast(bvhScene, {0.0f, 1.5f, 1.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, true);
+            if (!staticHit.hit || staticHit.entity != wall) {
+                AETHER_ERROR("SelfTest", "Static mesh BVH raycast failed");
+                return false;
+            }
+        }
+        AETHER_INFO("SelfTest", "ECS + Procedural Meshes + Static BVH / Rigid / XPBD Physics passed");
+    }
+
+    // 4. GLSL 4.60 -> SPIR-V 1.6 compilation test (all 10 Zorah + Post-FX shaders)
+    if (!Renderer::runShaderCompileSelfTest()) {
+        return false;
+    }
+
+    AETHER_INFO("SelfTest", "=== All Self-Tests Passed ===");
+    return true;
+}
+
+ShowcaseSceneId parseSceneArg(const std::string& s) {
+    if (s == "cornell") return ShowcaseSceneId::Cornell;
+    if (s == "calibration") return ShowcaseSceneId::Calibration;
+    if (s == "sponza_base" || s == "sponza-base") return ShowcaseSceneId::SponzaBase;
+    if (s == "sponza_ivy" || s == "sponza-ivy" || s == "ivy") return ShowcaseSceneId::SponzaIvy;
+    if (s == "jungle_ruins" || s == "jungle-ruins" || s == "pyramid" || s == "jungle") return ShowcaseSceneId::JungleRuins;
+    if (s == "sponza" || s == "sponza_curtains" || s == "sponza-curtains") return ShowcaseSceneId::Sponza;
+    return ShowcaseSceneId::Courtyard;
+}
+
+bool parseVec3(const std::string& s, glm::vec3& out) {
+    std::size_t c1 = s.find(',');
+    std::size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(',', c1 + 1);
+    if (c1 == std::string::npos || c2 == std::string::npos) return false;
+    try {
+        out = glm::vec3(std::stof(s.substr(0, c1)),
+                        std::stof(s.substr(c1 + 1, c2 - c1 - 1)),
+                        std::stof(s.substr(c2 + 1)));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void showGuiError(const char* msg) {
+#ifdef _WIN32
+    if (GetConsoleWindow() == nullptr) {
+        MessageBoxA(nullptr, msg, "Aether Engine — Startup Error", MB_OK | MB_ICONERROR);
+    }
+#else
+    (void)msg;
+#endif
+}
+
+const char* showcaseTitle(ShowcaseSceneId id) {
+    switch (id) {
+    case ShowcaseSceneId::Courtyard:   return "Sunlit Courtyard";
+    case ShowcaseSceneId::Cornell:     return "Cornell Box";
+    case ShowcaseSceneId::Calibration: return "Calibration Studio";
+    case ShowcaseSceneId::Sponza:      return "Intel Sponza + Curtains (5.7M tris)";
+    case ShowcaseSceneId::SponzaBase:  return "Intel Sponza Architecture (3.7M tris)";
+    case ShowcaseSceneId::SponzaIvy:   return "Intel Sponza + Ivy Growth";
+    case ShowcaseSceneId::JungleRuins: return "Intel Jungle Ruins";
+    }
+    return "Aether Scene";
+}
+
+void drawLoadingOverlay(const std::string& sceneTitle, const std::string& statusLabel,
+                        f32 progress, u32 texDone, u32 texTotal, f64 elapsedSec) {
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(540.0f, 0.0f), ImGuiCond_Always);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+    ImGui::Begin("##AetherLoading", nullptr,
+        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+
+    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "AETHER ENGINE // VULKAN 1.3 PATH TRACING");
+    ImGui::Separator();
+    ImGui::Spacing();
+    ImGui::Text("Loading: %s", sceneTitle.c_str());
+    ImGui::Spacing();
+
+    char barText[64];
+    std::snprintf(barText, sizeof(barText), "%d%%", static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 100.0f));
+    ImGui::ProgressBar(std::clamp(progress, 0.0f, 1.0f), ImVec2(-1.0f, 22.0f), barText);
+    ImGui::Spacing();
+
+    ImGui::TextWrapped("%s", statusLabel.c_str());
+    if (texTotal > 0) {
+        ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.86f, 1.0f),
+            "Textures decoded: %u / %u   |   Elapsed: %.1f s", texDone, texTotal, elapsedSec);
+    } else {
+        ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.86f, 1.0f), "Elapsed: %.1f s", elapsedSec);
+    }
+
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::Render();
+}
+
+void loadSceneAsyncWithSplash(GLFWwindow* window, Renderer& renderer, Scene& scene,
+                              const std::string& title, std::function<void()> loadFn) {
+    resetLoadProgress();
+    std::atomic<bool> loadDone{false};
+    auto t0 = std::chrono::steady_clock::now();
+
+    std::thread loader([&]() {
+        loadFn();
+        loadDone.store(true, std::memory_order_release);
+    });
+
+    while (!loadDone.load(std::memory_order_acquire) && !glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        if (fbW > 0 && fbH > 0) {
+            if (static_cast<u32>(fbW) != renderer.width() || static_cast<u32>(fbH) != renderer.height()) {
+                renderer.resize(static_cast<u32>(fbW), static_cast<u32>(fbH));
+            }
+            std::string statusLabel;
+            f32 frac = 0.0f;
+            u32 texDone = 0, texTotal = 0;
+            getLoadProgress(statusLabel, frac, texDone, texTotal);
+            f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
+            drawLoadingOverlay(title, statusLabel, std::min(0.88f, frac), texDone, texTotal, elapsed);
+            renderer.renderLoadingFrame([](VkCommandBuffer cmd) {
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+
+    if (loader.joinable()) loader.join();
+
+    if (!glfwWindowShouldClose(window)) {
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        if (fbW > 0 && fbH > 0) {
+            std::string unused;
+            f32 frac = 0.0f;
+            u32 texDone = 0, texTotal = 0;
+            getLoadProgress(unused, frac, texDone, texTotal);
+            f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
+            drawLoadingOverlay(title,
+                "Building Vulkan RT Acceleration Structures (BLAS) & Uploading GPU Textures...",
+                0.94f, texDone, texTotal, elapsed);
+            renderer.renderLoadingFrame([](VkCommandBuffer cmd) {
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+            });
+        }
+        renderer.syncSceneResources(scene);
+    }
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    using namespace aether;
+
+    bool selfTest = false;
+    bool headless = false;
+    bool benchmark = false;
+    bool forceReference = false;
+    bool forceZorah = false;
+    bool forceGameFx = false;
+    bool sceneExplicit = false;
+    bool shootDemo = false;
+    u32 width = 1600;
+    u32 height = 900;
+    u32 samples = 64;
+    u32 benchFrames = 120;
+    f32 renderScaleOverride = -1.0f;
+    bool hasCamPos = false, hasCamTarget = false;
+    glm::vec3 camPosOverride(0.0f), camTargetOverride(0.0f);
+    f32 focalOverride = -1.0f, fstopOverride = -1.0f;
+    ShowcaseSceneId sceneId = ShowcaseSceneId::Courtyard;
+    std::string renderFramePath = "renders/frame.png";
+    std::string recordRawPath;
+    std::string gltfPath;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--self-test") selfTest = true;
+        else if (arg == "--headless") headless = true;
+        else if (arg == "--benchmark") benchmark = true;
+        else if (arg == "--reference") forceReference = true;
+        else if (arg == "--zorah") forceZorah = true;
+        else if (arg == "--game-fx") forceGameFx = true;
+        else if (arg == "--shoot-demo") shootDemo = true;
+        else if (arg == "--width" && i + 1 < argc) width = static_cast<u32>(std::stoi(argv[++i]));
+        else if (arg == "--height" && i + 1 < argc) height = static_cast<u32>(std::stoi(argv[++i]));
+        else if (arg == "--samples" && i + 1 < argc) samples = static_cast<u32>(std::stoi(argv[++i]));
+        else if (arg == "--frames" && i + 1 < argc) benchFrames = static_cast<u32>(std::stoi(argv[++i]));
+        else if (arg == "--scale" && i + 1 < argc) renderScaleOverride = std::clamp(std::stof(argv[++i]), 0.5f, 1.0f);
+        else if (arg == "--cam-pos" && i + 1 < argc) hasCamPos = parseVec3(argv[++i], camPosOverride);
+        else if (arg == "--cam-target" && i + 1 < argc) hasCamTarget = parseVec3(argv[++i], camTargetOverride);
+        else if (arg == "--focal" && i + 1 < argc) focalOverride = std::clamp(std::stof(argv[++i]), 10.0f, 200.0f);
+        else if (arg == "--fstop" && i + 1 < argc) fstopOverride = std::clamp(std::stof(argv[++i]), 0.7f, 32.0f);
+        else if (arg == "--scene" && i + 1 < argc) { sceneId = parseSceneArg(argv[++i]); sceneExplicit = true; }
+        else if (arg == "--render-frame" && i + 1 < argc) renderFramePath = argv[++i];
+        else if (arg == "--record-raw" && i + 1 < argc) recordRawPath = argv[++i];
+        else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
+    }
+
+    if (selfTest) {
+        return runSelfTest() ? 0 : 1;
+    }
+
+    const bool interactiveMode = (!benchmark && !headless && recordRawPath.empty());
+    if (interactiveMode && !sceneExplicit && gltfPath.empty()) {
+        sceneId = ShowcaseSceneId::Sponza;
+    }
+
+    Scene scene;
+    PhysicalCamera camera;
+    PhysicsWorld physics;
+    RendererSettings settings;
+    if (forceReference) {
+        settings.applyUnbiasedReferencePreset();
+    } else {
+        // Default interactive & Zorah real-time path-tracing configuration (ReSTIR DI + NRC + SVGF)
+        settings.applyZorahRealtimePreset();
+    }
+    if (forceZorah) {
+        settings.applyZorahRealtimePreset();
+    }
+    if (forceGameFx || (interactiveMode && !forceReference)) {
+        settings.applyGameEffectsPreset();
+        camera.autoExposure = true;
+    }
+
+    auto populateScene = [&]() {
+        if (!gltfPath.empty() && !sceneExplicit) {
+            scene.clear();
+            scene.environment().sunDir = glm::normalize(glm::vec3(-0.34f, 0.80f, -0.48f));
+            scene.environment().sunIntensity = 95000.0f;
+            scene.environment().skyExposure = 1.25f;
+            scene.environment().defaultFStop = 9.5f;
+            scene.environment().defaultShutterInv = 125.0f;
+            scene.environment().defaultISO = 100.0f;
+            loadGltfScene(gltfPath, scene, {0.0f, 0.0f, 0.0f}, 1.0f);
+        } else {
+            scene.loadShowcase(sceneId);
+            if (!gltfPath.empty()) {
+                loadGltfScene(gltfPath, scene, {0.0f, 0.5f, 0.0f}, 1.0f);
+            }
+        }
+    };
+
+    auto finalizeSceneCameraAndScale = [&]() {
+        if (hasCamPos) scene.environment().defaultCamPos = camPosOverride;
+        if (hasCamTarget) scene.environment().defaultOrbitTarget = camTargetOverride;
+        if (hasCamPos || hasCamTarget) {
+            glm::vec3 toTarget = scene.environment().defaultOrbitTarget - scene.environment().defaultCamPos;
+            f32 dist = std::max(0.1f, glm::length(toTarget));
+            glm::vec3 dir = toTarget / dist;
+            scene.environment().defaultYawDeg = glm::degrees(std::atan2(dir.z, dir.x));
+            scene.environment().defaultPitchDeg = glm::degrees(std::asin(std::clamp(dir.y, -0.99f, 0.99f)));
+            scene.environment().defaultFocusDist = dist;
+        }
+        if (focalOverride > 0.0f) scene.environment().defaultFocalMm = focalOverride;
+        if (fstopOverride > 0.0f) {
+            scene.environment().defaultFStop = fstopOverride;
+            f32 ev = std::log2((fstopOverride * fstopOverride * scene.environment().defaultShutterInv * 100.0f) /
+                               std::max(1.0f, scene.environment().defaultISO));
+            scene.environment().exposureEV100 = ev;
+        }
+        camera.applySceneDefaults(scene.environment());
+        if (!forceReference) {
+            settings.renderScale = scene.environment().defaultRenderScale;
+        }
+        if (renderScaleOverride > 0.0f) {
+            settings.renderScale = renderScaleOverride;
+        }
+    };
+
+    if (!interactiveMode) {
+        populateScene();
+        finalizeSceneCameraAndScale();
+
+        if (benchmark) {
+            for (int i = 0; i < 48; ++i) {
+                physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+            }
+            Renderer renderer;
+            if (!renderer.init(nullptr, width, height, true)) {
+                AETHER_ERROR("Main", "Benchmark renderer initialization failed.");
+                return 1;
+            }
+            bool ok = renderer.runRealtimeBenchmark(scene, camera, settings, benchFrames);
+            renderer.shutdown();
+            return ok ? 0 : 1;
+        }
+
+        if (!recordRawPath.empty()) {
+            for (int i = 0; i < 48; ++i) {
+                physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+            }
+            Renderer renderer;
+            if (!renderer.init(nullptr, width, height, true)) {
+                AETHER_ERROR("Main", "Video recording renderer initialization failed.");
+                return 1;
+            }
+            bool ok = renderer.recordRealtimeRaw(scene, camera, settings, benchFrames, recordRawPath);
+            renderer.shutdown();
+            return ok ? 0 : 1;
+        }
+
+        if (headless) {
+            // Settle XPBD cloth gracefully for 1.2s so drapes look natural before static capture
+            for (int i = 0; i < 72; ++i) {
+                physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+            }
+            if (shootDemo) {
+                struct ShotSpec { glm::vec3 dir; f32 speed; f32 rad; u32 mat; };
+                camera.updateBasis(width, height);
+                glm::vec3 fwd = camera.forward();
+                glm::vec3 rgt = camera.right();
+                glm::vec3 upv = camera.up();
+                u32 mGlass = scene.glassBallMaterialId();
+                u32 mGold = scene.goldBallMaterialId();
+                u32 mEmissive = scene.emissiveBallMaterialId();
+                std::vector<ShotSpec> shots = {
+                    {glm::normalize(fwd - rgt * 0.28f + upv * 0.04f), 14.0f, 0.28f, mEmissive},
+                    {glm::normalize(fwd + rgt * 0.26f + upv * 0.05f), 15.0f, 0.28f, mGold},
+                    {glm::normalize(fwd - rgt * 0.08f + upv * 0.02f), 12.5f, 0.30f, mGlass},
+                    {glm::normalize(fwd + rgt * 0.10f + upv * 0.06f), 13.5f, 0.27f, mEmissive},
+                    {glm::normalize(fwd - rgt * 0.18f + upv * 0.12f), 16.0f, 0.25f, mGold},
+                    {glm::normalize(fwd + rgt * 0.18f - upv * 0.02f), 11.0f, 0.29f, mGlass},
+                    {glm::normalize(fwd + upv * 0.08f),               10.0f, 0.30f, mEmissive},
+                };
+                std::vector<Entity> balls;
+                for (const auto& s : shots) {
+                    glm::vec3 pos = camera.position + s.dir * 2.2f + glm::vec3(0.0f, -0.15f, 0.0f);
+                    balls.push_back(scene.spawnPhysicsSphere(pos, s.dir * s.speed + glm::vec3(0.0f, 1.5f, 0.0f), s.rad, s.mat, 2.2f));
+                }
+                for (int f = 0; f < 95; ++f) {
+                    physics.step(scene, 1.0f / 60.0f, 1.2f + static_cast<f32>(f) / 60.0f);
+                }
+                scene.rebuildEmissiveLights();
+                for (std::size_t bi = 0; bi < balls.size(); ++bi) {
+                    const auto& tf = scene.registry().get<Transform>(balls[bi]);
+                    const auto& rb = scene.registry().get<RigidBody>(balls[bi]);
+                    AETHER_INFO("ShootDemo", "Ball %zu final pos=(%.2f, %.2f, %.2f) vel=(%.2f, %.2f, %.2f)",
+                                bi, tf.position.x, tf.position.y, tf.position.z, rb.velocity.x, rb.velocity.y, rb.velocity.z);
+                }
+            }
+            Renderer renderer;
+            if (!renderer.init(nullptr, width, height, true)) {
+                AETHER_ERROR("Main", "Headless renderer initialization failed.");
+                return 1;
+            }
+            bool ok = renderer.renderHeadlessToPNG(scene, camera, settings, samples, renderFramePath);
+            renderer.shutdown();
+            return ok ? 0 : 1;
+        }
+        return 0;
+    }
+
+    // Interactive Windowed Mode: open Vulkan window immediately with animated loading splash
+    setLogFile("aether_engine.log");
+    if (!glfwInit()) {
+        AETHER_ERROR("Main", "glfwInit failed");
+        showGuiError("Failed to initialize GLFW windowing system.");
+        return 1;
+    }
+    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    GLFWwindow* window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height),
+                                          "Aether Engine // Vulkan 1.3 Zorah Real-Time Path Tracing", nullptr, nullptr);
+    if (!window) {
+        AETHER_ERROR("Main", "glfwCreateWindow failed");
+        showGuiError("Failed to create Vulkan application window.");
+        glfwTerminate();
+        return 1;
+    }
+
+    {
+        std::filesystem::path iconPath = "assets/aether_icon.png";
+        if (!std::filesystem::exists(iconPath)) {
+            iconPath = std::filesystem::path(AETHER_SHADER_DIR).parent_path() / "assets/aether_icon.png";
+        }
+        int iw = 0, ih = 0, ic = 0;
+        if (stbi_uc* ipx = stbi_load(iconPath.string().c_str(), &iw, &ih, &ic, 4)) {
+            GLFWimage gImg{iw, ih, ipx};
+            glfwSetWindowIcon(window, 1, &gImg);
+            stbi_image_free(ipx);
+        }
+    }
+
+    Renderer renderer;
+    if (!renderer.init(window, width, height, false)) {
+        AETHER_ERROR("Main", "Renderer Vulkan initialization failed.");
+        showGuiError("Failed to initialize Vulkan 1.3 ray-tracing renderer.\nCheck aether_engine.log for details.");
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    const std::string initialTitle = (!gltfPath.empty() && !sceneExplicit)
+        ? std::filesystem::path(gltfPath).filename().string()
+        : showcaseTitle(sceneId);
+    loadSceneAsyncWithSplash(window, renderer, scene, initialTitle, populateScene);
+
+    if (glfwWindowShouldClose(window)) {
+        renderer.shutdown();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 0;
+    }
+
+    finalizeSceneCameraAndScale();
+    renderer.resetCacheAndExposure(camera.computeManualEV100());
+
+    GameplayController controller;
+    StudioUI ui;
+    Clock clock;
+    f32 totalTime = 0.0f;
+    u32 screenshotCounter = 1;
+
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+        f32 dt = clock.tick();
+        totalTime += dt;
+
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        if (fbW == 0 || fbH == 0) continue;
+        if (static_cast<u32>(fbW) != renderer.width() || static_cast<u32>(fbH) != renderer.height()) {
+            renderer.resize(static_cast<u32>(fbW), static_cast<u32>(fbH));
+        }
+
+        EngineActions actions{};
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        ui.draw(scene, camera, physics, renderer, settings, controller, clock.fps(), actions);
+        ImGui::Render();
+
+        controller.update(window, camera, scene, physics, dt, actions);
+
+        if (actions.autofocus) {
+            PhysicsRayHit hit = physics.raycast(scene, camera.position, camera.forward(), 120.0f, true);
+            if (hit.hit) {
+                camera.focusDistance = std::clamp(hit.distance, 0.35f, 40.0f);
+                AETHER_INFO("Camera", "Autofocus locked at %.2f m", camera.focusDistance);
+            } else {
+                camera.focusDistance = std::clamp(glm::length(camera.orbitTarget - camera.position), 0.5f, 40.0f);
+            }
+            renderer.resetAccumulation();
+        }
+        if (actions.switchScene) {
+            ShowcaseSceneId target = actions.targetScene;
+            loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(target), [&]() {
+                scene.loadShowcase(target);
+            });
+            if (glfwWindowShouldClose(window)) break;
+            camera.applySceneDefaults(scene.environment());
+            if (!forceReference && renderScaleOverride <= 0.0f) {
+                settings.renderScale = scene.environment().defaultRenderScale;
+            }
+            renderer.resetCacheAndExposure(camera.computeManualEV100());
+            continue;
+        }
+        if (actions.resetScene) {
+            ShowcaseSceneId current = scene.activeShowcase();
+            loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(current), [&]() {
+                scene.loadShowcase(current);
+            });
+            if (glfwWindowShouldClose(window)) break;
+            camera.applySceneDefaults(scene.environment());
+            renderer.resetCacheAndExposure(camera.computeManualEV100());
+            continue;
+        }
+        if (actions.reloadShaders) {
+            renderer.reloadShaders();
+        }
+        if (actions.sceneMutated) {
+            renderer.resetAccumulation();
+        }
+
+        bool anyDynamicMotion = physics.step(scene, dt, totalTime);
+        camera.updateBasis(renderer.renderWidth(), renderer.renderHeight());
+
+        renderer.renderInteractiveFrame(scene, camera, settings, totalTime, dt, anyDynamicMotion, [](VkCommandBuffer cmd) {
+            ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+        });
+
+        if (actions.captureScreenshot) {
+            std::string path = "renders/capture_" + std::to_string(screenshotCounter++) + ".png";
+            renderer.captureOutputPNG(path);
+        }
+    }
+
+    renderer.shutdown();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}

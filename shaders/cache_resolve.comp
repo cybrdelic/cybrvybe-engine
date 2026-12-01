@@ -1,0 +1,32 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= RADIANCE_CACHE_SIZE) return;
+
+    RadianceCacheCellGPU cell = radCache[idx];
+    if (cell.sampleCount > 0u) {
+        float invScale = 1.0 / (32.0 * float(cell.sampleCount));
+        vec3 newRad = vec3(float(cell.accumR), float(cell.accumG), float(cell.accumB)) * invScale;
+        if (isFiniteVec3(newRad)) {
+            float alpha = (cell.resolvedRad.w < 0.05) ? 1.0 : max(0.26, 1.0 / (1.0 + cell.resolvedRad.w * 3.0));
+            cell.resolvedRad.rgb = mix(cell.resolvedRad.rgb, newRad, alpha);
+            cell.resolvedRad.w = min(1.0, cell.resolvedRad.w + 0.22);
+        }
+        cell.accumR = 0u;
+        cell.accumG = 0u;
+        cell.accumB = 0u;
+        cell.sampleCount = 0u;
+    } else {
+        cell.resolvedRad.w *= 0.992;
+        if (cell.resolvedRad.w < 0.02) {
+            cell.resolvedRad = vec4(0.0);
+            cell.keyTag = 0u;
+        }
+    }
+    radCache[idx] = cell;
+}

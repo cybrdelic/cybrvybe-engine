@@ -1,0 +1,310 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "common.glsl"
+#include "procedural_materials.glsl"
+#include "sky.glsl"
+#include "bsdf.glsl"
+#include "rt_shared.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform ReSTIRPC {
+    int pass; // 0 = Local Emissive WRS + Temporal Reuse, 1 = Spatial Reuse + Analytical Sun Split
+} pc;
+
+layout(set = 1, binding = 1, rgba16f)  uniform readonly image2D uAlbedo;
+layout(set = 1, binding = 2, rgba32f)  uniform readonly image2D uNormalDepth;
+layout(set = 1, binding = 3, rgba32f)  uniform readonly image2D uMotionId;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
+layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth;
+layout(set = 1, binding = 14, rgba32f) uniform writeonly image2D uDirectRadiance;
+layout(set = 1, binding = 22, rgba32f) uniform writeonly image2D uDirectSpec;
+
+DIReservoirGPU emptyReservoir() {
+    DIReservoirGPU r;
+    r.lightPosType = vec4(0.0);
+    r.radianceW = vec4(0.0);
+    r.wSum = 0.0;
+    r.pHat = 0.0;
+    r.M = 0u;
+    r.triIdx = 0u;
+    return r;
+}
+
+// Fast proxy target PDF for WRS candidate & spatial neighbor selection
+float evalLocalTargetFast(SurfaceSample surf, vec3 worldPos, vec3 geomN, vec3 V,
+                          vec4 lightPosType, vec3 lightRad, out vec3 outDir, out float outDist) {
+    if (lightPosType.w < 1.5) {
+        outDir = vec3(0.0, 1.0, 0.0);
+        outDist = 0.0;
+        return 0.0;
+    }
+    vec3 toLight = lightPosType.xyz - worldPos;
+    float dist2 = dot(toLight, toLight);
+    outDist = sqrt(max(1e-6, dist2));
+    outDir = toLight / outDist;
+    float cosN = dot(surf.normal, outDir);
+    if (cosN <= 0.0 || dot(geomN, outDir) <= 0.0 || outDist < 0.02) return 0.0;
+    vec3 H = normalize(V + outDir);
+    float specPower = mix(24.0, 2.0, clamp(surf.roughness, 0.08, 1.0));
+    float specProxy = pow(max(0.0, dot(surf.normal, H)), specPower) * mix(0.04, 0.35, surf.metallic) * (specPower * 0.12 + 0.5);
+    return cosN * (luminance(surf.albedo) * INV_PI + specProxy) * luminance(lightRad);
+}
+
+void updateReservoir(inout DIReservoirGPU r, vec4 posType, vec3 rad, uint triIdx, float weight, float pHat, inout uint rng) {
+    r.wSum += weight;
+    r.M += 1u;
+    if (r.wSum > 0.0 && rand01(rng) * r.wSum < weight) {
+        r.lightPosType = posType;
+        r.radianceW.rgb = rad;
+        r.pHat = pHat;
+        r.triIdx = triIdx;
+    }
+}
+
+void mergeReservoir(inout DIReservoirGPU dst, DIReservoirGPU src, float targetPHat, inout uint rng) {
+    float weight = targetPHat * src.radianceW.w * float(src.M);
+    dst.wSum += weight;
+    dst.M += src.M;
+    if (dst.wSum > 0.0 && rand01(rng) * dst.wSum < weight) {
+        dst.lightPosType = src.lightPosType;
+        dst.radianceW.rgb = src.radianceW.rgb;
+        dst.pHat = targetPHat;
+        dst.triIdx = src.triIdx;
+    }
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+
+    uint idx = uint(px.y) * uSettings.width + uint(px.x);
+    vec4 posDepth = imageLoad(uGPosDepth, px);
+
+    if (posDepth.w <= 0.0) {
+        if (pc.pass == 0) diResCurr[idx] = emptyReservoir();
+        else {
+            diResPrev[idx] = emptyReservoir();
+            imageStore(uDirectRadiance, px, vec4(0.0));
+            imageStore(uDirectSpec, px, vec4(0.0));
+        }
+        return;
+    }
+
+    vec4 mot = imageLoad(uMotionId, px);
+    uint matId;
+    bool frontFace;
+    unpackPrimaryHitMeta(mot.w, matId, frontFace);
+    MaterialGPU mat = materials[matId];
+
+    vec4 nd = imageLoad(uNormalDepth, px);
+    vec4 gnd = imageLoad(uGGeomNormal, px);
+    vec3 surfN = nd.xyz;
+    vec3 geomN = gnd.xyz;
+
+    vec4 gAlb = imageLoad(uAlbedo, px);
+    SurfaceSample surf;
+    surf.roughness = gnd.w;
+    surf.metallic = gAlb.a;
+    surf.normal = surfN;
+    surf.emissive = mat.emissive.rgb * mat.emissive.w;
+    bool isSpecularLike = (mat.transmission > 0.25)
+                       || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
+                       || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(mat.baseColor.rgb) < 0.15)
+                       || (length(surf.emissive) > 0.1)
+                       || (mat.subsurfaceColor.w > 0.25);
+    surf.albedo = isSpecularLike ? mat.baseColor.rgb : gAlb.rgb;
+    vec3 T, B;
+    buildONB(surfN, T, B);
+    if (mat.proceduralType != 0u && isSpecularLike) {
+        evaluateProceduralSurface(mat, posDepth.xyz, vec2(0.0), T, B, surf);
+        surf.normal = surfN;
+    }
+
+    bool isPureDelta = (mat.transmission > 0.5 && surf.roughness < 0.06) || (surf.metallic > 0.9 && surf.roughness < 0.05);
+    if (isPureDelta) {
+        if (pc.pass == 0) diResCurr[idx] = emptyReservoir();
+        else {
+            diResPrev[idx] = emptyReservoir();
+            imageStore(uDirectRadiance, px, vec4(0.0));
+            imageStore(uDirectSpec, px, vec4(0.0));
+        }
+        return;
+    }
+
+    vec3 V = normalize(uCam.position.xyz - posDepth.xyz);
+    vec3 offsetPos = posDepth.xyz + geomN * 0.002;
+    uint seed = uint(px.x) * 3571u + uint(px.y) * 8191u + uSettings.frameIndex * 19391u + uint(pc.pass) * 997u + 13u;
+    pcgHash(seed);
+
+    bool hasEmissive = (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5);
+
+    if (pc.pass == 0) {
+        // PASS 0: 8 Local Emissive Area Candidates -> 1 Shadow Ray + Geometric Temporal Reuse
+        DIReservoirGPU r = emptyReservoir();
+
+        if (hasEmissive) {
+            const uint CANDIDATES = 8u;
+            for (uint c = 0u; c < CANDIDATES; ++c) {
+                uint triIdx = sampleEmissiveCDF(rand01(seed));
+                EmissiveTriGPU et = emissiveTris[triIdx];
+                vec2 uTri = rand02(seed);
+                float su0 = sqrt(uTri.x);
+                float b0 = 1.0 - su0;
+                float b1 = uTri.y * su0;
+                float b2 = 1.0 - b0 - b1;
+                vec3 lightPos = et.v0.xyz * b0 + et.v1.xyz * b1 + et.v2.xyz * b2;
+
+                vec3 toL = lightPos - posDepth.xyz;
+                float dist2 = max(1e-4, dot(toL, toL));
+                vec3 L = toL * inversesqrt(dist2);
+                vec3 triN = normalize(cross(et.v1.xyz - et.v0.xyz, et.v2.xyz - et.v0.xyz));
+                float cosL = dot(triN, -L);
+                if (cosL > 1e-4) {
+                    float area = max(1e-6, et.v0.w);
+                    float pTri = et.emission.w / uSettings.totalEmissivePower;
+                    float srcPdf = (dist2 * pTri) / (cosL * area);
+                    vec4 lpt = vec4(lightPos, 2.0);
+                    vec3 dummyDir; float dummyDist;
+                    float pHat = evalLocalTargetFast(surf, posDepth.xyz, geomN, V, lpt, et.emission.rgb, dummyDir, dummyDist);
+                    float w = pHat / max(1e-6, srcPdf);
+                    updateReservoir(r, lpt, et.emission.rgb, triIdx, w, pHat, seed);
+                } else {
+                    r.M += 1u;
+                }
+            }
+
+            r.radianceW.w = (r.pHat > 1e-6 && r.M > 0u) ? (r.wSum / (float(r.M) * r.pHat)) : 0.0;
+
+            if (r.radianceW.w > 0.0 && r.lightPosType.w > 1.5) {
+                vec3 lDir; float lDist;
+                evalLocalTargetFast(surf, posDepth.xyz, geomN, V, r.lightPosType, r.radianceW.rgb, lDir, lDist);
+                if (!traceShadow(offsetPos, lDir, max(0.02, lDist - 0.02))) {
+                    r.lightPosType = vec4(0.0);
+                    r.wSum = 0.0;
+                    r.radianceW.w = 0.0;
+                }
+            }
+
+            // Temporal Reservoir Reuse (validated against geometric normal to survive normal-mapped stone)
+            if (uSettings.frameIndex > 0u) {
+                vec2 prevPixel = (vec2(px) + 0.5) - mot.xy * vec2(uSettings.width, uSettings.height);
+                ivec2 prevPx = ivec2(round(prevPixel - 0.5));
+                if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
+                    vec4 prevND = imageLoad(uPrevNormalDepth, prevPx);
+                    float nDot = dot(geomN, normalize(prevND.xyz));
+                    float dDiff = abs(nd.w - prevND.w) / max(0.25, nd.w);
+                    if (nDot >= 0.90 && dDiff <= 0.08) {
+                        uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
+                        DIReservoirGPU prevR = diResPrev[prevIdx];
+                        if (prevR.M > 0u && prevR.lightPosType.w > 1.5 && prevR.radianceW.w > 0.0) {
+                            prevR.M = min(prevR.M, 20u);
+                            vec3 dummyDir; float dummyDist;
+                            float pHatPrev = evalLocalTargetFast(surf, posDepth.xyz, geomN, V,
+                                                                 prevR.lightPosType, prevR.radianceW.rgb, dummyDir, dummyDist);
+                            mergeReservoir(r, prevR, pHatPrev, seed);
+                            r.radianceW.w = (r.pHat > 1e-6 && r.M > 0u) ? (r.wSum / (float(r.M) * r.pHat)) : 0.0;
+                        }
+                    }
+                }
+            }
+        }
+        diResCurr[idx] = r;
+    } else {
+        // PASS 1: Local Spatial Reuse + Separate Analytical Sun Split
+        vec3 directDiff = vec3(0.0);
+        vec3 directSpec = vec3(0.0);
+        float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        float emissiveFireflyCap = min(uSettings.fireflyClamp, 12.0 * lMax);
+
+        if (hasEmissive) {
+            DIReservoirGPU r = diResCurr[idx];
+            uint origType = uint(r.lightPosType.w + 0.5);
+            vec3 origPos = r.lightPosType.xyz;
+
+            for (int n = 0; n < 4; ++n) {
+                vec2 offs = (rand02(seed) * 2.0 - 1.0) * 10.0;
+                ivec2 q = px + ivec2(round(offs));
+                if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+                if (q == px) continue;
+
+                vec4 qGeom = imageLoad(uGGeomNormal, q);
+                if (dot(geomN, qGeom.xyz) < 0.84) continue;
+                vec4 qPos = imageLoad(uGPosDepth, q);
+                if (qPos.w <= 0.0 || abs(dot(qPos.xyz - posDepth.xyz, geomN)) > 0.10) continue;
+
+                uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
+                DIReservoirGPU qr = diResCurr[qIdx];
+                if (qr.M == 0u || qr.lightPosType.w < 1.5 || qr.radianceW.w <= 0.0) continue;
+
+                qr.M = min(qr.M, 24u);
+                vec3 dummyDir; float dummyDist;
+                float pHatQ = evalLocalTargetFast(surf, posDepth.xyz, geomN, V,
+                                                  qr.lightPosType, qr.radianceW.rgb, dummyDir, dummyDist);
+                mergeReservoir(r, qr, pHatQ, seed);
+            }
+
+            r.radianceW.w = (r.pHat > 1e-6 && r.M > 0u) ? (r.wSum / (float(r.M) * r.pHat)) : 0.0;
+
+            if (r.radianceW.w > 0.0 && r.lightPosType.w > 1.5) {
+                vec3 lDir; float lDist;
+                evalLocalTargetFast(surf, posDepth.xyz, geomN, V, r.lightPosType, r.radianceW.rgb, lDir, lDist);
+                bool changedSample = (uint(r.lightPosType.w + 0.5) != origType) || (distance(r.lightPosType.xyz, origPos) > 1e-4);
+                bool visible = changedSample ? traceShadow(offsetPos, lDir, max(0.02, lDist - 0.02)) : true;
+                if (visible) {
+                    vec3 dL, sL; float bsdfPdf;
+                    evalOpaqueBSDFSplit(mat, surf, V, lDir, surfN, T, B, dL, sL, bsdfPdf);
+                    vec3 emD = dL * r.radianceW.rgb * r.radianceW.w;
+                    vec3 emS = sL * r.radianceW.rgb * r.radianceW.w;
+                    float emDLum = fireflyMetric(emD);
+                    if (emDLum > emissiveFireflyCap) emD *= (emissiveFireflyCap / emDLum);
+                    float emSLum = fireflyMetric(emS);
+                    if (emSLum > emissiveFireflyCap) emS *= (emissiveFireflyCap / emSLum);
+                    directDiff += emD;
+                    directSpec += emS;
+                } else {
+                    r.lightPosType = vec4(0.0);
+                    r.wSum = 0.0;
+                    r.radianceW.w = 0.0;
+                }
+            }
+            diResPrev[idx] = r;
+        } else {
+            diResPrev[idx] = emptyReservoir();
+        }
+
+        // Dedicated Analytical Sun NEE + Thin-Walled Foliage/Fabric Backlit Translucency (Spatiotemporal Blue Noise)
+        vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+        if (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02) {
+            vec3 jitterSun = sampleSunDiskDir(sunDir, blueNoise2D(px, uSettings.frameIndex, 0u));
+            vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45;
+            if (dot(surfN, jitterSun) > 0.0 && dot(geomN, jitterSun) > 0.0 && traceShadow(offsetPos, jitterSun, 400.0)) {
+                vec3 dS, sS; float bsdfPdf;
+                evalOpaqueBSDFSplit(mat, surf, V, jitterSun, surfN, T, B, dS, sS, bsdfPdf);
+                float sunPdf = 1.0 / SUN_SOLID_ANGLE;
+                float misW = powerHeuristic(sunPdf, bsdfPdf);
+                directDiff += dS * sunIrradiance * misW;
+                vec3 sunSpec = sS * sunIrradiance * misW;
+                if (mat.sheen > 0.05 || mat.flags > 0.05 || surf.roughness >= 0.35) {
+                    float capMult = (mat.sheen > 0.05) ? 3.0 : 8.0;
+                    float clothSpecCap = min(uSettings.fireflyClamp, capMult * lMax);
+                    float ssLum = fireflyMetric(sunSpec);
+                    if (ssLum > clothSpecCap) sunSpec *= (clothSpecCap / ssLum);
+                }
+                directSpec += sunSpec;
+            } else if (mat.flags > 0.01 && dot(geomN, jitterSun) < 0.0 && traceShadow(posDepth.xyz - geomN * 0.002, jitterSun, 400.0)) {
+                float transCos = abs(dot(surfN, jitterSun));
+                directDiff += surf.albedo * INV_PI * transCos * mat.flags * sunIrradiance;
+            }
+        }
+
+        imageStore(uDirectRadiance, px, vec4(isFiniteVec3(directDiff) ? directDiff : vec3(0.0), 1.0));
+        imageStore(uDirectSpec,     px, vec4(isFiniteVec3(directSpec) ? directSpec : vec3(0.0), 1.0));
+    }
+}

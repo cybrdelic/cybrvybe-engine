@@ -1,0 +1,326 @@
+#define VMA_IMPLEMENTATION
+#include <volk.h>
+#include <vk_mem_alloc.h>
+
+#include "gpu/vk_context.hpp"
+#include "core/log.hpp"
+
+#include <cstring>
+#include <functional>
+#include <vector>
+
+namespace aether {
+
+static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
+    VkDebugUtilsMessageSeverityFlagBitsEXT severity,
+    VkDebugUtilsMessageTypeFlagsEXT,
+    const VkDebugUtilsMessengerCallbackDataEXT* data,
+    void*) {
+    if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT) {
+        AETHER_ERROR("VKValidation", "%s", data->pMessage);
+    } else if (severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT) {
+        AETHER_WARN("VKValidation", "%s", data->pMessage);
+    }
+    return VK_FALSE;
+}
+
+bool VkContext::init(GLFWwindow* window, bool headless) {
+    m_headless = headless;
+    VkResult vr = volkInitialize();
+    if (vr != VK_SUCCESS) {
+        AETHER_ERROR("Vulkan", "volkInitialize() failed (%d). Ensure vulkan-1.dll / Vulkan runtime is installed.", static_cast<int>(vr));
+        return false;
+    }
+
+    VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    appInfo.pApplicationName = "Aether Engine";
+    appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
+    appInfo.pEngineName = "Aether";
+    appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
+    appInfo.apiVersion = VK_API_VERSION_1_3;
+
+    std::vector<const char*> instanceExts;
+    if (!headless && window) {
+        uint32_t glfwCount = 0;
+        const char** glfwExts = glfwGetRequiredInstanceExtensions(&glfwCount);
+        for (uint32_t i = 0; i < glfwCount; ++i) {
+            instanceExts.push_back(glfwExts[i]);
+        }
+        uint32_t extCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> availExts(extCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, availExts.data());
+        for (const auto& ep : availExts) {
+            if (std::strcmp(ep.extensionName, VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0) {
+                instanceExts.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
+                break;
+            }
+        }
+    }
+
+    // Check optional validation layer
+    uint32_t layerCount = 0;
+    vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
+    std::vector<VkLayerProperties> availLayers(layerCount);
+    vkEnumerateInstanceLayerProperties(&layerCount, availLayers.data());
+
+    std::vector<const char*> enabledLayers;
+    bool hasDebugUtils = false;
+#ifdef _DEBUG
+    for (const auto& lp : availLayers) {
+        if (std::strcmp(lp.layerName, "VK_LAYER_KHRONOS_validation") == 0) {
+            enabledLayers.push_back("VK_LAYER_KHRONOS_validation");
+            break;
+        }
+    }
+    if (!enabledLayers.empty()) {
+        uint32_t extCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> availExts(extCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, availExts.data());
+        for (const auto& ep : availExts) {
+            if (std::strcmp(ep.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0) {
+                instanceExts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+                hasDebugUtils = true;
+                break;
+            }
+        }
+    }
+#endif
+
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &appInfo;
+    ici.enabledExtensionCount = static_cast<uint32_t>(instanceExts.size());
+    ici.ppEnabledExtensionNames = instanceExts.data();
+    ici.enabledLayerCount = static_cast<uint32_t>(enabledLayers.size());
+    ici.ppEnabledLayerNames = enabledLayers.data();
+
+    AETHER_CHECK_VK(vkCreateInstance(&ici, nullptr, &m_instance));
+    volkLoadInstance(m_instance);
+
+    if (hasDebugUtils && vkCreateDebugUtilsMessengerEXT) {
+        VkDebugUtilsMessengerCreateInfoEXT dci{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
+        dci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+        dci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
+        dci.pfnUserCallback = debugCallback;
+        vkCreateDebugUtilsMessengerEXT(m_instance, &dci, nullptr, &m_debugMessenger);
+    }
+
+    if (!headless && window) {
+        AETHER_CHECK_VK(glfwCreateWindowSurface(m_instance, window, nullptr, &m_surface));
+    }
+
+    // Enumerate physical devices and choose best RT-capable GPU
+    uint32_t gpuCount = 0;
+    vkEnumeratePhysicalDevices(m_instance, &gpuCount, nullptr);
+    if (gpuCount == 0) {
+        AETHER_ERROR("Vulkan", "No Vulkan physical devices found.");
+        return false;
+    }
+    std::vector<VkPhysicalDevice> gpus(gpuCount);
+    vkEnumeratePhysicalDevices(m_instance, &gpuCount, gpus.data());
+
+    int bestScore = -1;
+    for (VkPhysicalDevice pd : gpus) {
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(pd, &props);
+
+        uint32_t extCount = 0;
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> exts(extCount);
+        vkEnumerateDeviceExtensionProperties(pd, nullptr, &extCount, exts.data());
+
+        auto hasExt = [&](const char* name) {
+            for (const auto& e : exts) {
+                if (std::strcmp(e.extensionName, name) == 0) return true;
+            }
+            return false;
+        };
+
+        if (!hasExt(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) ||
+            !hasExt(VK_KHR_RAY_QUERY_EXTENSION_NAME) ||
+            !hasExt(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME)) {
+            continue;
+        }
+        if (!headless && !hasExt(VK_KHR_SWAPCHAIN_EXTENSION_NAME)) {
+            continue;
+        }
+
+        uint32_t qCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qCount, nullptr);
+        std::vector<VkQueueFamilyProperties> qProps(qCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(pd, &qCount, qProps.data());
+
+        int chosenFamily = -1;
+        for (uint32_t qi = 0; qi < qCount; ++qi) {
+            bool gfx = (qProps[qi].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
+            bool cmp = (qProps[qi].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+            if (!gfx || !cmp) continue;
+            if (!headless && m_surface != VK_NULL_HANDLE) {
+                VkBool32 present = VK_FALSE;
+                vkGetPhysicalDeviceSurfaceSupportKHR(pd, qi, m_surface, &present);
+                if (!present) continue;
+            }
+            chosenFamily = static_cast<int>(qi);
+            break;
+        }
+        if (chosenFamily < 0) continue;
+
+        int score = (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 1000 : 100;
+        if (score > bestScore) {
+            bestScore = score;
+            m_physicalDevice = pd;
+            m_graphicsFamily = static_cast<u32>(chosenFamily);
+            m_deviceName = props.deviceName;
+            m_timestampPeriodNs = props.limits.timestampPeriod;
+        }
+    }
+
+    if (m_physicalDevice == VK_NULL_HANDLE) {
+        AETHER_ERROR("Vulkan", "No GPU supporting Vulkan 1.3 + VK_KHR_ray_query + VK_KHR_acceleration_structure found.");
+        return false;
+    }
+
+    // Query AS properties for minAccelerationStructureScratchOffsetAlignment
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    props2.pNext = &asProps;
+    vkGetPhysicalDeviceProperties2(m_physicalDevice, &props2);
+    m_minScratchAlignment = std::max(128u, asProps.minAccelerationStructureScratchOffsetAlignment);
+
+    // Feature chain
+    VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    rayQueryFeat.rayQuery = VK_TRUE;
+
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    asFeat.accelerationStructure = VK_TRUE;
+    asFeat.pNext = &rayQueryFeat;
+
+    VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    vk13.dynamicRendering = VK_TRUE;
+    vk13.synchronization2 = VK_TRUE;
+    vk13.pNext = &asFeat;
+
+    VkPhysicalDeviceVulkan12Features vk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    vk12.bufferDeviceAddress = VK_TRUE;
+    vk12.scalarBlockLayout = VK_TRUE;
+    vk12.descriptorIndexing = VK_TRUE;
+    vk12.runtimeDescriptorArray = VK_TRUE;
+    vk12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    vk12.descriptorBindingPartiallyBound = VK_TRUE;
+    vk12.hostQueryReset = VK_TRUE;
+    vk12.pNext = &vk13;
+
+    VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    feat2.features.shaderInt64 = VK_TRUE;
+    feat2.features.samplerAnisotropy = VK_TRUE;
+    feat2.pNext = &vk12;
+
+    f32 queuePriority = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = m_graphicsFamily;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &queuePriority;
+
+    std::vector<const char*> deviceExts = {
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
+    };
+    if (!headless) {
+        deviceExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }
+
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.pNext = &feat2;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(deviceExts.size());
+    dci.ppEnabledExtensionNames = deviceExts.data();
+
+    AETHER_CHECK_VK(vkCreateDevice(m_physicalDevice, &dci, nullptr, &m_device));
+    volkLoadDevice(m_device);
+    vkGetDeviceQueue(m_device, m_graphicsFamily, 0, &m_graphicsQueue);
+
+    // VMA Allocator with BDA + dynamic volk pointers
+    VmaVulkanFunctions vmaFuncs{};
+    vmaFuncs.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
+    vmaFuncs.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+
+    VmaAllocatorCreateInfo aci{};
+    aci.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    aci.physicalDevice = m_physicalDevice;
+    aci.device = m_device;
+    aci.instance = m_instance;
+    aci.vulkanApiVersion = VK_API_VERSION_1_3;
+    aci.pVulkanFunctions = &vmaFuncs;
+    AETHER_CHECK_VK(vmaCreateAllocator(&aci, &m_allocator));
+
+    VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    cpci.queueFamilyIndex = m_graphicsFamily;
+    AETHER_CHECK_VK(vkCreateCommandPool(m_device, &cpci, nullptr, &m_commandPool));
+
+    VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+    qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qpci.queryCount = 64;
+    AETHER_CHECK_VK(vkCreateQueryPool(m_device, &qpci, nullptr, &m_timestampPool));
+
+    AETHER_INFO("Vulkan", "Initialized device: %s (minScratchAlign=%u, VK_KHR_ray_query active)",
+        m_deviceName.c_str(), m_minScratchAlignment);
+    return true;
+}
+
+void VkContext::immediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const {
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = m_commandPool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    AETHER_CHECK_VK(vkAllocateCommandBuffers(m_device, &ai, &cmd));
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
+    fn(cmd);
+    AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
+
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    AETHER_CHECK_VK(vkCreateFence(m_device, &fci, nullptr, &fence));
+
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cmd;
+    AETHER_CHECK_VK(vkQueueSubmit(m_graphicsQueue, 1, &si, fence));
+    AETHER_CHECK_VK(vkWaitForFences(m_device, 1, &fence, VK_TRUE, UINT64_MAX));
+
+    vkDestroyFence(m_device, fence, nullptr);
+    vkFreeCommandBuffers(m_device, m_commandPool, 1, &cmd);
+}
+
+void VkContext::shutdown() {
+    if (m_device != VK_NULL_HANDLE) {
+        vkDeviceWaitIdle(m_device);
+        if (m_timestampPool) vkDestroyQueryPool(m_device, m_timestampPool, nullptr);
+        if (m_commandPool) vkDestroyCommandPool(m_device, m_commandPool, nullptr);
+        if (m_allocator) vmaDestroyAllocator(m_allocator);
+        vkDestroyDevice(m_device, nullptr);
+        m_device = VK_NULL_HANDLE;
+    }
+    if (m_surface != VK_NULL_HANDLE && m_instance != VK_NULL_HANDLE) {
+        vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
+        m_surface = VK_NULL_HANDLE;
+    }
+    if (m_debugMessenger != VK_NULL_HANDLE && vkDestroyDebugUtilsMessengerEXT) {
+        vkDestroyDebugUtilsMessengerEXT(m_instance, m_debugMessenger, nullptr);
+        m_debugMessenger = VK_NULL_HANDLE;
+    }
+    if (m_instance != VK_NULL_HANDLE) {
+        vkDestroyInstance(m_instance, nullptr);
+        m_instance = VK_NULL_HANDLE;
+    }
+}
+
+} // namespace aether

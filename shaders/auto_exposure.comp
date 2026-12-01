@@ -1,0 +1,57 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 1, binding = 1, rgba16f) uniform readonly image2D uAlbedo;
+layout(set = 1, binding = 7, rgba32f) uniform readonly image2D uDenoisePong;
+layout(set = 1, binding = 20, rgba32f) uniform readonly image2D uSpecPong;
+
+shared float sWeightedLogLum[256];
+shared float sWeights[256];
+
+void main() {
+    uint lid = gl_LocalInvocationIndex;
+    ivec2 coord = ivec2(gl_LocalInvocationID.xy);
+
+    ivec2 px = ivec2(
+        int((float(coord.x) + 0.5) / 16.0 * float(uSettings.width)),
+        int((float(coord.y) + 0.5) / 16.0 * float(uSettings.height))
+    );
+    px = clamp(px, ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+
+    vec3 rad = imageLoad(uDenoisePong, px).rgb;
+    vec3 spec = imageLoad(uSpecPong, px).rgb;
+    vec3 alb = imageLoad(uAlbedo, px).rgb;
+    float lum = clamp(luminance(rad * alb + spec), 1e-3, 1e5);
+
+    vec2 centered = (vec2(coord) + 0.5) / 16.0 - 0.5;
+    float w = exp(-dot(centered, centered) * 3.5);
+
+    sWeightedLogLum[lid] = log2(lum) * w;
+    sWeights[lid] = w;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            sWeightedLogLum[lid] += sWeightedLogLum[lid + stride];
+            sWeights[lid] += sWeights[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        float avgLogLum = sWeightedLogLum[0] / max(1e-5, sWeights[0]);
+        float avgLum = exp2(avgLogLum);
+        float rawEV = log2(max(1e-3, avgLum) * 100.0 / 12.5) + 0.05;
+        float targetEV = clamp(rawEV, uSettings.exposureEV100 - 0.18, uSettings.exposureEV100 + 0.18);
+        float dt = clamp(uSettings.deltaTime, 0.001, 0.1);
+        float adaptSpeed = (targetEV > uExposure.adaptedEV100) ? 2.8 : 1.6;
+        float alpha = 1.0 - exp(-adaptSpeed * dt);
+
+        uExposure.avgLum = avgLum;
+        uExposure.targetEV100 = targetEV;
+        uExposure.adaptedEV100 = mix(uExposure.adaptedEV100, targetEV, alpha);
+    }
+}

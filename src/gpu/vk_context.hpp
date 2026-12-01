@@ -1,0 +1,53 @@
+#pragma once
+
+#include <volk.h>
+#include <vk_mem_alloc.h>
+#include <GLFW/glfw3.h>
+
+#include "core/types.hpp"
+#include <functional>
+#include <string>
+
+namespace aether {
+
+class VkContext {
+public:
+    bool init(GLFWwindow* window, bool headless);
+    void shutdown();
+
+    VkInstance instance() const { return m_instance; }
+    VkPhysicalDevice physicalDevice() const { return m_physicalDevice; }
+    VkDevice device() const { return m_device; }
+    VkQueue graphicsQueue() const { return m_graphicsQueue; }
+    u32 graphicsQueueFamily() const { return m_graphicsFamily; }
+    VkSurfaceKHR surface() const { return m_surface; }
+    VmaAllocator allocator() const { return m_allocator; }
+    VkCommandPool commandPool() const { return m_commandPool; }
+    VkQueryPool timestampPool() const { return m_timestampPool; }
+
+    f32 timestampPeriodNs() const { return m_timestampPeriodNs; }
+    u32 minScratchAlignment() const { return m_minScratchAlignment; }
+    const std::string& deviceName() const { return m_deviceName; }
+    bool isHeadless() const { return m_headless; }
+
+    void immediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const;
+
+private:
+    bool m_headless = false;
+    VkInstance m_instance = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT m_debugMessenger = VK_NULL_HANDLE;
+    VkSurfaceKHR m_surface = VK_NULL_HANDLE;
+    VkPhysicalDevice m_physicalDevice = VK_NULL_HANDLE;
+    VkDevice m_device = VK_NULL_HANDLE;
+    VkQueue m_graphicsQueue = VK_NULL_HANDLE;
+    u32 m_graphicsFamily = 0;
+    VmaAllocator m_allocator = VK_NULL_HANDLE;
+    VkCommandPool m_commandPool = VK_NULL_HANDLE;
+    VkQueryPool m_timestampPool = VK_NULL_HANDLE;
+
+    f32 m_timestampPeriodNs = 1.0f;
+    u32 m_minScratchAlignment = 256;
+    std::string m_deviceName = "Unknown GPU";
+};
+
+} // namespace aether

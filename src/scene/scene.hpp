@@ -1,0 +1,129 @@
+#pragma once
+
+#include "core/types.hpp"
+#include "ecs/ecs.hpp"
+#include "scene/material.hpp"
+#include "scene/mesh.hpp"
+
+#include <string>
+#include <vector>
+
+namespace aether {
+
+enum class ShowcaseSceneId : u32 {
+    Courtyard = 0,
+    Cornell = 1,
+    Calibration = 2,
+    Sponza = 3,      // Intel 2022 Sponza + Colorful Curtains
+    SponzaBase = 4,  // Intel 2022 Sponza Base Scene
+    SponzaIvy = 5,   // Intel 2022 Sponza + Ivy Growth (West Corner)
+    JungleRuins = 6  // Intel Jungle Ruins (Pyramid + Instanced Foliage)
+};
+
+struct TextureData {
+    std::string name;
+    u32 width = 1;
+    u32 height = 1;
+    bool srgb = true;
+    std::vector<u8> pixels;
+};
+
+struct SceneEnvironment {
+    glm::vec3 sunDir{0.52f, 0.42f, 0.74f};
+    f32 sunIntensity = 85000.0f; // lux-scale solar intensity
+    glm::vec3 sunColor{1.0f, 0.93f, 0.83f};
+    f32 skyTurbidity = 2.3f;
+    f32 skyExposure = 0.65f;
+    f32 fogDensity = 0.008f;
+    f32 fogHeightFalloff = 0.055f;
+    f32 godRayStrength = 0.65f;
+    f32 hgG = 0.72f;
+    f32 exposureEV100 = 12.0f;
+    glm::vec3 defaultCamPos{0.0f, 2.45f, 9.0f};
+    glm::vec3 defaultOrbitTarget{0.0f, 1.35f, -0.3f};
+    f32 defaultYawDeg = -90.0f;
+    f32 defaultPitchDeg = -7.5f;
+    f32 defaultFocalMm = 36.0f;
+    f32 defaultFStop = 5.6f;
+    f32 defaultShutterInv = 125.0f;
+    f32 defaultISO = 100.0f;
+    f32 defaultExpComp = 0.0f;
+    f32 defaultFocusDist = 9.3f;
+    f32 defaultRenderScale = 1.0f;
+};
+
+class Scene {
+public:
+    void clear();
+    void loadShowcase(ShowcaseSceneId id);
+
+    u32 addMesh(MeshData mesh);
+    u32 addMaterial(MaterialEntry mat);
+    i32 addTexture(TextureData tex);
+
+    void rebuildEmissiveLights();
+
+    Entity spawnPhysicsSphere(glm::vec3 pos, glm::vec3 vel, f32 radius, u32 materialId, f32 mass = 2.5f);
+    Entity spawnPhysicsBox(glm::vec3 pos, glm::vec3 halfExtents, u32 materialId, f32 mass = 3.0f);
+    void clearDynamicProjectiles();
+    std::size_t dynamicProjectileCount() const { return m_projectiles.size(); }
+
+    Registry& registry() { return m_registry; }
+    const Registry& registry() const { return m_registry; }
+
+    std::vector<MeshData>& meshes() { return m_meshes; }
+    const std::vector<MeshData>& meshes() const { return m_meshes; }
+
+    std::vector<MaterialEntry>& materials() { return m_materials; }
+    const std::vector<MaterialEntry>& materials() const { return m_materials; }
+
+    const std::vector<TextureData>& textures() const { return m_textures; }
+    const std::vector<EmissiveTriGPU>& emissiveTris() const { return m_emissiveTris; }
+    f32 totalEmissivePower() const { return m_totalEmissivePower; }
+
+    SceneEnvironment& environment() { return m_env; }
+    const SceneEnvironment& environment() const { return m_env; }
+
+    ShowcaseSceneId activeShowcase() const { return m_activeShowcase; }
+    u32 topologyVersion() const { return m_topologyVersion; }
+    u32 textureVersion() const { return m_textureVersion; }
+    void bumpTopologyVersion() { ++m_topologyVersion; }
+
+    bool materialsDirty() const { return m_materialsDirty; }
+    void markMaterialsDirty() { m_materialsDirty = true; }
+    void clearMaterialsDirty() { m_materialsDirty = false; }
+
+    u32 glassBallMaterialId() const { return m_glassBallMat; }
+    u32 goldBallMaterialId() const { return m_goldBallMat; }
+    u32 emissiveBallMaterialId() const { return m_emissiveBallMat; }
+
+private:
+    void buildCourtyard();
+    void buildCornell();
+    void buildCalibration();
+    void buildSponza(bool withCurtains, bool withIvy, bool ivyCamera);
+    void buildJungleRuins();
+
+    Entity createClothBanner(glm::vec3 origin, f32 width, f32 height, u32 segsX, u32 segsY, u32 matId);
+
+    Registry m_registry;
+    std::vector<MeshData> m_meshes;
+    std::vector<MaterialEntry> m_materials;
+    std::vector<TextureData> m_textures;
+    std::vector<EmissiveTriGPU> m_emissiveTris;
+    f32 m_totalEmissivePower = 0.0f;
+    SceneEnvironment m_env{};
+    ShowcaseSceneId m_activeShowcase = ShowcaseSceneId::Courtyard;
+    u32 m_topologyVersion = 1;
+    u32 m_textureVersion = 1;
+    bool m_materialsDirty = true;
+
+    u32 m_sphereMeshId = 0;
+    u32 m_boxMeshId = 0;
+    u32 m_glassBallMat = 0;
+    u32 m_goldBallMat = 0;
+    u32 m_emissiveBallMat = 0;
+    std::vector<Entity> m_projectiles;
+};
+
+} // namespace aether

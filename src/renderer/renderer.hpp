@@ -1,0 +1,269 @@
+#pragma once
+
+#include "gpu/vk_context.hpp"
+#include "gpu/vk_swapchain.hpp"
+#include "gpu/vk_resources.hpp"
+#include "gpu/shader_compiler.hpp"
+#include "gpu/vk_accel.hpp"
+#include "gpu/render_graph.hpp"
+#include "scene/scene.hpp"
+#include "gameplay/camera.hpp"
+
+#include <array>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace aether {
+
+struct RendererSettings {
+    u32 spp = 1;
+    u32 maxBounces = 6;
+    bool denoiserEnabled = true;
+    bool dofEnabled = false;
+    bool volumetricEnabled = true;
+    bool bloomEnabled = true;
+    bool vignetteEnabled = false;
+    bool dispersionEnabled = true;
+    bool progressiveAccum = true;
+
+    // Zorah / RTX Kit real-time techniques
+    bool restirDIEnabled = true;
+    bool restirGIEnabled = true;
+    bool radianceCacheEnabled = true;
+    f32 renderScale = 1.0f;
+
+    // AAA Game Post-FX & HDR Display
+    bool chromaticAberrationEnabled = false;
+    bool filmGrainEnabled = false;
+    bool lensFlareEnabled = false;
+    bool motionBlurEnabled = false;
+    bool colorGradingEnabled = false;
+    bool hdrOutputEnabled = true;
+
+    f32 bloomStrength = 0.014f;
+    f32 chromaticAberration = 0.0022f;
+    f32 filmGrainStrength = 0.012f;
+    f32 vignetteStrength = 0.28f;
+    f32 lensFlareStrength = 0.20f;
+    f32 motionBlurStrength = 0.45f;
+    f32 sharpenStrength = 0.28f;
+    f32 hdrPeakNits = 800.0f;
+    f32 hdrPaperWhiteNits = 203.0f;
+    f32 colorTemperature = 0.04f;
+    f32 colorTint = 0.0f;
+    f32 colorContrast = 1.04f;
+    f32 colorSaturation = 1.06f;
+
+    f32 fireflyClamp = 60.0f; // multiplier over Lmax (in physical white units)
+    ToneMapperMode toneMapper = ToneMapperMode::AgX;
+    DebugViewMode debugView = DebugViewMode::Beauty;
+
+    void applyGameEffectsPreset() {
+        bloomEnabled = true;
+        bloomStrength = 0.015f;
+        lensFlareEnabled = true;
+        lensFlareStrength = 0.025f;
+        motionBlurEnabled = false;
+        motionBlurStrength = 0.08f;
+        chromaticAberrationEnabled = true;
+        chromaticAberration = 0.0005f;
+        colorGradingEnabled = true;
+        colorTemperature = 0.00f;
+        colorTint = 0.0f;
+        colorContrast = 1.00f;
+        colorSaturation = 1.00f;
+        vignetteEnabled = true;
+        vignetteStrength = 0.05f;
+        filmGrainEnabled = false;
+        filmGrainStrength = 0.0020f;
+        sharpenStrength = 0.14f;
+        hdrOutputEnabled = true;
+    }
+
+    void applyCleanPostFxPreset() {
+        lensFlareEnabled = false;
+        motionBlurEnabled = false;
+        chromaticAberrationEnabled = false;
+        colorGradingEnabled = false;
+        vignetteEnabled = false;
+        filmGrainEnabled = false;
+        bloomStrength = 0.014f;
+        sharpenStrength = 0.22f;
+    }
+
+    void applyZorahRealtimePreset() {
+        restirDIEnabled = true;
+        restirGIEnabled = true;
+        radianceCacheEnabled = true;
+        denoiserEnabled = true;
+        dofEnabled = false;
+        renderScale = 1.0f;
+        spp = 1;
+        maxBounces = 3;
+    }
+
+    void applyUnbiasedReferencePreset() {
+        restirDIEnabled = false;
+        restirGIEnabled = false;
+        radianceCacheEnabled = false;
+        denoiserEnabled = false;
+        renderScale = 1.0f;
+        maxBounces = 8;
+        applyCleanPostFxPreset();
+    }
+};
+
+class Renderer {
+public:
+    bool init(GLFWwindow* window, u32 width, u32 height, bool headless);
+    void shutdown();
+
+    void resize(u32 width, u32 height);
+    void syncSceneResources(Scene& scene);
+    bool reloadShaders();
+
+    void resetAccumulation();
+    void resetCacheAndExposure(f32 initialEV100);
+    u32 accumFrameCount() const { return m_accumFrameCount; }
+
+    void renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
+                                f32 totalTime, f32 dt, bool sceneSimulating,
+                                const std::function<void(VkCommandBuffer)>& drawImGuiOverlay);
+
+    void renderLoadingFrame(const std::function<void(VkCommandBuffer)>& drawImGuiOverlay);
+
+    bool renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
+                             u32 totalSamples, const std::string& outPngPath);
+
+    bool runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings, u32 frames);
+    bool recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
+                           u32 frames, const std::string& outRawPath);
+
+    bool captureOutputPNG(const std::string& outPngPath);
+
+    ExposureStateGPU readExposureState() const;
+    HdrDisplayMode hdrDisplayMode() const { return m_swapchain.hdrMode(); }
+    const VkContext& context() const { return m_ctx; }
+    const std::vector<PassTiming>& passTimings() const { return m_renderGraph.timings(); }
+    u32 width() const { return m_width; }
+    u32 height() const { return m_height; }
+    u32 renderWidth() const { return m_renderWidth; }
+    u32 renderHeight() const { return m_renderHeight; }
+
+    static bool runShaderCompileSelfTest();
+
+private:
+    static constexpr u32 BLOOM_MIPS = 4;
+
+    bool createDescriptorsAndPipelines();
+    void destroyPipelines();
+    void createResolutionImages(u32 outW, u32 outH, f32 renderScale);
+    void destroyResolutionImages();
+    void updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt);
+    void updateSet0Bindings();
+    void updateStaticDescriptorBindings();
+    void recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings);
+
+    VkContext m_ctx;
+    VkSwapchain m_swapchain;
+    VkAccelManager m_accel;
+    RenderGraph m_renderGraph;
+    ShaderCompiler m_shaderCompiler;
+
+    bool m_headless = false;
+    u32 m_width = 1280;
+    u32 m_height = 720;
+    u32 m_renderWidth = 1280;
+    u32 m_renderHeight = 720;
+    f32 m_activeRenderScale = 1.0f;
+    u32 m_frameIndex = 0;
+    u32 m_accumFrameCount = 1;
+
+    VkSampler m_linearSampler = VK_NULL_HANDLE;
+    VkSampler m_clampSampler = VK_NULL_HANDLE;
+
+    // Scene GPU buffers
+    GpuBuffer m_cameraUBO{};
+    GpuBuffer m_settingsUBO{};
+    GpuBuffer m_materialSSBO{};
+    GpuBuffer m_instanceSSBO{};
+    GpuBuffer m_emissiveSSBO{};
+    GpuBuffer m_diReservoirCurr{};
+    GpuBuffer m_diReservoirPrev{};
+    GpuBuffer m_giReservoirCurr{};
+    GpuBuffer m_giReservoirPrev{};
+    GpuBuffer m_radianceCacheSSBO{};
+    GpuBuffer m_exposureSSBO{};
+    u32 m_materialCap = 0;
+    u32 m_instanceCap = 0;
+    u32 m_emissiveCap = 0;
+
+    std::vector<GpuImage> m_sceneTextures;
+    u32 m_syncedTexCount = 0;
+    u32 m_syncedTexVersion = 0;
+
+    // Internal render-scale G-Buffer, ReSTIR DI/GI, NRD Split Diffuse+Specular, Denoiser & Bloom images
+    GpuImage m_gPosDepth{};
+    GpuImage m_gGeomNormal{};
+    GpuImage m_directRadiance{};
+    GpuImage m_directSpec{};
+    GpuImage m_rawRadiance{};
+    GpuImage m_specRaw{};
+    GpuImage m_albedo{};
+    GpuImage m_normalDepth{};
+    GpuImage m_prevNormalDepth{};
+    GpuImage m_motionId{};
+    GpuImage m_historyRadiance{};
+    GpuImage m_specHistory{};
+    GpuImage m_historyMoments{};
+    GpuImage m_denoisePing{};
+    GpuImage m_denoisePong{};
+    GpuImage m_specPing{};
+    GpuImage m_specPong{};
+    GpuImage m_currMoments{};
+    GpuImage m_albedoHistory{};
+    GpuImage m_outputLDR{};  // full output resolution
+    GpuImage m_taaCurr{};    // pre-CAS clean TAAU output image
+    GpuImage m_taaHistory{}; // display-res previous frame for Halton-8 TAAU
+    std::array<GpuImage, BLOOM_MIPS> m_bloomMips{};
+
+    // Descriptors
+    VkDescriptorPool m_descPool = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_set0Layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_set1Layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_set2Layout = VK_NULL_HANDLE;
+    VkDescriptorSet m_set0 = VK_NULL_HANDLE;
+    VkDescriptorSet m_set1 = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomDownSets{};
+    std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomUpSets{};
+
+    // Compute Pipelines
+    VkPipelineLayout m_mainPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout m_restirPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout m_atrousPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout m_bloomPipeLayout = VK_NULL_HANDLE;
+
+    VkPipeline m_gbufferPipe = VK_NULL_HANDLE;
+    VkPipeline m_restirDIPipe = VK_NULL_HANDLE;
+    VkPipeline m_pathtracePipe = VK_NULL_HANDLE;
+    VkPipeline m_restirGIPipe = VK_NULL_HANDLE;
+    VkPipeline m_cacheResolvePipe = VK_NULL_HANDLE;
+    VkPipeline m_temporalPipe = VK_NULL_HANDLE;
+    VkPipeline m_atrousPipe = VK_NULL_HANDLE;
+    VkPipeline m_autoExposurePipe = VK_NULL_HANDLE;
+    VkPipeline m_bloomDownPipe = VK_NULL_HANDLE;
+    VkPipeline m_bloomUpPipe = VK_NULL_HANDLE;
+    VkPipeline m_tonemapPipe = VK_NULL_HANDLE;
+
+    VkCommandBuffer m_cmd = VK_NULL_HANDLE;
+    VkSemaphore m_imgAvailSem = VK_NULL_HANDLE;
+    VkSemaphore m_renderDoneSem = VK_NULL_HANDLE;
+    VkFence m_inFlightFence = VK_NULL_HANDLE;
+
+    VkDescriptorPool m_imguiPool = VK_NULL_HANDLE;
+    bool m_imguiInitialized = false;
+    GLFWwindow* m_window = nullptr;
+};
+
+} // namespace aether

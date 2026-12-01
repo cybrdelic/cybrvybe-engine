@@ -1,0 +1,276 @@
+// Shared Hardware Ray-Query helpers for GBuffer, ReSTIR DI, and PathTrace
+#ifndef AETHER_RT_SHARED_GLSL
+#define AETHER_RT_SHARED_GLSL
+
+layout(set = 0, binding = 5) uniform accelerationStructureEXT uTLAS;
+
+struct HitSurface {
+    bool hit;
+    float t;
+    vec3 pos;
+    vec3 prevWorldPos;
+    vec3 geomN;
+    vec3 normal;
+    vec3 tangent;
+    vec3 bitangent;
+    vec2 uv;
+    bool frontFace;
+    uint materialId;
+    uint entityId;
+};
+
+float packPrimaryHitMeta(uint matId, bool frontFace) {
+    uint bits = (matId & 0x7FFFFFFFu) | (frontFace ? 0x80000000u : 0u);
+    return uintBitsToFloat(bits);
+}
+
+void unpackPrimaryHitMeta(float packedVal, out uint matId, out bool frontFace) {
+    uint bits = floatBitsToUint(packedVal);
+    matId = bits & 0x7FFFFFFFu;
+    frontFace = (bits & 0x80000000u) != 0u;
+}
+
+bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bool skipBlend, inout uint rng) {
+    InstanceGPU inst = instances[instIdx];
+    MaterialGPU mat = materials[inst.materialId];
+    if (isShadow && mat.transmission > 0.5) return false;
+    if (abs(mat.baseColor.a) <= 0.001) return true;
+    if (mat.baseColor.a < -0.001) {
+        if (isShadow || skipBlend) return false;
+        float texA = 1.0;
+        if (mat.albedoTex >= 0) {
+            VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+            IndexBuffer ib = IndexBuffer(inst.indexAddress);
+            VertexGPU v0 = vb.v[ib.i[primIdx * 3u + 0u]];
+            VertexGPU v1 = vb.v[ib.i[primIdx * 3u + 1u]];
+            VertexGPU v2 = vb.v[ib.i[primIdx * 3u + 2u]];
+            vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+            vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
+            texA = textureLod(uTextures[nonuniformEXT(mat.albedoTex)], uv, 0.0).a;
+        }
+        float effA = clamp(texA * (-mat.baseColor.a), 0.0, 0.99);
+        if (rng == 0u) return effA > 0.01;
+        return rand01(rng) < effA;
+    }
+    if (mat.albedoTex < 0) return true;
+
+    VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+    IndexBuffer ib = IndexBuffer(inst.indexAddress);
+    VertexGPU v0 = vb.v[ib.i[primIdx * 3u + 0u]];
+    VertexGPU v1 = vb.v[ib.i[primIdx * 3u + 1u]];
+    VertexGPU v2 = vb.v[ib.i[primIdx * 3u + 2u]];
+    vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+    vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
+    float alpha = textureLod(uTextures[nonuniformEXT(mat.albedoTex)], uv, 0.0).a;
+    return alpha >= mat.baseColor.a;
+}
+
+HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint cullMask, bool skipBlend, inout uint rng) {
+    HitSurface res;
+    res.hit = false;
+    res.t = tMax;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, 0u, cullMask, origin, tMin, dir, tMax);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            if (passesCandidateHit(ci, pi, cb, false, skipBlend, rng)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        res.hit = true;
+        res.t = rayQueryGetIntersectionTEXT(rq, true);
+
+        uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+
+        InstanceGPU inst = instances[instIdx];
+        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+        IndexBuffer ib = IndexBuffer(inst.indexAddress);
+
+        uint i0 = ib.i[primIdx * 3u + 0u];
+        uint i1 = ib.i[primIdx * 3u + 1u];
+        uint i2 = ib.i[primIdx * 3u + 2u];
+
+        VertexGPU v0 = vb.v[i0];
+        VertexGPU v1 = vb.v[i1];
+        VertexGPU v2 = vb.v[i2];
+
+        vec3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
+        vec3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
+        vec3 rawT = v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z;
+        vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
+        float tanSign = (abs(v0.tangent.w) > 0.5) ? sign(v0.tangent.w) : 1.0;
+
+        vec3 edgeCross = cross(v1.position - v0.position, v2.position - v0.position);
+        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-12) ? normalize(edgeCross) : vec3(0.0, 1.0, 0.0);
+        vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
+
+        mat3 normMat = transpose(inverse(mat3(inst.model)));
+        res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+        res.prevWorldPos = (inst.prevModel * vec4(localPos, 1.0)).xyz;
+        res.geomN = normalize(normMat * localGeomN);
+        res.normal = normalize(normMat * localN);
+        res.uv = uv;
+        res.materialId = inst.materialId;
+        res.entityId = inst.entityId;
+
+        res.frontFace = (dot(res.geomN, dir) < 0.0);
+        if (!res.frontFace) {
+            res.geomN = -res.geomN;
+            res.normal = -res.normal;
+        }
+        if (dot(res.normal, res.geomN) < 0.0) {
+            res.normal = -res.normal;
+        }
+        vec3 worldT = mat3(inst.model) * rawT;
+        worldT -= res.normal * dot(res.normal, worldT);
+        if (dot(worldT, worldT) > 1e-8) {
+            res.tangent = normalize(worldT);
+            res.bitangent = normalize(cross(res.normal, res.tangent)) * tanSign;
+        } else {
+            buildONB(res.normal, res.tangent, res.bitangent);
+        }
+    }
+    return res;
+}
+
+HitSurface traceRayQuery(vec3 origin, vec3 dir, float tMin, float tMax, uint cullMask) {
+    uint zeroRng = 0u;
+    return traceRayQueryEx(origin, dir, tMin, tMax, cullMask, false, zeroRng);
+}
+
+HitSurface traceRayQueryNoBlend(vec3 origin, vec3 dir, float tMin, float tMax, uint cullMask) {
+    uint zeroRng = 0u;
+    return traceRayQueryEx(origin, dir, tMin, tMax, cullMask, true, zeroRng);
+}
+
+HitSurface traceRayQueryStochastic(vec3 origin, vec3 dir, float tMin, float tMax, uint cullMask, inout uint rng) {
+    if (rng == 0u) rng = 1u;
+    return traceRayQueryEx(origin, dir, tMin, tMax, cullMask, false, rng);
+}
+
+bool traceShadow(vec3 origin, vec3 dir, float maxDist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT,
+                          0x02u, origin, 0.0015, dir, maxDist);
+    uint zeroRng = 0u;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            if (passesCandidateHit(ci, pi, cb, true, true, zeroRng)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
+    SurfaceSample surf;
+    surf.albedo = mat.baseColor.rgb;
+    surf.roughness = mat.roughness;
+    surf.metallic = mat.metallic;
+    surf.normal = h.normal;
+    surf.emissive = mat.emissive.rgb * mat.emissive.w;
+
+    float incidence = max(0.25, abs(dot(h.geomN, V)));
+    float baseLod = log2(max(1.0, (h.t * 260.0) / (max(240.0, float(uSettings.height)) * incidence)));
+    float mipLod = clamp(baseLod - 0.15, 0.0, 2.0);
+    float normMipLod = clamp(baseLod + 0.65, 0.0, 2.8);
+    if (mat.albedoTex >= 0) {
+        surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
+    }
+    if (mat.sheen > 0.05) {
+        float lAlb = luminance(surf.albedo);
+        surf.albedo = mix(surf.albedo, vec3(lAlb * 0.80 + 0.015), 0.24);
+    }
+    if (mat.mrTex >= 0) {
+        vec4 mr = textureLod(uTextures[nonuniformEXT(mat.mrTex)], h.uv, normMipLod);
+        surf.roughness *= mr.g;
+        surf.metallic *= mr.b;
+    }
+    if (mat.normalTex >= 0) {
+        vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, normMipLod).xyz * 2.0 - 1.0;
+        nTex.xy *= mat.normalStrength;
+        surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
+        // Geometric specular anti-aliasing: widen roughness where high-freq normal map deviates from vertex normal
+        float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
+        surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.18, normDev * 0.28)));
+    }
+    if (mat.emissiveTex >= 0) {
+        surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, mipLod).rgb;
+    }
+
+    evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
+
+    if (dot(surf.normal, h.geomN) < 0.18) {
+        surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));
+    }
+    if (dot(surf.normal, V) < 0.08) {
+        surf.normal = normalize(mix(surf.normal, V, 0.22));
+    }
+    return surf;
+}
+
+uint sampleEmissiveCDF(float u) {
+    uint count = uSettings.emissiveCount;
+    uint lo = 0u;
+    uint hi = count - 1u;
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (emissiveTris[mid].v1.w < u) lo = mid + 1u;
+        else hi = mid;
+    }
+    return lo;
+}
+
+void generatePrimaryCameraRay(ivec2 px, uint sampleIdx, inout uint rng, out vec3 ro, out vec3 rd, out vec2 uv) {
+    bool isZorah = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    bool dofActive = (uSettings.flags & RF_DOF) != 0u && uCam.forward.w < 32.0;
+    vec2 cpShift = vec2(hash21(vec2(px) + 0.13), hash21(vec2(px) + 7.91));
+    // Use Halton-8 subpixel jitter for Zorah TAAU/ReBLUR real-time super-resolution, R2 when statically accumulating
+    vec2 jitter;
+    if (!isZorah) {
+        jitter = fract(r2Sequence(sampleIdx) + cpShift);
+    } else if (uSettings.accumFrameCount > 1u) {
+        jitter = r2Sequence(uSettings.accumFrameCount - 1u);
+    } else if (dofActive || (uSettings.flags & RF_DENOISER) != 0u) {
+        jitter = halton23(uSettings.frameIndex);
+    } else {
+        jitter = vec2(0.5);
+    }
+    uv = (vec2(px) + jitter) / vec2(uSettings.width, uSettings.height);
+    vec2 ndc = uv * 2.0 - 1.0;
+
+    vec4 viewTarget = uCam.invProj * vec4(ndc, 1.0, 1.0);
+    vec3 rayDirCam = normalize(viewTarget.xyz / viewTarget.w);
+    ro = uCam.position.xyz;
+    rd = normalize((uCam.invView * vec4(rayDirCam, 0.0)).xyz);
+
+    if (dofActive) {
+        float focalLengthM = uCam.position.w * 0.001;
+        float fStop = max(1.1, uCam.forward.w);
+        float focusDist = max(0.3, uCam.right.w);
+        float apertureRadius = (focalLengthM / fStop) * 0.5;
+
+        vec2 dofXi = isZorah ? fract(r2Sequence(uSettings.frameIndex * 7u + 3u) + cpShift) : rand02(rng);
+        vec2 disk = concentricDiskSample(dofXi) * apertureRadius;
+        float tFocus = focusDist / max(0.05, dot(rd, uCam.forward.xyz));
+        vec3 focusPt = ro + rd * tFocus;
+        ro += uCam.right.xyz * disk.x + uCam.up.xyz * disk.y;
+        rd = normalize(focusPt - ro);
+    }
+}
+
+#endif

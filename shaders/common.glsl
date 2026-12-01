@@ -1,0 +1,323 @@
+// Common GPU structs, BufferReferences, RNG, and color utilities
+#ifndef AETHER_COMMON_GLSL
+#define AETHER_COMMON_GLSL
+
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+const float PI = 3.14159265359;
+const float TWO_PI = 6.28318530718;
+const float INV_PI = 0.31830988618;
+
+const uint RF_DENOISER             = 1u << 0;
+const uint RF_DOF                  = 1u << 1;
+const uint RF_VOLUMETRIC           = 1u << 2;
+const uint RF_BLOOM                = 1u << 3;
+const uint RF_VIGNETTE             = 1u << 4;
+const uint RF_DISPERSION           = 1u << 5;
+const uint RF_RESTIR_DI            = 1u << 6;
+const uint RF_RADIANCE_CACHE       = 1u << 7;
+const uint RF_AUTO_EXPOSURE        = 1u << 8;
+const uint RF_RESTIR_GI            = 1u << 9;
+const uint RF_CHROMATIC_ABERRATION = 1u << 10;
+const uint RF_FILM_GRAIN           = 1u << 11;
+const uint RF_LENS_FLARE           = 1u << 12;
+const uint RF_MOTION_BLUR          = 1u << 13;
+const uint RF_COLOR_GRADING        = 1u << 14;
+const uint RF_HDR_PQ               = 1u << 15;
+const uint RF_HDR_SCRGB            = 1u << 16;
+
+const uint RADIANCE_CACHE_SIZE = 262144u;
+
+struct VertexGPU {
+    vec3 position;
+    float u;
+    vec3 normal;
+    float v;
+    vec4 tangent;
+};
+
+layout(buffer_reference, scalar) readonly buffer VertexBuffer {
+    VertexGPU v[];
+};
+
+layout(buffer_reference, scalar) readonly buffer IndexBuffer {
+    uint i[];
+};
+
+struct MaterialGPU {
+    vec4 baseColor;
+    vec4 emissive;
+    vec4 absorptionSigma;
+    vec4 subsurfaceColor;
+
+    float roughness;
+    float metallic;
+    float ior;
+    float transmission;
+
+    float clearcoat;
+    float clearcoatRoughness;
+    float sheen;
+    float anisotropy;
+
+    int albedoTex;
+    int normalTex;
+    int mrTex;
+    int emissiveTex;
+
+    uint proceduralType;
+    float proceduralScale;
+    float normalStrength;
+    float flags;
+};
+
+struct InstanceGPU {
+    mat4 model;
+    mat4 prevModel;
+    uint64_t vertexAddress;
+    uint64_t indexAddress;
+    uint materialId;
+    uint entityId;
+    uint flags;
+    uint pad;
+};
+
+struct EmissiveTriGPU {
+    vec4 v0;       // xyz = p0, w = area
+    vec4 v1;       // xyz = p1, w = cumulative CDF
+    vec4 v2;       // xyz = p2, w = pad
+    vec4 emission; // xyz = radiance, w = total power
+};
+
+struct DIReservoirGPU {
+    vec4 lightPosType; // xyz = pos or sunDir, w = 0:none, 1:sun, 2:tri
+    vec4 radianceW;    // rgb = radiance/irradiance, w = W
+    float wSum;
+    float pHat;
+    uint M;
+    uint triIdx;
+};
+
+struct GIReservoirGPU {
+    vec4 samplePosLen;  // xyz = secondary hit worldPos (or virtual sky point), w = M
+    vec4 sampleNormalW; // xyz = secondary hit geometric normal, w = unbiased weight W
+    vec4 radiancePHat;  // rgb = outgoing radiance L_o(x_s), w = target PDF pHat
+    vec4 meta;          // x = wSum, y = primary hitT, z = secondary hitT, w = flags (bit0: sky)
+};
+
+struct RadianceCacheCellGPU {
+    uint accumR;
+    uint accumG;
+    uint accumB;
+    uint sampleCount;
+    vec4 resolvedRad;
+    uint keyTag;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+struct ExposureStateGPU {
+    float avgLum;
+    float adaptedEV100;
+    float targetEV100;
+    float pad;
+};
+
+layout(set = 0, binding = 0, std140) uniform CameraUBO {
+    mat4 view;
+    mat4 proj;
+    mat4 invView;
+    mat4 invProj;
+    mat4 prevViewProj;
+    vec4 position; // xyz = pos, w = focalLengthMm
+    vec4 forward;  // xyz = forward, w = fStop
+    vec4 right;    // xyz = right, w = focusDistance
+    vec4 up;       // xyz = up, w = sensorHeightMm
+} uCam;
+
+layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
+    vec4 sunDirIntensity;
+    vec4 sunColorTurbidity;
+    vec4 fogParams;
+
+    uint width;
+    uint height;
+    uint frameIndex;
+    uint accumFrameCount;
+
+    uint spp;
+    uint maxBounces;
+    uint emissiveCount;
+    uint flags;
+
+    float time;
+    float exposureEV100;
+    float bloomStrength;
+    float fireflyClamp;
+
+    uint toneMapper;
+    uint debugView;
+    float skyExposure;
+    float mipBias;
+
+    float totalEmissivePower;
+    float exposureCompensation;
+    float deltaTime;
+    float renderScale;
+
+    vec4 postFxA;
+    vec4 postFxB;
+    vec4 colorGrade;
+} uSettings;
+
+layout(set = 0, binding = 2, std430) readonly buffer MaterialBuf {
+    MaterialGPU materials[];
+};
+
+layout(set = 0, binding = 3, std430) readonly buffer InstanceBuf {
+    InstanceGPU instances[];
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer EmissiveBuf {
+    EmissiveTriGPU emissiveTris[];
+};
+
+layout(set = 0, binding = 6) uniform sampler2D uTextures[];
+
+layout(set = 0, binding = 7, std430) buffer DIReservoirCurrBuf {
+    DIReservoirGPU diResCurr[];
+};
+
+layout(set = 0, binding = 8, std430) buffer DIReservoirPrevBuf {
+    DIReservoirGPU diResPrev[];
+};
+
+layout(set = 0, binding = 9, std430) buffer RadianceCacheBuf {
+    RadianceCacheCellGPU radCache[];
+};
+
+layout(set = 0, binding = 10, std430) buffer ExposureStateBuf {
+    ExposureStateGPU uExposure;
+};
+
+layout(set = 0, binding = 11, std430) buffer GIReservoirCurrBuf {
+    GIReservoirGPU giResCurr[];
+};
+
+layout(set = 0, binding = 12, std430) buffer GIReservoirPrevBuf {
+    GIReservoirGPU giResPrev[];
+};
+
+// PCG32 RNG
+uint pcgHash(inout uint state) {
+    state = state * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+float rand01(inout uint state) {
+    return float(pcgHash(state)) * (1.0 / 4294967296.0);
+}
+
+vec2 rand02(inout uint state) {
+    return vec2(rand01(state), rand01(state));
+}
+
+vec2 r2Sequence(uint idx) {
+    const float a1 = 0.7548776662466927;
+    const float a2 = 0.5698402909980532;
+    return fract(vec2(a1, a2) * float(idx + 1u));
+}
+
+// 8-sample Halton(2,3) camera subpixel jitter centered around [0,1)
+vec2 halton23(uint i) {
+    uint idx = (i & 7u) + 1u;
+    float x = 0.0, f = 0.5;
+    uint n = idx;
+    while (n > 0u) { x += f * float(n & 1u); n >>= 1u; f *= 0.5; }
+    float y = 0.0, g = 1.0 / 3.0;
+    n = idx;
+    while (n > 0u) { y += g * float(n % 3u); n /= 3u; g /= 3.0; }
+    return vec2(x, y);
+}
+
+// Spatiotemporal blue noise via Interleaved Gradient Noise + golden-ratio R2 temporal rotation
+vec2 blueNoise2D(ivec2 px, uint frameIdx, uint salt) {
+    vec2 p = vec2(px) + vec2(float(salt) * 19.37, float(salt) * 41.13);
+    float b0 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+    float b1 = fract(52.9829189 * fract(dot(p.yx + vec2(13.7, 29.3), vec2(0.06711056, 0.00583715))));
+    vec2 r2 = fract(vec2(0.7548776662466927, 0.5698402909980532) * float((frameIdx + salt * 7u) & 255u));
+    return fract(vec2(b0, b1) + r2);
+}
+
+void buildONB(vec3 n, out vec3 t, out vec3 b) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float bx = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * bx, -s * n.x);
+    b = vec3(bx, s + n.y * n.y * a, -n.y);
+}
+
+vec2 concentricDiskSample(vec2 u) {
+    vec2 uOffset = 2.0 * u - 1.0;
+    if (uOffset.x == 0.0 && uOffset.y == 0.0) return vec2(0.0);
+    float theta, r;
+    if (abs(uOffset.x) > abs(uOffset.y)) {
+        r = uOffset.x;
+        theta = (PI / 4.0) * (uOffset.y / uOffset.x);
+    } else {
+        r = uOffset.y;
+        theta = (PI / 2.0) - (PI / 4.0) * (uOffset.x / uOffset.y);
+    }
+    return r * vec2(cos(theta), sin(theta));
+}
+
+float luminance(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float fireflyMetric(vec3 c) {
+    return max(luminance(c), max(c.r, max(c.g, c.b)) * 0.45);
+}
+
+float powerHeuristic(float a, float b) {
+    float a2 = a * a;
+    return a2 / max(1e-8, a2 + b * b);
+}
+
+bool isFiniteVec3(vec3 v) {
+    return !any(isnan(v)) && !any(isinf(v));
+}
+
+// Distance-adaptive spatial hash + collision checksum tag for World-Space Radiance Cache (NRC / RTXGI-style)
+uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
+    float dist = max(1.0, length(worldPos - camPos));
+    uint lod = uint(clamp(floor(log2(dist * 0.25 + 1.0)), 0.0, 3.0));
+    float cellSize = clamp(0.10 * exp2(float(lod)), 0.10, 0.90);
+    ivec3 ip = ivec3(floor(worldPos / cellSize));
+    ivec3 inorm = ivec3(round(N));
+    uint h = uint(ip.x) * 73856093u ^ uint(ip.y) * 19349663u ^ uint(ip.z) * 83492791u
+           ^ uint(inorm.x + 4) * 2654435761u ^ uint(inorm.y + 4) * 2246822519u ^ uint(inorm.z + 4) * 3266489917u
+           ^ (lod * 0x9e3779b9u);
+    uint h2 = (uint(ip.x + 131071) * 0x85ebca6bu) ^ (uint(ip.y + 131071) * 0xc2b2ae35u)
+            ^ (uint(ip.z + 131071) * 0x27d4eb2fu) ^ (uint(inorm.x + 17) * 1664525u + uint(inorm.y + 19) * 1013904223u + uint(inorm.z + 23) * 214013u + lod * 65537u);
+    h ^= h >> 16u;
+    h *= 0x7feb352du;
+    h ^= h >> 15u;
+    h2 ^= h2 >> 16u;
+    h2 *= 0x846ca68bu;
+    h2 ^= h2 >> 13u;
+    outTag = h2 | 1u; // non-zero tag marks occupied cell
+    return h % RADIANCE_CACHE_SIZE;
+}
+
+uint hashRadianceCell(vec3 worldPos, vec3 N, vec3 camPos) {
+    uint dummyTag;
+    return hashRadianceCellWithTag(worldPos, N, camPos, dummyTag);
+}
+
+#endif

@@ -1,0 +1,238 @@
+cmake_minimum_required(VERSION 3.24)
+project(aether_engine VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+include(FetchContent)
+set(FETCHCONTENT_QUIET OFF)
+if(EXISTS "${CMAKE_BINARY_DIR}/_deps/stb-src/stb_image.h")
+    set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
+else()
+    set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "" FORCE)
+endif()
+
+# 1. Vulkan Headers & Volk
+FetchContent_Declare(
+    vulkan_headers
+    GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git
+    GIT_TAG vulkan-sdk-1.3.296.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_Declare(
+    volk
+    GIT_REPOSITORY https://github.com/zeux/volk.git
+    GIT_TAG vulkan-sdk-1.3.296.0
+    GIT_SHALLOW TRUE
+)
+FetchContent_Declare(
+    vma
+    GIT_REPOSITORY https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+    GIT_TAG v3.1.0
+    GIT_SHALLOW TRUE
+)
+
+# 2. GLFW
+set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    glfw
+    GIT_REPOSITORY https://github.com/glfw/glfw.git
+    GIT_TAG 3.4
+    GIT_SHALLOW TRUE
+)
+
+# 3. GLM
+FetchContent_Declare(
+    glm
+    GIT_REPOSITORY https://github.com/g-truc/glm.git
+    GIT_TAG 1.0.1
+    GIT_SHALLOW TRUE
+)
+
+# 4. Dear ImGui
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG v1.91.5
+    GIT_SHALLOW TRUE
+)
+
+# 5. stb & cgltf
+FetchContent_Declare(
+    stb
+    GIT_REPOSITORY https://github.com/nothings/stb.git
+    GIT_TAG master
+    GIT_SHALLOW TRUE
+)
+FetchContent_Declare(
+    cgltf
+    GIT_REPOSITORY https://github.com/jkuhlmann/cgltf.git
+    GIT_TAG v1.14
+    GIT_SHALLOW TRUE
+)
+
+# 6. glslang (embedded GLSL 4.60 -> SPIR-V 1.6 compiler)
+set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+set(ENABLE_SPVREMAPPER OFF CACHE BOOL "" FORCE)
+set(ALLOW_EXTERNAL_SPIRV_TOOLS OFF CACHE BOOL "" FORCE)
+set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+set(SKIP_GLSLANG_INSTALL ON CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    glslang
+    GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
+    GIT_TAG 15.0.0
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_MakeAvailable(
+    vulkan_headers
+    volk
+    vma
+    glfw
+    glm
+    imgui
+    stb
+    cgltf
+    glslang
+)
+
+if (TARGET volk)
+    target_include_directories(volk PUBLIC ${vulkan_headers_SOURCE_DIR}/include)
+endif()
+
+# Static volk library (never link vulkan-1.lib directly)
+add_library(aether_volk STATIC
+    ${volk_SOURCE_DIR}/volk.c
+)
+target_include_directories(aether_volk PUBLIC
+    ${volk_SOURCE_DIR}
+    ${vulkan_headers_SOURCE_DIR}/include
+)
+target_compile_definitions(aether_volk PUBLIC
+    VK_NO_PROTOTYPES
+    VK_USE_PLATFORM_WIN32_KHR
+)
+
+# Static Dear ImGui library with GLFW + Vulkan Dynamic Rendering backends
+add_library(aether_imgui STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_demo.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_vulkan.cpp
+)
+target_include_directories(aether_imgui PUBLIC
+    ${imgui_SOURCE_DIR}
+    ${imgui_SOURCE_DIR}/backends
+)
+target_link_libraries(aether_imgui PUBLIC
+    aether_volk
+    glfw
+)
+target_compile_definitions(aether_imgui PUBLIC
+    VK_NO_PROTOTYPES
+    IMGUI_IMPL_VULKAN_NO_PROTOTYPES
+    IMGUI_IMPL_VULKAN_USE_VOLK
+)
+
+# Header-only interface wrappers
+add_library(aether_deps INTERFACE)
+target_include_directories(aether_deps INTERFACE
+    ${vma_SOURCE_DIR}/include
+    ${glm_SOURCE_DIR}
+    ${stb_SOURCE_DIR}
+    ${cgltf_SOURCE_DIR}
+    ${glslang_SOURCE_DIR}
+)
+target_compile_definitions(aether_deps INTERFACE
+    GLM_FORCE_RADIANS
+    GLM_FORCE_DEPTH_ZERO_TO_ONE
+    GLM_ENABLE_EXPERIMENTAL
+    VMA_STATIC_VULKAN_FUNCTIONS=0
+    VMA_DYNAMIC_VULKAN_FUNCTIONS=1
+)
+
+# Core static library shared between CLI (aether_engine) and GUI (aether_studio)
+set(AETHER_CORE_SOURCES
+    src/core/log.cpp
+    src/core/job_system.cpp
+    src/scene/mesh.cpp
+    src/scene/gltf_loader.cpp
+    src/scene/scene.cpp
+    src/physics/physics.cpp
+    src/gpu/vk_context.cpp
+    src/gpu/vk_swapchain.cpp
+    src/gpu/vk_resources.cpp
+    src/gpu/shader_compiler.cpp
+    src/gpu/vk_accel.cpp
+    src/gpu/render_graph.cpp
+    src/renderer/renderer.cpp
+    src/gameplay/camera.cpp
+    src/gameplay/controller.cpp
+    src/editor/ui.cpp
+)
+
+add_library(aether_core STATIC ${AETHER_CORE_SOURCES})
+
+target_include_directories(aether_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(aether_core PUBLIC
+    aether_volk
+    aether_imgui
+    aether_deps
+    glfw
+    glslang
+    SPIRV
+    glslang-default-resource-limits
+)
+
+target_compile_definitions(aether_core PUBLIC
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    AETHER_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+)
+
+if (MSVC)
+    target_compile_options(aether_core PRIVATE /W3 /O2 /MP /EHsc /bigobj)
+else()
+    target_compile_options(aether_core PRIVATE -Wall -Wextra -O3)
+endif()
+
+set(AETHER_WIN32_RC "")
+if (WIN32)
+    set(AETHER_WIN32_RC assets/aether.rc)
+endif()
+
+# Console executable (benchmarks, headless renders, --self-test)
+add_executable(aether_engine src/main.cpp ${AETHER_WIN32_RC})
+target_link_libraries(aether_engine PRIVATE aether_core)
+
+# Windows GUI executable (interactive desktop studio without console window)
+add_executable(aether_studio WIN32 src/main.cpp ${AETHER_WIN32_RC})
+target_link_libraries(aether_studio PRIVATE aether_core)
+if (MSVC)
+    set_target_properties(aether_studio PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
+endif()
+
+# Copy shaders next to executables after build
+add_custom_command(TARGET aether_engine POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+        "$<TARGET_FILE_DIR:aether_engine>/shaders"
+)
+add_custom_command(TARGET aether_studio POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
+        "$<TARGET_FILE_DIR:aether_studio>/shaders"
+)

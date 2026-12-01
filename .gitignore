@@ -1,0 +1,20 @@
+# Build outputs & logs
+build/
+*.log
+imgui.ini
+.vs/
+out/
+
+# Downloaded Intel showcase glTF/USD scene binaries & 4K texture packs (fetch separately)
+assets/intel_sponza/
+assets/intel_jungle_ruins/
+assets/sponza/
+
+# Raw captures, videos, and intermediate diagnostic renders
+renders/*
+!renders/all4_vs_cycles.png
+!renders/motion_before_after.png
+!renders/realtime_gameplay_showcase.png
+renders/videos/
+*.raw
+*.mp4

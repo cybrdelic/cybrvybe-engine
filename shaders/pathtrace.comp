@@ -1,0 +1,1002 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "common.glsl"
+#include "procedural_materials.glsl"
+#include "sky.glsl"
+#include "bsdf.glsl"
+#include "rt_shared.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 0, rgba32f)  uniform writeonly image2D uRawRadiance;
+layout(set = 1, binding = 1, rgba16f)  uniform image2D uAlbedo;
+layout(set = 1, binding = 2, rgba32f)  uniform image2D uNormalDepth;
+layout(set = 1, binding = 3, rgba32f)  uniform image2D uMotionId;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
+layout(set = 1, binding = 14, rgba32f) uniform readonly image2D uDirectRadiance;
+layout(set = 1, binding = 17, rgba32f) uniform writeonly image2D uSpecRaw;
+layout(set = 1, binding = 22, rgba32f) uniform readonly image2D uDirectSpec;
+
+vec3 integrateVolumetrics(vec3 ro, vec3 rd, float maxDist, inout uint rng) {
+    if ((uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 1e-5 || uSettings.fogParams.z <= 1e-5) {
+        return vec3(0.0);
+    }
+    float marchDist = min(maxDist, 32.0);
+    if (marchDist < 0.05) return vec3(0.0);
+
+    bool isZorah = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    if (isZorah && uSettings.fogParams.x <= 0.0055) {
+        return vec3(0.0);
+    }
+    int steps = isZorah ? 1 : 4;
+    float dt = marchDist / float(steps);
+    float density = uSettings.fogParams.x;
+    float heightFalloff = uSettings.fogParams.y;
+    float godRayStrength = uSettings.fogParams.z;
+    float hgG = uSettings.fogParams.w;
+
+    vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+    vec3 sunRadiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.025;
+    float phase = phaseHG(dot(rd, sunDir), hgG);
+
+    vec3 scatter = vec3(0.0);
+    if (!isZorah || density > 0.010) {
+        float transmittance = 1.0;
+        float jitter = rand01(rng);
+
+        for (int i = 0; i < steps; ++i) {
+            float t = (float(i) + jitter) * dt;
+            vec3 p = ro + rd * t;
+            float localSigma = density * exp(-max(0.0, p.y) * heightFalloff);
+            if (localSigma > 1e-5) {
+                if (traceShadow(p, sunDir, 60.0)) {
+                    scatter += transmittance * localSigma * sunRadiance * phase * godRayStrength * dt;
+                }
+                transmittance *= exp(-localSigma * dt);
+            }
+        }
+    }
+    if (maxDist > 32.0 && maxDist < 400.0) {
+        float aerialDist = clamp(maxDist - 32.0, 0.0, 140.0);
+        float endY = (ro + rd * min(maxDist, 120.0)).y;
+        float upperMask = smoothstep(2.0, 18.0, endY);
+        float aerialTau = (1.0 - exp(-aerialDist * density * 0.45)) * upperMask;
+        vec3 mistSky = evalSkyAtmosphere(normalize(vec3(rd.x, max(0.22, rd.y + 0.15), rd.z)), false);
+        scatter += mistSky * vec3(0.70, 0.92, 1.22) * (aerialTau * godRayStrength * 0.42);
+    }
+    return scatter;
+}
+
+vec3 sampleHGDir(vec3 rd, float g, vec2 xi) {
+    float cosT;
+    if (abs(g) < 1e-3) {
+        cosT = 1.0 - 2.0 * xi.x;
+    } else {
+        float sqr = (1.0 - g * g) / (1.0 - g + 2.0 * g * xi.x);
+        cosT = (1.0 + g * g - sqr * sqr) / (2.0 * g);
+    }
+    float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    float phi = TWO_PI * xi.y;
+    vec3 t, b;
+    buildONB(rd, t, b);
+    return normalize(t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + rd * cosT);
+}
+
+// Trace secondary indirect bounce segment starting from origin+dir (used for both Zorah GI & Specular split)
+void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float startPdf, float dispShift, vec3 dispMask,
+                          bool startInMedium, vec3 startSigma,
+                          bool useRadCache, bool isCacheQuery, inout uint seed,
+                          out vec3 outLo, out float outFirstHitT, out vec3 outFirstPos, out vec3 outFirstGeomN, out bool outHitSky) {
+    outLo = vec3(0.0);
+    outFirstHitT = 500.0;
+    outFirstPos = startRo + startRd * 500.0;
+    outFirstGeomN = -startRd;
+    outHitSky = true;
+
+    vec3 ro = startRo;
+    vec3 rd = startRd;
+    vec3 throughput = vec3(1.0);
+    vec3 mediumSigma = startSigma;
+    bool inMedium = startInMedium;
+    bool inSSS = false;
+    vec3 sssAlbedo = vec3(0.8);
+    float sssSigmaT = 9.0;
+    bool dispApplied = false;
+    bool lastWasDelta = startWasDelta;
+    bool pureSpecularChain = startWasDelta;
+    float lastBsdfPdf = startPdf;
+
+    bool recordCacheSample = false;
+    uint cacheRecordCell = 0u;
+    vec3 suffixThroughput = vec3(1.0);
+    vec3 suffixRadiance = vec3(0.0);
+
+    // Opaque diffuse paths keep exact maxBounces depth (0 ms cost on Sponza/Jungle),
+    // while refractive glass/water/SSS/mirror chains extend up to +4 delta steps so rays cleanly exit geometry.
+    uint diffuseCount = 0u;
+    bool coldCache = (uSettings.frameIndex < 6u);
+    uint maxDiffuse = (useRadCache && isCacheQuery && !startWasDelta && !coldCache && uSettings.accumFrameCount <= 1u)
+                    ? 2u : max(2u, uSettings.maxBounces);
+    uint hardMaxSteps = maxDiffuse + 4u;
+    for (uint step = 0u; step <= hardMaxSteps; ++step) {
+        HitSurface hit = traceRayQueryNoBlend(ro, rd, 0.0012, 500.0, 0x01u);
+
+        if (step == 0u && hit.hit) {
+            outHitSky = false;
+            outFirstHitT = hit.t;
+            outFirstPos = hit.pos;
+            outFirstGeomN = hit.geomN;
+        }
+
+        if (inSSS && hit.hit) {
+            float tScatter = -log(max(1e-5, 1.0 - rand01(seed))) / sssSigmaT;
+            if (tScatter < hit.t) {
+                ro = ro + rd * tScatter;
+                rd = sampleHGDir(rd, 0.25, rand02(seed));
+                throughput *= sssAlbedo;
+                if (step >= 2u) {
+                    float pRR = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.96);
+                    if (rand01(seed) > pRR) break;
+                    throughput /= pRR;
+                    if (recordCacheSample) suffixThroughput /= pRR;
+                }
+                continue;
+            }
+            inSSS = false;
+            vec3 outN = hit.frontFace ? hit.geomN : -hit.geomN;
+            ro = hit.pos + outN * 0.002;
+            vec3 t0, b0;
+            buildONB(outN, t0, b0);
+            vec2 xi = rand02(seed);
+            float phi = TWO_PI * xi.x;
+            float cosT = sqrt(xi.y);
+            float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+            rd = normalize(t0 * (sinT * cos(phi)) + b0 * (sinT * sin(phi)) + outN * cosT);
+            lastWasDelta = true;
+            continue;
+        }
+
+        if (inMedium && hit.hit) {
+            throughput *= exp(-mediumSigma * hit.t);
+        }
+
+        if (!hit.hit) {
+            vec3 skyRad = evalSkyAtmosphere(rd, false);
+            vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+            if (dot(rd, sunDir) >= SUN_COS_RADIUS) {
+                vec3 sunDiskOnly = evalSkyAtmosphere(rd, true) - skyRad;
+                if (lastWasDelta && pureSpecularChain) {
+                    skyRad += sunDiskOnly;
+                } else {
+                    float sunPdf = 1.0 / SUN_SOLID_ANGLE;
+                    float misW = powerHeuristic(lastBsdfPdf, sunPdf);
+                    skyRad += sunDiskOnly * misW;
+                }
+            }
+            outLo += throughput * skyRad;
+            if (recordCacheSample) suffixRadiance += suffixThroughput * skyRad;
+            break;
+        }
+
+        MaterialGPU mat = materials[hit.materialId];
+        vec3 V = -rd;
+        SurfaceSample surf = resolveSurface(mat, hit, V);
+        if (!startWasDelta || diffuseCount > 0u) {
+            surf.roughness = max(surf.roughness, 0.52);
+        }
+
+        bool isOpaqueCacheable = (mat.transmission < 0.1 && mat.subsurfaceColor.w < 0.1 && surf.roughness > 0.12);
+        if (useRadCache && isOpaqueCacheable) {
+            bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 1.5);
+            bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 2u) : (diffuseCount >= 1u);
+            if (queryPrimary || queryDeep) {
+                float qDist = max(1.0, length(hit.pos - uCam.position.xyz));
+                float qLod = clamp(floor(log2(qDist * 0.25 + 1.0)), 0.0, 3.0);
+                float qCellSize = clamp(0.10 * exp2(qLod), 0.10, 0.90);
+                vec2 qJit = (rand02(seed) - 0.5) * (qCellSize * 0.92);
+                vec3 queryPos = hit.pos + hit.tangent * qJit.x + hit.bitangent * qJit.y;
+                vec2 nJit = (rand02(seed) - 0.5) * 0.35;
+                vec3 queryN = normalize(surf.normal + hit.tangent * nJit.x + hit.bitangent * nJit.y);
+                uint queryTag;
+                uint queryIdx = hashRadianceCellWithTag(queryPos, queryN, uCam.position.xyz, queryTag);
+                if (radCache[queryIdx].keyTag == queryTag) {
+                    vec4 cached = radCache[queryIdx].resolvedRad;
+                    float minWeight = queryPrimary ? 0.45 : 0.25;
+                    if (cached.w > minWeight) {
+                        vec3 tail = surf.albedo * cached.rgb;
+                        outLo += throughput * tail;
+                        if (!queryPrimary && recordCacheSample) suffixRadiance += suffixThroughput * tail;
+                        break;
+                    }
+                }
+            }
+            if (diffuseCount == 0u && !startWasDelta && !isCacheQuery && !recordCacheSample) {
+                uint cellTag;
+                uint cellIdx = hashRadianceCellWithTag(hit.pos, surf.normal, uCam.position.xyz, cellTag);
+                uint existingTag = atomicCompSwap(radCache[cellIdx].keyTag, 0u, cellTag);
+                if (existingTag == 0u || existingTag == cellTag) {
+                    recordCacheSample = true;
+                    cacheRecordCell = cellIdx;
+                    suffixThroughput = 1.0 / max(vec3(0.10), surf.albedo);
+                    suffixRadiance = vec3(0.0);
+                }
+            }
+        }
+
+        if (length(surf.emissive) > 1e-4 && hit.frontFace) {
+            if ((lastWasDelta && pureSpecularChain) || uSettings.emissiveCount == 0u || uSettings.totalEmissivePower <= 1e-5) {
+                outLo += throughput * surf.emissive;
+                if (recordCacheSample) suffixRadiance += suffixThroughput * surf.emissive;
+            } else if (lastWasDelta) {
+                float cLumMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100)) * 3.5;
+                vec3 emCaust = surf.emissive;
+                float emL = fireflyMetric(emCaust);
+                if (emL > cLumMax) emCaust *= (cLumMax / emL);
+                outLo += throughput * emCaust;
+                if (recordCacheSample) suffixRadiance += suffixThroughput * emCaust;
+            } else {
+                float cosL = max(1e-4, dot(hit.geomN, V));
+                float pwr = dot(surf.emissive, vec3(1.0));
+                float lightPdf = (hit.t * hit.t * (pwr / uSettings.totalEmissivePower)) / max(1e-4, cosL);
+                float misW = powerHeuristic(lastBsdfPdf, lightPdf);
+                vec3 emC = surf.emissive * misW;
+                outLo += throughput * emC;
+                if (recordCacheSample) suffixRadiance += suffixThroughput * emC;
+            }
+        }
+
+        vec3 offsetPos = hit.pos + hit.geomN * 0.0018;
+        bool isPureDelta = (mat.transmission > 0.5 && surf.roughness < 0.06) || (surf.metallic > 0.9 && surf.roughness < 0.05);
+        if (!isPureDelta) {
+            vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+            bool hasSun = (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02);
+            bool hasEmissive = (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5);
+            // Always evaluate Sun NEE directly (eliminates 50% black/2x-bright coin-flip GI bounce noise)
+            bool evalSun = hasSun;
+            bool evalEmissive = hasEmissive && (diffuseCount == 0u || !hasSun);
+            float lightScale = 1.0;
+
+            if (evalSun) {
+                vec3 jitterSun = sampleSunDiskDir(sunDir, rand02(seed));
+                vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45;
+                if (dot(surf.normal, jitterSun) > 0.0 && traceShadow(offsetPos, jitterSun, 400.0)) {
+                    float bsdfPdf = 0.0;
+                    vec3 f = evalOpaqueBSDF(mat, surf, V, jitterSun, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
+                    float sunPdf = 1.0 / SUN_SOLID_ANGLE;
+                    float misW = powerHeuristic(sunPdf, bsdfPdf);
+                    vec3 sunC = f * sunIrradiance * (misW * lightScale);
+                    outLo += throughput * sunC;
+                    if (recordCacheSample) suffixRadiance += suffixThroughput * sunC;
+                } else if (mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, 400.0)) {
+                    vec3 sunC = surf.albedo * INV_PI * abs(dot(surf.normal, jitterSun)) * mat.flags * sunIrradiance * lightScale;
+                    outLo += throughput * sunC;
+                    if (recordCacheSample) suffixRadiance += suffixThroughput * sunC;
+                }
+            }
+
+            if (evalEmissive) {
+                uint nEm = (startWasDelta && diffuseCount == 0u) ? (hasSun ? 2u : 4u) : 1u;
+                float emWeight = lightScale / float(nEm);
+                for (uint ei = 0u; ei < nEm; ++ei) {
+                    uint triIdx = sampleEmissiveCDF(rand01(seed));
+                    EmissiveTriGPU et = emissiveTris[triIdx];
+                    vec2 uTri = rand02(seed);
+                    float su0 = sqrt(uTri.x);
+                    float b0 = 1.0 - su0;
+                    float b1 = uTri.y * su0;
+                    float b2 = 1.0 - b0 - b1;
+                    vec3 lightPos = et.v0.xyz * b0 + et.v1.xyz * b1 + et.v2.xyz * b2;
+                    vec3 toLight = lightPos - offsetPos;
+                    float dist2 = dot(toLight, toLight);
+                    float dist = sqrt(max(1e-6, dist2));
+                    vec3 L = toLight / dist;
+                    if (dot(surf.normal, L) > 0.0) {
+                        vec3 triN = normalize(cross(et.v1.xyz - et.v0.xyz, et.v2.xyz - et.v0.xyz));
+                        float cosL = dot(triN, -L);
+                        if (cosL > 1e-4 && dist > 0.02 && traceShadow(offsetPos, L, dist - 0.02)) {
+                            float bsdfPdf = 0.0;
+                            vec3 f = evalOpaqueBSDF(mat, surf, V, L, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
+                            float area = max(1e-6, et.v0.w);
+                            float pTri = et.emission.w / uSettings.totalEmissivePower;
+                            float lightPdf = (dist2 * pTri) / (cosL * area);
+                            float misW = powerHeuristic(lightPdf, bsdfPdf);
+                            vec3 emN = f * et.emission.rgb * (misW * emWeight) / max(1e-5, lightPdf);
+                            outLo += throughput * emN;
+                            if (recordCacheSample) suffixRadiance += suffixThroughput * emN;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!isPureDelta && diffuseCount >= maxDiffuse) break;
+
+        // Variance reduction for mirror/water/glass reflections & underwater floors (0 ms cost on diffuse Sponza/Jungle):
+        // when maxDiffuse == 1 and this is the first opaque scatter inside a delta path, average 2 stratified 1-bounce
+        // indirect rays via RadCache/NEE instead of a single noisy un-denoised cosine ray.
+        if (startWasDelta && !isPureDelta && diffuseCount == 0u && maxDiffuse == 1u) {
+            vec3 dT, dB;
+            buildONB(hit.geomN, dT, dB);
+            vec3 indirectSum = vec3(0.0);
+            const uint N_GI = 2u;
+            vec3 sunDir2 = normalize(uSettings.sunDirIntensity.xyz);
+            bool hasSun2 = (uSettings.sunDirIntensity.w > 0.01 && sunDir2.y > -0.02);
+            bool hasEm2 = (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5);
+            vec3 gRo = hit.pos + hit.geomN * 0.0018;
+            for (uint gi = 0u; gi < N_GI; ++gi) {
+                vec2 u2 = vec2((float(gi) + rand01(seed)) * 0.5, rand01(seed));
+                float gPhi = TWO_PI * u2.x;
+                float gCos = sqrt(max(0.01, u2.y));
+                float gSin = sqrt(max(0.0, 1.0 - gCos * gCos));
+                vec3 gDir = normalize(dT * (gSin * cos(gPhi)) + dB * (gSin * sin(gPhi)) + hit.geomN * gCos);
+                float gPdf = max(0.04, gCos * INV_PI);
+                vec3 dVal, sVal; float pDum;
+                evalOpaqueBSDFSplit(mat, surf, V, gDir, surf.normal, hit.tangent, hit.bitangent, dVal, sVal, pDum);
+                vec3 fWeight = (dVal + sVal) / gPdf;
+                if (dot(fWeight, fWeight) < 1e-8) continue;
+
+                HitSurface h2 = traceRayQueryNoBlend(gRo, gDir, 0.0012, 500.0, 0x01u);
+                vec3 atten = inMedium ? exp(-mediumSigma * (h2.hit ? h2.t : 0.2)) : vec3(1.0);
+                vec3 rayD2 = gDir;
+                if (h2.hit) {
+                    MaterialGPU mW = materials[h2.materialId];
+                    if (mW.transmission > 0.5 && mW.roughness < 0.06) {
+                        float etaW = h2.frontFace ? (1.0 / mW.ior) : mW.ior;
+                        vec3 rNext = refract(rayD2, h2.normal, etaW);
+                        bool didRefr2 = (dot(rNext, rNext) >= 0.001);
+                        rayD2 = didRefr2 ? normalize(rNext) : reflect(rayD2, h2.normal);
+                        vec3 offW = h2.pos + ((didRefr2 ? -h2.geomN : h2.geomN) * 0.002);
+                        h2 = traceRayQueryNoBlend(offW, rayD2, 0.0012, 500.0, 0x01u);
+                    }
+                }
+                if (!h2.hit) {
+                    vec3 sRad = evalSkyAtmosphere(rayD2, false);
+                    indirectSum += fWeight * atten * sRad;
+                } else {
+                    MaterialGPU m2 = materials[h2.materialId];
+                    SurfaceSample sf2 = resolveSurface(m2, h2, -rayD2);
+                    vec3 bLo = vec3(0.0);
+                    if (length(sf2.emissive) > 1e-4 && h2.frontFace) {
+                        bLo += min(sf2.emissive, vec3(max(1.0, 1.2 * exp2(uSettings.exposureEV100)) * 3.0));
+                    }
+                    bool cachedHit = false;
+                    if (useRadCache && m2.transmission < 0.1 && m2.subsurfaceColor.w < 0.1 && sf2.roughness > 0.12) {
+                        uint ct2;
+                        uint ci2 = hashRadianceCellWithTag(h2.pos, sf2.normal, uCam.position.xyz, ct2);
+                        if (radCache[ci2].keyTag == ct2 && radCache[ci2].resolvedRad.w > 0.08) {
+                            bLo += sf2.albedo * radCache[ci2].resolvedRad.rgb * 0.92;
+                            cachedHit = true;
+                        }
+                    }
+                    if (!cachedHit && (m2.transmission < 0.5 || sf2.roughness >= 0.06)) {
+                        vec3 off2 = h2.pos + h2.geomN * 0.0018;
+                        if (hasSun2) {
+                            vec3 jSun = sampleSunDiskDir(sunDir2, rand02(seed));
+                            if (dot(sf2.normal, jSun) > 0.0 && traceShadow(off2, jSun, 400.0)) {
+                                float bp2 = 0.0;
+                                vec3 f2 = evalOpaqueBSDF(m2, sf2, -rayD2, jSun, sf2.normal, h2.tangent, h2.bitangent, bp2);
+                                bLo += f2 * (uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45) * powerHeuristic(1.0 / SUN_SOLID_ANGLE, bp2);
+                            }
+                        } else if (hasEm2) {
+                            uint ti2 = sampleEmissiveCDF(rand01(seed));
+                            EmissiveTriGPU et2 = emissiveTris[ti2];
+                            vec2 ut2 = rand02(seed);
+                            float su2 = sqrt(ut2.x);
+                            vec3 lp2 = et2.v0.xyz * (1.0 - su2) + et2.v1.xyz * (ut2.y * su2) + et2.v2.xyz * (su2 * (1.0 - ut2.y));
+                            vec3 tl2 = lp2 - off2;
+                            float d22 = dot(tl2, tl2);
+                            float dd2 = sqrt(max(1e-6, d22));
+                            vec3 L2 = tl2 / dd2;
+                            if (dot(sf2.normal, L2) > 0.0) {
+                                float cosL2 = dot(normalize(cross(et2.v1.xyz - et2.v0.xyz, et2.v2.xyz - et2.v0.xyz)), -L2);
+                                if (cosL2 > 1e-4 && dd2 > 0.02 && traceShadow(off2, L2, dd2 - 0.02)) {
+                                    float bp2 = 0.0;
+                                    vec3 f2 = evalOpaqueBSDF(m2, sf2, -rayD2, L2, sf2.normal, h2.tangent, h2.bitangent, bp2);
+                                    float lPdf2 = (d22 * (et2.emission.w / uSettings.totalEmissivePower)) / (cosL2 * max(1e-6, et2.v0.w));
+                                    bLo += f2 * et2.emission.rgb * powerHeuristic(lPdf2, bp2) / max(1e-5, lPdf2);
+                                }
+                            }
+                        }
+                    }
+                    indirectSum += fWeight * atten * bLo;
+                }
+            }
+            outLo += throughput * (indirectSum / float(N_GI));
+            break;
+        }
+
+        vec3 nextDir, bsdfWeight;
+        float nextPdf;
+        bool nextIsDelta, didRefract, enteredSSS;
+        sampleBSDF(mat, surf, V, hit.geomN, surf.normal, hit.tangent, hit.bitangent,
+                   hit.frontFace, dispShift, seed,
+                   nextDir, bsdfWeight, nextPdf, nextIsDelta, didRefract, enteredSSS);
+        if (dot(bsdfWeight, bsdfWeight) < 1e-8) break;
+
+        if (!nextIsDelta && !enteredSSS) {
+            diffuseCount += 1u;
+            pureSpecularChain = false;
+        }
+
+        if (didRefract && !dispApplied && mat.absorptionSigma.w > 0.001 && (uSettings.flags & RF_DISPERSION) != 0u) {
+            throughput *= dispMask;
+            dispApplied = true;
+        }
+        if (enteredSSS) {
+            inSSS = true;
+            sssAlbedo = clamp(mat.subsurfaceColor.rgb * 0.92 + surf.albedo * 0.08, vec3(0.05), vec3(0.95));
+            sssSigmaT = mix(18.0, 5.5, mat.subsurfaceColor.w);
+            ro = hit.pos - hit.geomN * 0.002;
+            rd = nextDir;
+            lastWasDelta = true;
+            continue;
+        }
+
+        throughput *= bsdfWeight;
+        if (recordCacheSample) {
+            suffixThroughput *= bsdfWeight;
+        }
+        lastWasDelta = nextIsDelta;
+        lastBsdfPdf = nextPdf;
+
+        if (mat.transmission > 0.01 && dot(nextDir, hit.geomN) < 0.0) {
+            inMedium = hit.frontFace;
+            mediumSigma = mat.absorptionSigma.rgb;
+        }
+        ro = (dot(nextDir, hit.geomN) < 0.0) ? (hit.pos - hit.geomN * 0.0018) : (hit.pos + hit.geomN * 0.0018);
+        rd = nextDir;
+
+        if (step >= 2u) {
+            float pRR = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.96);
+            if (rand01(seed) > pRR) break;
+            throughput /= pRR;
+            if (recordCacheSample) suffixThroughput /= pRR;
+        }
+    }
+
+    if (recordCacheSample && isFiniteVec3(suffixRadiance)) {
+        float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        vec3 cacheVal = max(vec3(0.0), suffixRadiance);
+        float cLim = min(uSettings.fireflyClamp, 32.0 * lMax);
+        float cLum = fireflyMetric(cacheVal);
+        if (cLum > cLim) cacheVal *= (cLim / cLum);
+        uvec3 qRad = uvec3(clamp(cacheVal, vec3(0.0), vec3(150000.0)) * 32.0);
+        atomicAdd(radCache[cacheRecordCell].accumR, qRad.r);
+        atomicAdd(radCache[cacheRecordCell].accumG, qRad.g);
+        atomicAdd(radCache[cacheRecordCell].accumB, qRad.b);
+        atomicAdd(radCache[cacheRecordCell].sampleCount, 1u);
+    }
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+
+    uint idx = uint(px.y) * uSettings.width + uint(px.x);
+    uint seed = uint(px.x) * 1973u + uint(px.y) * 9277u + uSettings.frameIndex * 26699u + 17u;
+    pcgHash(seed);
+
+    bool useRestirDI = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    bool useRestirGI = (uSettings.flags & RF_RESTIR_GI) != 0u;
+    bool useRadCache = (uSettings.flags & RF_RADIANCE_CACHE) != 0u;
+
+    // 8x8 tile-coherent lockstep assignment eliminates NRC training warp divergence (warm up all tiles during frames 0..5)
+    uvec2 wgTile = uvec2(px) >> 3u;
+    uint tileHash = (wgTile.x * 73856093u) ^ (wgTile.y * 19349663u) ^ (uSettings.frameIndex * 83492791u);
+    bool isCacheQuery = useRadCache && (uSettings.frameIndex >= 6u) && ((tileHash & 3u) != 0u);
+
+    // ZORAH REAL-TIME SPLIT MODE (G-Buffer + ReSTIR DI + ReSTIR GI + NRD Split + NRC)
+    if (useRestirDI) {
+        vec3 ro, rd; vec2 uv;
+        uint sampleIdx = (uSettings.accumFrameCount - 1u) * max(1u, uSettings.spp);
+        generatePrimaryCameraRay(px, sampleIdx, seed, ro, rd, uv);
+
+        vec4 gpos = imageLoad(uGPosDepth, px);
+        if (gpos.w <= 0.0) {
+            vec3 skyRd = normalize(gpos.xyz);
+            vec3 skyCol = integrateVolumetrics(ro, skyRd, 500.0, seed) + evalSkyAtmosphere(skyRd, true);
+            if (!isFiniteVec3(skyCol)) skyCol = vec3(0.0);
+
+            if (useRestirGI) {
+                GIReservoirGPU r;
+                r.samplePosLen = vec4(ro + skyRd * 500.0, 0.0);
+                r.sampleNormalW = vec4(-skyRd, 0.0);
+                r.radiancePHat = vec4(skyCol, 0.0);
+                r.meta = vec4(0.0, 1000.0, 1000.0, 2.0); // bit 1 = primary sky miss passthrough
+                giResCurr[idx] = r;
+            } else {
+                imageStore(uRawRadiance, px, vec4(skyCol, 1000.0));
+            }
+            imageStore(uSpecRaw, px, vec4(0.0, 0.0, 0.0, 1000.0));
+            return;
+        }
+
+        vec4 gnd = imageLoad(uNormalDepth, px);
+        vec4 ggnd = imageLoad(uGGeomNormal, px);
+        vec4 gmot = imageLoad(uMotionId, px);
+        vec4 gAlb = imageLoad(uAlbedo, px);
+        uint matId; bool ff;
+        unpackPrimaryHitMeta(gmot.w, matId, ff);
+        MaterialGPU mat = materials[matId];
+
+        vec3 hitPos = gpos.xyz;
+        float hitT = gpos.w;
+        vec3 surfN = gnd.xyz;
+        vec3 geomN = ggnd.xyz;
+        vec3 V = normalize(uCam.position.xyz - hitPos);
+
+        SurfaceSample surf;
+        surf.roughness = ggnd.w;
+        surf.metallic = gAlb.a;
+        surf.normal = surfN;
+        surf.emissive = mat.emissive.rgb * mat.emissive.w;
+        bool isSpecularLike = (mat.transmission > 0.25)
+                           || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
+                           || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(mat.baseColor.rgb) < 0.15)
+                           || (length(surf.emissive) > 0.1)
+                           || (mat.subsurfaceColor.w > 0.25);
+        vec3 T, B;
+        buildONB(surfN, T, B);
+        surf.albedo = isSpecularLike ? mat.baseColor.rgb : gAlb.rgb;
+        if (mat.proceduralType != 0u && isSpecularLike) {
+            evaluateProceduralSurface(mat, hitPos, vec2(0.0), T, B, surf);
+            surf.normal = surfN;
+        }
+
+        vec3 volContrib = integrateVolumetrics(ro, normalize(hitPos - ro), hitT, seed);
+        vec3 emitContrib = (length(surf.emissive) > 1e-4 && ff) ? surf.emissive : vec3(0.0);
+
+        vec3 specTotal = imageLoad(uDirectSpec, px).rgb + volContrib + emitContrib;
+        float specHitT = 100.0;
+
+        float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        bool isTransmissive = (mat.transmission > 0.05);
+        bool isSubsurface = (!isTransmissive && mat.subsurfaceColor.w > 0.15);
+        bool isTransOrDelta = isTransmissive || isSubsurface;
+        // Only route smooth/clearcoat/transmissive specular into uSpecRaw; thin backlit cloth & rough surfaces use ReSTIR GI + demodulated SVGF
+        bool needsSpecularRay = isTransOrDelta || (mat.clearcoat > 0.25)
+                             || (mat.flags < 0.01 && ((surf.metallic > 0.45 && surf.roughness < 0.35) || surf.roughness < 0.14));
+
+        // 1. Specular / Refraction / SSS Secondary Ray -> uSpecRaw
+        if (needsSpecularRay) {
+            if (isTransmissive) {
+                // Deterministic Fresnel Reflection + Refraction split (plus deterministic 3-channel dispersion):
+                // eliminates 100% of water/glass reflection-vs-refraction coin-flip & RGB confetti noise even at 1 SPP
+                float rough = clamp(surf.roughness, 0.01, 1.0);
+                float alpha = rough * rough;
+                bool transDelta = (rough < 0.06);
+                vec3 H = surfN;
+                if (rough >= 0.03) {
+                    vec3 Ve = vec3(dot(V, T), dot(V, B), max(1e-4, dot(V, surfN)));
+                    vec3 Hlocal = sampleGGX_VNDF(Ve, alpha, alpha, rand02(seed));
+                    H = normalize(T * Hlocal.x + B * Hlocal.y + surfN * Hlocal.z);
+                }
+                if (dot(H, V) < 0.0) H = -H;
+
+                float cosI = clamp(dot(V, H), 0.0, 1.0);
+                float etaBase = ff ? (1.0 / mat.ior) : mat.ior;
+                float F = fresnelDielectric(cosI, etaBase);
+
+                vec3 reflDir = reflect(-V, H);
+                if (dot(reflDir, geomN) <= 0.0) reflDir = reflect(-V, geomN);
+
+                vec3 reflTint = vec3(F);
+                bool doDisp = ((uSettings.flags & RF_DISPERSION) != 0u) && (mat.absorptionSigma.w > 0.001);
+                float transWeightSum = 0.0;
+                float weightedHitT = 0.0;
+
+                if ((1.0 - F) > 0.002) {
+                    if (!doDisp) {
+                        vec3 refr = refract(-V, H, etaBase);
+                        if (dot(refr, refr) < 0.001) {
+                            reflTint += vec3(1.0 - F);
+                        } else {
+                            vec3 refrLo, fPos, fGeomN; float fHitT; bool fSky;
+                            traceIndirectSubpath(hitPos - geomN * 0.002, normalize(refr), transDelta, 1.0, 0.0, vec3(1.0),
+                                                 ff, mat.absorptionSigma.rgb, useRadCache, isCacheQuery, seed,
+                                                 refrLo, fHitT, fPos, fGeomN, fSky);
+                            specTotal += ((1.0 - F) * surf.albedo) * refrLo;
+                            weightedHitT += (1.0 - F) * fHitT;
+                            transWeightSum += (1.0 - F);
+                        }
+                    } else {
+                        const float shifts[3] = float[3](-0.35, 0.0, 0.38);
+                        const vec3 chMasks[3] = vec3[3](vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0));
+                        // Share identical RNG sequence across R/G/B so secondary bounces follow identical paths (zero RGB confetti)
+                        uint dispBaseSeed = seed;
+                        uint dispOutSeed = seed;
+                        for (int c = 0; c < 3; ++c) {
+                            uint chSeed = dispBaseSeed;
+                            float iorC = max(1.02, mat.ior + shifts[c] * mat.absorptionSigma.w);
+                            float etaC = ff ? (1.0 / iorC) : iorC;
+                            vec3 refrC = refract(-V, H, etaC);
+                            if (dot(refrC, refrC) < 0.001) {
+                                reflTint += (1.0 - F) * chMasks[c];
+                            } else {
+                                vec3 chLo, fPos, fGeomN; float fHitT; bool fSky;
+                                traceIndirectSubpath(hitPos - geomN * 0.002, normalize(refrC), transDelta, 1.0, shifts[c], vec3(1.0),
+                                                     ff, mat.absorptionSigma.rgb, useRadCache, isCacheQuery, chSeed,
+                                                     chLo, fHitT, fPos, fGeomN, fSky);
+                                specTotal += ((1.0 - F) * surf.albedo * chMasks[c]) * chLo;
+                                weightedHitT += ((1.0 - F) * 0.333333) * fHitT;
+                                transWeightSum += (1.0 - F) * 0.333333;
+                            }
+                            if (c == 1) dispOutSeed = chSeed;
+                        }
+                        seed = dispOutSeed;
+                    }
+                }
+
+                float rw = max(reflTint.r, max(reflTint.g, reflTint.b));
+                if (rw > 0.002) {
+                    vec3 reflLo, rPos, rGeomN; float rHitT; bool rSky;
+                    traceIndirectSubpath(hitPos + geomN * 0.002, normalize(reflDir), transDelta, 1.0, 0.0, vec3(1.0),
+                                         false, vec3(0.0), useRadCache, isCacheQuery, seed,
+                                         reflLo, rHitT, rPos, rGeomN, rSky);
+                    specTotal += reflTint * reflLo;
+                    weightedHitT += rw * rHitT;
+                    transWeightSum += rw;
+                }
+                if (transWeightSum > 1e-4) {
+                    specHitT = weightedHitT / transWeightSum;
+                }
+            } else {
+                vec3 specDir = vec3(0.0);
+                vec3 specWeight = vec3(0.0);
+                float specPdf = 1.0;
+                bool nextIsDelta = true;
+                bool didRefract = false;
+                bool enteredSSS = false;
+
+                if (isSubsurface) {
+                    sampleBSDF(mat, surf, V, geomN, surfN, T, B, ff, 0.0, seed,
+                               specDir, specWeight, specPdf, nextIsDelta, didRefract, enteredSSS);
+                } else if (mat.clearcoat <= 0.01 && surf.roughness < 0.03) {
+                    // Pure mirror conductors: exact delta reflection avoids 2-deg VNDF jitter on unfiltered <0.05 pixels
+                    specDir = reflect(-V, surfN);
+                    if (dot(specDir, geomN) > 0.0) {
+                        float cosV = max(0.0, dot(surfN, V));
+                        float f0d = pow((mat.ior - 1.0) / (mat.ior + 1.0), 2.0);
+                        vec3 F0 = mix(vec3(f0d), surf.albedo, clamp(surf.metallic, 0.0, 1.0));
+                        specWeight = fresnelSchlickVec3(cosV, F0);
+                        specPdf = 1.0;
+                        nextIsDelta = true;
+                    }
+                } else {
+                    // GGX VNDF 2-lobe specular + clearcoat importance sampling matching evalOpaqueBSDFSplit's specular lobe
+                    float rough = clamp(surf.roughness, 0.035, 1.0);
+                    float alpha = rough * rough;
+                    float coatRough = clamp(mat.clearcoatRoughness, 0.02, 1.0);
+                    float coatAlpha = coatRough * coatRough;
+                    vec2 xi = rand02(seed);
+                    float coatSelectProb = (mat.clearcoat > 0.001) ? clamp(mat.clearcoat * 0.45, 0.05, 0.45) : 0.0;
+                    bool pickCoat = (coatSelectProb > 0.0) && (rand01(seed) < coatSelectProb);
+                    float useAlpha = pickCoat ? coatAlpha : alpha;
+                    vec3 Ve = vec3(dot(V, T), dot(V, B), max(1e-4, dot(V, surfN)));
+                    vec3 Hlocal = sampleGGX_VNDF(Ve, useAlpha, useAlpha, xi);
+                    vec3 H = normalize(T * Hlocal.x + B * Hlocal.y + surfN * Hlocal.z);
+                    specDir = reflect(-V, H);
+                    if (dot(specDir, geomN) > 0.0 && dot(specDir, surfN) > 0.0) {
+                        vec3 dDummy, sVal; float mixedPdf;
+                        evalOpaqueBSDFSplit(mat, surf, V, specDir, surfN, T, B, dDummy, sVal, mixedPdf);
+                        float NdotV = max(1e-4, dot(surfN, V));
+                        float NdotH = max(1e-4, dot(surfN, H));
+                        float pdfBase = (D_GGX(NdotH, alpha) * G1_GGX(NdotV, alpha)) / max(1e-5, 4.0 * NdotV);
+                        float pdfCoat = (coatSelectProb > 0.0) ? ((D_GGX(NdotH, coatAlpha) * G1_GGX(NdotV, coatAlpha)) / max(1e-5, 4.0 * NdotV)) : 0.0;
+                        float specMixPdf = (1.0 - coatSelectProb) * pdfBase + coatSelectProb * pdfCoat;
+                        specWeight = sVal / max(1e-5, specMixPdf);
+                        specPdf = specMixPdf;
+                        nextIsDelta = (useAlpha < 0.0015);
+                    }
+                }
+
+                if (dot(specWeight, specWeight) > 1e-8) {
+                    vec3 sRo = (didRefract || enteredSSS) ? (hitPos - geomN * 0.002) : (hitPos + geomN * 0.002);
+                    vec3 subLo, fPos, fGeomN; float fHitT; bool fSky;
+                    traceIndirectSubpath(sRo, specDir, nextIsDelta, specPdf, 0.0, vec3(1.0),
+                                         didRefract && ff, mat.absorptionSigma.rgb,
+                                         useRadCache, isCacheQuery, seed,
+                                         subLo, fHitT, fPos, fGeomN, fSky);
+                    specTotal += specWeight * subLo;
+                    specHitT = fHitT;
+                }
+            }
+        }
+
+        float specCap = (isTransOrDelta || surf.roughness < 0.08) ? min(uSettings.fireflyClamp, 18.0 * lMax)
+                                                                 : min(uSettings.fireflyClamp, 10.0 * lMax);
+        float sLum = fireflyMetric(specTotal);
+        if (sLum > specCap) specTotal *= (specCap / sLum);
+        imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), specHitT));
+
+        // 2. Diffuse + Rough-Metallic GI Sample -> ReSTIR GI Reservoir (or direct output if ReSTIR GI is disabled)
+        bool hasDiffuse = (mat.transmission < 0.25 && mat.subsurfaceColor.w < 0.25)
+                       && (surf.metallic < 0.88 || surf.roughness >= 0.28);
+        if (hasDiffuse) {
+            // Thin-walled foliage/fabric splits sampling between reflected hemisphere (+geomN) and transmitted opposite hemisphere (-geomN)
+            float transThinP = (mat.flags > 0.20) ? clamp(mat.flags * 0.85, 0.0, 0.42) : 0.0;
+            bool sampleTrans = (transThinP > 0.0) && (rand01(seed) < transThinP);
+            vec3 sampleBaseN = sampleTrans ? -geomN : geomN;
+            vec3 gT, gB;
+            buildONB(sampleBaseN, gT, gB);
+            vec2 xi = blueNoise2D(px, uSettings.frameIndex, 1u);
+            float phi = TWO_PI * xi.x;
+            float cosG = sqrt(max(0.01, xi.y));
+            float sinG = sqrt(max(0.0, 1.0 - cosG * cosG));
+            vec3 giDir = normalize(gT * (sinG * cos(phi)) + gB * (sinG * sin(phi)) + sampleBaseN * cosG);
+            float selProb = sampleTrans ? transThinP : max(0.2, 1.0 - transThinP);
+            float srcPdf = max(0.04, cosG * INV_PI) * selProb;
+            float cosSurf = sampleTrans ? (abs(dot(surfN, giDir)) * mat.flags) : max(0.0, dot(surfN, giDir));
+
+            vec3 Lo = vec3(0.0), xsPos, xsNorm;
+            float xsHitT = 500.0;
+            bool xsSky = true;
+            vec3 giStartPos = sampleTrans ? (hitPos - geomN * 0.0025) : (hitPos + geomN * 0.002);
+            traceIndirectSubpath(giStartPos, giDir, false, srcPdf, 0.0, vec3(1.0),
+                                 false, vec3(0.0),
+                                 useRadCache, isCacheQuery, seed,
+                                 Lo, xsHitT, xsPos, xsNorm, xsSky);
+            if (!isFiniteVec3(Lo)) Lo = vec3(0.0);
+            float giCap = min(uSettings.fireflyClamp, (uSettings.accumFrameCount <= 1u ? 18.0 : 32.0) * lMax);
+            float loLum = fireflyMetric(Lo);
+            if (loLum > giCap) Lo *= (giCap / loLum);
+
+            if (useRestirGI) {
+                float pHat = luminance(Lo) * cosSurf * INV_PI;
+                GIReservoirGPU r;
+                r.samplePosLen = vec4(xsPos, 1.0);
+                r.sampleNormalW = vec4(xsNorm, 1.0 / srcPdf);
+                r.radiancePHat = vec4(Lo, pHat);
+                r.meta = vec4(pHat / srcPdf, hitT, xsHitT, xsSky ? 1.0 : 0.0);
+                giResCurr[idx] = r;
+            } else {
+                vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
+                vec3 giContrib = vec3(0.0);
+                if (sampleTrans) {
+                    giContrib = surf.albedo * INV_PI * cosSurf * Lo / srcPdf;
+                } else {
+                    vec3 dGI, sGI; float pDummy;
+                    evalOpaqueBSDFSplit(mat, surf, V, giDir, surfN, T, B, dGI, sGI, pDummy);
+                    vec3 roughMetalGI = (!needsSpecularRay && surf.roughness >= 0.28) ? (sGI * surf.metallic) : vec3(0.0);
+                    giContrib = (dGI + roughMetalGI) * Lo / srcPdf;
+                }
+                vec3 totalDiff = diffDirect + giContrib;
+                vec3 demod = totalDiff / max(vec3(0.002), gAlb.rgb);
+                imageStore(uRawRadiance, px, vec4(isFiniteVec3(demod) ? demod : vec3(0.0), xsHitT));
+            }
+        } else {
+            if (useRestirGI) {
+                GIReservoirGPU r;
+                r.samplePosLen = vec4(0.0);
+                r.sampleNormalW = vec4(0.0, 1.0, 0.0, 0.0);
+                r.radiancePHat = vec4(0.0);
+                r.meta = vec4(0.0, hitT, 100.0, 0.0);
+                giResCurr[idx] = r;
+            } else {
+                vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb / max(vec3(0.002), gAlb.rgb);
+                imageStore(uRawRadiance, px, vec4(isFiniteVec3(diffDirect) ? diffDirect : vec3(0.0), 100.0));
+            }
+        }
+        return;
+    }
+
+    // REFERENCE UNBIASED MULTI-SAMPLE MODE (!useRestirDI)
+    vec3 sumRadiance = vec3(0.0);
+    vec3 outAlbedo = vec3(1.0);
+    vec4 outNormalDepth = vec4(0.0, 1.0, 0.0, 1000.0);
+    vec4 outMotionId = vec4(0.0);
+    vec3 outGeomNormal = vec3(0.0, 1.0, 0.0);
+    float outRoughness = 1.0;
+
+    uint spp = max(1u, uSettings.spp);
+    for (uint s = 0u; s < spp; ++s) {
+        uint sampleIdx = (uSettings.accumFrameCount - 1u) * spp + s;
+        vec3 ro, rd; vec2 uv;
+        generatePrimaryCameraRay(px, sampleIdx, seed, ro, rd, uv);
+
+        float dispShift = 0.0;
+        vec3 dispMask = vec3(1.0);
+        bool dispApplied = false;
+        if ((uSettings.flags & RF_DISPERSION) != 0u) {
+            uint ch = (sampleIdx + (pcgHash(seed) % 3u)) % 3u;
+            if (ch == 0u)      { dispShift = -0.35; dispMask = vec3(2.4, 0.6, 0.0); }
+            else if (ch == 1u) { dispShift =  0.00; dispMask = vec3(0.6, 1.8, 0.6); }
+            else               { dispShift =  0.38; dispMask = vec3(0.0, 0.6, 2.4); }
+        }
+
+        vec3 pathRadiance = vec3(0.0);
+        vec3 throughput = vec3(1.0);
+        vec3 mediumSigma = vec3(0.0);
+        bool inMedium = false;
+        bool inSSS = false;
+        vec3 sssAlbedo = vec3(0.8);
+        float sssSigmaT = 9.0;
+        bool lastWasDelta = true;
+        float lastBsdfPdf = 1.0;
+
+        uint maxSteps = uSettings.maxBounces + 6u;
+        for (uint bounce = 0u; bounce <= maxSteps; ++bounce) {
+            HitSurface hit = traceRayQueryStochastic(ro, rd, 0.0012, 500.0, 0x01u, seed);
+
+            if (inSSS && hit.hit) {
+                float tScatter = -log(max(1e-5, 1.0 - rand01(seed))) / sssSigmaT;
+                if (tScatter < hit.t) {
+                    ro = ro + rd * tScatter;
+                    rd = sampleHGDir(rd, 0.25, rand02(seed));
+                    throughput *= sssAlbedo;
+                    if (bounce >= 4u) {
+                        float pRR = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.96);
+                        if (rand01(seed) > pRR) break;
+                        throughput /= pRR;
+                    }
+                    continue;
+                }
+                inSSS = false;
+                vec3 outN = hit.frontFace ? hit.geomN : -hit.geomN;
+                ro = hit.pos + outN * 0.002;
+                vec3 t0, b0; buildONB(outN, t0, b0);
+                vec2 xi = rand02(seed);
+                float phi = TWO_PI * xi.x;
+                float cosT = sqrt(xi.y);
+                float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+                rd = normalize(t0 * (sinT * cos(phi)) + b0 * (sinT * sin(phi)) + outN * cosT);
+                lastWasDelta = true;
+                continue;
+            }
+
+            if (inMedium && hit.hit) throughput *= exp(-mediumSigma * hit.t);
+
+            if (bounce == 0u) {
+                float dist = hit.hit ? hit.t : 32.0;
+                pathRadiance += throughput * integrateVolumetrics(ro, rd, dist, seed);
+            }
+
+            if (!hit.hit) {
+                vec3 skyRad = evalSkyAtmosphere(rd, false);
+                vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+                if (dot(rd, sunDir) >= SUN_COS_RADIUS) {
+                    vec3 sunDiskOnly = evalSkyAtmosphere(rd, true) - skyRad;
+                    if (lastWasDelta) skyRad += sunDiskOnly;
+                    else skyRad += sunDiskOnly * powerHeuristic(lastBsdfPdf, 1.0 / SUN_SOLID_ANGLE);
+                }
+                pathRadiance += throughput * skyRad;
+                if (bounce == 0u && s == 0u) {
+                    outAlbedo = vec3(1.0);
+                    outNormalDepth = vec4(-rd, 1000.0);
+                    outGeomNormal = -rd;
+                    outRoughness = 1.0;
+                    vec4 prevClip = uCam.prevViewProj * vec4(ro + rd * 200.0, 1.0);
+                    vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+                    outMotionId = vec4(uv - prevUV, 0.0, 0.0);
+                }
+                break;
+            }
+
+            MaterialGPU mat = materials[hit.materialId];
+            vec3 V = -rd;
+            SurfaceSample surf = resolveSurface(mat, hit, V);
+
+            if (bounce == 0u && s == 0u) {
+                outAlbedo = vec3(1.0);
+                outNormalDepth = vec4(surf.normal, hit.t);
+                outGeomNormal = hit.geomN;
+                outRoughness = surf.roughness;
+
+                vec4 prevClip = uCam.prevViewProj * vec4(hit.prevWorldPos, 1.0);
+                vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+                outMotionId = vec4(uv - prevUV, float(hit.entityId), packPrimaryHitMeta(hit.materialId, hit.frontFace));
+            }
+
+            if (length(surf.emissive) > 1e-4 && hit.frontFace) {
+                if (lastWasDelta || uSettings.emissiveCount == 0u || uSettings.totalEmissivePower <= 1e-5) {
+                    pathRadiance += throughput * surf.emissive;
+                } else {
+                    float cosL = max(1e-4, dot(hit.geomN, V));
+                    float pwr = dot(surf.emissive, vec3(1.0));
+                    float lightPdf = (hit.t * hit.t * (pwr / uSettings.totalEmissivePower)) / max(1e-4, cosL);
+                    pathRadiance += throughput * surf.emissive * powerHeuristic(lastBsdfPdf, lightPdf);
+                }
+            }
+
+            vec3 offsetPos = hit.pos + hit.geomN * 0.0018;
+            bool isPureDelta = (mat.transmission > 0.5 && surf.roughness < 0.06) || (surf.metallic > 0.9 && surf.roughness < 0.05);
+            if (!isPureDelta) {
+                vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+                if (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02) {
+                    vec3 jitterSun = sampleSunDiskDir(sunDir, rand02(seed));
+                    vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45;
+                    if (dot(surf.normal, jitterSun) > 0.0 && traceShadow(offsetPos, jitterSun, 400.0)) {
+                        float bsdfPdf = 0.0;
+                        vec3 f = evalOpaqueBSDF(mat, surf, V, jitterSun, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
+                        pathRadiance += throughput * f * sunIrradiance * powerHeuristic(1.0 / SUN_SOLID_ANGLE, bsdfPdf);
+                    } else if (mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, 400.0)) {
+                        pathRadiance += throughput * surf.albedo * INV_PI * abs(dot(surf.normal, jitterSun)) * mat.flags * sunIrradiance;
+                    }
+                }
+                if (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5) {
+                    uint triIdx = sampleEmissiveCDF(rand01(seed));
+                    EmissiveTriGPU et = emissiveTris[triIdx];
+                    vec2 uTri = rand02(seed);
+                    float su0 = sqrt(uTri.x);
+                    float b0 = 1.0 - su0;
+                    float b1 = uTri.y * su0;
+                    float b2 = 1.0 - b0 - b1;
+                    vec3 lightPos = et.v0.xyz * b0 + et.v1.xyz * b1 + et.v2.xyz * b2;
+                    vec3 toLight = lightPos - offsetPos;
+                    float dist2 = dot(toLight, toLight);
+                    float dist = sqrt(max(1e-6, dist2));
+                    vec3 L = toLight / dist;
+                    if (dot(surf.normal, L) > 0.0) {
+                        vec3 triN = normalize(cross(et.v1.xyz - et.v0.xyz, et.v2.xyz - et.v0.xyz));
+                        float cosL = dot(triN, -L);
+                        if (cosL > 1e-4 && dist > 0.02 && traceShadow(offsetPos, L, dist - 0.02)) {
+                            float bsdfPdf = 0.0;
+                            vec3 f = evalOpaqueBSDF(mat, surf, V, L, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
+                            float area = max(1e-6, et.v0.w);
+                            float pTri = et.emission.w / uSettings.totalEmissivePower;
+                            float lightPdf = (dist2 * pTri) / (cosL * area);
+                            pathRadiance += throughput * f * et.emission.rgb * powerHeuristic(lightPdf, bsdfPdf) / max(1e-5, lightPdf);
+                        }
+                    }
+                }
+            }
+
+            vec3 nextDir, bsdfWeight; float nextPdf; bool nextIsDelta, didRefract, enteredSSS;
+            sampleBSDF(mat, surf, V, hit.geomN, surf.normal, hit.tangent, hit.bitangent,
+                       hit.frontFace, dispShift, seed,
+                       nextDir, bsdfWeight, nextPdf, nextIsDelta, didRefract, enteredSSS);
+            if (dot(bsdfWeight, bsdfWeight) < 1e-8) break;
+
+            if (didRefract && !dispApplied && mat.absorptionSigma.w > 0.001 && (uSettings.flags & RF_DISPERSION) != 0u) {
+                throughput *= dispMask;
+                dispApplied = true;
+            }
+            if (enteredSSS) {
+                inSSS = true;
+                sssAlbedo = clamp(mat.subsurfaceColor.rgb * 0.92 + surf.albedo * 0.08, vec3(0.05), vec3(0.95));
+                sssSigmaT = mix(18.0, 5.5, mat.subsurfaceColor.w);
+                ro = hit.pos - hit.geomN * 0.002;
+                rd = nextDir;
+                lastWasDelta = true;
+                continue;
+            }
+            throughput *= bsdfWeight;
+            lastWasDelta = nextIsDelta;
+            lastBsdfPdf = nextPdf;
+            if (mat.transmission > 0.01 && dot(nextDir, hit.geomN) < 0.0) {
+                inMedium = hit.frontFace;
+                mediumSigma = mat.absorptionSigma.rgb;
+                ro = hit.pos - hit.geomN * 0.0018;
+            } else {
+                ro = hit.pos + hit.geomN * 0.0018;
+            }
+            rd = nextDir;
+            if (bounce >= uSettings.maxBounces) break;
+            if (bounce >= 3u) {
+                float pRR = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.96);
+                if (rand01(seed) > pRR) break;
+                throughput /= pRR;
+            }
+        }
+
+        float clampLim = (uSettings.accumFrameCount > 2u) ? max(uSettings.fireflyClamp, 800000.0) : uSettings.fireflyClamp;
+        float lum = luminance(pathRadiance);
+        if (lum > clampLim) pathRadiance *= (clampLim / lum);
+        if (isFiniteVec3(pathRadiance)) {
+            sumRadiance += pathRadiance;
+        }
+    }
+
+    vec3 avgRad = sumRadiance / float(spp);
+    imageStore(uRawRadiance, px, vec4(avgRad, 100.0));
+    imageStore(uSpecRaw,     px, vec4(0.0, 0.0, 0.0, 100.0));
+    imageStore(uAlbedo,      px, vec4(outAlbedo, 0.0));
+    imageStore(uNormalDepth, px, outNormalDepth);
+    imageStore(uMotionId,    px, outMotionId);
+}

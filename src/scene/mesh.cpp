@@ -1,0 +1,757 @@
+#include "scene/mesh.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <glm/gtc/constants.hpp>
+
+namespace aether {
+
+static glm::vec3 safeNormalize(glm::vec3 v, glm::vec3 fallback) {
+    f32 len2 = glm::dot(v, v);
+    if (len2 > 1e-12f && std::isfinite(len2)) {
+        return v * (1.0f / std::sqrt(len2));
+    }
+    return fallback;
+}
+
+static glm::vec4 orthoTangent(glm::vec3 n, glm::vec3 rawT, f32 sign = 1.0f) {
+    glm::vec3 t = rawT - n * glm::dot(n, rawT);
+    if (glm::dot(t, t) < 1e-8f) {
+        glm::vec3 up = std::abs(n.y) < 0.99f ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+        t = glm::cross(up, n);
+    }
+    t = safeNormalize(t, glm::vec3(1.0f, 0.0f, 0.0f));
+    return glm::vec4(t, sign);
+}
+
+void computeBounds(MeshData& mesh) {
+    if (mesh.vertices.empty()) {
+        mesh.aabbMin = glm::vec3(0.0f);
+        mesh.aabbMax = glm::vec3(0.0f);
+        return;
+    }
+    glm::vec3 bmin(1e30f);
+    glm::vec3 bmax(-1e30f);
+    for (const auto& v : mesh.vertices) {
+        bmin = glm::min(bmin, v.position);
+        bmax = glm::max(bmax, v.position);
+    }
+    mesh.aabbMin = bmin;
+    mesh.aabbMax = bmax;
+}
+
+void recomputeNormalsAndTangents(MeshData& mesh) {
+    for (auto& v : mesh.vertices) {
+        v.normal = glm::vec3(0.0f);
+        v.tangent = glm::vec4(0.0f);
+    }
+
+    for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        u32 i0 = mesh.indices[i];
+        u32 i1 = mesh.indices[i + 1];
+        u32 i2 = mesh.indices[i + 2];
+        const auto& v0 = mesh.vertices[i0];
+        const auto& v1 = mesh.vertices[i1];
+        const auto& v2 = mesh.vertices[i2];
+
+        glm::vec3 e1 = v1.position - v0.position;
+        glm::vec3 e2 = v2.position - v0.position;
+        glm::vec3 fn = glm::cross(e1, e2); // area-weighted
+
+        mesh.vertices[i0].normal += fn;
+        mesh.vertices[i1].normal += fn;
+        mesh.vertices[i2].normal += fn;
+
+        f32 du1 = v1.u - v0.u;
+        f32 dv1 = v1.v - v0.v;
+        f32 du2 = v2.u - v0.u;
+        f32 dv2 = v2.v - v0.v;
+        f32 det = du1 * dv2 - du2 * dv1;
+        if (std::abs(det) > 1e-8f) {
+            f32 invDet = 1.0f / det;
+            glm::vec3 t = (e1 * dv2 - e2 * dv1) * invDet;
+            mesh.vertices[i0].tangent += glm::vec4(t, 0.0f);
+            mesh.vertices[i1].tangent += glm::vec4(t, 0.0f);
+            mesh.vertices[i2].tangent += glm::vec4(t, 0.0f);
+        }
+    }
+
+    for (auto& v : mesh.vertices) {
+        v.normal = safeNormalize(v.normal, glm::vec3(0.0f, 1.0f, 0.0f));
+        v.tangent = orthoTangent(v.normal, glm::vec3(v.tangent), 1.0f);
+    }
+    computeBounds(mesh);
+}
+
+void computeTangents(MeshData& mesh) {
+    std::vector<glm::vec3> tanAccum(mesh.vertices.size(), glm::vec3(0.0f));
+    std::vector<glm::vec3> bitanAccum(mesh.vertices.size(), glm::vec3(0.0f));
+
+    for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
+        u32 i0 = mesh.indices[i];
+        u32 i1 = mesh.indices[i + 1];
+        u32 i2 = mesh.indices[i + 2];
+        const auto& v0 = mesh.vertices[i0];
+        const auto& v1 = mesh.vertices[i1];
+        const auto& v2 = mesh.vertices[i2];
+
+        glm::vec3 e1 = v1.position - v0.position;
+        glm::vec3 e2 = v2.position - v0.position;
+        f32 du1 = v1.u - v0.u;
+        f32 dv1 = v1.v - v0.v;
+        f32 du2 = v2.u - v0.u;
+        f32 dv2 = v2.v - v0.v;
+        f32 det = du1 * dv2 - du2 * dv1;
+        if (std::abs(det) > 1e-8f) {
+            f32 inv = 1.0f / det;
+            glm::vec3 t = (e1 * dv2 - e2 * dv1) * inv;
+            glm::vec3 b = (e2 * du1 - e1 * du2) * inv;
+            tanAccum[i0] += t;   tanAccum[i1] += t;   tanAccum[i2] += t;
+            bitanAccum[i0] += b; bitanAccum[i1] += b; bitanAccum[i2] += b;
+        }
+    }
+
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        glm::vec3 n = safeNormalize(mesh.vertices[i].normal, glm::vec3(0.0f, 1.0f, 0.0f));
+        mesh.vertices[i].normal = n;
+        glm::vec3 t = tanAccum[i];
+        glm::vec3 b = bitanAccum[i];
+        f32 sign = (glm::dot(glm::cross(n, t), b) < 0.0f) ? -1.0f : 1.0f;
+        mesh.vertices[i].tangent = orthoTangent(n, t, sign);
+    }
+    computeBounds(mesh);
+}
+
+namespace procedural {
+
+MeshData createUVSphere(f32 radius, u32 segsU, u32 segsV) {
+    MeshData mesh;
+    mesh.name = "UVSphere";
+    constexpr f32 pi = glm::pi<f32>();
+
+    for (u32 iy = 0; iy <= segsV; ++iy) {
+        f32 v = static_cast<f32>(iy) / static_cast<f32>(segsV);
+        f32 theta = v * pi;
+        f32 sinT = (iy == 0 || iy == segsV) ? 0.0f : std::sin(theta);
+        f32 cosT = (iy == 0) ? 1.0f : ((iy == segsV) ? -1.0f : std::cos(theta));
+
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * 2.0f * pi;
+            f32 sinP = std::sin(phi);
+            f32 cosP = std::cos(phi);
+
+            glm::vec3 n(sinT * cosP, cosT, sinT * sinP);
+            glm::vec3 t(-sinP, 0.0f, cosP);
+
+            VertexGPU vert{};
+            vert.position = n * radius;
+            vert.u = u;
+            vert.v = v;
+            vert.normal = n;
+            vert.tangent = orthoTangent(n, t, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iy = 0; iy < segsV; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * (segsU + 1) + ix;
+            u32 b = a + segsU + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b + 1);
+            mesh.indices.push_back(b);
+        }
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createBeveledBox(glm::vec3 halfExtents, f32 bevelRadius, u32 bevelSegs) {
+    MeshData mesh;
+    mesh.name = "BeveledBox";
+
+    f32 r = std::min({bevelRadius, halfExtents.x * 0.45f, halfExtents.y * 0.45f, halfExtents.z * 0.45f});
+    if (r <= 1e-4f || bevelSegs == 0) {
+        return createBox(halfExtents);
+    }
+
+    // Build a high-res cube-sphere mapped onto rounded box via exact signed-distance surface clamping
+    glm::vec3 inner = halfExtents - glm::vec3(r);
+    u32 grid = std::max(4u, bevelSegs * 3u);
+
+    auto emitFace = [&](glm::vec3 normal, glm::vec3 axisU, glm::vec3 axisV) {
+        u32 baseIdx = static_cast<u32>(mesh.vertices.size());
+        for (u32 iy = 0; iy <= grid; ++iy) {
+            f32 fy = static_cast<f32>(iy) / static_cast<f32>(grid);
+            // Concentrate samples near edges to make bevels super smooth
+            f32 sy = fy * 2.0f - 1.0f;
+            sy = std::copysign(std::pow(std::abs(sy), 0.72f), sy);
+            for (u32 ix = 0; ix <= grid; ++ix) {
+                f32 fx = static_cast<f32>(ix) / static_cast<f32>(grid);
+                f32 sx = fx * 2.0f - 1.0f;
+                sx = std::copysign(std::pow(std::abs(sx), 0.72f), sx);
+
+                glm::vec3 pBox = normal * halfExtents + axisU * (sx * halfExtents) + axisV * (sy * halfExtents);
+                glm::vec3 clamped = glm::clamp(pBox, -inner, inner);
+                glm::vec3 diff = pBox - clamped;
+                glm::vec3 n = safeNormalize(diff, normal);
+                glm::vec3 p = clamped + n * r;
+
+                VertexGPU v{};
+                v.position = p;
+                v.normal = n;
+                v.u = fx;
+                v.v = fy;
+                v.tangent = orthoTangent(n, axisU, 1.0f);
+                mesh.vertices.push_back(v);
+            }
+        }
+        for (u32 iy = 0; iy < grid; ++iy) {
+            for (u32 ix = 0; ix < grid; ++ix) {
+                u32 a = baseIdx + iy * (grid + 1) + ix;
+                u32 b = a + grid + 1;
+                mesh.indices.push_back(a);
+                mesh.indices.push_back(a + 1);
+                mesh.indices.push_back(b);
+
+                mesh.indices.push_back(a + 1);
+                mesh.indices.push_back(b + 1);
+                mesh.indices.push_back(b);
+            }
+        }
+    };
+
+    emitFace({ 0, 0, 1}, { 1, 0, 0}, { 0, 1, 0});
+    emitFace({ 0, 0,-1}, {-1, 0, 0}, { 0, 1, 0});
+    emitFace({ 1, 0, 0}, { 0, 0,-1}, { 0, 1, 0});
+    emitFace({-1, 0, 0}, { 0, 0, 1}, { 0, 1, 0});
+    emitFace({ 0, 1, 0}, { 1, 0, 0}, { 0, 0,-1});
+    emitFace({ 0,-1, 0}, { 1, 0, 0}, { 0, 0, 1});
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createBox(glm::vec3 halfExtents) {
+    MeshData mesh;
+    mesh.name = "Box";
+    auto emit = [&](glm::vec3 n, glm::vec3 u, glm::vec3 v) {
+        u32 base = static_cast<u32>(mesh.vertices.size());
+        glm::vec2 uvs[4] = {{0,0}, {1,0}, {1,1}, {0,1}};
+        glm::vec3 c[4] = {
+            n * halfExtents - u * halfExtents - v * halfExtents,
+            n * halfExtents + u * halfExtents - v * halfExtents,
+            n * halfExtents + u * halfExtents + v * halfExtents,
+            n * halfExtents - u * halfExtents + v * halfExtents
+        };
+        for (int i = 0; i < 4; ++i) {
+            VertexGPU vert{};
+            vert.position = c[i];
+            vert.normal = n;
+            vert.u = uvs[i].x;
+            vert.v = uvs[i].y;
+            vert.tangent = glm::vec4(u, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+        mesh.indices.push_back(base + 0);
+        mesh.indices.push_back(base + 1);
+        mesh.indices.push_back(base + 2);
+        mesh.indices.push_back(base + 0);
+        mesh.indices.push_back(base + 2);
+        mesh.indices.push_back(base + 3);
+    };
+    emit({ 0, 0, 1}, { 1, 0, 0}, { 0, 1, 0});
+    emit({ 0, 0,-1}, {-1, 0, 0}, { 0, 1, 0});
+    emit({ 1, 0, 0}, { 0, 0,-1}, { 0, 1, 0});
+    emit({-1, 0, 0}, { 0, 0, 1}, { 0, 1, 0});
+    emit({ 0, 1, 0}, { 1, 0, 0}, { 0, 0,-1});
+    emit({ 0,-1, 0}, { 1, 0, 0}, { 0, 0, 1});
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createFlutedColumn(f32 radius, f32 height, u32 flutes, u32 radialSegs, u32 heightSegs) {
+    MeshData mesh;
+    mesh.name = "FlutedColumn";
+    constexpr f32 twoPi = glm::two_pi<f32>();
+
+    // Classical entasis + flute profile + torus base & capital
+    for (u32 iy = 0; iy <= heightSegs; ++iy) {
+        f32 v = static_cast<f32>(iy) / static_cast<f32>(heightSegs);
+        f32 y = v * height;
+
+        // Taper & subtle capital/base flare
+        f32 taper = 1.0f - 0.12f * v;
+        f32 flare = 0.0f;
+        if (v < 0.07f) {
+            f32 t = 1.0f - v / 0.07f;
+            flare = 0.24f * t * t;
+        } else if (v > 0.92f) {
+            f32 t = (v - 0.92f) / 0.08f;
+            flare = 0.28f * t * t;
+        }
+        f32 fluteMask = (v > 0.09f && v < 0.90f) ? 1.0f : 0.0f;
+
+        for (u32 ix = 0; ix <= radialSegs; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(radialSegs);
+            f32 phi = u * twoPi;
+            f32 fluteVal = std::max(0.0f, std::sin(phi * static_cast<f32>(flutes)));
+            f32 r = radius * (taper + flare - 0.045f * fluteMask * fluteVal);
+
+            VertexGPU vert{};
+            vert.position = glm::vec3(r * std::cos(phi), y, r * std::sin(phi));
+            vert.u = u * 2.0f;
+            vert.v = v * (height / (2.0f * radius));
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iy = 0; iy < heightSegs; ++iy) {
+        for (u32 ix = 0; ix < radialSegs; ++ix) {
+            u32 a = iy * (radialSegs + 1) + ix;
+            u32 b = a + radialSegs + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b + 1);
+            mesh.indices.push_back(b);
+        }
+    }
+
+    recomputeNormalsAndTangents(mesh);
+
+    // Classical square plinth base & abacus capital blocks
+    auto appendPart = [&](const MeshData& part, glm::vec3 offset) {
+        u32 baseIdx = static_cast<u32>(mesh.vertices.size());
+        for (auto v : part.vertices) {
+            v.position += offset;
+            mesh.vertices.push_back(v);
+        }
+        for (u32 idx : part.indices) mesh.indices.push_back(baseIdx + idx);
+    };
+    MeshData plinthBase = createBeveledBox({radius * 1.48f, 0.11f, radius * 1.48f}, 0.02f, 3);
+    MeshData abacusCap = createBeveledBox({radius * 1.44f, 0.10f, radius * 1.44f}, 0.02f, 3);
+    appendPart(plinthBase, {0.0f, 0.11f, 0.0f});
+    appendPart(abacusCap, {0.0f, height - 0.10f, 0.0f});
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createTorusKnot(u32 p, u32 q, f32 majorR, f32 minorR, f32 tubeR, u32 segsU, u32 segsV) {
+    MeshData mesh;
+    mesh.name = "TorusKnot";
+    constexpr f32 twoPi = glm::two_pi<f32>();
+
+    auto knotPoint = [&](f32 t) -> glm::vec3 {
+        f32 pt = static_cast<f32>(p) * t;
+        f32 qt = static_cast<f32>(q) * t;
+        f32 r = majorR + minorR * std::cos(qt);
+        return glm::vec3(r * std::cos(pt), minorR * std::sin(qt), r * std::sin(pt));
+    };
+
+    for (u32 iu = 0; iu <= segsU; ++iu) {
+        f32 u = static_cast<f32>(iu) / static_cast<f32>(segsU);
+        f32 t = u * twoPi;
+        glm::vec3 pos = knotPoint(t);
+        glm::vec3 posNext = knotPoint(t + 0.002f);
+        glm::vec3 posPrev = knotPoint(t - 0.002f);
+        glm::vec3 T = safeNormalize(posNext - posPrev, glm::vec3(1, 0, 0));
+        glm::vec3 up = safeNormalize(pos, glm::vec3(0, 1, 0));
+        glm::vec3 B = safeNormalize(glm::cross(T, up), glm::vec3(0, 0, 1));
+        glm::vec3 N = glm::cross(B, T);
+
+        for (u32 iv = 0; iv <= segsV; ++iv) {
+            f32 v = static_cast<f32>(iv) / static_cast<f32>(segsV);
+            f32 angle = v * twoPi;
+            glm::vec3 radial = N * std::cos(angle) + B * std::sin(angle);
+
+            VertexGPU vert{};
+            vert.position = pos + radial * tubeR;
+            vert.normal = safeNormalize(radial, glm::vec3(0, 1, 0));
+            vert.u = u * 6.0f;
+            vert.v = v;
+            vert.tangent = orthoTangent(vert.normal, T, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iu = 0; iu < segsU; ++iu) {
+        for (u32 iv = 0; iv < segsV; ++iv) {
+            u32 a = iu * (segsV + 1) + iv;
+            u32 b = a + segsV + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(b + 1);
+        }
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createLatheChalice(u32 segsU) {
+    MeshData mesh;
+    mesh.name = "GlassChalice";
+    constexpr f32 twoPi = glm::two_pi<f32>();
+
+    // Closed double-walled wine glass / goblet silhouette (r, y)
+    const glm::vec2 profile[] = {
+        {0.000f, 0.000f},
+        {0.180f, 0.000f},
+        {0.185f, 0.012f},
+        {0.170f, 0.024f},
+        {0.032f, 0.045f},
+        {0.022f, 0.140f},
+        {0.024f, 0.250f},
+        {0.060f, 0.285f},
+        {0.195f, 0.360f},
+        {0.225f, 0.480f},
+        {0.195f, 0.620f},
+        {0.175f, 0.630f},
+        {0.165f, 0.620f},
+        {0.185f, 0.480f},
+        {0.160f, 0.375f},
+        {0.045f, 0.305f},
+        {0.000f, 0.295f}
+    };
+    const u32 profCount = static_cast<u32>(sizeof(profile) / sizeof(profile[0]));
+
+    for (u32 iy = 0; iy < profCount; ++iy) {
+        f32 v = static_cast<f32>(iy) / static_cast<f32>(profCount - 1);
+        f32 r = profile[iy].x;
+        f32 y = profile[iy].y;
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * twoPi;
+            VertexGPU vert{};
+            vert.position = glm::vec3(r * std::cos(phi), y, r * std::sin(phi));
+            vert.u = u;
+            vert.v = v;
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iy = 0; iy + 1 < profCount; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * (segsU + 1) + ix;
+            u32 b = a + segsU + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(b + 1);
+        }
+    }
+
+    recomputeNormalsAndTangents(mesh);
+    return mesh;
+}
+
+MeshData createSubdividedPlane(f32 width, f32 depth, u32 segsX, u32 segsZ, bool dynamic) {
+    MeshData mesh;
+    mesh.name = dynamic ? "DynamicClothPlane" : "Plane";
+    mesh.dynamic = dynamic;
+
+    for (u32 iz = 0; iz <= segsZ; ++iz) {
+        f32 v = static_cast<f32>(iz) / static_cast<f32>(segsZ);
+        f32 z = (v - 0.5f) * depth;
+        for (u32 ix = 0; ix <= segsX; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsX);
+            f32 x = (u - 0.5f) * width;
+
+            VertexGPU vert{};
+            vert.position = glm::vec3(x, 0.0f, z);
+            vert.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+            vert.u = u;
+            vert.v = v;
+            vert.tangent = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iz = 0; iz < segsZ; ++iz) {
+        for (u32 ix = 0; ix < segsX; ++ix) {
+            u32 a = iz * (segsX + 1) + ix;
+            u32 b = a + segsX + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(b + 1);
+        }
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createArchway(f32 spanWidth, f32 totalHeight, f32 depth, f32 pillarWidth, u32 archSegs) {
+    MeshData mesh;
+    mesh.name = "Archway";
+
+    f32 innerR = std::max(0.2f, spanWidth * 0.5f - pillarWidth);
+    f32 outerR = spanWidth * 0.5f;
+    f32 archCenterY = totalHeight - outerR;
+    f32 hz = depth * 0.5f;
+    constexpr f32 pi = glm::pi<f32>();
+
+    auto appendMesh = [&](const MeshData& part, glm::vec3 offset) {
+        u32 base = static_cast<u32>(mesh.vertices.size());
+        for (auto v : part.vertices) {
+            v.position += offset;
+            mesh.vertices.push_back(v);
+        }
+        for (u32 idx : part.indices) {
+            mesh.indices.push_back(base + idx);
+        }
+    };
+
+    // Left and right beveled pillars up to arch springline + impost capitals
+    f32 pillarH = std::max(0.4f, archCenterY);
+    MeshData pillar = createBeveledBox({pillarWidth * 0.5f, pillarH * 0.5f, hz}, 0.025f, 3);
+    MeshData impost = createBeveledBox({pillarWidth * 0.57f, 0.11f, hz + 0.05f}, 0.02f, 3);
+    appendMesh(pillar, {-innerR - pillarWidth * 0.5f, pillarH * 0.5f, 0.0f});
+    appendMesh(pillar, { innerR + pillarWidth * 0.5f, pillarH * 0.5f, 0.0f});
+    appendMesh(impost, {-innerR - pillarWidth * 0.5f, pillarH - 0.08f, 0.0f});
+    appendMesh(impost, { innerR + pillarWidth * 0.5f, pillarH - 0.08f, 0.0f});
+
+    // Extruded arch ring segments
+    for (u32 i = 0; i < archSegs; ++i) {
+        f32 a0 = pi * static_cast<f32>(i) / static_cast<f32>(archSegs);
+        f32 a1 = pi * static_cast<f32>(i + 1) / static_cast<f32>(archSegs);
+        glm::vec2 p0In(innerR * std::cos(a0), archCenterY + innerR * std::sin(a0));
+        glm::vec2 p0Out(outerR * std::cos(a0), archCenterY + outerR * std::sin(a0));
+        glm::vec2 p1In(innerR * std::cos(a1), archCenterY + innerR * std::sin(a1));
+        glm::vec2 p1Out(outerR * std::cos(a1), archCenterY + outerR * std::sin(a1));
+
+        auto addQuad = [&](glm::vec3 q0, glm::vec3 q1, glm::vec3 q2, glm::vec3 q3, glm::vec3 n) {
+            u32 base = static_cast<u32>(mesh.vertices.size());
+            glm::vec3 pts[4] = {q0, q1, q2, q3};
+            glm::vec2 uvs[4] = {{0,0}, {1,0}, {1,1}, {0,1}};
+            glm::vec4 tan = orthoTangent(n, q1 - q0, 1.0f);
+            for (int k = 0; k < 4; ++k) {
+                VertexGPU v{};
+                v.position = pts[k];
+                v.normal = n;
+                v.u = uvs[k].x;
+                v.v = uvs[k].y;
+                v.tangent = tan;
+                mesh.vertices.push_back(v);
+            }
+            mesh.indices.push_back(base + 0);
+            mesh.indices.push_back(base + 1);
+            mesh.indices.push_back(base + 2);
+            mesh.indices.push_back(base + 0);
+            mesh.indices.push_back(base + 2);
+            mesh.indices.push_back(base + 3);
+        };
+
+        // Front (+Z), Back (-Z), Inner intrados, Outer extrados
+        addQuad({p0In.x, p0In.y, hz}, {p0Out.x, p0Out.y, hz}, {p1Out.x, p1Out.y, hz}, {p1In.x, p1In.y, hz}, {0,0,1});
+        addQuad({p1In.x, p1In.y,-hz}, {p1Out.x, p1Out.y,-hz}, {p0Out.x, p0Out.y,-hz}, {p0In.x, p0In.y,-hz}, {0,0,-1});
+        glm::vec3 nIn = safeNormalize({-std::cos((a0 + a1) * 0.5f), -std::sin((a0 + a1) * 0.5f), 0.0f}, {0,-1,0});
+        glm::vec3 nOut = -nIn;
+        addQuad({p0In.x, p0In.y,-hz}, {p0In.x, p0In.y, hz}, {p1In.x, p1In.y, hz}, {p1In.x, p1In.y,-hz}, nIn);
+        addQuad({p1Out.x, p1Out.y,-hz}, {p1Out.x, p1Out.y, hz}, {p0Out.x, p0Out.y, hz}, {p0Out.x, p0Out.y,-hz}, nOut);
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+static MeshData createLatheProfile(const std::vector<glm::vec2>& profile, u32 segsU, const std::string& name) {
+    MeshData mesh;
+    mesh.name = name;
+    constexpr f32 twoPi = glm::two_pi<f32>();
+    u32 profCount = static_cast<u32>(profile.size());
+    for (u32 iy = 0; iy < profCount; ++iy) {
+        f32 v = static_cast<f32>(iy) / static_cast<f32>(profCount - 1);
+        f32 r = profile[iy].x;
+        f32 y = profile[iy].y;
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * twoPi;
+            VertexGPU vert{};
+            vert.position = glm::vec3(r * std::cos(phi), y, r * std::sin(phi));
+            vert.u = u * 2.0f;
+            vert.v = v * 2.0f;
+            mesh.vertices.push_back(vert);
+        }
+    }
+    for (u32 iy = 0; iy + 1 < profCount; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * (segsU + 1) + ix;
+            u32 b = a + segsU + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(b + 1);
+        }
+    }
+    recomputeNormalsAndTangents(mesh);
+    return mesh;
+}
+
+MeshData createShaderBall(f32 radius) {
+    constexpr f32 pi = glm::pi<f32>();
+    std::vector<glm::vec2> prof;
+
+    // Flat bottom base collar
+    prof.push_back({0.0f, -radius * 0.88f});
+    prof.push_back({radius * 0.48f, -radius * 0.88f});
+    prof.push_back({radius * 0.54f, -radius * 0.85f});
+
+    // Continuous sculpted sphere with smooth equatorial & upper bevel grooves
+    const int segsV = 64;
+    for (int i = 0; i <= segsV; ++i) {
+        f32 t = static_cast<f32>(i) / static_cast<f32>(segsV);
+        f32 theta = glm::mix(0.84f * pi, 0.0f, t);
+
+        f32 rScale = 1.0f;
+        // Smooth recessed equatorial bevel groove (theta ~ 0.43..0.57 pi)
+        if (theta > 0.43f * pi && theta < 0.57f * pi) {
+            f32 g = (theta - 0.50f * pi) / (0.07f * pi); // -1..1
+            f32 smoothDip = 0.5f * (1.0f + std::cos(g * pi));
+            rScale -= 0.16f * smoothDip;
+        }
+        // Subtle secondary accent bevel ring (theta ~ 0.25..0.29 pi)
+        if (theta > 0.24f * pi && theta < 0.30f * pi) {
+            f32 g = (theta - 0.27f * pi) / (0.03f * pi);
+            f32 smoothDip = 0.5f * (1.0f + std::cos(g * pi));
+            rScale -= 0.06f * smoothDip;
+        }
+
+        f32 r = radius * rScale * std::sin(theta);
+        f32 y = radius * rScale * std::cos(theta);
+        if (i == segsV) { r = 0.0f; y = radius; }
+        prof.push_back({r, y});
+    }
+
+    return createLatheProfile(prof, 84, "ShaderBall");
+}
+
+MeshData createSculptureStand(f32 baseRadius, f32 height) {
+    std::vector<glm::vec2> prof = {
+        {0.0f, 0.0f},
+        {baseRadius, 0.0f},
+        {baseRadius, height * 0.18f},
+        {baseRadius * 0.82f, height * 0.28f},
+        {baseRadius * 0.28f, height * 0.42f},
+        {baseRadius * 0.24f, height * 0.84f},
+        {baseRadius * 0.54f, height * 0.94f},
+        {baseRadius * 0.56f, height},
+        {baseRadius * 0.44f, height},
+        {0.0f, height * 0.90f}
+    };
+    return createLatheProfile(prof, 64, "SculptureStand");
+}
+
+MeshData createCurtainRod(f32 width, f32 radius) {
+    MeshData mesh;
+    mesh.name = "CurtainRod";
+    auto appendPart = [&](const MeshData& part, glm::vec3 offset, glm::vec3 rotDeg = {0,0,0}) {
+        glm::mat4 rot = glm::mat4_cast(glm::quat(glm::radians(rotDeg)));
+        u32 base = static_cast<u32>(mesh.vertices.size());
+        for (auto v : part.vertices) {
+            v.position = glm::vec3(rot * glm::vec4(v.position, 1.0f)) + offset;
+            v.normal = glm::normalize(glm::vec3(rot * glm::vec4(v.normal, 0.0f)));
+            mesh.vertices.push_back(v);
+        }
+        for (u32 idx : part.indices) mesh.indices.push_back(base + idx);
+    };
+
+    // Main horizontal rod + end finials + 5 hanging rings
+    appendPart(createBeveledBox({width * 0.5f, radius, radius}, radius * 0.45f, 3), {0.0f, 0.0f, 0.0f});
+    appendPart(createUVSphere(radius * 2.0f, 24, 16), {-width * 0.5f, 0.0f, 0.0f});
+    appendPart(createUVSphere(radius * 2.0f, 24, 16), { width * 0.5f, 0.0f, 0.0f});
+    for (int i = 0; i < 5; ++i) {
+        f32 frac = static_cast<f32>(i) / 4.0f - 0.5f;
+        appendPart(createUVSphere(radius * 1.45f, 20, 14), {frac * (width * 0.88f), -radius * 0.7f, 0.0f});
+    }
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createCurvedBackdrop(f32 width, f32 depth, f32 backHeight, f32 curveRadius) {
+    MeshData mesh;
+    mesh.name = "CurvedBackdrop";
+
+    u32 segsX = 8;
+    u32 segsProfile = 28;
+    f32 flatFloor = std::max(1.0f, depth - curveRadius);
+    f32 arcLen = glm::half_pi<f32>() * curveRadius;
+    f32 wallLen = std::max(0.5f, backHeight - curveRadius);
+    f32 totalLen = flatFloor + arcLen + wallLen;
+
+    for (u32 ip = 0; ip <= segsProfile; ++ip) {
+        f32 t = static_cast<f32>(ip) / static_cast<f32>(segsProfile);
+        f32 s = t * totalLen;
+        glm::vec3 p(0.0f);
+        glm::vec3 n(0.0f, 1.0f, 0.0f);
+        if (s <= flatFloor) {
+            p = glm::vec3(0.0f, 0.0f, depth * 0.5f - s);
+            n = glm::vec3(0.0f, 1.0f, 0.0f);
+        } else if (s <= flatFloor + arcLen) {
+            f32 a = (s - flatFloor) / curveRadius; // 0 .. pi/2
+            f32 zCenter = depth * 0.5f - flatFloor;
+            p = glm::vec3(0.0f, curveRadius * (1.0f - std::cos(a)), zCenter - curveRadius * std::sin(a));
+            n = glm::vec3(0.0f, std::cos(a), std::sin(a));
+        } else {
+            f32 h = s - flatFloor - arcLen;
+            f32 zWall = depth * 0.5f - flatFloor - curveRadius;
+            p = glm::vec3(0.0f, curveRadius + h, zWall);
+            n = glm::vec3(0.0f, 0.0f, 1.0f);
+        }
+
+        for (u32 ix = 0; ix <= segsX; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsX);
+            f32 x = (u - 0.5f) * width;
+            VertexGPU v{};
+            v.position = glm::vec3(x, p.y, p.z);
+            v.normal = safeNormalize(n, glm::vec3(0, 1, 0));
+            v.u = u * 4.0f;
+            v.v = t * 4.0f;
+            v.tangent = glm::vec4(1.0f, 0.0f, 0.0f, 1.0f);
+            mesh.vertices.push_back(v);
+        }
+    }
+
+    for (u32 ip = 0; ip < segsProfile; ++ip) {
+        for (u32 ix = 0; ix < segsX; ++ix) {
+            u32 a = ip * (segsX + 1) + ix;
+            u32 b = a + segsX + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b + 1);
+            mesh.indices.push_back(b);
+        }
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+} // namespace procedural
+} // namespace aether
