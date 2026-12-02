@@ -346,7 +346,7 @@ void main() {
         return;
     }
 
-    // 5-tap AMD FidelityFX CAS (Contrast-Adaptive Sharpening) with anti-ringing clamp
+    // 5-tap AMD FidelityFX CAS (Contrast-Adaptive Sharpening) + Selective High-Contrast FXAA Edge Anti-Aliasing
     vec2 stepUv = 1.0 / vec2(outSize);
     vec3 c = evaluateDisplay(sampleUv, exposure, lMax, true, motionUv);
     vec3 n = evaluateDisplay(sampleUv + vec2(0.0, -stepUv.y), exposure, lMax, false, motionUv);
@@ -356,11 +356,74 @@ void main() {
 
     bool isHdrOut = (uSettings.flags & (RF_HDR_PQ | RF_HDR_SCRGB)) != 0u;
     float casBase = max(uSettings.postFxB.y,
-        (uSettings.accumFrameCount <= 1u && uSettings.renderScale < 0.99) ? 0.24 : 0.12);
-    if (uSettings.accumFrameCount > 1u) casBase = min(casBase, 0.24);
+        (uSettings.accumFrameCount <= 1u && uSettings.renderScale < 0.99) ? 0.20 : 0.04);
+    if (uSettings.accumFrameCount > 1u) casBase = 0.04;
     float casPeak = isHdrOut ? max(1.5, uSettings.postFxB.z / max(80.0, uSettings.postFxB.w)) : 1.0;
 
-    vec3 cN = clamp(c / casPeak, 0.0, 1.0);
+    // Morphological high-contrast geometric edge AA for accumulated renders (moving 1-SPP relies on Halton-8 TAAU)
+    vec3 cAA = c;
+    float aaMask = 0.0;
+    if (!isHdrOut && uSettings.debugView == 0u && uSettings.accumFrameCount > 1u) {
+        float lM = luminance(c);
+        float lN = luminance(n);
+        float lS = luminance(s);
+        float lE = luminance(e);
+        float lW = luminance(w);
+        float lMaxE = max(lM, max(max(lN, lS), max(lE, lW)));
+        float lMinE = min(lM, min(min(lN, lS), min(lE, lW)));
+        float lRange = lMaxE - lMinE;
+        if (lRange >= max(0.060, lMaxE * 0.14)) {
+            float lNW = luminance(evaluateDisplay(sampleUv + vec2(-stepUv.x, -stepUv.y), exposure, lMax, false, motionUv));
+            float lNE = luminance(evaluateDisplay(sampleUv + vec2( stepUv.x, -stepUv.y), exposure, lMax, false, motionUv));
+            float lSW = luminance(evaluateDisplay(sampleUv + vec2(-stepUv.x,  stepUv.y), exposure, lMax, false, motionUv));
+            float lSE = luminance(evaluateDisplay(sampleUv + vec2( stepUv.x,  stepUv.y), exposure, lMax, false, motionUv));
+            float edgeHorz = abs((lNW + lSW) - 2.0 * lW) + 2.0 * abs((lN + lS) - 2.0 * lM) + abs((lNE + lSE) - 2.0 * lE);
+            float edgeVert = abs((lNW + lNE) - 2.0 * lN) + 2.0 * abs((lW + lE) - 2.0 * lM) + abs((lSW + lSE) - 2.0 * lS);
+            bool isHorz = edgeHorz >= edgeVert;
+            float l1 = isHorz ? lN : lW;
+            float l2 = isHorz ? lS : lE;
+            float g1 = abs(l1 - lM);
+            float g2 = abs(l2 - lM);
+            bool dir1 = g1 >= g2;
+            vec3 oppCol = isHorz ? (dir1 ? n : s) : (dir1 ? w : e);
+            float lOpp = dir1 ? l1 : l2;
+            float grad = max(g1, g2);
+            float lAvg = 0.5 * (lM + lOpp);
+            vec2 tanStep = isHorz ? vec2(stepUv.x, 0.0) : vec2(0.0, stepUv.y);
+            vec2 normOff = isHorz ? vec2(0.0, dir1 ? -0.5 * stepUv.y : 0.5 * stepUv.y)
+                                  : vec2(dir1 ? -0.5 * stepUv.x : 0.5 * stepUv.x, 0.0);
+            float end1 = 0.0, end2 = 0.0;
+            bool done1 = false, done2 = false;
+            vec2 uvP = sampleUv + normOff;
+            for (int st = 1; st <= 3; ++st) {
+                float k = float(st) * 1.25;
+                if (!done1) {
+                    end1 = luminance(evaluateDisplay(clamp(uvP - tanStep * k, vec2(0.001), vec2(0.999)), exposure, lMax, false, motionUv)) - lAvg;
+                    if (abs(end1) >= grad * 0.35) done1 = true;
+                }
+                if (!done2) {
+                    end2 = luminance(evaluateDisplay(clamp(uvP + tanStep * k, vec2(0.001), vec2(0.999)), exposure, lMax, false, motionUv)) - lAvg;
+                    if (abs(end2) >= grad * 0.35) done2 = true;
+                }
+                if (done1 && done2) break;
+            }
+            float edgeLen = 0.0;
+            bool side1 = (end1 * (lM - lAvg) < 0.0);
+            bool side2 = (end2 * (lM - lAvg) < 0.0);
+            float span = done1 && done2 ? 6.0 : 4.0;
+            if (side1 && !side2) edgeLen = 0.42;
+            else if (side2 && !side1) edgeLen = 0.42;
+            float lumaL = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;
+            float subpix = clamp(abs(lumaL - lM) / max(1e-4, lRange), 0.0, 1.0);
+            subpix = smoothstep(0.0, 1.0, subpix);
+            subpix = subpix * subpix * 0.45;
+            float blend = max(edgeLen, subpix);
+            cAA = mix(c, oppCol, blend);
+            aaMask = clamp(blend * 2.0, 0.0, 1.0);
+        }
+    }
+
+    vec3 cN = clamp(cAA / casPeak, 0.0, 1.0);
     vec3 nN = clamp(n / casPeak, 0.0, 1.0);
     vec3 sN = clamp(s / casPeak, 0.0, 1.0);
     vec3 eN = clamp(e / casPeak, 0.0, 1.0);
@@ -371,11 +434,11 @@ void main() {
     vec3 wt = amp * (-0.125 * casBase);
 
     // 1. Clean Display-Resolution Halton-8 TAAU BEFORE CAS (zero recursive sharpening feedback in m_taaHistory)
-    vec3 taaClean = c;
+    vec3 taaClean = cAA;
     if (!isHdrOut && (uSettings.flags & RF_DENOISER) != 0u && uSettings.accumFrameCount <= 1u && uSettings.frameIndex > 0u && uSettings.debugView == 0u) {
         vec2 prevUv = uv - motionUv;
         if (all(greaterThanEqual(prevUv, vec2(0.001))) && all(lessThanEqual(prevUv, vec2(0.999)))) {
-            vec3 y0 = rgbToYCoCg(c);
+            vec3 y0 = rgbToYCoCg(cAA);
             vec3 y1 = rgbToYCoCg(n);
             vec3 y2 = rgbToYCoCg(s);
             vec3 y3 = rgbToYCoCg(e);
@@ -387,14 +450,14 @@ void main() {
             vec3 histClipped = max(vec3(0.0), ycocgToRgb(clipToYCoCgAABB(rgbToYCoCg(hist), yMu, 1.25 * ySig)));
             float motDisp = length(motionUv * vec2(outSize));
             float taaAlpha = mix(0.14, 0.30, clamp(motDisp / 10.0, 0.0, 1.0));
-            taaClean = mix(histClipped, c, taaAlpha);
+            taaClean = mix(histClipped, cAA, taaAlpha);
         }
     }
     imageStore(uTaaOut, px, vec4(max(vec3(0.0), taaClean), 1.0));
 
-    // 2. Output-only FidelityFX CAS micro-contrast detail lift on top of clean TAAU
-    vec3 casDelta = ((c + wt * (n + s + e + w)) / max(vec3(1e-4), 1.0 + 4.0 * wt)) - c;
-    vec3 sharpened = max(vec3(0.0), taaClean + casDelta);
+    // 2. Output-only FidelityFX CAS micro-contrast detail lift on top of clean TAAU (attenuated on AA edges)
+    vec3 casDelta = ((cAA + wt * (n + s + e + w)) / max(vec3(1e-4), 1.0 + 4.0 * wt)) - cAA;
+    vec3 sharpened = max(vec3(0.0), taaClean + casDelta * ((hasHaltonJitter ? 0.30 : 1.0) * (1.0 - aaMask)));
 
     if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
         float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);

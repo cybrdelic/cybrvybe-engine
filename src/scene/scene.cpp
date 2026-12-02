@@ -577,12 +577,12 @@ void Scene::buildSponza(bool withCurtains, bool withIvy, bool ivyCamera) {
     m_env.sunIntensity = ivyCamera ? 155000.0f : 165000.0f;
     m_env.sunColor = ivyCamera ? glm::vec3(1.0f, 0.83f, 0.46f) : glm::vec3(1.0f, 0.89f, 0.72f);
     m_env.skyTurbidity = ivyCamera ? 3.45f : 3.35f;
-    m_env.skyExposure = ivyCamera ? 1.55f : 1.25f;
+    m_env.skyExposure = ivyCamera ? 1.30f : 1.05f;
     m_env.fogDensity = 0.002f;
     m_env.fogHeightFalloff = 0.06f;
     m_env.godRayStrength = 0.45f;
     m_env.hgG = 0.74f;
-    m_env.exposureEV100 = ivyCamera ? 10.52f : (withCurtains ? 9.64f : 9.88f);
+    m_env.exposureEV100 = ivyCamera ? 10.85f : (withCurtains ? 8.28f : 8.51f);
 
     if (ivyCamera) {
         m_env.defaultCamPos = glm::vec3(-1.25f, 17.45f, -2.78f);
@@ -606,7 +606,7 @@ void Scene::buildSponza(bool withCurtains, bool withIvy, bool ivyCamera) {
         m_env.defaultFStop = withCurtains ? 2.22f : 2.38f;
         m_env.defaultFocusDist = 11.8f;
     }
-    m_env.defaultShutterInv = 60.0f;
+    m_env.defaultShutterInv = ivyCamera ? 98.0f : (withCurtains ? 63.0f : 64.3f);
     m_env.defaultISO = 100.0f;
     m_env.defaultExpComp = 0.0f;
 
@@ -694,11 +694,11 @@ void Scene::buildJungleRuins() {
     m_env.sunColor = glm::vec3(1.0f, 0.70f, 0.32f);
     m_env.skyTurbidity = 1.08f;
     m_env.skyExposure = 0.26f;
-    m_env.fogDensity = 0.0085f;
+    m_env.fogDensity = 0.0072f;
     m_env.fogHeightFalloff = 0.08f;
     m_env.godRayStrength = 0.95f;
     m_env.hgG = 0.76f;
-    m_env.exposureEV100 = 17.52f;
+    m_env.exposureEV100 = 16.18f;
 
     // Official USD defaultCam origin (0, 1.385, 0), 43.5mm tight pyramid crest + 37% shaded meadow
     m_env.defaultCamPos = glm::vec3(0.0f, 1.385f, 0.0f);
@@ -709,7 +709,7 @@ void Scene::buildJungleRuins() {
     m_env.defaultFocalMm = 43.5f;
     m_env.defaultFStop = 16.0f;
     m_env.defaultFocusDist = 48.0f;
-    m_env.defaultShutterInv = 160.0f;
+    m_env.defaultShutterInv = 290.0f;
     m_env.defaultISO = 100.0f;
     m_env.defaultExpComp = 0.0f;
 

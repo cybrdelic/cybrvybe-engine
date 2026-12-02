@@ -335,13 +335,13 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                    lowerName.find("shrub") != std::string::npos ||
                    lowerName.find("sorrel") != std::string::npos) {
             entry.gpu.flags = 0.28f;
-            entry.gpu.baseColor *= glm::vec4(0.72f, 1.02f, 1.14f, 1.0f);
+            entry.gpu.baseColor *= glm::vec4(0.62f, 1.00f, 1.28f, 1.0f);
         } else if (lowerName.find("leaf") != std::string::npos ||
                    lowerName.find("leaves") != std::string::npos) {
             entry.gpu.flags = 0.36f;
             entry.gpu.baseColor *= glm::vec4(0.92f, 1.04f, 0.94f, 1.0f);
         } else if (lowerName.find("mi_terrain") != std::string::npos) {
-            entry.gpu.baseColor *= glm::vec4(0.22f, 0.48f, 0.36f, 1.0f);
+            entry.gpu.baseColor *= glm::vec4(0.20f, 0.48f, 0.42f, 1.0f);
         } else if (lowerName.find("curtain_") != std::string::npos) {
             entry.gpu.flags = 0.03f;
             entry.gpu.sheen = 0.10f;
