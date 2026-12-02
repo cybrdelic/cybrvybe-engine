@@ -65,10 +65,10 @@ vec3 integrateVolumetrics(vec3 ro, vec3 rd, float maxDist, inout uint rng) {
     if (maxDist > 32.0 && maxDist < 400.0) {
         float aerialDist = clamp(maxDist - 32.0, 0.0, 140.0);
         float endY = (ro + rd * min(maxDist, 120.0)).y;
-        float upperMask = smoothstep(2.0, 18.0, endY);
-        float aerialTau = (1.0 - exp(-aerialDist * density * 0.45)) * upperMask;
-        vec3 mistSky = evalSkyAtmosphere(normalize(vec3(rd.x, max(0.22, rd.y + 0.15), rd.z)), false);
-        scatter += mistSky * vec3(0.70, 0.92, 1.22) * (aerialTau * godRayStrength * 0.42);
+        float upperMask = smoothstep(1.0, 14.0, endY);
+        float aerialTau = (1.0 - exp(-aerialDist * density * 0.65)) * upperMask;
+        vec3 mistSky = evalSkyAtmosphere(normalize(vec3(rd.x, max(0.20, rd.y + 0.14), rd.z)), false);
+        scatter += mistSky * vec3(0.62, 0.92, 1.32) * (aerialTau * godRayStrength * 0.62);
     }
     return scatter;
 }
@@ -121,8 +121,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     // while refractive glass/water/SSS/mirror chains extend up to +4 delta steps so rays cleanly exit geometry.
     uint diffuseCount = 0u;
     bool coldCache = (uSettings.frameIndex < 6u);
-    uint maxDiffuse = (useRadCache && isCacheQuery && !startWasDelta && !coldCache && uSettings.accumFrameCount <= 1u)
-                    ? 2u : max(2u, uSettings.maxBounces);
+    uint maxDiffuse = (uSettings.accumFrameCount > 1u)
+                    ? 5u
+                    : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces));
     uint hardMaxSteps = maxDiffuse + 4u;
     for (uint step = 0u; step <= hardMaxSteps; ++step) {
         HitSurface hit = traceRayQueryNoBlend(ro, rd, 0.0012, 500.0, 0x01u);
@@ -194,7 +195,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         bool isOpaqueCacheable = (mat.transmission < 0.1 && mat.subsurfaceColor.w < 0.1 && surf.roughness > 0.12);
         if (useRadCache && isOpaqueCacheable) {
             bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 1.5);
-            bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 2u) : (diffuseCount >= 1u);
+            bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 4u) : (diffuseCount >= 1u);
             if (queryPrimary || queryDeep) {
                 float qDist = max(1.0, length(hit.pos - uCam.position.xyz));
                 float qLod = clamp(floor(log2(qDist * 0.25 + 1.0)), 0.0, 3.0);

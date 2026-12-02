@@ -323,8 +323,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
         // Thin-walled backlit & sky-transmitting translucency for foliage & woven fabric curtains
         if (lowerName.find("ivyleaf") != std::string::npos) {
-            entry.gpu.flags = 0.45f;
-            entry.gpu.baseColor *= glm::vec4(0.95f, 1.00f, 0.85f, 1.0f);
+            entry.gpu.flags = 0.48f;
+            entry.gpu.baseColor *= glm::vec4(1.04f, 1.02f, 0.72f, 1.0f);
         } else if (lowerName.find("liana") != std::string::npos) {
             entry.gpu.flags = 0.16f;
             entry.gpu.baseColor = glm::max(entry.gpu.baseColor, glm::vec4(0.18f, 0.10f, 0.05f, 1.0f));
@@ -334,7 +334,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                    lowerName.find("grass") != std::string::npos ||
                    lowerName.find("shrub") != std::string::npos ||
                    lowerName.find("sorrel") != std::string::npos) {
-            entry.gpu.flags = 0.35f;
+            entry.gpu.flags = 0.40f;
+            entry.gpu.baseColor *= glm::vec4(1.02f, 1.04f, 0.86f, 1.0f);
         } else if (lowerName.find("curtain_") != std::string::npos) {
             entry.gpu.flags = 0.03f;
             entry.gpu.sheen = 0.10f;
