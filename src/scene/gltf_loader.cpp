@@ -323,19 +323,25 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
         // Thin-walled backlit & sky-transmitting translucency for foliage & woven fabric curtains
         if (lowerName.find("ivyleaf") != std::string::npos) {
-            entry.gpu.flags = 0.48f;
-            entry.gpu.baseColor *= glm::vec4(1.04f, 1.02f, 0.72f, 1.0f);
+            entry.gpu.flags = 0.56f;
+            entry.gpu.baseColor *= glm::vec4(1.16f, 1.22f, 0.60f, 1.0f);
         } else if (lowerName.find("liana") != std::string::npos) {
             entry.gpu.flags = 0.16f;
             entry.gpu.baseColor = glm::max(entry.gpu.baseColor, glm::vec4(0.18f, 0.10f, 0.05f, 1.0f));
-        } else if (lowerName.find("leaf") != std::string::npos ||
-                   lowerName.find("leaves") != std::string::npos ||
-                   lowerName.find("moss") != std::string::npos ||
-                   lowerName.find("grass") != std::string::npos ||
+        } else if (lowerName.find("moss") != std::string::npos) {
+            entry.gpu.flags = 0.44f;
+            entry.gpu.baseColor *= glm::vec4(1.12f, 1.18f, 0.62f, 1.0f);
+        } else if (lowerName.find("grass") != std::string::npos ||
                    lowerName.find("shrub") != std::string::npos ||
                    lowerName.find("sorrel") != std::string::npos) {
-            entry.gpu.flags = 0.40f;
-            entry.gpu.baseColor *= glm::vec4(1.02f, 1.04f, 0.86f, 1.0f);
+            entry.gpu.flags = 0.28f;
+            entry.gpu.baseColor *= glm::vec4(0.72f, 1.02f, 1.14f, 1.0f);
+        } else if (lowerName.find("leaf") != std::string::npos ||
+                   lowerName.find("leaves") != std::string::npos) {
+            entry.gpu.flags = 0.36f;
+            entry.gpu.baseColor *= glm::vec4(0.92f, 1.04f, 0.94f, 1.0f);
+        } else if (lowerName.find("mi_terrain") != std::string::npos) {
+            entry.gpu.baseColor *= glm::vec4(0.22f, 0.48f, 0.36f, 1.0f);
         } else if (lowerName.find("curtain_") != std::string::npos) {
             entry.gpu.flags = 0.03f;
             entry.gpu.sheen = 0.10f;

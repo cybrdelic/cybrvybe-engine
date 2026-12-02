@@ -125,7 +125,7 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
     float warmHaze = clamp((turbidity - 2.0) * 0.55, 0.0, 1.0);
     vec3 rayCol = sumR * betaR * pr;
     // Neutralize excessive deep-blue skylight saturation in hazy daylight atmospheres
-    rayCol = mix(rayCol, vec3(luminance(rayCol)) * vec3(0.98, 0.99, 1.02), warmHaze * 0.82);
+    rayCol = mix(rayCol, vec3(luminance(rayCol)) * vec3(1.02, 0.99, 0.94), warmHaze * 0.82);
     // Keep clear-sky Rayleigh scatter genuinely cyan-blue even when direct sunlight is warm golden
     vec3 sunTint = mix(vec3(1.0), uSettings.sunColorTurbidity.rgb, mix(0.12, 0.65, warmHaze));
     vec3 sky = sunTint * (rayCol + sumM * betaM * pm) * 20.0 * skyScale;
@@ -133,12 +133,12 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
     // Physically-based atmospheric multiple scattering (cyan-blue on clear days, neutral daylight on hazy limestone)
     float sunElevFactor = clamp(sunDir.y * 1.8 + 0.15, 0.05, 1.0);
     float zenithLift = 1.0 + warmHaze * 0.42 * smoothstep(0.18, 0.92, viewDir.y);
-    vec3 msSky = mix(vec3(0.20, 0.68, 1.18), vec3(0.96, 0.96, 0.94), warmHaze)
+    vec3 msSky = mix(vec3(0.20, 0.68, 1.18), vec3(1.01, 0.98, 0.92), warmHaze)
                * sunElevFactor * skyScale * mix(0.24, 0.29, warmHaze) * zenithLift;
     sky += msSky;
 
     // Subtle aerial ground bounce near & below horizon
-    vec3 horizonHaze = mix(vec3(0.36, 0.78, 1.12), vec3(0.86, 0.85, 0.82), warmHaze) * sunElevFactor * skyScale * 0.34;
+    vec3 horizonHaze = mix(vec3(0.36, 0.78, 1.12), vec3(0.94, 0.90, 0.84), warmHaze) * sunElevFactor * skyScale * 0.34;
     vec3 earthBounce = vec3(0.18, 0.16, 0.14) * sunElevFactor * skyScale * 0.75;
     sky = mix(earthBounce, sky, horizonFade);
     sky = mix(sky, horizonHaze * 0.8 + sky * 0.35, exp(-max(0.0, viewDir.y) * 14.0) * 0.35);

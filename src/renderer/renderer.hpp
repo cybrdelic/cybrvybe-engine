@@ -71,8 +71,8 @@ struct RendererSettings {
         colorGradingEnabled = true;
         colorTemperature = 0.00f;
         colorTint = 0.0f;
-        colorContrast = 1.00f;
-        colorSaturation = 1.00f;
+        colorContrast = 1.08f;
+        colorSaturation = 1.04f;
         vignetteEnabled = true;
         vignetteStrength = 0.05f;
         filmGrainEnabled = false;

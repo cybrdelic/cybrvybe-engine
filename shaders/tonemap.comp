@@ -103,7 +103,7 @@ vec3 toneMapAgX(vec3 val) {
     val = agxInvMat * val;
     val = max(val, vec3(0.0));
     float luma = luminance(val);
-    val = mix(vec3(luma), val, 0.92);
+    val = mix(vec3(luma), val, 1.05);
     return clamp(val, 0.0, 1.0);
 }
 
