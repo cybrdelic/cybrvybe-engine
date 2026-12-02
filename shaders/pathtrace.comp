@@ -68,7 +68,7 @@ vec3 integrateVolumetrics(vec3 ro, vec3 rd, float maxDist, inout uint rng) {
         float upperMask = smoothstep(1.0, 14.0, endY);
         float aerialTau = (1.0 - exp(-aerialDist * density * 0.65)) * upperMask;
         vec3 mistSky = evalSkyAtmosphere(normalize(vec3(rd.x, max(0.20, rd.y + 0.14), rd.z)), false);
-        scatter += mistSky * vec3(0.62, 0.92, 1.32) * (aerialTau * godRayStrength * 0.62);
+        scatter += mistSky * vec3(0.68, 0.94, 1.24) * (aerialTau * godRayStrength * 0.18);
     }
     return scatter;
 }
