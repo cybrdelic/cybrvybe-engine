@@ -71,10 +71,10 @@ struct RendererSettings {
         colorGradingEnabled = true;
         colorTemperature = 0.00f;
         colorTint = 0.0f;
-        colorContrast = 1.11f;
-        colorSaturation = 1.04f;
+        colorContrast = 1.00f;
+        colorSaturation = 1.00f;
         vignetteEnabled = true;
-        vignetteStrength = 0.05f;
+        vignetteStrength = 0.02f;
         filmGrainEnabled = false;
         filmGrainStrength = 0.0020f;
         sharpenStrength = 0.22f;
@@ -182,6 +182,11 @@ private:
 
     VkSampler m_linearSampler = VK_NULL_HANDLE;
     VkSampler m_clampSampler = VK_NULL_HANDLE;
+    VkSampler m_envSampler = VK_NULL_HANDLE;
+    GpuImage m_defaultEnvMap{};
+    GpuImage m_envMap{};
+    std::string m_loadedEnvMapPath{};
+    u32 m_envMipLevels = 1;
 
     // Scene GPU buffers
     GpuBuffer m_cameraUBO{};

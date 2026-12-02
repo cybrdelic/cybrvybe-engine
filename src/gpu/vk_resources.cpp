@@ -204,6 +204,106 @@ GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u
     return img;
 }
 
+u16 floatToHalfBits(f32 f) {
+    if (!(f >= 0.0f)) f = 0.0f;
+    if (f > 65504.0f) f = 65504.0f;
+    u32 bits = 0;
+    std::memcpy(&bits, &f, sizeof(f32));
+    u32 sign = (bits >> 16) & 0x8000u;
+    i32 exp = static_cast<i32>((bits >> 23) & 0xFFu) - 127 + 15;
+    u32 mant = bits & 0x007FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return static_cast<u16>(sign);
+        mant |= 0x00800000u;
+        u32 shift = static_cast<u32>(14 - exp);
+        return static_cast<u16>(sign | (mant >> shift));
+    }
+    if (exp >= 31) {
+        return static_cast<u16>(sign | 0x7BFFu);
+    }
+    return static_cast<u16>(sign | (static_cast<u32>(exp) << 10) | (mant >> 13));
+}
+
+GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels) {
+    u32 mipLevels = static_cast<u32>(std::floor(std::log2(static_cast<f32>(std::max(1u, std::max(width, height)))))) + 1u;
+    GpuImage img = createImage2D(ctx, width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mipLevels);
+
+    VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * height * 8u;
+    GpuBuffer staging = createBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO, true);
+    std::memcpy(staging.mapped, halfPixels, static_cast<std::size_t>(byteSize));
+    vmaFlushAllocation(ctx.allocator(), staging.allocation, 0, byteSize);
+
+    ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+        auto barrierMip = [&](u32 baseMip, u32 levelCount, VkImageLayout oldL, VkImageLayout newL,
+                              VkPipelineStageFlags2 srcS, VkAccessFlags2 srcA,
+                              VkPipelineStageFlags2 dstS, VkAccessFlags2 dstA) {
+            VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            b.srcStageMask = srcS;
+            b.srcAccessMask = srcA;
+            b.dstStageMask = dstS;
+            b.dstAccessMask = dstA;
+            b.oldLayout = oldL;
+            b.newLayout = newL;
+            b.image = img.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, baseMip, levelCount, 0, 1};
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.imageMemoryBarrierCount = 1;
+            dep.pImageMemoryBarriers = &b;
+            vkCmdPipelineBarrier2(cmd, &dep);
+        };
+
+        barrierMip(0, mipLevels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+
+        VkBufferImageCopy copy{};
+        copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        copy.imageExtent = {width, height, 1};
+        vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+
+        i32 mipW = static_cast<i32>(width);
+        i32 mipH = static_cast<i32>(height);
+        for (u32 m = 1; m < mipLevels; ++m) {
+            barrierMip(m - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+
+            i32 nextW = std::max(1, mipW / 2);
+            i32 nextH = std::max(1, mipH / 2);
+            VkImageBlit2 blit{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1};
+            blit.srcOffsets[1] = {mipW, mipH, 1};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+            blit.dstOffsets[1] = {nextW, nextH, 1};
+
+            VkBlitImageInfo2 bi{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+            bi.srcImage = img.image;
+            bi.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            bi.dstImage = img.image;
+            bi.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            bi.regionCount = 1;
+            bi.pRegions = &blit;
+            bi.filter = VK_FILTER_LINEAR;
+            vkCmdBlitImage2(cmd, &bi);
+
+            barrierMip(m - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+            mipW = nextW;
+            mipH = nextH;
+        }
+
+        barrierMip(mipLevels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    });
+    img.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    destroyBuffer(ctx, staging);
+    return img;
+}
+
 static inline f32 halfBitsToFloat(u16 h) {
     u32 sign = (static_cast<u32>(h & 0x8000u)) << 16;
     u32 exp = (h >> 10) & 0x1Fu;

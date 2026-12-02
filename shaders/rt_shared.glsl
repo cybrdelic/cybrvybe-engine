@@ -192,10 +192,6 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
     if (mat.albedoTex >= 0) {
         surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
     }
-    if (mat.sheen > 0.05) {
-        float lAlb = luminance(surf.albedo);
-        surf.albedo = mix(surf.albedo, vec3(lAlb * 0.80 + 0.015), 0.24);
-    }
     if (mat.mrTex >= 0) {
         vec4 mr = textureLod(uTextures[nonuniformEXT(mat.mrTex)], h.uv, normMipLod);
         surf.roughness *= mr.g;

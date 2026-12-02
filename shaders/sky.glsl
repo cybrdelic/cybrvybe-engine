@@ -62,6 +62,26 @@ float raySphereIntersectTop(vec3 ro, vec3 rd, float r) {
 vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
     vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
     float sunLux = uSettings.sunDirIntensity.w;
+
+    if (uSettings.envMapParams.x > 0.0) {
+        float rot = uSettings.envMapParams.y;
+        float c = cos(rot);
+        float s = sin(rot);
+        vec3 r = vec3(c * rd.x - s * rd.z, rd.y, s * rd.x + c * rd.z);
+        float u = fract(atan(-r.z, r.x) / TWO_PI + 0.5);
+        float v = clamp(acos(clamp(r.y, -1.0, 1.0)) / PI, 0.001, 0.999);
+        float lod = includeSunDisk ? 0.0 : 2.0;
+        vec3 env = textureLod(uEnvMap, vec2(u, v), lod).rgb * uSettings.envMapParams.x;
+        float cosTheta = dot(rd, sunDir);
+        if (includeSunDisk && cosTheta >= SUN_COS_RADIUS && sunLux > 0.01 && rd.y > -0.02) {
+            float limb = clamp((cosTheta - SUN_COS_RADIUS) / (1.0 - SUN_COS_RADIUS), 0.0, 1.0);
+            float limbDark = pow(limb, 0.35);
+            vec3 solarDiskRad = uSettings.sunColorTurbidity.rgb * (sunLux * 0.45 / SUN_SOLID_ANGLE) * (0.65 + 0.55 * limbDark);
+            env += solarDiskRad;
+        }
+        return max(vec3(0.0), env);
+    }
+
     float turbidity = clamp(uSettings.sunColorTurbidity.w, 1.0, 8.0);
     // Scale to true physical sky cd/m^2 (~3,500-8,000 nits zenith on a 95k lux clear day)
     float skyScale = max(0.05, uSettings.skyExposure) * (max(15000.0, sunLux) * 0.19);

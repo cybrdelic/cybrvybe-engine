@@ -50,6 +50,9 @@ struct SceneEnvironment {
     f32 defaultExpComp = 0.0f;
     f32 defaultFocusDist = 9.3f;
     f32 defaultRenderScale = 1.0f;
+    std::string envMapPath{};
+    f32 envMapIntensity = 1.0f;
+    f32 envMapRotationDeg = 0.0f;
 };
 
 class Scene {

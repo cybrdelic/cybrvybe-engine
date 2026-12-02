@@ -34,6 +34,8 @@ GpuImage createImage2D(const VkContext& ctx, u32 width, u32 height, VkFormat for
 void destroyImage(const VkContext& ctx, GpuImage& img);
 
 GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u8* pixels, bool srgb);
+GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels);
+u16 floatToHalfBits(f32 f);
 
 void convertRgba16fToRgba8(const u16* srcHalf, u8* dstU8, u32 pixelCount);
 bool saveImageToPNG(const VkContext& ctx, GpuImage& srcImage, const std::string& outPath);

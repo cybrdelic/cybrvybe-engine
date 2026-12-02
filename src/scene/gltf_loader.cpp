@@ -321,35 +321,19 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             entry.gpu.emissive = glm::vec4(1.0f, 0.56f, 0.20f, 35000.0f);
         }
 
-        // Thin-walled backlit & sky-transmitting translucency for foliage & woven fabric curtains
-        if (lowerName.find("ivyleaf") != std::string::npos) {
-            entry.gpu.flags = 0.56f;
-            entry.gpu.baseColor *= glm::vec4(1.16f, 1.22f, 0.60f, 1.0f);
-        } else if (lowerName.find("liana") != std::string::npos) {
-            entry.gpu.flags = 0.16f;
-            entry.gpu.baseColor = glm::max(entry.gpu.baseColor, glm::vec4(0.18f, 0.10f, 0.05f, 1.0f));
-        } else if (lowerName.find("moss") != std::string::npos) {
-            entry.gpu.flags = 0.58f;
-            entry.gpu.baseColor *= glm::vec4(1.18f, 1.32f, 0.70f, 1.0f);
+        // Thin-walled backlit & sky-transmitting translucency (glTF 2.0 lacks thin-walled leaf transmission)
+        if (lowerName.find("ivyleaf") != std::string::npos ||
+            lowerName.find("moss") != std::string::npos ||
+            lowerName.find("leaf") != std::string::npos ||
+            lowerName.find("leaves") != std::string::npos) {
+            entry.gpu.flags = 0.35f;
         } else if (lowerName.find("grass") != std::string::npos ||
                    lowerName.find("shrub") != std::string::npos ||
                    lowerName.find("sorrel") != std::string::npos) {
-            entry.gpu.flags = 0.24f;
-            entry.gpu.baseColor *= glm::vec4(0.55f, 0.95f, 1.18f, 1.0f);
-        } else if (lowerName.find("leaf") != std::string::npos ||
-                   lowerName.find("leaves") != std::string::npos) {
-            entry.gpu.flags = 0.36f;
-            entry.gpu.baseColor *= glm::vec4(0.92f, 1.04f, 0.94f, 1.0f);
-        } else if (lowerName.find("mi_terrain") != std::string::npos) {
-            entry.gpu.baseColor *= glm::vec4(0.28f, 0.55f, 0.48f, 1.0f);
-        } else if (lowerName.find("pyramid") != std::string::npos) {
-            entry.gpu.baseColor *= glm::vec4(0.84f, 0.86f, 0.90f, 1.0f);
-        } else if (lowerName.find("riverfamily_trunk") != std::string::npos ||
-                   lowerName.find("riverfamily_branches") != std::string::npos) {
-            entry.gpu.baseColor *= glm::vec4(0.45f, 0.42f, 0.36f, 1.0f);
+            entry.gpu.flags = 0.25f;
         } else if (lowerName.find("curtain_") != std::string::npos) {
             entry.gpu.flags = 0.03f;
-            entry.gpu.sheen = 0.10f;
+            entry.gpu.sheen = 0.12f;
         }
 
         u32 matId = scene.addMaterial(std::move(entry));

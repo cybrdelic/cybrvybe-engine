@@ -102,8 +102,6 @@ vec3 toneMapAgX(vec3 val) {
     val = agxDefaultContrastApprox(val);
     val = agxInvMat * val;
     val = max(val, vec3(0.0));
-    float luma = luminance(val);
-    val = mix(vec3(luma), val, 1.05);
     return clamp(val, 0.0, 1.0);
 }
 
@@ -215,11 +213,6 @@ vec3 applyFilmicGrade(vec3 c, float lum) {
     // Neutral color preservation matching Blender Cycles natural daylight balance
     vec3 wb = vec3(1.0 + temp * 0.25, 1.0 - tint * 0.20, 1.0 - temp * 0.25);
     c *= max(vec3(0.2), wb);
-
-    vec3 shTint = vec3(1.00, 1.00, 1.00);
-    vec3 hiTint = vec3(1.01, 1.00, 0.99);
-    float hiMask = smoothstep(0.15, 0.85, lum);
-    c *= mix(shTint, hiTint, hiMask);
 
     c = max(vec3(0.0), c);
     float lPre = luminance(c);

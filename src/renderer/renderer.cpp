@@ -1,6 +1,7 @@
 #include "renderer/renderer.hpp"
 #include "core/log.hpp"
 
+#include <stb_image.h>
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_vulkan.h>
@@ -67,6 +68,17 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
     sci.maxLod = 1.0f;
     sci.anisotropyEnable = VK_FALSE;
     AETHER_CHECK_VK(vkCreateSampler(m_ctx.device(), &sci, nullptr, &m_clampSampler));
+
+    sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    sci.maxLod = 12.0f;
+    AETHER_CHECK_VK(vkCreateSampler(m_ctx.device(), &sci, nullptr, &m_envSampler));
+
+    {
+        const u16 zeroHalf[4] = {0, 0, 0, floatToHalfBits(1.0f)};
+        m_defaultEnvMap = uploadTextureRGBA16F(m_ctx, 1, 1, zeroHalf);
+    }
 
     m_cameraUBO = createBuffer(m_ctx, sizeof(CameraUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
     m_settingsUBO = createBuffer(m_ctx, sizeof(RenderSettingsUBO), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
@@ -192,16 +204,17 @@ bool Renderer::createDescriptorsAndPipelines() {
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
     };
-    VkDescriptorBindingFlags s0Flags[13] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0};
+    VkDescriptorBindingFlags s0Flags[14] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0};
     VkDescriptorSetLayoutBindingFlagsCreateInfo s0FlagsCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    s0FlagsCI.bindingCount = 13;
+    s0FlagsCI.bindingCount = 14;
     s0FlagsCI.pBindingFlags = s0Flags;
 
     VkDescriptorSetLayoutCreateInfo s0CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s0CI.pNext = &s0FlagsCI;
-    s0CI.bindingCount = 13;
+    s0CI.bindingCount = 14;
     s0CI.pBindings = s0Bindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s0CI, nullptr, &m_set0Layout));
 
@@ -565,6 +578,126 @@ void Renderer::syncSceneResources(Scene& scene) {
         m_syncedTexCount = static_cast<u32>(m_sceneTextures.size());
         m_syncedTexVersion = scene.textureVersion();
     }
+
+    namespace fs = std::filesystem;
+    std::string resolvedEnvPath;
+    const auto& envPathRaw = scene.environment().envMapPath;
+    if (!envPathRaw.empty()) {
+        std::vector<fs::path> candidates = {
+            fs::path(envPathRaw),
+            fs::path("..") / envPathRaw,
+            fs::path(AETHER_SHADER_DIR).parent_path() / envPathRaw
+        };
+        for (const auto& c : candidates) {
+            if (fs::exists(c)) {
+                resolvedEnvPath = fs::weakly_canonical(c).string();
+                break;
+            }
+        }
+        if (resolvedEnvPath.empty()) {
+            AETHER_WARN("Renderer", "Environment HDRI not found: %s (falling back to analytic sky)", envPathRaw.c_str());
+        }
+    }
+
+    if (resolvedEnvPath != m_loadedEnvMapPath) {
+        vkDeviceWaitIdle(m_ctx.device());
+        destroyImage(m_ctx, m_envMap);
+        m_envMipLevels = 1;
+        m_loadedEnvMapPath = resolvedEnvPath;
+
+        if (!resolvedEnvPath.empty()) {
+            int w = 0, h = 0, comp = 0;
+            float* rawF = stbi_loadf(resolvedEnvPath.c_str(), &w, &h, &comp, 4);
+            if (rawF && w > 0 && h > 0) {
+                std::vector<float> cur(rawF, rawF + static_cast<std::size_t>(w) * h * 4u);
+                stbi_image_free(rawF);
+                u32 cw = static_cast<u32>(w);
+                u32 ch = static_cast<u32>(h);
+                while (cw > 2048u && ch > 1024u) {
+                    u32 nw = cw / 2u;
+                    u32 nh = ch / 2u;
+                    std::vector<float> next(static_cast<std::size_t>(nw) * nh * 4u);
+                    for (u32 y = 0; y < nh; ++y) {
+                        for (u32 x = 0; x < nw; ++x) {
+                            const std::size_t i00 = (static_cast<std::size_t>(2 * y) * cw + (2 * x)) * 4u;
+                            const std::size_t i10 = (static_cast<std::size_t>(2 * y) * cw + (2 * x + 1)) * 4u;
+                            const std::size_t i01 = (static_cast<std::size_t>(2 * y + 1) * cw + (2 * x)) * 4u;
+                            const std::size_t i11 = (static_cast<std::size_t>(2 * y + 1) * cw + (2 * x + 1)) * 4u;
+                            const std::size_t dst = (static_cast<std::size_t>(y) * nw + x) * 4u;
+                            for (int k = 0; k < 3; ++k) {
+                                next[dst + k] = 0.25f * (cur[i00 + k] + cur[i10 + k] + cur[i01 + k] + cur[i11 + k]);
+                            }
+                            next[dst + 3] = 1.0f;
+                        }
+                    }
+                    cur.swap(next);
+                    cw = nw;
+                    ch = nh;
+                }
+
+                // Compute upper-hemisphere average sky luminance and peak direction; softly clamp solar disk spikes
+                // so analytic Sun NEE + includeSunDisk handles direct sun cleanly without double-counting fireflies.
+                double skyLumSum = 0.0;
+                u64 skyPxCount = 0;
+                float peakLum = 0.0f;
+                u32 peakX = 0, peakY = 0;
+                for (u32 y = 0; y < ch / 2u; ++y) {
+                    for (u32 x = 0; x < cw; ++x) {
+                        const std::size_t idx = (static_cast<std::size_t>(y) * cw + x) * 4u;
+                        float r = std::max(0.0f, cur[idx + 0]);
+                        float g = std::max(0.0f, cur[idx + 1]);
+                        float b = std::max(0.0f, cur[idx + 2]);
+                        float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                        if (l > peakLum) {
+                            peakLum = l;
+                            peakX = x;
+                            peakY = y;
+                        }
+                        if (l < 16.0f) {
+                            skyLumSum += static_cast<double>(l);
+                            ++skyPxCount;
+                        }
+                    }
+                }
+                const float avgSkyL = (skyPxCount > 0) ? static_cast<float>(skyLumSum / static_cast<double>(skyPxCount)) : 0.7f;
+                const float spikeClampL = std::max(24.0f * avgSkyL, 18.0f);
+
+                std::vector<u16> halfData(static_cast<std::size_t>(cw) * ch * 4u);
+                for (u32 i = 0; i < cw * ch; ++i) {
+                    float r = std::max(0.0f, cur[i * 4u + 0]);
+                    float g = std::max(0.0f, cur[i * 4u + 1]);
+                    float b = std::max(0.0f, cur[i * 4u + 2]);
+                    float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                    if (l > spikeClampL) {
+                        float sc = spikeClampL / l;
+                        r *= sc;
+                        g *= sc;
+                        b *= sc;
+                    }
+                    halfData[i * 4u + 0] = floatToHalfBits(r);
+                    halfData[i * 4u + 1] = floatToHalfBits(g);
+                    halfData[i * 4u + 2] = floatToHalfBits(b);
+                    halfData[i * 4u + 3] = floatToHalfBits(1.0f);
+                }
+
+                m_envMap = uploadTextureRGBA16F(m_ctx, cw, ch, halfData.data());
+                m_envMipLevels = m_envMap.mipLevels;
+
+                const float u = (static_cast<float>(peakX) + 0.5f) / static_cast<float>(cw);
+                const float v = (static_cast<float>(peakY) + 0.5f) / static_cast<float>(ch);
+                const float theta = (u - 0.5f) * 6.28318530718f;
+                const float phi = v * 3.14159265359f;
+                const float dx = std::sin(phi) * std::cos(theta);
+                const float dy = std::cos(phi);
+                const float dz = -std::sin(phi) * std::sin(theta);
+                AETHER_INFO("Renderer", "Loaded HDRI dome (%ux%u, %u mips): avgSkyL=%.3f, peakL=%.1f @ dir=(%.3f,%.3f,%.3f), clamp=%.1f",
+                            cw, ch, m_envMipLevels, avgSkyL, peakLum, dx, dy, dz, spikeClampL);
+            } else {
+                if (rawF) stbi_image_free(rawF);
+                AETHER_WARN("Renderer", "Failed to decode HDRI dome: %s", resolvedEnvPath.c_str());
+            }
+        }
+    }
 }
 
 void Renderer::resetAccumulation() {
@@ -626,6 +759,8 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     sUbo.postFxA = glm::vec4(settings.chromaticAberration, settings.filmGrainStrength, settings.vignetteStrength, settings.lensFlareStrength);
     sUbo.postFxB = glm::vec4(settings.motionBlurStrength, settings.sharpenStrength, settings.hdrPeakNits, settings.hdrPaperWhiteNits);
     sUbo.colorGrade = glm::vec4(settings.colorTemperature, settings.colorTint, settings.colorContrast, settings.colorSaturation);
+    const bool hasEnv = (m_envMap.view != VK_NULL_HANDLE) && (env.envMapIntensity > 0.0f);
+    sUbo.envMapParams = glm::vec4(hasEnv ? env.envMapIntensity : 0.0f, glm::radians(env.envMapRotationDeg), 0.0f, static_cast<f32>(m_envMipLevels));
 
     std::memcpy(m_settingsUBO.mapped, &sUbo, sizeof(RenderSettingsUBO));
     vmaFlushAllocation(m_ctx.allocator(), m_settingsUBO.allocation, 0, sizeof(RenderSettingsUBO));
@@ -669,7 +804,7 @@ void Renderer::updateSet0Bindings() {
         {m_giReservoirCurr.buffer, 0, m_giReservoirCurr.size},
         {m_giReservoirPrev.buffer, 0, m_giReservoirPrev.size}
     };
-    VkWriteDescriptorSet s0Writes[13]{};
+    VkWriteDescriptorSet s0Writes[14]{};
     s0Writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
     s0Writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
     s0Writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[2]};
@@ -696,7 +831,10 @@ void Renderer::updateSet0Bindings() {
     s0Writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[9]};
     s0Writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[10]};
 
-    vkUpdateDescriptorSets(m_ctx.device(), 13, s0Writes, 0, nullptr);
+    VkDescriptorImageInfo envInfo{m_envSampler, (m_envMap.view ? m_envMap.view : m_defaultEnvMap.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    s0Writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &envInfo};
+
+    vkUpdateDescriptorSets(m_ctx.device(), 14, s0Writes, 0, nullptr);
 }
 
 void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings) {
@@ -1563,6 +1701,8 @@ void Renderer::shutdown() {
     if (m_set2Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set2Layout, nullptr);
 
     destroyResolutionImages();
+    destroyImage(m_ctx, m_envMap);
+    destroyImage(m_ctx, m_defaultEnvMap);
     for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
     m_sceneTextures.clear();
 
@@ -1576,6 +1716,7 @@ void Renderer::shutdown() {
 
     if (m_linearSampler) vkDestroySampler(m_ctx.device(), m_linearSampler, nullptr);
     if (m_clampSampler) vkDestroySampler(m_ctx.device(), m_clampSampler, nullptr);
+    if (m_envSampler) vkDestroySampler(m_ctx.device(), m_envSampler, nullptr);
 
     m_accel.shutdown(m_ctx);
     if (!m_headless) m_swapchain.shutdown(m_ctx);

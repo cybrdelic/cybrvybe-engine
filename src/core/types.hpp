@@ -198,8 +198,9 @@ struct alignas(16) RenderSettingsUBO {
     glm::vec4 postFxA{0.0f, 0.0f, 0.28f, 0.0f};        // x=ca, y=grain, z=vignette, w=lensFlare
     glm::vec4 postFxB{0.0f, 0.28f, 800.0f, 203.0f};    // x=motionBlur, y=sharpen, z=hdrPeakNits, w=hdrPaperWhite
     glm::vec4 colorGrade{0.0f, 0.0f, 1.0f, 1.0f};      // x=temp, y=tint, z=contrast, w=saturation
+    glm::vec4 envMapParams{0.0f, 0.0f, 0.0f, 0.0f};    // x=envScale (>0 active), y=rotRad, z=pad, w=mipCount
 };
-static_assert(sizeof(RenderSettingsUBO) == 176, "RenderSettingsUBO must be 176 bytes");
+static_assert(sizeof(RenderSettingsUBO) == 192, "RenderSettingsUBO must be 192 bytes");
 
 enum RenderFlags : u32 {
     RF_DENOISER             = 1u << 0,

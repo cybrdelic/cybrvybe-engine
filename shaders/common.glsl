@@ -172,6 +172,7 @@ layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
     vec4 postFxA;
     vec4 postFxB;
     vec4 colorGrade;
+    vec4 envMapParams;
 } uSettings;
 
 layout(set = 0, binding = 2, std430) readonly buffer MaterialBuf {
@@ -211,6 +212,8 @@ layout(set = 0, binding = 11, std430) buffer GIReservoirCurrBuf {
 layout(set = 0, binding = 12, std430) buffer GIReservoirPrevBuf {
     GIReservoirGPU giResPrev[];
 };
+
+layout(set = 0, binding = 13) uniform sampler2D uEnvMap;
 
 // PCG32 RNG
 uint pcgHash(inout uint state) {
