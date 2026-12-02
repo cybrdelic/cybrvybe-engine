@@ -574,29 +574,29 @@ void Scene::buildSponza(bool withCurtains, bool withIvy, bool ivyCamera) {
     m_env.sunDir = ivyCamera
         ? glm::normalize(glm::vec3(-0.58f, 0.76f, 0.29f))
         : glm::normalize(glm::vec3(-0.551f, 0.828f, -0.105f));
-    m_env.sunIntensity = ivyCamera ? 92000.0f : 125000.0f;
-    m_env.sunColor = ivyCamera ? glm::vec3(1.0f, 0.88f, 0.68f) : glm::vec3(1.0f, 0.90f, 0.76f);
-    m_env.skyTurbidity = ivyCamera ? 3.05f : 3.55f;
-    m_env.skyExposure = ivyCamera ? 1.15f : 2.10f;
+    m_env.sunIntensity = ivyCamera ? 92000.0f : 68000.0f;
+    m_env.sunColor = ivyCamera ? glm::vec3(1.0f, 0.88f, 0.68f) : glm::vec3(1.0f, 0.91f, 0.78f);
+    m_env.skyTurbidity = ivyCamera ? 3.05f : 3.25f;
+    m_env.skyExposure = ivyCamera ? 1.15f : 5.20f;
     m_env.fogDensity = 0.002f;
     m_env.fogHeightFalloff = 0.06f;
     m_env.godRayStrength = 0.45f;
     m_env.hgG = 0.74f;
-    m_env.exposureEV100 = ivyCamera ? 11.10f : (withCurtains ? 9.48f : 9.75f);
+    m_env.exposureEV100 = ivyCamera ? 10.75f : (withCurtains ? 9.00f : 9.25f);
 
     if (ivyCamera) {
         m_env.defaultCamPos = glm::vec3(-1.18f, 17.44f, -2.76f);
-        m_env.defaultOrbitTarget = glm::vec3(-7.98f, 11.96f, 1.48f);
+        m_env.defaultOrbitTarget = glm::vec3(-8.12f, 11.20f, 1.58f);
         glm::vec3 dir = glm::normalize(m_env.defaultOrbitTarget - m_env.defaultCamPos);
         m_env.defaultYawDeg = glm::degrees(std::atan2(dir.z, dir.x));
         m_env.defaultPitchDeg = glm::degrees(std::asin(std::clamp(dir.y, -0.99f, 0.99f)));
-        m_env.defaultFocalMm = 32.3f;
+        m_env.defaultFocalMm = 33.2f;
         m_env.defaultFStop = 4.35f;
         m_env.defaultFocusDist = glm::length(m_env.defaultOrbitTarget - m_env.defaultCamPos);
     } else {
         // Exact Intel glTF PhysCamera001 alignment
         m_env.defaultCamPos = glm::vec3(-8.807f, 1.592f, -0.858f);
-        m_env.defaultYawDeg = 10.69f;
+        m_env.defaultYawDeg = 9.35f;
         m_env.defaultPitchDeg = 11.20f;
         f32 ry = glm::radians(m_env.defaultYawDeg);
         f32 rp = glm::radians(m_env.defaultPitchDeg);
@@ -690,23 +690,23 @@ void Scene::buildJungleRuins() {
     // Wide tropical Jungle Ruins framing with vivid cyan sky, golden sunlit pyramid tiers & lush forest shadow
     m_env.defaultRenderScale = 0.86f;
     m_env.sunDir = glm::normalize(glm::vec3(0.90f, 0.27f, -0.26f));
-    m_env.sunIntensity = 2600000.0f;
+    m_env.sunIntensity = 2850000.0f;
     m_env.sunColor = glm::vec3(1.0f, 0.72f, 0.38f);
     m_env.skyTurbidity = 1.15f;
-    m_env.skyExposure = 0.095f;
-    m_env.fogDensity = 0.0058f;
+    m_env.skyExposure = 0.22f;
+    m_env.fogDensity = 0.0074f;
     m_env.fogHeightFalloff = 0.08f;
-    m_env.godRayStrength = 0.55f;
+    m_env.godRayStrength = 0.88f;
     m_env.hgG = 0.76f;
-    m_env.exposureEV100 = 16.90f;
+    m_env.exposureEV100 = 17.15f;
 
-    // Wider 34.5mm framing matched to Intel Jungle Ruins (~42% shaded meadow + full pyramid crest + flanking canopy)
+    // Tighter 43.0mm framing matched to Intel Jungle Ruins (~38% shaded meadow + high pyramid crest + flanking canopy)
     m_env.defaultCamPos = glm::vec3(0.0f, 1.48f, 0.0f);
-    glm::vec3 dir = glm::normalize(glm::vec3(-0.6256f, -0.025f, -0.7770f));
+    glm::vec3 dir = glm::normalize(glm::vec3(-0.655f, -0.055f, -0.754f));
     m_env.defaultOrbitTarget = m_env.defaultCamPos + dir * 48.0f;
     m_env.defaultYawDeg = glm::degrees(std::atan2(dir.z, dir.x));
     m_env.defaultPitchDeg = glm::degrees(std::asin(std::clamp(dir.y, -0.99f, 0.99f)));
-    m_env.defaultFocalMm = 34.5f;
+    m_env.defaultFocalMm = 43.0f;
     m_env.defaultFStop = 16.0f;
     m_env.defaultFocusDist = 48.0f;
     m_env.defaultShutterInv = 160.0f;

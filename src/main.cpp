@@ -396,7 +396,7 @@ int main(int argc, char** argv) {
             scene.environment().exposureEV100 = ev;
         }
         camera.applySceneDefaults(scene.environment());
-        if (!forceReference) {
+        if (!forceReference && !(headless && samples > 1u)) {
             settings.renderScale = scene.environment().defaultRenderScale;
         }
         if (renderScaleOverride > 0.0f) {

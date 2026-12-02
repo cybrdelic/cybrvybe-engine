@@ -186,8 +186,8 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
 
     float incidence = max(0.25, abs(dot(h.geomN, V)));
     float baseLod = log2(max(1.0, (h.t * 260.0) / (max(240.0, float(uSettings.height)) * incidence)));
-    float mipLod = clamp(baseLod - 0.15, 0.0, 2.0);
-    float normMipLod = clamp(baseLod + 0.65, 0.0, 2.8);
+    float mipLod = clamp(baseLod - 0.30, 0.0, 1.8);
+    float normMipLod = clamp(baseLod - 0.10, 0.0, 2.0);
     if (mat.albedoTex >= 0) {
         surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
     }

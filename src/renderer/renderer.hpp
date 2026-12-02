@@ -77,7 +77,7 @@ struct RendererSettings {
         vignetteStrength = 0.05f;
         filmGrainEnabled = false;
         filmGrainStrength = 0.0020f;
-        sharpenStrength = 0.14f;
+        sharpenStrength = 0.22f;
         hdrOutputEnabled = true;
     }
 
