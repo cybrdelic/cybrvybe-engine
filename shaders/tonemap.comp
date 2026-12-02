@@ -356,8 +356,8 @@ void main() {
 
     bool isHdrOut = (uSettings.flags & (RF_HDR_PQ | RF_HDR_SCRGB)) != 0u;
     float casBase = max(uSettings.postFxB.y,
-        (uSettings.accumFrameCount <= 1u && uSettings.renderScale < 0.99) ? 0.20 : 0.04);
-    if (uSettings.accumFrameCount > 1u) casBase = 0.04;
+        (uSettings.accumFrameCount <= 1u && uSettings.renderScale < 0.99) ? 0.20 : 0.13);
+    if (uSettings.accumFrameCount > 1u) casBase = 0.16;
     float casPeak = isHdrOut ? max(1.5, uSettings.postFxB.z / max(80.0, uSettings.postFxB.w)) : 1.0;
 
     // Morphological high-contrast geometric edge AA for accumulated renders (moving 1-SPP relies on Halton-8 TAAU)
@@ -372,7 +372,7 @@ void main() {
         float lMaxE = max(lM, max(max(lN, lS), max(lE, lW)));
         float lMinE = min(lM, min(min(lN, lS), min(lE, lW)));
         float lRange = lMaxE - lMinE;
-        if (lRange >= max(0.060, lMaxE * 0.14)) {
+        if (lRange >= max(0.18, lMaxE * 0.42)) {
             float lNW = luminance(evaluateDisplay(sampleUv + vec2(-stepUv.x, -stepUv.y), exposure, lMax, false, motionUv));
             float lNE = luminance(evaluateDisplay(sampleUv + vec2( stepUv.x, -stepUv.y), exposure, lMax, false, motionUv));
             float lSW = luminance(evaluateDisplay(sampleUv + vec2(-stepUv.x,  stepUv.y), exposure, lMax, false, motionUv));
@@ -411,12 +411,12 @@ void main() {
             bool side1 = (end1 * (lM - lAvg) < 0.0);
             bool side2 = (end2 * (lM - lAvg) < 0.0);
             float span = done1 && done2 ? 6.0 : 4.0;
-            if (side1 && !side2) edgeLen = 0.42;
-            else if (side2 && !side1) edgeLen = 0.42;
+            if (side1 && !side2) edgeLen = 0.22;
+            else if (side2 && !side1) edgeLen = 0.22;
             float lumaL = (2.0 * (lN + lS + lE + lW) + lNW + lNE + lSW + lSE) / 12.0;
             float subpix = clamp(abs(lumaL - lM) / max(1e-4, lRange), 0.0, 1.0);
             subpix = smoothstep(0.0, 1.0, subpix);
-            subpix = subpix * subpix * 0.45;
+            subpix = subpix * subpix * 0.10;
             float blend = max(edgeLen, subpix);
             cAA = mix(c, oppCol, blend);
             aaMask = clamp(blend * 2.0, 0.0, 1.0);
@@ -455,9 +455,9 @@ void main() {
     }
     imageStore(uTaaOut, px, vec4(max(vec3(0.0), taaClean), 1.0));
 
-    // 2. Output-only FidelityFX CAS micro-contrast detail lift on top of clean TAAU (attenuated on AA edges)
+    // 2. Output-only FidelityFX CAS micro-contrast detail lift on top of clean TAAU (gently attenuated on AA edges)
     vec3 casDelta = ((cAA + wt * (n + s + e + w)) / max(vec3(1e-4), 1.0 + 4.0 * wt)) - cAA;
-    vec3 sharpened = max(vec3(0.0), taaClean + casDelta * ((hasHaltonJitter ? 0.30 : 1.0) * (1.0 - aaMask)));
+    vec3 sharpened = max(vec3(0.0), taaClean + casDelta * ((hasHaltonJitter ? 0.30 : 1.0) * (1.0 - 0.60 * aaMask)));
 
     if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
         float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);

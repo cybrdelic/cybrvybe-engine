@@ -59,7 +59,7 @@ void main() {
 
     float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
     float sampleTaper = (uSettings.accumFrameCount > 1u)
-        ? clamp(1.0 - float(max(0, int(totalSamples) - 8)) / 140.0, 0.35, 1.0)
+        ? clamp(1.0 - float(max(0, int(totalSamples) - 8)) / 120.0, 0.45, 1.0)
         : clamp(1.0 - (pixHistLen - 4.0) / 48.0, 0.82, 1.0);
     float hitScale = (uSettings.accumFrameCount > 1u) ? 1.0 : mix(0.85, 1.20, normHitT);
     float passTaper = exp(-0.08 * float(min(pc.passIndex, 3)));
@@ -171,7 +171,7 @@ void main() {
     float centerLum = fireflyMetric(cDiff.rgb);
     float cSpecLum  = fireflyMetric(cSpec.rgb);
     float specRefLum = max(cSpecLum, min(nbSpecMeanEst * 1.35, max(cSpecLum, lMax * 0.02) * 2.5));
-    float relDiffFloor = isCloth ? 0.28 : (isFoliage ? 0.14 : 0.22);
+    float relDiffFloor = isCloth ? 0.24 : (isFoliage ? 0.12 : ((uSettings.accumFrameCount > 1u) ? 0.16 : 0.22));
     float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.022, centerLum * relDiffFloor)) * sampleTaper * hitScale;
     float phiSpec   = max(lMax * 0.014, specRefLum * (0.38 + centerRough * 0.72)) * sampleTaper * passTaper;
 

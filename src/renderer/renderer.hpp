@@ -61,7 +61,7 @@ struct RendererSettings {
 
     void applyGameEffectsPreset() {
         bloomEnabled = true;
-        bloomStrength = 0.015f;
+        bloomStrength = 0.008f;
         lensFlareEnabled = true;
         lensFlareStrength = 0.025f;
         motionBlurEnabled = false;
@@ -71,7 +71,7 @@ struct RendererSettings {
         colorGradingEnabled = true;
         colorTemperature = 0.00f;
         colorTint = 0.0f;
-        colorContrast = 1.18f;
+        colorContrast = 1.11f;
         colorSaturation = 1.04f;
         vignetteEnabled = true;
         vignetteStrength = 0.05f;

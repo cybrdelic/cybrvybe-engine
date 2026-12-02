@@ -185,9 +185,10 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
 
     float incidence = max(0.25, abs(dot(h.geomN, V)));
-    float baseLod = log2(max(1.0, (h.t * 260.0) / (max(240.0, float(uSettings.height)) * incidence)));
-    float mipLod = clamp(baseLod - 0.05, 0.0, 1.8);
-    float normMipLod = clamp(baseLod + 0.05, 0.0, 2.0);
+    float baseLod = log2(max(1.0, (h.t * 52.0) / (max(240.0, float(uSettings.height)) * incidence)));
+    bool staticAccum = (uSettings.accumFrameCount > 1u);
+    float mipLod     = staticAccum ? clamp(baseLod - 0.90, 0.0, 0.65) : clamp(baseLod - 0.55, 0.0, 1.25);
+    float normMipLod = staticAccum ? clamp(baseLod - 0.70, 0.0, 0.85) : clamp(baseLod - 0.35, 0.0, 1.45);
     if (mat.albedoTex >= 0) {
         surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
     }
@@ -249,7 +250,7 @@ void generatePrimaryCameraRay(ivec2 px, uint sampleIdx, inout uint rng, out vec3
             (u.x < 0.5) ? (sqrt(2.0 * u.x) - 0.5) : (1.5 - sqrt(2.0 * (1.0 - u.x))),
             (u.y < 0.5) ? (sqrt(2.0 * u.y) - 0.5) : (1.5 - sqrt(2.0 * (1.0 - u.y)))
         );
-        jitter = tent;
+        jitter = 0.5 + 0.50 * (tent - 0.5);
     } else if (dofActive || (uSettings.flags & RF_DENOISER) != 0u) {
         jitter = halton23(uSettings.frameIndex);
     } else {
