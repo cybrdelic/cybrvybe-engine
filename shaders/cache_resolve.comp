@@ -13,16 +13,16 @@ void main() {
         float invScale = 1.0 / (32.0 * float(cell.sampleCount));
         vec3 newRad = vec3(float(cell.accumR), float(cell.accumG), float(cell.accumB)) * invScale;
         if (isFiniteVec3(newRad)) {
-            float alpha = (cell.resolvedRad.w < 0.05) ? 1.0 : max(0.26, 1.0 / (1.0 + cell.resolvedRad.w * 3.0));
+            float alpha = (cell.resolvedRad.w < 0.05) ? 1.0 : max(0.08, 1.0 / (1.0 + cell.resolvedRad.w * 10.0));
             cell.resolvedRad.rgb = mix(cell.resolvedRad.rgb, newRad, alpha);
-            cell.resolvedRad.w = min(1.0, cell.resolvedRad.w + 0.22);
+            cell.resolvedRad.w = min(1.0, cell.resolvedRad.w + 0.12);
         }
         cell.accumR = 0u;
         cell.accumG = 0u;
         cell.accumB = 0u;
         cell.sampleCount = 0u;
     } else {
-        cell.resolvedRad.w *= 0.992;
+        cell.resolvedRad.w *= 0.996;
         if (cell.resolvedRad.w < 0.02) {
             cell.resolvedRad = vec4(0.0);
             cell.keyTag = 0u;

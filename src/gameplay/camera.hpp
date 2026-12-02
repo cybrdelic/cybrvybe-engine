@@ -83,6 +83,8 @@ private:
     glm::mat4 m_view{1.0f};
     glm::mat4 m_proj{1.0f};
     glm::mat4 m_prevViewProj{1.0f};
+    glm::vec3 m_prevPosition{0.0f};
+    glm::vec3 m_currBasisPos{0.0f};
     bool m_hasPrev = false;
     bool m_dirtyMotion = true;
 };

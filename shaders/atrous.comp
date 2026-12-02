@@ -172,7 +172,8 @@ void main() {
     float cSpecLum  = fireflyMetric(cSpec.rgb);
     float specRefLum = max(cSpecLum, min(nbSpecMeanEst * 1.35, max(cSpecLum, lMax * 0.02) * 2.5));
     float relDiffFloor = isCloth ? 0.24 : (isFoliage ? 0.12 : ((uSettings.accumFrameCount > 1u) ? 0.16 : 0.22));
-    float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.022, centerLum * relDiffFloor)) * sampleTaper * hitScale;
+    float disoccBoost = (uSettings.accumFrameCount <= 1u) ? mix(1.45, 1.0, clamp((pixHistLen - 1.0) / 2.5, 0.0, 1.0)) : 1.0;
+    float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.022, centerLum * relDiffFloor)) * sampleTaper * hitScale * disoccBoost;
     float phiSpec   = max(lMax * 0.014, specRefLum * (0.38 + centerRough * 0.72)) * sampleTaper * passTaper;
 
     const float kernel[2] = float[2](1.0, 0.5);

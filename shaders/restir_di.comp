@@ -192,14 +192,18 @@ void main() {
                 }
             }
 
-            // Temporal Reservoir Reuse (validated against geometric normal to survive normal-mapped stone)
+            // Temporal Reservoir Reuse (validated against geometric normal & prev-camera distance)
             if (uSettings.frameIndex > 0u) {
-                vec2 prevPixel = (vec2(px) + 0.5) - mot.xy * vec2(uSettings.width, uSettings.height);
-                ivec2 prevPx = ivec2(round(prevPixel - 0.5));
+                vec2 jitDiff = ((uSettings.accumFrameCount <= 1u) && ((uSettings.flags & RF_DENOISER) != 0u))
+                    ? (halton23(uSettings.frameIndex) - halton23(uSettings.frameIndex - 1u))
+                    : vec2(0.0);
+                vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
+                ivec2 prevPx = ivec2(round(prevBase));
                 if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
                     vec4 prevND = imageLoad(uPrevNormalDepth, prevPx);
                     float nDot = dot(geomN, normalize(prevND.xyz));
-                    float dDiff = abs(nd.w - prevND.w) / max(0.25, nd.w);
+                    float expectedPrevDist = length(posDepth.xyz - uCam.prevPosition.xyz);
+                    float dDiff = abs(expectedPrevDist - prevND.w) / max(0.25, expectedPrevDist);
                     if (nDot >= 0.90 && dDiff <= 0.08) {
                         uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
                         DIReservoirGPU prevR = diResPrev[prevIdx];

@@ -137,6 +137,7 @@ layout(set = 0, binding = 0, std140) uniform CameraUBO {
     vec4 forward;  // xyz = forward, w = fStop
     vec4 right;    // xyz = right, w = focusDistance
     vec4 up;       // xyz = up, w = sensorHeightMm
+    vec4 prevPosition;
 } uCam;
 
 layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
@@ -298,7 +299,8 @@ bool isFiniteVec3(vec3 v) {
 
 // Distance-adaptive spatial hash + collision checksum tag for World-Space Radiance Cache (NRC / RTXGI-style)
 uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
-    float dist = max(1.0, length(worldPos - camPos));
+    vec3 camAnchor = floor(camPos / 4.0 + 0.5) * 4.0;
+    float dist = max(1.0, length(worldPos - camAnchor));
     uint lod = uint(clamp(floor(log2(dist * 0.25 + 1.0)), 0.0, 3.0));
     float cellSize = clamp(0.10 * exp2(float(lod)), 0.10, 0.90);
     ivec3 ip = ivec3(floor(worldPos / cellSize));

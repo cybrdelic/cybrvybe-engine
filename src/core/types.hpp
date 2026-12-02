@@ -149,7 +149,7 @@ struct alignas(16) ExposureStateGPU {
 };
 static_assert(sizeof(ExposureStateGPU) == 16, "ExposureStateGPU must be 16 bytes");
 
-// 384 bytes
+// 400 bytes
 struct alignas(16) CameraUBO {
     glm::mat4 view{1.0f};
     glm::mat4 proj{1.0f};
@@ -157,12 +157,13 @@ struct alignas(16) CameraUBO {
     glm::mat4 invProj{1.0f};
     glm::mat4 prevViewProj{1.0f};
 
-    glm::vec4 position{0.0f, 2.0f, 6.0f, 0.0f}; // xyz = pos, w = focalLengthMm
-    glm::vec4 forward{0.0f, 0.0f, -1.0f, 0.0f}; // xyz = forward, w = fStop
-    glm::vec4 right{1.0f, 0.0f, 0.0f, 0.0f};    // xyz = right, w = focusDistance
-    glm::vec4 up{0.0f, 1.0f, 0.0f, 0.0f};       // xyz = up, w = sensorHeightMm
+    glm::vec4 position{0.0f, 2.0f, 6.0f, 0.0f};     // xyz = pos, w = focalLengthMm
+    glm::vec4 forward{0.0f, 0.0f, -1.0f, 0.0f};     // xyz = forward, w = fStop
+    glm::vec4 right{1.0f, 0.0f, 0.0f, 0.0f};        // xyz = right, w = focusDistance
+    glm::vec4 up{0.0f, 1.0f, 0.0f, 0.0f};           // xyz = up, w = sensorHeightMm
+    glm::vec4 prevPosition{0.0f, 2.0f, 6.0f, 0.0f}; // xyz = prev frame camera world pos
 };
-static_assert(sizeof(CameraUBO) == 384, "CameraUBO must be 384 bytes");
+static_assert(sizeof(CameraUBO) == 400, "CameraUBO must be 400 bytes");
 
 // 176 bytes
 struct alignas(16) RenderSettingsUBO {

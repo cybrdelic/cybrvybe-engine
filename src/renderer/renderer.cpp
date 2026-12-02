@@ -178,6 +178,7 @@ void Renderer::resetCacheAndExposure(f32 initialEV100) {
     }
     m_frameIndex = 0;
     m_accumFrameCount = 1;
+    m_stillFrames = 0;
 }
 
 ExposureStateGPU Renderer::readExposureState() const {
@@ -245,7 +246,11 @@ bool Renderer::createDescriptorsAndPipelines() {
         {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {24, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {25, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {25, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {26, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {27, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {29, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo s1CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s1CI.bindingCount = static_cast<u32>(std::size(s1Bindings));
@@ -263,26 +268,30 @@ bool Renderer::createDescriptorsAndPipelines() {
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s2CI, nullptr, &m_set2Layout));
 
     VkDescriptorPoolSize poolSizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 8},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32},
-        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 4},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 64}
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},
+        {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 8},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128}
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 32;
+    dpci.maxSets = 48;
     dpci.poolSizeCount = static_cast<u32>(std::size(poolSizes));
     dpci.pPoolSizes = poolSizes;
     AETHER_CHECK_VK(vkCreateDescriptorPool(m_ctx.device(), &dpci, nullptr, &m_descPool));
 
+    VkDescriptorSetLayout s0Layouts[2] = {m_set0Layout, m_set0Layout};
+    VkDescriptorSetLayout s1Layouts[2] = {m_set1Layout, m_set1Layout};
     VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     dsai.descriptorPool = m_descPool;
-    dsai.descriptorSetCount = 1;
-    dsai.pSetLayouts = &m_set0Layout;
-    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, &m_set0));
+    dsai.descriptorSetCount = 2;
+    dsai.pSetLayouts = s0Layouts;
+    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, m_set0.data()));
 
-    dsai.pSetLayouts = &m_set1Layout;
-    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, &m_set1));
+    dsai.pSetLayouts = s1Layouts;
+    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, m_set1.data()));
+
+    dsai.descriptorSetCount = 1;
 
     for (u32 i = 0; i < BLOOM_MIPS; ++i) {
         dsai.pSetLayouts = &m_set2Layout;
@@ -403,10 +412,14 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_normalDepth     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
     m_prevNormalDepth = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
     m_motionId        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_historyRadiance = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_specHistory     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_historyMoments  = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_denoisePing     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_historyRadiance    = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_historyRadiancePrev= createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_specHistory        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_specHistoryPrev    = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_historyMoments     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_historyMomentsPrev = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_currNormalDepthOut = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_denoisePing        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
     m_denoisePong     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
     m_specPing        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
     m_specPong        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
@@ -422,7 +435,7 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_diReservoirPrev = createBuffer(m_ctx, resBufSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
     VkDeviceSize giBufSz = static_cast<VkDeviceSize>(rw) * rh * sizeof(GIReservoirGPU);
-    m_giReservoirCurr = createBuffer(m_ctx, giBufSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    m_giReservoirCurr = createBuffer(m_ctx, giBufSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
     m_giReservoirPrev = createBuffer(m_ctx, giBufSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
@@ -465,8 +478,12 @@ void Renderer::destroyResolutionImages() {
     destroyImage(m_ctx, m_prevNormalDepth);
     destroyImage(m_ctx, m_motionId);
     destroyImage(m_ctx, m_historyRadiance);
+    destroyImage(m_ctx, m_historyRadiancePrev);
     destroyImage(m_ctx, m_specHistory);
+    destroyImage(m_ctx, m_specHistoryPrev);
     destroyImage(m_ctx, m_historyMoments);
+    destroyImage(m_ctx, m_historyMomentsPrev);
+    destroyImage(m_ctx, m_currNormalDepthOut);
     destroyImage(m_ctx, m_denoisePing);
     destroyImage(m_ctx, m_denoisePong);
     destroyImage(m_ctx, m_specPing);
@@ -480,48 +497,61 @@ void Renderer::destroyResolutionImages() {
 }
 
 void Renderer::updateStaticDescriptorBindings() {
-    struct ImgBind { u32 binding; VkImageView view; };
-    ImgBind storageBinds[] = {
-        {0,  m_rawRadiance.view},     {1,  m_albedo.view},       {2,  m_normalDepth.view},
-        {3,  m_motionId.view},        {4,  m_historyRadiance.view},{5,  m_historyMoments.view},
-        {6,  m_denoisePing.view},     {7,  m_denoisePong.view},  {8,  m_currMoments.view},
-        {9,  m_outputLDR.view},       {11, m_gPosDepth.view},    {12, m_gGeomNormal.view},
-        {13, m_prevNormalDepth.view}, {14, m_directRadiance.view},
-        {17, m_specRaw.view},         {18, m_specHistory.view},  {19, m_specPing.view},
-        {20, m_specPong.view},        {22, m_directSpec.view},   {23, m_albedoHistory.view},
-        {25, m_taaCurr.view}
-    };
-    VkDescriptorImageInfo imgInfos[32]{};
-    VkWriteDescriptorSet writes[32]{};
-    u32 wc = 0;
-    for (const auto& sb : storageBinds) {
-        imgInfos[wc] = {VK_NULL_HANDLE, sb.view, VK_IMAGE_LAYOUT_GENERAL};
-        writes[wc].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[wc].dstSet = m_set1;
-        writes[wc].dstBinding = sb.binding;
-        writes[wc].descriptorCount = 1;
-        writes[wc].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        writes[wc].pImageInfo = &imgInfos[wc];
-        ++wc;
+    for (u32 p = 0; p < 2; ++p) {
+        VkImageView histWriteV = (p == 0) ? m_historyRadiance.view : m_historyRadiancePrev.view;
+        VkImageView histReadV  = (p == 0) ? m_historyRadiancePrev.view : m_historyRadiance.view;
+        VkImageView momWriteV  = (p == 0) ? m_historyMoments.view : m_historyMomentsPrev.view;
+        VkImageView momReadV   = (p == 0) ? m_historyMomentsPrev.view : m_historyMoments.view;
+        VkImageView specWriteV = (p == 0) ? m_specHistory.view : m_specHistoryPrev.view;
+        VkImageView specReadV  = (p == 0) ? m_specHistoryPrev.view : m_specHistory.view;
+        VkImageView ndWriteV   = (p == 0) ? m_currNormalDepthOut.view : m_prevNormalDepth.view;
+        VkImageView ndReadV    = (p == 0) ? m_prevNormalDepth.view : m_currNormalDepthOut.view;
+
+        struct ImgBind { u32 binding; VkImageView view; };
+        ImgBind storageBinds[] = {
+            {0,  m_rawRadiance.view}, {1,  m_albedo.view},       {2,  m_normalDepth.view},
+            {3,  m_motionId.view},    {4,  histWriteV},          {5,  momWriteV},
+            {6,  m_denoisePing.view}, {7,  m_denoisePong.view},  {8,  m_currMoments.view},
+            {9,  m_outputLDR.view},   {11, m_gPosDepth.view},    {12, m_gGeomNormal.view},
+            {13, ndReadV},            {14, m_directRadiance.view},
+            {17, m_specRaw.view},     {18, specWriteV},          {19, m_specPing.view},
+            {20, m_specPong.view},    {22, m_directSpec.view},   {23, m_albedoHistory.view},
+            {25, m_taaCurr.view},     {26, histReadV},
+            {27, specReadV},          {28, momReadV},
+            {29, ndWriteV}
+        };
+        VkDescriptorImageInfo imgInfos[40]{};
+        VkWriteDescriptorSet writes[40]{};
+        u32 wc = 0;
+        for (const auto& sb : storageBinds) {
+            imgInfos[wc] = {VK_NULL_HANDLE, sb.view, VK_IMAGE_LAYOUT_GENERAL};
+            writes[wc].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[wc].dstSet = m_set1[p];
+            writes[wc].dstBinding = sb.binding;
+            writes[wc].descriptorCount = 1;
+            writes[wc].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            writes[wc].pImageInfo = &imgInfos[wc];
+            ++wc;
+        }
+
+        auto addSampler = [&](u32 binding, VkImageView view) {
+            imgInfos[wc] = {m_clampSampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            writes[wc].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[wc].dstSet = m_set1[p];
+            writes[wc].dstBinding = binding;
+            writes[wc].descriptorCount = 1;
+            writes[wc].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[wc].pImageInfo = &imgInfos[wc];
+            ++wc;
+        };
+        addSampler(10, m_bloomMips[0].view);
+        addSampler(15, m_denoisePong.view);
+        addSampler(16, m_albedo.view);
+        addSampler(21, m_specPong.view);
+        addSampler(24, m_taaHistory.view);
+
+        vkUpdateDescriptorSets(m_ctx.device(), wc, writes, 0, nullptr);
     }
-
-    auto addSampler = [&](u32 binding, VkImageView view) {
-        imgInfos[wc] = {m_clampSampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-        writes[wc].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        writes[wc].dstSet = m_set1;
-        writes[wc].dstBinding = binding;
-        writes[wc].descriptorCount = 1;
-        writes[wc].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        writes[wc].pImageInfo = &imgInfos[wc];
-        ++wc;
-    };
-    addSampler(10, m_bloomMips[0].view);
-    addSampler(15, m_denoisePong.view);
-    addSampler(16, m_albedo.view);
-    addSampler(21, m_specPong.view);
-    addSampler(24, m_taaHistory.view);
-
-    vkUpdateDescriptorSets(m_ctx.device(), wc, writes, 0, nullptr);
 
     for (u32 i = 0; i < BLOOM_MIPS; ++i) {
         VkImageView downSrc = (i == 0) ? m_denoisePong.view : m_bloomMips[i - 1].view;
@@ -702,6 +732,7 @@ void Renderer::syncSceneResources(Scene& scene) {
 
 void Renderer::resetAccumulation() {
     m_accumFrameCount = 1;
+    m_stillFrames = 0;
 }
 
 void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt) {
@@ -791,50 +822,54 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
 }
 
 void Renderer::updateSet0Bindings() {
-    VkDescriptorBufferInfo bufInfos[11] = {
-        {m_cameraUBO.buffer, 0, sizeof(CameraUBO)},
-        {m_settingsUBO.buffer, 0, sizeof(RenderSettingsUBO)},
-        {m_materialSSBO.buffer, 0, m_materialSSBO.size},
-        {m_instanceSSBO.buffer, 0, m_instanceSSBO.size},
-        {m_emissiveSSBO.buffer, 0, m_emissiveSSBO.size},
-        {m_diReservoirCurr.buffer, 0, m_diReservoirCurr.size},
-        {m_diReservoirPrev.buffer, 0, m_diReservoirPrev.size},
-        {m_radianceCacheSSBO.buffer, 0, m_radianceCacheSSBO.size},
-        {m_exposureSSBO.buffer, 0, m_exposureSSBO.size},
-        {m_giReservoirCurr.buffer, 0, m_giReservoirCurr.size},
-        {m_giReservoirPrev.buffer, 0, m_giReservoirPrev.size}
-    };
-    VkWriteDescriptorSet s0Writes[14]{};
-    s0Writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
-    s0Writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
-    s0Writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[2]};
-    s0Writes[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[3]};
-    s0Writes[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[4]};
-
     VkAccelerationStructureKHR tlasHandle = m_accel.tlas();
     VkWriteDescriptorSetAccelerationStructureKHR asWrite{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
     asWrite.accelerationStructureCount = 1;
     asWrite.pAccelerationStructures = &tlasHandle;
-    s0Writes[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, m_set0, 5, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
 
     std::vector<VkDescriptorImageInfo> texInfos;
     u32 texCount = std::min<u32>(512, static_cast<u32>(m_sceneTextures.size()));
     for (u32 i = 0; i < texCount; ++i) {
         texInfos.push_back({m_linearSampler, m_sceneTextures[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
     }
-    s0Writes[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 6, 0, texCount, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texInfos.data()};
-
-    s0Writes[7]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 7,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[5]};
-    s0Writes[8]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 8,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[6]};
-    s0Writes[9]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 9,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[7]};
-    s0Writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[8]};
-    s0Writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[9]};
-    s0Writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[10]};
-
     VkDescriptorImageInfo envInfo{m_envSampler, (m_envMap.view ? m_envMap.view : m_defaultEnvMap.view), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    s0Writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_set0, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &envInfo};
 
-    vkUpdateDescriptorSets(m_ctx.device(), 14, s0Writes, 0, nullptr);
+    for (u32 p = 0; p < 2; ++p) {
+        const GpuBuffer& giCurr = (p == 0) ? m_giReservoirCurr : m_giReservoirPrev;
+        const GpuBuffer& giPrev = (p == 0) ? m_giReservoirPrev : m_giReservoirCurr;
+
+        VkDescriptorBufferInfo bufInfos[11] = {
+            {m_cameraUBO.buffer, 0, sizeof(CameraUBO)},
+            {m_settingsUBO.buffer, 0, sizeof(RenderSettingsUBO)},
+            {m_materialSSBO.buffer, 0, m_materialSSBO.size},
+            {m_instanceSSBO.buffer, 0, m_instanceSSBO.size},
+            {m_emissiveSSBO.buffer, 0, m_emissiveSSBO.size},
+            {m_diReservoirCurr.buffer, 0, m_diReservoirCurr.size},
+            {m_diReservoirPrev.buffer, 0, m_diReservoirPrev.size},
+            {m_radianceCacheSSBO.buffer, 0, m_radianceCacheSSBO.size},
+            {m_exposureSSBO.buffer, 0, m_exposureSSBO.size},
+            {giCurr.buffer, 0, giCurr.size},
+            {giPrev.buffer, 0, giPrev.size}
+        };
+        VkDescriptorSet s0 = m_set0[p];
+        VkWriteDescriptorSet s0Writes[14]{};
+        s0Writes[0]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 0,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
+        s0Writes[1]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 1,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
+        s0Writes[2]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 2,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[2]};
+        s0Writes[3]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 3,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[3]};
+        s0Writes[4]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 4,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[4]};
+        s0Writes[5]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, s0, 5, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
+        s0Writes[6]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 6,  0, texCount, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texInfos.data()};
+        s0Writes[7]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 7,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[5]};
+        s0Writes[8]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 8,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[6]};
+        s0Writes[9]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 9,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[7]};
+        s0Writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[8]};
+        s0Writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[9]};
+        s0Writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[10]};
+        s0Writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &envInfo};
+
+        vkUpdateDescriptorSets(m_ctx.device(), 14, s0Writes, 0, nullptr);
+    }
 }
 
 void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings) {
@@ -842,6 +877,18 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     u32 gy = (m_renderHeight + 7) / 8;
     u32 outGx = (m_width + 7) / 8;
     u32 outGy = (m_height + 7) / 8;
+
+    const u32 p = m_frameIndex & 1u;
+    VkDescriptorSet s0 = m_set0[p];
+    VkDescriptorSet s1 = m_set1[p];
+    GpuImage* ndRead    = (p == 0) ? &m_prevNormalDepth : &m_currNormalDepthOut;
+    GpuImage* ndWrite   = (p == 0) ? &m_currNormalDepthOut : &m_prevNormalDepth;
+    GpuImage* histRead  = (p == 0) ? &m_historyRadiancePrev : &m_historyRadiance;
+    GpuImage* histWrite = (p == 0) ? &m_historyRadiance : &m_historyRadiancePrev;
+    GpuImage* specRead  = (p == 0) ? &m_specHistoryPrev : &m_specHistory;
+    GpuImage* specWrite = (p == 0) ? &m_specHistory : &m_specHistoryPrev;
+    GpuImage* momRead   = (p == 0) ? &m_historyMomentsPrev : &m_historyMoments;
+    GpuImage* momWrite  = (p == 0) ? &m_historyMoments : &m_historyMomentsPrev;
 
     f32 ev100 = camera.autoExposure ? readExposureState().adaptedEV100 : camera.computeManualEV100();
     f32 bloomThresholdNits = 3.2f * 1.2f * std::exp2(ev100);
@@ -857,20 +904,20 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
         }, [&](VkCommandBuffer c) {
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_gbufferPipe);
-            VkDescriptorSet sets[2] = {m_set0, m_set1};
+            VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
             vkCmdDispatch(c, gx, gy, 1);
         });
 
         m_renderGraph.addPass("ReSTIR_DI_Init", {
-            {&m_gPosDepth,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_gGeomNormal,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_normalDepth,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_motionId,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_prevNormalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
+            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {ndRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
         }, [&](VkCommandBuffer c) {
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirDIPipe);
-            VkDescriptorSet sets[2] = {m_set0, m_set1};
+            VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
             i32 pass = 0;
             vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &pass);
@@ -892,7 +939,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             {&m_directSpec,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
         }, [&](VkCommandBuffer c) {
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirDIPipe);
-            VkDescriptorSet sets[2] = {m_set0, m_set1};
+            VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
             i32 pass = 1;
             vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &pass);
@@ -910,7 +957,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_directSpec,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
     }, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtracePipe);
-        VkDescriptorSet sets[2] = {m_set0, m_set1};
+        VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
         vkCmdDispatch(c, gx, gy, 1);
     });
@@ -928,7 +975,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             vkCmdPipelineBarrier2(c, &dep);
 
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_cacheResolvePipe);
-            VkDescriptorSet sets[2] = {m_set0, m_set1};
+            VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
             vkCmdDispatch(c, RADIANCE_CACHE_SIZE / 64, 1, 1);
         });
@@ -936,9 +983,11 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
 
     if (settings.restirDIEnabled && settings.restirGIEnabled) {
         m_renderGraph.addPass("ReSTIR_GI_Temp", {
-            {&m_gPosDepth,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_gGeomNormal,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_prevNormalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
+            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {ndRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
         }, [&](VkCommandBuffer c) {
             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -951,7 +1000,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             vkCmdPipelineBarrier2(c, &dep);
 
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirGIPipe);
-            VkDescriptorSet sets[2] = {m_set0, m_set1};
+            VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
             i32 pass = 0;
             vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &pass);
@@ -973,7 +1022,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             vkCmdPipelineBarrier2(c, &dep);
 
             vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirGIPipe);
-            VkDescriptorSet sets[2] = {m_set0, m_set1};
+            VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
             i32 pass = 1;
             vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &pass);
@@ -982,24 +1031,28 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     }
 
     m_renderGraph.addPass("TemporalSVGF", {
-        {&m_rawRadiance,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_specRaw,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_albedo,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_albedoHistory,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_gPosDepth,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_gGeomNormal,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_normalDepth,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_motionId,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_historyRadiance, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_specHistory,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_historyMoments,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_prevNormalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_denoisePong,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_specPong,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_currMoments,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        {&m_rawRadiance,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {&m_specRaw,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {&m_albedo,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {&m_albedoHistory, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {&m_gPosDepth,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {&m_gGeomNormal,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {&m_normalDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {&m_motionId,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {histRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {specRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {momRead,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {ndRead,           VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {histWrite,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {specWrite,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {momWrite,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {ndWrite,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {&m_denoisePong,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {&m_specPong,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+        {&m_currMoments,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
     }, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_temporalPipe);
-        VkDescriptorSet sets[2] = {m_set0, m_set1};
+        VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
         vkCmdDispatch(c, gx, gy, 1);
     });
@@ -1016,7 +1069,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_specPong,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
     }, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipe);
-        VkDescriptorSet sets[2] = {m_set0, m_set1};
+        VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeLayout, 0, 2, sets, 0, nullptr);
         const int steps[6] = {1, 2, 4, 8, 12, 3};
         for (int p = 0; p < 6; ++p) {
@@ -1043,7 +1096,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
     }, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_autoExposurePipe);
-        VkDescriptorSet sets[2] = {m_set0, m_set1};
+        VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
         vkCmdDispatch(c, 1, 1, 1);
     });
@@ -1063,9 +1116,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 bAccess.push_back({&m_albedo, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
                 bAccess.push_back({&m_specPong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
             }
-            m_renderGraph.addPass("BloomDown", bAccess, [&, i, srcW, srcH, dstImg, bloomThresholdNits](VkCommandBuffer c) {
+            m_renderGraph.addPass("BloomDown", bAccess, [&, i, srcW, srcH, dstImg, bloomThresholdNits, s0, s1](VkCommandBuffer c) {
                 vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_bloomDownPipe);
-                VkDescriptorSet sets[3] = {m_set0, m_set1, m_bloomDownSets[i]};
+                VkDescriptorSet sets[3] = {s0, s1, m_bloomDownSets[i]};
                 vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_bloomPipeLayout, 0, 3, sets, 0, nullptr);
                 struct { i32 mip, sw, sh; f32 thresh; } pc{static_cast<i32>(i), srcW, srcH, bloomThresholdNits};
                 vkCmdPushConstants(c, m_bloomPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -1082,9 +1135,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             m_renderGraph.addPass("BloomUp", {
                 {srcImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
                 {dstImg, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-            }, [&, i, srcW, srcH, dstImg](VkCommandBuffer c) {
+            }, [&, i, srcW, srcH, dstImg, s0, s1](VkCommandBuffer c) {
                 vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_bloomUpPipe);
-                VkDescriptorSet sets[3] = {m_set0, m_set1, m_bloomUpSets[i]};
+                VkDescriptorSet sets[3] = {s0, s1, m_bloomUpSets[i]};
                 vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_bloomPipeLayout, 0, 3, sets, 0, nullptr);
                 struct { i32 mip, sw, sh; f32 radius; } pc{i, srcW, srcH, 1.3f};
                 vkCmdPushConstants(c, m_bloomPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -1099,6 +1152,8 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_albedo,       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
         {&m_normalDepth,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
         {&m_motionId,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {&m_currMoments,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+        {&m_gPosDepth,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
         {&m_rawRadiance,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
         {&m_bloomMips[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
         {&m_taaHistory,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
@@ -1106,7 +1161,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_outputLDR,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
     }, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_tonemapPipe);
-        VkDescriptorSet sets[2] = {m_set0, m_set1};
+        VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
         vkCmdDispatch(c, outGx, outGy, 1);
     });
@@ -1234,9 +1289,12 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     syncSceneResources(scene);
 
     if (!settings.progressiveAccum || camera.movedSinceLastFrame() || sceneSimulating) {
+        m_stillFrames = 0;
         m_accumFrameCount = 1;
     } else {
-        ++m_accumFrameCount;
+        ++m_stillFrames;
+        if (m_stillFrames > 6u) ++m_accumFrameCount;
+        else m_accumFrameCount = 1;
     }
     camera.clearMotionFlag();
 

@@ -179,6 +179,7 @@ private:
     f32 m_activeRenderScale = 1.0f;
     u32 m_frameIndex = 0;
     u32 m_accumFrameCount = 1;
+    u32 m_stillFrames = 0;
 
     VkSampler m_linearSampler = VK_NULL_HANDLE;
     VkSampler m_clampSampler = VK_NULL_HANDLE;
@@ -220,8 +221,12 @@ private:
     GpuImage m_prevNormalDepth{};
     GpuImage m_motionId{};
     GpuImage m_historyRadiance{};
+    GpuImage m_historyRadiancePrev{};
     GpuImage m_specHistory{};
+    GpuImage m_specHistoryPrev{};
     GpuImage m_historyMoments{};
+    GpuImage m_historyMomentsPrev{};
+    GpuImage m_currNormalDepthOut{};
     GpuImage m_denoisePing{};
     GpuImage m_denoisePong{};
     GpuImage m_specPing{};
@@ -238,8 +243,8 @@ private:
     VkDescriptorSetLayout m_set0Layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_set1Layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_set2Layout = VK_NULL_HANDLE;
-    VkDescriptorSet m_set0 = VK_NULL_HANDLE;
-    VkDescriptorSet m_set1 = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> m_set0{};
+    std::array<VkDescriptorSet, 2> m_set1{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomDownSets{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomUpSets{};
 

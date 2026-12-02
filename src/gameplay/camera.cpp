@@ -162,10 +162,13 @@ void PhysicalCamera::updateBasis(u32 width, u32 height) {
 
     if (!m_hasPrev) {
         m_prevViewProj = m_proj * m_view;
+        m_prevPosition = position;
         m_hasPrev = true;
     } else {
         m_prevViewProj = prevVP;
+        m_prevPosition = m_currBasisPos;
     }
+    m_currBasisPos = position;
 }
 
 void PhysicalCamera::fillUBO(CameraUBO& out) const {
@@ -179,6 +182,7 @@ void PhysicalCamera::fillUBO(CameraUBO& out) const {
     out.forward = glm::vec4(m_forward, fStop);
     out.right = glm::vec4(m_right, focusDistance);
     out.up = glm::vec4(m_up, sensorHeightMm);
+    out.prevPosition = glm::vec4(m_prevPosition, 0.0f);
 }
 
 } // namespace aether

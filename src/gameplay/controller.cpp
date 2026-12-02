@@ -226,9 +226,10 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         f32 targetPitchTilt = cam.droneCinemaStabilizer ? (-fwdInput * 3.0f) : (-fwdInput * 7.5f);
         f32 tiltAlpha = 1.0f - std::exp(-8.0f * safeDt);
         f32 prevRoll = cam.droneRollDeg;
+        f32 prevPitchTilt = cam.dronePitchTiltDeg;
         cam.droneRollDeg += (targetRoll - cam.droneRollDeg) * tiltAlpha;
         cam.dronePitchTiltDeg += (targetPitchTilt - cam.dronePitchTiltDeg) * tiltAlpha;
-        if (std::abs(cam.droneRollDeg - prevRoll) > 1e-3f) cam.markMoved();
+        if (std::abs(cam.droneRollDeg - prevRoll) > 1e-3f || std::abs(cam.dronePitchTiltDeg - prevPitchTilt) > 1e-3f) cam.markMoved();
     }
     // 3. PLAY / PHYSICS MODE (LMB fires sphere, RMB grabs physics objects, WASD/Arrows move)
     else {

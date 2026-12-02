@@ -9,8 +9,10 @@ layout(set = 1, binding = 1, rgba16f) uniform readonly image2D uAlbedo;
 layout(set = 1, binding = 2, rgba32f) uniform readonly image2D uNormalDepth;
 layout(set = 1, binding = 3, rgba32f) uniform readonly image2D uMotionId;
 layout(set = 1, binding = 7, rgba32f) uniform readonly image2D uDenoisePong;
+layout(set = 1, binding = 8, rgba32f) uniform readonly image2D uCurrMoments;
 layout(set = 1, binding = 9, rgba16f) uniform writeonly image2D uOutputLDR;
 layout(set = 1, binding = 10) uniform sampler2D uBloomTex;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 15) uniform sampler2D uDenoisePongSampler;
 layout(set = 1, binding = 16) uniform sampler2D uAlbedoSampler;
 layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
@@ -172,12 +174,22 @@ vec3 linearNitsToPQ(vec3 rec709Linear, float paperWhiteNits) {
     return pow((c1 + c2 * Lm1) / (1.0 + c3 * Lm1), vec3(m2));
 }
 
+vec3 fetchModHDR(ivec2 ip) {
+    return texelFetch(uDenoisePongSampler, ip, 0).rgb * texelFetch(uAlbedoSampler, ip, 0).rgb
+         + texelFetch(uSpecPongSampler, ip, 0).rgb;
+}
+
 vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
-    vec3 alb = (isCenter && uSettings.renderScale < 0.99)
-        ? sampleCatmullRom(uAlbedoSampler, sampleUv, vec2(uSettings.width, uSettings.height))
-        : texture(uAlbedoSampler, sampleUv).rgb;
-    return texture(uDenoisePongSampler, sampleUv).rgb * alb
-         + texture(uSpecPongSampler, sampleUv).rgb;
+    ivec2 iSize = ivec2(int(uSettings.width), int(uSettings.height));
+    vec2 fpos = sampleUv * vec2(iSize) - 0.5;
+    ivec2 ip00 = clamp(ivec2(floor(fpos)), ivec2(0), iSize - 1);
+    ivec2 ip11 = clamp(ip00 + ivec2(1, 1), ivec2(0), iSize - 1);
+    vec2 f = clamp(fpos - floor(fpos), vec2(0.0), vec2(1.0));
+    vec3 c00 = fetchModHDR(ip00);
+    vec3 c10 = fetchModHDR(ivec2(ip11.x, ip00.y));
+    vec3 c01 = fetchModHDR(ivec2(ip00.x, ip11.y));
+    vec3 c11 = fetchModHDR(ip11);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
 vec3 flareHotspot(vec2 fUv, float thresh, float cap) {
@@ -282,17 +294,39 @@ vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, v
     }
 }
 
+shared vec3 sDisp[10][10];
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 outSize = imageSize(uOutputLDR);
-    if (px.x >= outSize.x || px.y >= outSize.y) return;
 
-    vec2 uv = (vec2(px) + 0.5) / vec2(outSize);
     bool hasHaltonJitter = ((uSettings.flags & RF_RESTIR_DI) != 0u) && (uSettings.accumFrameCount <= 1u)
                         && (((uSettings.flags & RF_DENOISER) != 0u) || ((uSettings.flags & RF_DOF) != 0u));
     vec2 jitterUv = hasHaltonJitter
         ? ((halton23(uSettings.frameIndex) - 0.5) / vec2(uSettings.width, uSettings.height))
         : vec2(0.0);
+
+    float ev = ((uSettings.flags & RF_AUTO_EXPOSURE) != 0u) ? uExposure.adaptedEV100 : uSettings.exposureEV100;
+    float lMax = max(1e-4, 1.2 * exp2(ev));
+    float exposure = (1.0 / lMax) * exp2(uSettings.exposureCompensation);
+
+    // Cooperative 10x10 shared-memory tile evaluation (all 64 threads participate before barrier)
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8;
+    if (uSettings.debugView == 0u) {
+        for (uint ti = gl_LocalInvocationIndex; ti < 100u; ti += 64u) {
+            uint ty = ti / 10u;
+            uint tx = ti - ty * 10u;
+            ivec2 tPx = clamp(wgOrigin + ivec2(int(tx) - 1, int(ty) - 1), ivec2(0), outSize - 1);
+            vec2 tUv = (vec2(tPx) + 0.5) / vec2(outSize);
+            vec2 tSampleUv = clamp(tUv - jitterUv, vec2(0.0005), vec2(0.9995));
+            sDisp[ty][tx] = evaluateDisplay(tSampleUv, exposure, lMax, false, vec2(0.0));
+        }
+    }
+    barrier();
+
+    if (px.x >= outSize.x || px.y >= outSize.y) return;
+
+    vec2 uv = (vec2(px) + 0.5) / vec2(outSize);
     vec2 sampleUv = clamp(uv - jitterUv, vec2(0.0005), vec2(0.9995));
     ivec2 internalPx = clamp(ivec2(sampleUv * vec2(uSettings.width, uSettings.height)),
                              ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
@@ -302,7 +336,22 @@ void main() {
     vec4 denoisedDiff = texture(uDenoisePongSampler, sampleUv);
     vec3 raw = imageLoad(uRawRadiance, internalPx).rgb;
     vec3 rawSpec = imageLoad(uSpecRaw, internalPx).rgb;
-    vec2 motionUv = imageLoad(uMotionId, internalPx).xy;
+
+    // 3x3 closest-depth velocity dilation (eliminates foreground/background silhouette tearing in TAAU)
+    ivec2 bestVelPx = internalPx;
+    float bestDepth = 1e30;
+    for (int vdy = -1; vdy <= 1; ++vdy) {
+        for (int vdx = -1; vdx <= 1; ++vdx) {
+            ivec2 vq = clamp(internalPx + ivec2(vdx, vdy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+            float vd = imageLoad(uGPosDepth, vq).w;
+            if (vd > 0.0 && vd < bestDepth) {
+                bestDepth = vd;
+                bestVelPx = vq;
+            }
+        }
+    }
+    vec2 motionUv = imageLoad(uMotionId, bestVelPx).xy;
+    float pixHistLen = max(1.0, imageLoad(uCurrMoments, internalPx).w);
 
     if (uSettings.debugView == 1u) {
         imageStore(uOutputLDR, px, vec4(linearToSRGB(albedo), 1.0));
@@ -324,10 +373,6 @@ void main() {
         return;
     }
 
-    float ev = ((uSettings.flags & RF_AUTO_EXPOSURE) != 0u) ? uExposure.adaptedEV100 : uSettings.exposureEV100;
-    float lMax = max(1e-4, 1.2 * exp2(ev));
-    float exposure = (1.0 / lMax) * exp2(uSettings.exposureCompensation);
-
     if (uSettings.debugView == 6u) {
         vec3 hdr = (raw * albedo + rawSpec);
         if ((uSettings.flags & RF_BLOOM) != 0u) hdr += texture(uBloomTex, sampleUv).rgb * uSettings.bloomStrength;
@@ -341,11 +386,18 @@ void main() {
 
     // 5-tap AMD FidelityFX CAS (Contrast-Adaptive Sharpening) + Selective High-Contrast FXAA Edge Anti-Aliasing
     vec2 stepUv = 1.0 / vec2(outSize);
-    vec3 c = evaluateDisplay(sampleUv, exposure, lMax, true, motionUv);
-    vec3 n = evaluateDisplay(sampleUv + vec2(0.0, -stepUv.y), exposure, lMax, false, motionUv);
-    vec3 s = evaluateDisplay(sampleUv + vec2(0.0,  stepUv.y), exposure, lMax, false, motionUv);
-    vec3 e = evaluateDisplay(sampleUv + vec2( stepUv.x, 0.0), exposure, lMax, false, motionUv);
-    vec3 w = evaluateDisplay(sampleUv + vec2(-stepUv.x, 0.0), exposure, lMax, false, motionUv);
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    bool hasCenterFx = (uSettings.flags & (RF_CHROMATIC_ABERRATION | RF_MOTION_BLUR | RF_LENS_FLARE)) != 0u;
+    vec3 c  = hasCenterFx ? evaluateDisplay(sampleUv, exposure, lMax, true, motionUv) : sDisp[ly + 1][lx + 1];
+    vec3 n  = sDisp[ly][lx + 1];
+    vec3 s  = sDisp[ly + 2][lx + 1];
+    vec3 e  = sDisp[ly + 1][lx + 2];
+    vec3 w  = sDisp[ly + 1][lx];
+    vec3 nw = sDisp[ly][lx];
+    vec3 ne = sDisp[ly][lx + 2];
+    vec3 sw = sDisp[ly + 2][lx];
+    vec3 se = sDisp[ly + 2][lx + 2];
 
     bool isHdrOut = (uSettings.flags & (RF_HDR_PQ | RF_HDR_SCRGB)) != 0u;
     float casBase = max(uSettings.postFxB.y,
@@ -366,10 +418,10 @@ void main() {
         float lMinE = min(lM, min(min(lN, lS), min(lE, lW)));
         float lRange = lMaxE - lMinE;
         if (lRange >= max(0.18, lMaxE * 0.42)) {
-            float lNW = luminance(evaluateDisplay(sampleUv + vec2(-stepUv.x, -stepUv.y), exposure, lMax, false, motionUv));
-            float lNE = luminance(evaluateDisplay(sampleUv + vec2( stepUv.x, -stepUv.y), exposure, lMax, false, motionUv));
-            float lSW = luminance(evaluateDisplay(sampleUv + vec2(-stepUv.x,  stepUv.y), exposure, lMax, false, motionUv));
-            float lSE = luminance(evaluateDisplay(sampleUv + vec2( stepUv.x,  stepUv.y), exposure, lMax, false, motionUv));
+            float lNW = luminance(nw);
+            float lNE = luminance(ne);
+            float lSW = luminance(sw);
+            float lSE = luminance(se);
             float edgeHorz = abs((lNW + lSW) - 2.0 * lW) + 2.0 * abs((lN + lS) - 2.0 * lM) + abs((lNE + lSE) - 2.0 * lE);
             float edgeVert = abs((lNW + lNE) - 2.0 * lN) + 2.0 * abs((lW + lE) - 2.0 * lM) + abs((lSW + lSE) - 2.0 * lS);
             bool isHorz = edgeHorz >= edgeVert;
@@ -436,13 +488,20 @@ void main() {
             vec3 y2 = rgbToYCoCg(s);
             vec3 y3 = rgbToYCoCg(e);
             vec3 y4 = rgbToYCoCg(w);
-            vec3 yMu = (y0 + y1 + y2 + y3 + y4) * 0.2;
-            vec3 yVar = max(vec3(0.0), (y0*y0 + y1*y1 + y2*y2 + y3*y3 + y4*y4) * 0.2 - yMu * yMu);
-            vec3 ySig = sqrt(yVar);
-            vec3 hist = sampleCatmullRom(uTaaHistory, prevUv, vec2(outSize));
-            vec3 histClipped = max(vec3(0.0), ycocgToRgb(clipToYCoCgAABB(rgbToYCoCg(hist), yMu, 1.25 * ySig)));
+            vec3 y5 = rgbToYCoCg(nw);
+            vec3 y6 = rgbToYCoCg(ne);
+            vec3 y7 = rgbToYCoCg(sw);
+            vec3 y8 = rgbToYCoCg(se);
+            vec3 yMu = (y0 + y1 + y2 + y3 + y4 + y5 + y6 + y7 + y8) / 9.0;
+            vec3 yM2 = (y0*y0 + y1*y1 + y2*y2 + y3*y3 + y4*y4 + y5*y5 + y6*y6 + y7*y7 + y8*y8) / 9.0;
+            vec3 ySig = sqrt(max(vec3(0.0), yM2 - yMu * yMu));
+
             float motDisp = length(motionUv * vec2(outSize));
-            float taaAlpha = mix(0.14, 0.30, clamp(motDisp / 10.0, 0.0, 1.0));
+            float gamma = mix(1.15, 0.85, clamp(motDisp / 8.0, 0.0, 1.0));
+            vec3 hist = sampleCatmullRom(uTaaHistory, prevUv, vec2(outSize));
+            vec3 histClipped = max(vec3(0.0), ycocgToRgb(clipToYCoCgAABB(rgbToYCoCg(hist), yMu, gamma * ySig)));
+            float disocc = 1.0 - clamp((pixHistLen - 1.0) / 2.0, 0.0, 1.0);
+            float taaAlpha = max(mix(0.12, 0.28, clamp(motDisp / 10.0, 0.0, 1.0)), mix(0.0, 0.68, disocc));
             taaClean = mix(histClipped, cAA, taaAlpha);
         }
     }

@@ -89,7 +89,6 @@ void main() {
     // Primary sky miss passthrough
     if ((uint(r.meta.w + 0.5) & 2u) != 0u) {
         if (pc.pass == 1) {
-            giResPrev[idx] = r;
             imageStore(uRawRadiance, px, vec4(r.radiancePHat.rgb, 1000.0));
         }
         return;
@@ -112,16 +111,18 @@ void main() {
     float wCap = isCloth ? 10.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0);
 
     if (pc.pass == 0) {
-        // PASS 0: Temporal GI Reservoir Reuse (moving 1-SPP only; static accumulation uses independent samples)
+        // PASS 0: Temporal GI Reservoir Reuse (moving 1-SPP only; reads giResPrev read-only, writes giResCurr only)
         if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && r.samplePosLen.w > 0.0) {
-            vec2 prevPixel = (vec2(px) + 0.5) - mot.xy * vec2(uSettings.width, uSettings.height);
-            ivec2 prevPx = ivec2(round(prevPixel - 0.5));
+            vec2 jitDiff = halton23(uSettings.frameIndex) - halton23(uSettings.frameIndex - 1u);
+            vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
+            ivec2 prevPx = ivec2(round(prevBase));
             if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
                 vec4 prevND = imageLoad(uPrevNormalDepth, prevPx);
                 float nDot = dot(geomN, normalize(prevND.xyz));
-                float dDiff = abs(nd.w - prevND.w) / max(0.25, nd.w);
+                float expectedPrevDist = length(posDepth.xyz - uCam.prevPosition.xyz);
+                float dDiff = abs(expectedPrevDist - prevND.w) / max(0.25, expectedPrevDist);
                 float tempNDotMin = isCloth ? 0.80 : 0.92;
-                if (nDot >= tempNDotMin && dDiff <= 0.05) {
+                if (nDot >= tempNDotMin && dDiff <= 0.06) {
                     uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
                     GIReservoirGPU prevR = giResPrev[prevIdx];
                     if (prevR.samplePosLen.w > 0.0 && prevR.sampleNormalW.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
@@ -141,7 +142,6 @@ void main() {
             }
         }
         giResCurr[idx] = r;
-        giResPrev[idx] = r;
     } else {
         // PASS 1: Pre-Shadowed Tight Spatial Reuse + Demodulated Diffuse Combine (never overwrites giResPrev)
         vec4 gAlb = imageLoad(uAlbedo, px);

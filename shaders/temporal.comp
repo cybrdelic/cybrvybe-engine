@@ -8,17 +8,21 @@ layout(set = 1, binding = 0, rgba32f)  uniform readonly image2D uRawRadiance;
 layout(set = 1, binding = 1, rgba16f)  uniform image2D uAlbedo;
 layout(set = 1, binding = 2, rgba32f)  uniform readonly image2D uNormalDepth;
 layout(set = 1, binding = 3, rgba32f)  uniform readonly image2D uMotionId;
-layout(set = 1, binding = 4, rgba32f)  uniform image2D uHistoryRadiance;
-layout(set = 1, binding = 5, rgba32f)  uniform image2D uHistoryMoments;
+layout(set = 1, binding = 4, rgba32f)  uniform writeonly image2D uHistoryRadiance;
+layout(set = 1, binding = 5, rgba32f)  uniform writeonly image2D uHistoryMoments;
 layout(set = 1, binding = 7, rgba32f)  uniform writeonly image2D uDenoisePong;
 layout(set = 1, binding = 8, rgba32f)  uniform writeonly image2D uCurrMoments;
 layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
-layout(set = 1, binding = 13, rgba32f) uniform image2D uPrevNormalDepth;
+layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth;
 layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
-layout(set = 1, binding = 18, rgba32f) uniform image2D uSpecHistory;
+layout(set = 1, binding = 18, rgba32f) uniform writeonly image2D uSpecHistory;
 layout(set = 1, binding = 20, rgba32f) uniform writeonly image2D uSpecPong;
 layout(set = 1, binding = 23, rgba32f) uniform image2D uAlbedoHistory;
+layout(set = 1, binding = 26, rgba32f) uniform readonly image2D uPrevHistoryRadiance;
+layout(set = 1, binding = 27, rgba32f) uniform readonly image2D uPrevSpecHistory;
+layout(set = 1, binding = 28, rgba32f) uniform readonly image2D uPrevHistoryMoments;
+layout(set = 1, binding = 29, rgba32f) uniform writeonly image2D uCurrNormalDepthOut;
 
 vec3 rgbToYCoCg(vec3 c) {
     float y  = 0.25 * c.r + 0.50 * c.g + 0.25 * c.b;
@@ -42,11 +46,11 @@ vec3 clipToAABB(vec3 h, vec3 mu, vec3 sigma) {
     return (maxT > 1.0) ? (c + d / maxT) : h;
 }
 
-bool tapValid(vec3 matchN, float currDepth, bool isCloth, ivec2 p, out vec4 prevND) {
+bool tapValid(vec3 matchN, float expectedPrevDist, bool isCloth, ivec2 p, out vec4 prevND) {
     if (p.x < 0 || p.y < 0 || p.x >= int(uSettings.width) || p.y >= int(uSettings.height)) return false;
     prevND = imageLoad(uPrevNormalDepth, p);
     float nDot = dot(matchN, normalize(prevND.xyz));
-    float depthDiff = abs(currDepth - prevND.w) / max(0.20, currDepth);
+    float depthDiff = abs(expectedPrevDist - prevND.w) / max(0.20, expectedPrevDist);
     float nDotMin = isCloth ? 0.78 : 0.91;
     float dMax = isCloth ? 0.09 : 0.07;
     return (nDot >= nDotMin && depthDiff <= dMax);
@@ -83,23 +87,23 @@ void main() {
         vec3 outSp  = vec3(0.0);
         if (uSettings.accumFrameCount > 1u) {
             float invN = 1.0 / float(uSettings.accumFrameCount);
-            vec3 prevDemod = imageLoad(uHistoryRadiance, px).rgb;
+            vec3 prevDemod = imageLoad(uPrevHistoryRadiance, px).rgb;
             vec3 prevAlb   = max(vec3(0.002), imageLoad(uAlbedoHistory, px).rgb);
             vec3 prevMod   = prevDemod * prevAlb;
-            vec3 prevSpec  = imageLoad(uSpecHistory, px).rgb;
+            vec3 prevSpec  = imageLoad(uPrevSpecHistory, px).rgb;
             outAlb         = mix(prevAlb, vec3(1.0), invN);
             outSky         = mix(prevMod, curr, invN) / max(vec3(0.002), outAlb);
             outSp          = mix(prevSpec, vec3(0.0), invN);
         }
-        imageStore(uHistoryRadiance, px, vec4(outSky, 1.0));
-        imageStore(uSpecHistory,     px, vec4(outSp, 1.0));
-        imageStore(uAlbedoHistory,   px, vec4(outAlb, currAlb4.a));
-        imageStore(uAlbedo,          px, vec4(outAlb, currAlb4.a));
-        imageStore(uHistoryMoments,  px, vec4(luminance(outSky), luminance(outSky) * luminance(outSky), 32.0, 16.0));
-        imageStore(uCurrMoments,     px, vec4(normHitT, 0.0, 0.0, 32.0));
-        imageStore(uDenoisePong,     px, vec4(outSky, 0.0));
-        imageStore(uSpecPong,        px, vec4(outSp, specHitT));
-        imageStore(uPrevNormalDepth, px, vec4(matchN, nd.w));
+        imageStore(uHistoryRadiance,    px, vec4(outSky, 1.0));
+        imageStore(uSpecHistory,        px, vec4(outSp, 1.0));
+        imageStore(uAlbedoHistory,      px, vec4(outAlb, currAlb4.a));
+        imageStore(uAlbedo,             px, vec4(outAlb, currAlb4.a));
+        imageStore(uHistoryMoments,     px, vec4(luminance(outSky), luminance(outSky) * luminance(outSky), 32.0, 16.0));
+        imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, 0.0, 32.0));
+        imageStore(uDenoisePong,        px, vec4(outSky, 0.0));
+        imageStore(uSpecPong,           px, vec4(outSp, specHitT));
+        imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
         return;
     }
 
@@ -235,7 +239,7 @@ void main() {
     // 1. Progressive static accumulation mode (accumulates modulated radiance & AA albedo in lockstep)
     if (uSettings.accumFrameCount > 1u) {
         float invN = 1.0 / float(uSettings.accumFrameCount);
-        vec3 prevDemod = imageLoad(uHistoryRadiance, px).rgb;
+        vec3 prevDemod = imageLoad(uPrevHistoryRadiance, px).rgb;
         vec3 prevAlb   = max(vec3(0.002), imageLoad(uAlbedoHistory, px).rgb);
         vec3 prevMod   = prevDemod * prevAlb;
         vec3 currUse   = clipSpatial ? cCenterClamp : curr;
@@ -253,7 +257,7 @@ void main() {
         vec3 blendedAlb = mix(prevAlb, currAlb, invN);
         vec3 demodOut   = blendedMod / max(vec3(0.002), blendedAlb);
 
-        vec3 prevSpec = imageLoad(uSpecHistory, px).rgb;
+        vec3 prevSpec = imageLoad(uPrevSpecHistory, px).rgb;
         vec3 useSpec  = (clipSpatial && rough >= 0.08) ? scCenterClamp : currSpec;
         if (clipSpatial && rough >= 0.08) {
             float sCapLum = min(specPreCap + lMax * 0.15,
@@ -263,7 +267,7 @@ void main() {
         }
         vec3 blendedSpec = mix(prevSpec, useSpec, invN);
 
-        vec4 prevMom = imageLoad(uHistoryMoments, px);
+        vec4 prevMom = imageLoad(uPrevHistoryMoments, px);
         vec2 mom = mix(prevMom.xy, vec2(currLum, currLum * currLum), invN);
         float varDiv = max(1.0, float(uSettings.accumFrameCount) * 0.35);
         float temporalVar = max(0.0, mom.y - mom.x * mom.x) / varDiv;
@@ -272,15 +276,15 @@ void main() {
             : 0.0;
         float var = max(max(temporalVar, luminance(stddev * stddev) / varDiv), accumFloor);
 
-        imageStore(uHistoryRadiance, px, vec4(demodOut, 1.0));
-        imageStore(uAlbedoHistory,   px, vec4(blendedAlb, currAlb4.a));
-        imageStore(uAlbedo,          px, vec4(blendedAlb, currAlb4.a));
-        imageStore(uSpecHistory,     px, vec4(blendedSpec, 1.0));
-        imageStore(uHistoryMoments,  px, vec4(mom, float(uSettings.accumFrameCount), float(uSettings.accumFrameCount)));
-        imageStore(uCurrMoments,     px, vec4(normHitT, 0.0, var, float(uSettings.accumFrameCount)));
-        imageStore(uDenoisePong,     px, vec4(demodOut, var));
-        imageStore(uSpecPong,        px, vec4(blendedSpec, specHitT));
-        imageStore(uPrevNormalDepth, px, vec4(matchN, nd.w));
+        imageStore(uHistoryRadiance,    px, vec4(demodOut, 1.0));
+        imageStore(uAlbedoHistory,      px, vec4(blendedAlb, currAlb4.a));
+        imageStore(uAlbedo,             px, vec4(blendedAlb, currAlb4.a));
+        imageStore(uSpecHistory,        px, vec4(blendedSpec, 1.0));
+        imageStore(uHistoryMoments,     px, vec4(mom, float(uSettings.accumFrameCount), float(uSettings.accumFrameCount)));
+        imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, var, float(uSettings.accumFrameCount)));
+        imageStore(uDenoisePong,        px, vec4(demodOut, var));
+        imageStore(uSpecPong,           px, vec4(blendedSpec, specHitT));
+        imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
         return;
     }
 
@@ -293,22 +297,25 @@ void main() {
         float initVar = denoiseOn ? spVarDiff : 0.0;
         vec4 momOut = vec4(initLum, initLum * initLum, 1.0, 1.0);
 
-        imageStore(uHistoryRadiance, px, vec4(initDiff, 1.0));
-        imageStore(uAlbedoHistory,   px, currAlb4);
-        imageStore(uSpecHistory,     px, vec4(initSpec, 1.0));
-        imageStore(uHistoryMoments,  px, momOut);
-        imageStore(uCurrMoments,     px, vec4(normHitT, 0.0, initVar, 1.0));
-        imageStore(uDenoisePong,     px, vec4(initDiff, initVar));
-        imageStore(uSpecPong,        px, vec4(initSpec, specHitT));
-        imageStore(uPrevNormalDepth, px, vec4(matchN, nd.w));
+        imageStore(uHistoryRadiance,    px, vec4(initDiff, 1.0));
+        imageStore(uAlbedoHistory,      px, currAlb4);
+        imageStore(uSpecHistory,        px, vec4(initSpec, 1.0));
+        imageStore(uHistoryMoments,     px, momOut);
+        imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, initVar, 1.0));
+        imageStore(uDenoisePong,        px, vec4(initDiff, initVar));
+        imageStore(uSpecPong,           px, vec4(initSpec, specHitT));
+        imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
         return;
     }
 
-    // 3. Real-Time 1-SPP Bilinear Diffuse Temporal Reprojection
-    vec2 prevPixel = (vec2(px) + 0.5) - mot.xy * vec2(uSettings.width, uSettings.height);
-    vec2 prevBase = prevPixel - 0.5;
+    // 3. Real-Time 1-SPP Bilinear Diffuse Temporal Reprojection (race-free + jitter- & parallax-compensated)
+    bool hasHalton = ((uSettings.flags & RF_RESTIR_DI) != 0u);
+    vec2 prevJit = hasHalton ? halton23(uSettings.frameIndex - 1u) : vec2(0.5);
+    vec2 jitDiff = hasHalton ? (halton23(uSettings.frameIndex) - prevJit) : vec2(0.0);
+    vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
     ivec2 p00 = ivec2(floor(prevBase));
     vec2 frac = clamp(prevBase - vec2(p00), vec2(0.0), vec2(1.0));
+    float expectedPrevDist = (gpos.w > 0.0) ? length(gpos.xyz - uCam.prevPosition.xyz) : nd.w;
 
     vec3 histSum = vec3(0.0);
     vec4 momSum  = vec4(0.0);
@@ -317,10 +324,10 @@ void main() {
         for (int i = 0; i <= 1; ++i) {
             ivec2 tp = p00 + ivec2(i, j);
             vec4 dummyND;
-            if (tapValid(matchN, nd.w, isCloth, tp, dummyND)) {
+            if (tapValid(matchN, expectedPrevDist, isCloth, tp, dummyND)) {
                 float bw = ((i == 0) ? (1.0 - frac.x) : frac.x) * ((j == 0) ? (1.0 - frac.y) : frac.y);
-                histSum += imageLoad(uHistoryRadiance, tp).rgb * bw;
-                momSum  += imageLoad(uHistoryMoments, tp) * bw;
+                histSum += imageLoad(uPrevHistoryRadiance, tp).rgb * bw;
+                momSum  += imageLoad(uPrevHistoryMoments, tp) * bw;
                 wSum    += bw;
             }
         }
@@ -337,9 +344,9 @@ void main() {
 
     float motPx = length(mot.xy * vec2(uSettings.width, uSettings.height));
     float motFactor = clamp(motPx / 6.0, 0.0, 1.0);
-    float maxDiffHist = mix(20.0, 12.0, motFactor);
+    float maxDiffHist = mix(24.0, 14.0, motFactor);
     float histLen = validDiff ? min(maxDiffHist, histMom.z + 1.0) : 1.0;
-    float alpha   = max(mix(0.06, 0.14, motFactor), 1.0 / histLen);
+    float alpha   = max(mix(0.05, 0.10, motFactor), 1.0 / histLen);
     vec3 useCurrRaw = clipSpatial ? cCenterClamp : curr;
     vec3 useCurr    = validDiff ? useCurrRaw : mix(useCurrRaw, spatialDiff, 0.70);
     if (clipSpatial && validDiff && histLen >= 3.0) {
@@ -355,30 +362,41 @@ void main() {
     float histBlend = clamp((histLen - 1.0) / 5.0, 0.0, 1.0);
     float variance  = max(mix(spVarDiff, momVar, histBlend), (lMax * 0.010) * (lMax * 0.010));
 
-    // 4. Specular Virtual Reflection Reprojection (NRD-style camera-parallax virtual point)
-    ivec2 specPrevPx = ivec2(round(prevBase));
-    if (nd.w < 900.0 && rough < 0.35 && specHitT > 0.05 && specHitT < 400.0) {
+    // 4. Specular Bilinear Reprojection + Smooth-Surface Virtual Parallax Blend
+    vec2 specBase = prevBase;
+    if (nd.w < 900.0 && rough < 0.18 && specHitT > 0.05 && specHitT < 400.0) {
         vec3 pos = gpos.xyz;
         vec3 rayDir = normalize(pos - uCam.position.xyz);
         vec3 virtualPos = pos + rayDir * specHitT;
         vec4 prevVirtClip = uCam.prevViewProj * vec4(virtualPos, 1.0);
         if (prevVirtClip.w > 1e-4) {
             vec2 prevVirtUV = (prevVirtClip.xy / prevVirtClip.w) * 0.5 + 0.5;
-            ivec2 virtPx = ivec2(round(prevVirtUV * vec2(uSettings.width, uSettings.height) - 0.5));
-            float virtBlend = 1.0 - smoothstep(0.05, 0.35, rough);
-            specPrevPx = ivec2(mix(vec2(specPrevPx), vec2(virtPx), virtBlend));
+            vec2 virtBase = prevVirtUV * vec2(uSettings.width, uSettings.height) - prevJit;
+            float virtBlend = (1.0 - smoothstep(0.04, 0.18, rough)) * 0.85;
+            specBase = mix(specBase, virtBase, virtBlend);
         }
     }
 
-    bool validSpec = (specPrevPx.x >= 0 && specPrevPx.y >= 0 && specPrevPx.x < int(uSettings.width) && specPrevPx.y < int(uSettings.height));
-    vec3 histSpec = (rough >= 0.08) ? spatialSpec : currSpec;
-    if (validSpec) {
-        vec4 sPrevND = imageLoad(uPrevNormalDepth, specPrevPx);
-        float snDot = dot(matchN, normalize(sPrevND.xyz));
-        float sDepth = abs(nd.w - sPrevND.w) / max(0.35, nd.w);
-        if (snDot < 0.85 || sDepth > 0.18) validSpec = false;
-        else histSpec = imageLoad(uSpecHistory, specPrevPx).rgb;
+    ivec2 sp00 = ivec2(floor(specBase));
+    vec2 sfrac = clamp(specBase - vec2(sp00), vec2(0.0), vec2(1.0));
+    vec3 specHistSum = vec3(0.0);
+    float specWSum = 0.0;
+    for (int j = 0; j <= 1; ++j) {
+        for (int i = 0; i <= 1; ++i) {
+            ivec2 stp = sp00 + ivec2(i, j);
+            if (stp.x < 0 || stp.y < 0 || stp.x >= int(uSettings.width) || stp.y >= int(uSettings.height)) continue;
+            vec4 sPrevND = imageLoad(uPrevNormalDepth, stp);
+            float snDot = dot(matchN, normalize(sPrevND.xyz));
+            float sDepth = abs(expectedPrevDist - sPrevND.w) / max(0.35, expectedPrevDist);
+            if (snDot >= 0.88 && sDepth <= 0.12) {
+                float sbw = ((i == 0) ? (1.0 - sfrac.x) : sfrac.x) * ((j == 0) ? (1.0 - sfrac.y) : sfrac.y);
+                specHistSum += imageLoad(uPrevSpecHistory, stp).rgb * sbw;
+                specWSum += sbw;
+            }
+        }
     }
+    bool validSpec = (specWSum > 1e-4);
+    vec3 histSpec = validSpec ? (specHistSum / specWSum) : ((rough >= 0.08) ? spatialSpec : currSpec);
 
     if (validSpec) {
         histSpec = clamp(histSpec, sMean - 1.70 * sStd, sMean + 1.70 * sStd);
@@ -396,12 +414,12 @@ void main() {
     }
     vec3 outSpec      = mix(histSpec, useSpecCurr, specAlpha);
 
-    imageStore(uHistoryRadiance, px, vec4(outCol, 1.0));
-    imageStore(uAlbedoHistory,   px, currAlb4);
-    imageStore(uSpecHistory,     px, vec4(outSpec, 1.0));
-    imageStore(uHistoryMoments,  px, vec4(outMom, histLen, specHistLen));
-    imageStore(uCurrMoments,     px, vec4(normHitT, 0.0, variance, histLen));
-    imageStore(uDenoisePong,     px, vec4(outCol, variance));
-    imageStore(uSpecPong,        px, vec4(outSpec, specHitT));
-    imageStore(uPrevNormalDepth, px, vec4(matchN, nd.w));
+    imageStore(uHistoryRadiance,    px, vec4(outCol, 1.0));
+    imageStore(uAlbedoHistory,      px, currAlb4);
+    imageStore(uSpecHistory,        px, vec4(outSpec, 1.0));
+    imageStore(uHistoryMoments,     px, vec4(outMom, histLen, specHistLen));
+    imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, variance, histLen));
+    imageStore(uDenoisePong,        px, vec4(outCol, variance));
+    imageStore(uSpecPong,           px, vec4(outSpec, specHitT));
+    imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
 }
