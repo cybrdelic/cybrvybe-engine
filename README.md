@@ -1,40 +1,48 @@
-# Aether Engine // Vulkan 1.3 Zorah-Class Real-Time Path Tracing & Simulation
+# Aether Engine
 
-A custom C++20 / Vulkan 1.3 (`VK_KHR_ray_query`, `VK_KHR_acceleration_structure`, Dynamic Rendering, BDA, VMA, embedded `glslang`) hardware ray-traced game, simulation, and photorealistic rendering engine.
+A C++20 and Vulkan 1.3 renderer with two paths through the same scene: **Zorah** for interactive lighting and **Reference** for converged comparisons you can measure in linear light.
 
-## Rendering Architecture (Zorah Real-Time & Unbiased Reference)
+<p align="center">
+  <a href="https://github.com/cybrdelic/singularity-caustics/blob/fix/caustics-repro-media/media/aether-reference.mp4">
+    <img src="https://raw.githubusercontent.com/cybrdelic/cybrvybe-engine/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/docs/renderer-conformance/paired-light-transport.png" alt="Matched Aether and CYBR LIGHT renders of controlled light-transport scenes" width="100%" />
+  </a><br />
+  <sub><b>Reference renders</b> &middot; Measured light transport from matched scenes<br />
+  <a href="https://github.com/cybrdelic/singularity-caustics/blob/fix/caustics-repro-media/media/aether-reference.mp4">Watch Aether render the Singularity lens (MP4)</a> &middot;
+  <a href="https://github.com/cybrdelic/cybrvybe-engine/blob/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/docs/renderer-conformance/README.md">Inspect the stills and measurements</a></sub>
+</p>
 
-1. **Separated G-Buffer Primary Visibility (`gbuffer.comp`)**
-   - Traces 1 primary ray per pixel against the TLAS/BLAS hierarchy, outputting world position/depth, geometric normal, shading normal, procedural/textured PBR albedo/roughness, motion vectors, and object IDs.
-2. **Spatiotemporal ReSTIR DI (`restir_di.comp`)**
-   - Pass 0 draws 16 unshadowed direct-lighting candidates (Sun + Emissive CDF triangles) via Weighted Reservoir Sampling (WRS), traces 1 visibility shadow ray for the chosen sample, and merges temporally using motion vectors + geometric validation.
-   - Pass 1 reuses 4 spatial neighbors and outputs direct irradiance.
-3. **World-Space Hash-Grid Neural-Style Radiance Cache (`cache_resolve.comp` + `pathtrace.comp`)**
-   - 262,144 hash-grid cells quantize indirect bounce positions and directions. Secondary bounce paths terminate early (`bounce >= 2`) by querying cached radiance while training cells via fixed-point `atomicAdd` deposits resolved per frame.
-4. **Calibrated SI Radiometry & ISO 2720 Physical Camera (`auto_exposure.comp` + `tonemap.comp`)**
-   - Direct physical light units (Sunny-16 Sun ~ `88,000 lux`, sky zenith ~ `3,400 cd/m^2`, calibrated interior lamps `1,600–6,800 cd/m^2`).
-   - Real camera settings (`f/stop`, `shutterSpeedInv`, `ISO`, `SensorFormat`, manual/GPU center-weighted `EV100`) mapped cleanly via AgX direct-to-sRGB display transform.
-5. **Dual-Mode Fidelity**
-   - `--zorah` (Interactive Default): G-Buffer + ReSTIR DI + Hash-Grid Radiance Cache + SVGF Temporal/A-Trous Denoiser + Dynamic Render Scale for 60+ FPS real-time performance.
-   - `--reference`: Multi-sample progressive unbiased path tracing with NEE + MIS + Spectral Dispersion (`--samples N`).
+The stills above are the controlled fixtures, not frames from the linked lens film. In the film, Aether renders the glass and room; a separately traced caustic supplies the receiver.
 
-## Camera & Gameplay Controls
+**Render evidence and checks:** [Aether Reference review branch](https://github.com/cybrdelic/cybrvybe-engine/tree/audit/verified-aether-radiance). The linear-light fixture controls and PFM command documented here live on that branch, not in default `main`.
 
-- **`F1` — Orbit Inspector Rig**: `LMB Drag` orbit around target, `MMB` / `Shift+LMB` pan, `Wheel` dolly, `F` frame pivot, `C` physics-raycast autofocus.
-- **`F2` — Cinema / FPV Drone Rig**: `RMB Drag` free look, `WASD` thrust, `Space/E` ascend, `Ctrl/Q` descend, `Shift` turbo, `Wheel` cruise speed, banked roll + inertia damping.
-- **`F3` / `Tab` — Interactive Play Rig**: `WASD` move, `Space` jump, `LMB` fire physically simulated glass/gold/emissive balls, `RMB` grab objects.
-- **`F5`**: Hot-reload all GLSL 4.60 shaders -> SPIR-V 1.6 | **`F12`**: Save PNG | **`P`**: Pause Physics | **`R`**: Reset Scene.
+## Two render modes
 
-## CLI Usage
+| | Zorah | Reference |
+| --- | --- | --- |
+| **Use it for** | Moving the camera and exploring the scene | Offline lighting checks and high-sample output |
+| **How it works** | Ray-traced visibility, ReSTIR direct illumination, a world-space radiance cache, and temporal/spatial denoising | Progressive path tracing with explicit light sampling and scene-linear output |
+| **What to compare** | Frame times and visual stability on your hardware | Geometry, materials, lighting and exposure with an independent reference |
+
+- **Build a fixture you can measure.** The neutral glTF import preserves authored emitters without inserting daylight. Run the emitter-off, indirect-only or dielectric controls and inspect the before-tone-mapping PFM.
+- **Move through the same scene.** Hit **F1** to orbit or **F2** for the cinema camera. **F12** saves a PNG; **F5** reloads the shaders.
+
+## Quick start
+
+Build with [CMake](https://github.com/cybrdelic/cybrvybe-engine/blob/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/CMakeLists.txt) and a Vulkan 1.3 GPU with ray-query and acceleration-structure support. From the executable’s runtime directory:
 
 ```powershell
-# Self-test (ECS, physics, meshes, ISO 2720 EV100 math, compile all 10 GLSL shaders)
 aether_engine.exe --self-test
-
-# Real-time Zorah 1-SPP GPU benchmark (per-pass timings + average FPS)
-aether_engine.exe --benchmark --scene courtyard --width 1280 --height 720 --scale 0.75 --frames 120
-
-# Headless Zorah real-time single-frame capture vs Unbiased multi-sample reference
 aether_engine.exe --headless --zorah --scene courtyard --width 1280 --height 720 --samples 1 --render-frame renders\courtyard_realtime.png
-aether_engine.exe --headless --reference --scene courtyard --width 1280 --height 720 --samples 192 --render-frame renders\courtyard.png
+aether_engine.exe --headless --reference --scene courtyard --width 1280 --height 720 --samples 192 --render-frame renders\courtyard_reference.png
 ```
+
+## Project layout
+
+- [`shaders/`](https://github.com/cybrdelic/cybrvybe-engine/tree/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/shaders/) — path tracing, direct lighting, temporal accumulation, and display.
+- [`src/renderer/`](https://github.com/cybrdelic/cybrvybe-engine/tree/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/src/renderer/) — Vulkan renderer and frame pipeline.
+- [`src/scene/`](https://github.com/cybrdelic/cybrvybe-engine/tree/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/src/scene/) — scene setup and glTF import.
+- [`tests/renderer-conformance/`](https://github.com/cybrdelic/cybrvybe-engine/tree/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/tests/renderer-conformance/) — independent numerical probes and commands.
+
+## Verification
+
+The [render checks](https://github.com/cybrdelic/cybrvybe-engine/blob/a0f4dc4f0e62c62eda4b65ddc7a2c223ec6802de/docs/renderer-conformance/README.md) match camera, geometry and authored lighting within each fixture. They are not performance measurements. Sponza’s realtime brightness drift is still open; the tests do not establish a full Intel Jungle Ruins match.
