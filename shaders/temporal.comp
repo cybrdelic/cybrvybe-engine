@@ -61,6 +61,24 @@ void main() {
     if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
 
     vec4 rawDiffHit = imageLoad(uRawRadiance, px);
+    if ((uSettings.flags & RF_OFFLINE_REFERENCE) != 0u) {
+        // Keep the full estimator in linear RGB. Do not demodulate, reproject,
+        // neighborhood-clip or run display exposure on the exported history.
+        vec3 value = rawDiffHit.rgb;
+        if (uSettings.accumFrameCount > 1u)
+            value = mix(imageLoad(uPrevHistoryRadiance, px).rgb, value,
+                        1.0 / float(uSettings.accumFrameCount));
+        imageStore(uHistoryRadiance, px, vec4(value, 1.0));
+        imageStore(uSpecHistory, px, vec4(0.0));
+        imageStore(uAlbedoHistory, px, vec4(1.0));
+        imageStore(uAlbedo, px, vec4(vec3(1.0), 0.0));
+        imageStore(uHistoryMoments, px, vec4(0.0));
+        imageStore(uCurrMoments, px, vec4(0.0));
+        imageStore(uDenoisePong, px, vec4(value, 0.0));
+        imageStore(uSpecPong, px, vec4(0.0));
+        imageStore(uCurrNormalDepthOut, px, imageLoad(uNormalDepth, px));
+        return;
+    }
     vec4 rawSpecHit = imageLoad(uSpecRaw, px);
     vec4 currAlb4   = imageLoad(uAlbedo, px);
     vec3 currAlb    = max(vec3(0.002), currAlb4.rgb);

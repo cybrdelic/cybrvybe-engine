@@ -82,6 +82,8 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
         return max(vec3(0.0), env);
     }
 
+    // Explicit zero disables the procedural atmosphere. HDRI remains independently controlled.
+    if (uSettings.skyExposure <= 0.0 && sunLux <= 0.0) return vec3(0.0);
     float turbidity = clamp(uSettings.sunColorTurbidity.w, 1.0, 8.0);
     // Scale to true physical sky cd/m^2 (~3,500-8,000 nits zenith on a 95k lux clear day)
     float skyScale = max(0.05, uSettings.skyExposure) * (max(15000.0, sunLux) * 0.19);

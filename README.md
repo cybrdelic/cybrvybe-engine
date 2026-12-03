@@ -2,7 +2,11 @@
 
 A custom C++20 / Vulkan 1.3 (`VK_KHR_ray_query`, `VK_KHR_acceleration_structure`, Dynamic Rendering, BDA, VMA, embedded `glslang`) hardware ray-traced game, simulation, and photorealistic rendering engine.
 
-## Rendering Architecture (Zorah Real-Time & Unbiased Reference)
+## Renderer Verification
+
+[Reproduce linear-reference transport checks](docs/renderer-conformance/README.md) and view the native matched captures. The verified offline Reference uses explicit fixture lighting and can export scene-linear PFM. Realtime denoising and temporal stability are separate from that offline test.
+
+## Rendering Architecture (Zorah Real-Time & Offline Reference)
 
 1. **Separated G-Buffer Primary Visibility (`gbuffer.comp`)**
    - Traces 1 primary ray per pixel against the TLAS/BLAS hierarchy, outputting world position/depth, geometric normal, shading normal, procedural/textured PBR albedo/roughness, motion vectors, and object IDs.

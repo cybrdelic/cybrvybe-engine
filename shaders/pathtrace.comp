@@ -986,9 +986,14 @@ void main() {
             }
         }
 
-        float clampLim = (uSettings.accumFrameCount > 2u) ? max(uSettings.fireflyClamp, 800000.0) : uSettings.fireflyClamp;
-        float lum = luminance(pathRadiance);
-        if (lum > clampLim) pathRadiance *= (clampLim / lum);
+        // The reference measures the energy of the estimator, including rare paths.
+        // Preserve the old cap for the non-ReSTIR realtime/fallback mode.
+        if ((uSettings.flags & RF_OFFLINE_REFERENCE) == 0u) {
+            float clampLim = (uSettings.accumFrameCount > 2u)
+                ? max(uSettings.fireflyClamp, 800000.0) : uSettings.fireflyClamp;
+            float lum = luminance(pathRadiance);
+            if (lum > clampLim) pathRadiance *= (clampLim / lum);
+        }
         if (isFiniteVec3(pathRadiance)) {
             sumRadiance += pathRadiance;
         }

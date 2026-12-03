@@ -220,7 +220,8 @@ enum RenderFlags : u32 {
     RF_MOTION_BLUR          = 1u << 13,
     RF_COLOR_GRADING        = 1u << 14,
     RF_HDR_PQ               = 1u << 15,
-    RF_HDR_SCRGB            = 1u << 16
+    RF_HDR_SCRGB            = 1u << 16,
+    RF_OFFLINE_REFERENCE    = 1u << 17
 };
 
 } // namespace aether

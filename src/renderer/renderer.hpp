@@ -26,6 +26,7 @@ struct RendererSettings {
     bool vignetteEnabled = false;
     bool dispersionEnabled = true;
     bool progressiveAccum = true;
+    bool offlineReference = false;
 
     // Zorah / RTX Kit real-time techniques
     bool restirDIEnabled = true;
@@ -93,6 +94,7 @@ struct RendererSettings {
     }
 
     void applyZorahRealtimePreset() {
+        offlineReference = false;
         restirDIEnabled = true;
         restirGIEnabled = true;
         radianceCacheEnabled = true;
@@ -134,7 +136,8 @@ public:
     void renderLoadingFrame(const std::function<void(VkCommandBuffer)>& drawImGuiOverlay);
 
     bool renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
-                             u32 totalSamples, const std::string& outPngPath);
+                             u32 totalSamples, const std::string& outPngPath,
+                             const std::string& outLinearPath = {});
 
     bool runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings, u32 frames);
     bool recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,

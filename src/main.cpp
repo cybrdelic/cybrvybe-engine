@@ -306,7 +306,10 @@ int main(int argc, char** argv) {
     ShowcaseSceneId sceneId = ShowcaseSceneId::Courtyard;
     std::string renderFramePath = "renders/frame.png";
     std::string recordRawPath;
+    std::string linearPfmPath;
     std::string gltfPath;
+    bool neutralGltf = false;
+    f32 sceneExposureScale = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -314,6 +317,10 @@ int main(int argc, char** argv) {
         else if (arg == "--headless") headless = true;
         else if (arg == "--benchmark") benchmark = true;
         else if (arg == "--reference") forceReference = true;
+        else if (arg == "--linear-pfm") {
+            if (i + 1 >= argc) return 2;
+            linearPfmPath = argv[++i];
+        }
         else if (arg == "--zorah") forceZorah = true;
         else if (arg == "--game-fx") forceGameFx = true;
         else if (arg == "--shoot-demo") shootDemo = true;
@@ -330,8 +337,23 @@ int main(int argc, char** argv) {
         else if (arg == "--render-frame" && i + 1 < argc) renderFramePath = argv[++i];
         else if (arg == "--record-raw" && i + 1 < argc) recordRawPath = argv[++i];
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
+        else if (arg == "--neutral-gltf") neutralGltf = true;
+        else if (arg == "--scene-exposure-scale" && i + 1 < argc)
+            sceneExposureScale = std::stof(argv[++i]);
     }
 
+    if (neutralGltf && (gltfPath.empty() || sceneExplicit || !headless || !forceReference ||
+                       !std::isfinite(sceneExposureScale) || sceneExposureScale <= 0.0f)) {
+        AETHER_ERROR("Main", "--neutral-gltf requires standalone --gltf, --headless --reference, and positive --scene-exposure-scale.");
+        return 2;
+    }
+    const bool offlineReference = headless && forceReference && !forceZorah &&
+        !benchmark && recordRawPath.empty();
+    if (!linearPfmPath.empty() && (!offlineReference || samples == 0u ||
+        std::filesystem::path(linearPfmPath).extension() != ".pfm")) {
+        AETHER_ERROR("Main", "--linear-pfm requires offline --headless --reference, positive --samples, and a .pfm destination.");
+        return 2;
+    }
     if (selfTest) {
         return runSelfTest() ? 0 : 1;
     }
@@ -347,6 +369,7 @@ int main(int argc, char** argv) {
     RendererSettings settings;
     if (forceReference) {
         settings.applyUnbiasedReferencePreset();
+        settings.offlineReference = offlineReference;
     } else {
         // Default interactive & Zorah real-time path-tracing configuration (ReSTIR DI + NRC + SVGF)
         settings.applyZorahRealtimePreset();
@@ -363,12 +386,19 @@ int main(int argc, char** argv) {
         if (!gltfPath.empty() && !sceneExplicit) {
             scene.clear();
             scene.environment().sunDir = glm::normalize(glm::vec3(-0.34f, 0.80f, -0.48f));
-            scene.environment().sunIntensity = 95000.0f;
-            scene.environment().skyExposure = 1.25f;
-            scene.environment().defaultFStop = 9.5f;
-            scene.environment().defaultShutterInv = 125.0f;
-            scene.environment().defaultISO = 100.0f;
-            loadGltfScene(gltfPath, scene, {0.0f, 0.0f, 0.0f}, 1.0f);
+            auto& env = scene.environment();
+            env.sunIntensity = neutralGltf ? 0.0f : 95000.0f;
+            env.skyExposure = neutralGltf ? 0.0f : 1.25f;
+            env.defaultFStop = neutralGltf ? 1.0f : 9.5f;
+            env.defaultShutterInv = neutralGltf ? 1.0f : 125.0f;
+            env.defaultISO = 100.0f;
+            if (neutralGltf) {
+                // tonemap.comp divides by 1.2 * 2^EV100; EV100=0 for f/1, 1 s, ISO 100.
+                env.defaultExpComp = std::log2(1.2f * sceneExposureScale);
+                AETHER_INFO("Scene", "Neutral glTF: no sun/sky, authored emission, display exposure x%.4f", sceneExposureScale);
+            }
+            if (!loadGltfScene(gltfPath, scene, {0.0f, 0.0f, 0.0f}, 1.0f, {neutralGltf}) && neutralGltf)
+                throw std::runtime_error("Conformance fixture failed to load");
         } else {
             scene.loadShowcase(sceneId);
             if (!gltfPath.empty()) {
@@ -480,7 +510,7 @@ int main(int argc, char** argv) {
                 AETHER_ERROR("Main", "Headless renderer initialization failed.");
                 return 1;
             }
-            bool ok = renderer.renderHeadlessToPNG(scene, camera, settings, samples, renderFramePath);
+            bool ok = renderer.renderHeadlessToPNG(scene, camera, settings, samples, renderFramePath, linearPfmPath);
             renderer.shutdown();
             return ok ? 0 : 1;
         }

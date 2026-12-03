@@ -7,7 +7,9 @@
 #include <imgui_impl_vulkan.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
+#include <fstream>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -775,7 +777,8 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
                | (settings.motionBlurEnabled ? RF_MOTION_BLUR : 0u)
                | (settings.colorGradingEnabled ? RF_COLOR_GRADING : 0u)
                | (hdrPqActive ? RF_HDR_PQ : 0u)
-               | (hdrScrgbActive ? RF_HDR_SCRGB : 0u);
+               | (hdrScrgbActive ? RF_HDR_SCRGB : 0u)
+               | (settings.offlineReference && !settings.restirDIEnabled ? RF_OFFLINE_REFERENCE : 0u);
     sUbo.time = totalTime;
     sUbo.exposureEV100 = manualEV100;
     sUbo.bloomStrength = settings.bloomStrength;
@@ -1402,8 +1405,59 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     ++m_frameIndex;
 }
 
+// Read the final reference accumulation (already scene-linear RGB). This is only
+// on the offline export path; there is no per-frame GPU/CPU synchronization.
+static bool saveLinearPFM(const VkContext& ctx, const GpuImage& image, const std::string& path) {
+    if (image.format != VK_FORMAT_R32G32B32A32_SFLOAT) return false;
+    const std::filesystem::path output(path);
+    if (output.has_parent_path()) std::filesystem::create_directories(output.parent_path());
+    std::ofstream stream(output, std::ios::binary);
+    if (!stream) return false;
+    static_assert(sizeof(float) == 4);
+    const VkDeviceSize size = VkDeviceSize(image.width) * image.height * 4 * sizeof(float);
+    // The surrounding headless render has completed before this fenced transfer.
+    VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    ci.size = size;
+    ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_AUTO;
+    ai.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VkBuffer buffer{};
+    VmaAllocation allocation{};
+    VmaAllocationInfo info{};
+    AETHER_CHECK_VK(vmaCreateBuffer(ctx.allocator(), &ci, &ai, &buffer, &allocation, &info));
+    ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+        transitionImageLayout(cmd, image.image, image.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {image.width, image.height, 1};
+        vkCmdCopyImageToBuffer(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, buffer, 1, &region);
+        transitionImageLayout(cmd, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image.currentLayout,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    });
+    const bool readable = vmaInvalidateAllocation(ctx.allocator(), allocation, 0, size) == VK_SUCCESS;
+    if (readable) {
+        stream << "PF\n" << image.width << ' ' << image.height << '\n'
+               << (std::endian::native == std::endian::little ? "-1.0\n" : "1.0\n");
+        const auto* rgba = static_cast<const float*>(info.pMappedData);
+        for (u32 y = image.height; y-- > 0;) {
+            for (u32 x = 0; x < image.width; ++x) {
+                const float* rgb = rgba + 4 * (std::size_t(y) * image.width + x);
+                stream.write(reinterpret_cast<const char*>(rgb), 3 * sizeof(float));
+            }
+        }
+        stream.close();
+    }
+    vmaDestroyBuffer(ctx.allocator(), buffer, allocation);
+    return readable && stream.good();
+}
+
 bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
-                                   u32 totalSamples, const std::string& outPngPath) {
+                                   u32 totalSamples, const std::string& outPngPath, const std::string& outLinearPath) {
+    if (!outLinearPath.empty() && (!settings.offlineReference || settings.restirDIEnabled)) return false;
     if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
         destroyResolutionImages();
         createResolutionImages(m_width, m_height, settings.renderScale);
@@ -1413,6 +1467,9 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
     camera.updateBasis(m_renderWidth, m_renderHeight);
 
     u32 samplesPerPass = settings.restirDIEnabled ? 1u : std::min(4u, std::max(1u, totalSamples));
+    // Reference batches must be equal-sized and total exactly the requested spp.
+    if (settings.offlineReference)
+        while (totalSamples % samplesPerPass != 0u) --samplesPerPass;
     u32 passes = std::max(1u, (totalSamples + samplesPerPass - 1) / samplesPerPass);
 
     RendererSettings passSettings = settings;
@@ -1457,6 +1514,13 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
 
     for (const auto& pt : m_renderGraph.timings()) {
         AETHER_INFO("Profile", "  %-16s : %.3f ms", pt.name.c_str(), pt.gpuMs);
+    }
+    if (!outLinearPath.empty()) {
+        const GpuImage& last = ((m_frameIndex - 1u) & 1u) ? m_historyRadiancePrev : m_historyRadiance;
+        if (!saveLinearPFM(m_ctx, last, outLinearPath)) {
+            AETHER_ERROR("Render", "Could not write scene-linear PFM: %s", outLinearPath.c_str());
+            return false;
+        }
     }
     return captureOutputPNG(outPngPath);
 }

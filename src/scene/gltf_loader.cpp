@@ -148,7 +148,9 @@ static glm::mat4 nodeWorldMatrix(const cgltf_node* node) {
     return glm::make_mat4(m);
 }
 
-bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 uniformScale) {
+bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 uniformScale,
+                   GltfImportOptions importOptions) {
+    const bool authored = importOptions.authoredMaterialsOnly;
     const std::string fileLabel = std::filesystem::path(path).filename().string();
     setLoadProgressStatus("Parsing " + fileLabel + "...", std::max(0.05f, g_loadProgFraction.load(std::memory_order_relaxed)));
 
@@ -267,9 +269,9 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
         if (cm.alpha_mode == cgltf_alpha_mode_mask) {
             f32 cutoff = (cm.alpha_cutoff > 0.0f) ? cm.alpha_cutoff : 0.5f;
-            if (lowerName.find("moss") != std::string::npos ||
+            if (!authored && (lowerName.find("moss") != std::string::npos ||
                 lowerName.find("grass_01") != std::string::npos ||
-                lowerName.find("shrub") != std::string::npos) {
+                lowerName.find("shrub") != std::string::npos)) {
                 cutoff = std::min(cutoff, 0.30f);
             }
             entry.gpu.baseColor.a = std::clamp(cutoff, 0.05f, 0.95f);
@@ -286,10 +288,11 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
         bool hasEmissive = (entry.gpu.emissiveTex >= 0)
                         || (cm.emissive_factor[0] > 1e-4f || cm.emissive_factor[1] > 1e-4f || cm.emissive_factor[2] > 1e-4f);
-        if (hasEmissive && !(daytimeUnlitLamps && lowerName.find("light_bulb") != std::string::npos)) {
-            f32 eStr = (cm.has_emissive_strength && cm.emissive_strength.emissive_strength > 0.0f)
-                     ? cm.emissive_strength.emissive_strength * 400.0f
-                     : 600.0f;
+        if (hasEmissive && (authored || !(daytimeUnlitLamps && lowerName.find("light_bulb") != std::string::npos))) {
+            const f32 eStr = authored
+                ? (cm.has_emissive_strength ? cm.emissive_strength.emissive_strength : 1.0f)
+                : ((cm.has_emissive_strength && cm.emissive_strength.emissive_strength > 0.0f)
+                   ? cm.emissive_strength.emissive_strength * 400.0f : 600.0f);
             entry.gpu.emissive = glm::vec4(cm.emissive_factor[0], cm.emissive_factor[1], cm.emissive_factor[2], eStr);
         } else {
             entry.gpu.emissive = glm::vec4(0.0f);
@@ -302,7 +305,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             entry.gpu.clearcoatRoughness = std::max(0.02f, cm.clearcoat.clearcoat_roughness_factor);
         }
 
-        if (entry.gpu.transmission <= 0.01f && entry.gpu.albedoTex < 0) {
+        if (!authored && entry.gpu.transmission <= 0.01f && entry.gpu.albedoTex < 0) {
             if (lowerName == "glass") {
                 entry.gpu.baseColor = {0.01f, 0.012f, 0.015f, 0.0f};
                 entry.gpu.metallic = 0.0f;
@@ -317,11 +320,12 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 entry.gpu.transmission = 0.88f;
             }
         }
-        if (hasEmissive && !daytimeUnlitLamps && !cm.has_emissive_strength && lowerName.find("light_bulb") != std::string::npos) {
+        if (!authored && hasEmissive && !daytimeUnlitLamps && !cm.has_emissive_strength && lowerName.find("light_bulb") != std::string::npos) {
             entry.gpu.emissive = glm::vec4(1.0f, 0.56f, 0.20f, 35000.0f);
         }
 
-        // Thin-walled backlit & sky-transmitting translucency (glTF 2.0 lacks thin-walled leaf transmission)
+        // Thin-walled backlit & sky-transmitting translucency for built-in showcase material names.
+        if (!authored) {
         if (lowerName.find("ivyleaf") != std::string::npos ||
             lowerName.find("moss") != std::string::npos ||
             lowerName.find("leaf") != std::string::npos ||
@@ -334,6 +338,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
         } else if (lowerName.find("curtain_") != std::string::npos) {
             entry.gpu.flags = 0.03f;
             entry.gpu.sheen = 0.12f;
+        }
+
         }
 
         u32 matId = scene.addMaterial(std::move(entry));
