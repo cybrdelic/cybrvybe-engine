@@ -15,6 +15,7 @@ void Scene::clear() {
     m_materials.clear();
     m_textures.clear();
     m_emissiveTris.clear();
+    m_dynamicLights.clear();
     m_projectiles.clear();
     m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;

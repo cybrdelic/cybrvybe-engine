@@ -91,6 +91,7 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
     m_materialSSBO = createBuffer(m_ctx, m_materialCap * sizeof(MaterialGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
     m_instanceSSBO = createBuffer(m_ctx, m_instanceCap * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
     m_emissiveSSBO = createBuffer(m_ctx, m_emissiveCap * sizeof(EmissiveTriGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+    m_dynamicLightSSBO = createBuffer(m_ctx, MAX_DYNAMIC_LIGHTS * sizeof(DynamicLightGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
 
     m_radianceCacheSSBO = createBuffer(m_ctx, RADIANCE_CACHE_SIZE * sizeof(RadianceCacheCellGPU),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
@@ -208,16 +209,17 @@ bool Renderer::createDescriptorsAndPipelines() {
         {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
     };
-    VkDescriptorBindingFlags s0Flags[14] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0};
+    VkDescriptorBindingFlags s0Flags[15] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0, 0};
     VkDescriptorSetLayoutBindingFlagsCreateInfo s0FlagsCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    s0FlagsCI.bindingCount = 14;
+    s0FlagsCI.bindingCount = 15;
     s0FlagsCI.pBindingFlags = s0Flags;
 
     VkDescriptorSetLayoutCreateInfo s0CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s0CI.pNext = &s0FlagsCI;
-    s0CI.bindingCount = 14;
+    s0CI.bindingCount = 15;
     s0CI.pBindings = s0Bindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s0CI, nullptr, &m_set0Layout));
 
@@ -922,6 +924,32 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
         glm::radians(env.envMapRotationDeg), env.envMapPreserveRadiance ? std::cos(glm::radians(2.0f)) : 0.0f,
         static_cast<f32>(m_envMipLevels));
 
+    // Upload dynamic analytic point/spot lights (+ optional camera-mounted player flashlight)
+    std::vector<DynamicLightGPU> dynLights;
+    dynLights.reserve(scene.dynamicLights().size() + 1u);
+    for (const auto& dl : scene.dynamicLights()) {
+        if (dynLights.size() < MAX_DYNAMIC_LIGHTS) dynLights.push_back(dl);
+    }
+    if (settings.flashlightEnabled && dynLights.size() < MAX_DYNAMIC_LIGHTS) {
+        DynamicLightGPU fl{};
+        // Realistic off-axis handheld hold (within player shoulder width so it won't clip walls) converging ~8.5 m ahead
+        glm::vec3 flPos = camera.position + camera.right() * 0.52f - camera.up() * 0.38f + camera.forward() * 0.30f;
+        glm::vec3 aimTarget = camera.position + camera.forward() * 8.5f;
+        glm::vec3 flDir = glm::normalize(aimTarget - flPos);
+        f32 innerDeg = std::clamp(settings.flashlightBeamDeg, 5.0f, 40.0f);
+        f32 outerDeg = std::clamp(std::max(innerDeg + 6.0f, settings.flashlightSpillDeg), 12.0f, 62.0f);
+        fl.posRadius = glm::vec4(flPos, 0.026f);
+        fl.colorIntensity = glm::vec4(settings.flashlightColor, settings.flashlightIntensity);
+        fl.dirSpot = glm::vec4(flDir, std::cos(glm::radians(outerDeg)));
+        fl.spotParams = glm::vec4(std::cos(glm::radians(innerDeg)), 42.0f, 2.0f, 0.0f); // type 2.0 = dual-lobe tactical optics
+        dynLights.push_back(fl);
+    }
+    sUbo.dynamicLightCount = static_cast<u32>(dynLights.size());
+    if (!dynLights.empty()) {
+        std::memcpy(m_dynamicLightSSBO.mapped, dynLights.data(), dynLights.size() * sizeof(DynamicLightGPU));
+        vmaFlushAllocation(m_ctx.allocator(), m_dynamicLightSSBO.allocation, 0, dynLights.size() * sizeof(DynamicLightGPU));
+    }
+
     std::memcpy(m_settingsUBO.mapped, &sUbo, sizeof(RenderSettingsUBO));
     vmaFlushAllocation(m_ctx.allocator(), m_settingsUBO.allocation, 0, sizeof(RenderSettingsUBO));
 
@@ -967,7 +995,7 @@ void Renderer::updateSet0Bindings() {
         const GpuBuffer& giCurr = (p == 0) ? m_giReservoirCurr : m_giReservoirPrev;
         const GpuBuffer& giPrev = (p == 0) ? m_giReservoirPrev : m_giReservoirCurr;
 
-        VkDescriptorBufferInfo bufInfos[11] = {
+        VkDescriptorBufferInfo bufInfos[12] = {
             {m_cameraUBO.buffer, 0, sizeof(CameraUBO)},
             {m_settingsUBO.buffer, 0, sizeof(RenderSettingsUBO)},
             {m_materialSSBO.buffer, 0, m_materialSSBO.size},
@@ -978,10 +1006,11 @@ void Renderer::updateSet0Bindings() {
             {m_radianceCacheSSBO.buffer, 0, m_radianceCacheSSBO.size},
             {m_exposureSSBO.buffer, 0, m_exposureSSBO.size},
             {giCurr.buffer, 0, giCurr.size},
-            {giPrev.buffer, 0, giPrev.size}
+            {giPrev.buffer, 0, giPrev.size},
+            {m_dynamicLightSSBO.buffer, 0, m_dynamicLightSSBO.size}
         };
         VkDescriptorSet s0 = m_set0[p];
-        VkWriteDescriptorSet s0Writes[14]{};
+        VkWriteDescriptorSet s0Writes[15]{};
         s0Writes[0]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 0,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
         s0Writes[1]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 1,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
         s0Writes[2]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 2,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[2]};
@@ -996,8 +1025,9 @@ void Renderer::updateSet0Bindings() {
         s0Writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[9]};
         s0Writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[10]};
         s0Writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &envInfo};
+        s0Writes[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[11]};
 
-        vkUpdateDescriptorSets(m_ctx.device(), 14, s0Writes, 0, nullptr);
+        vkUpdateDescriptorSets(m_ctx.device(), 15, s0Writes, 0, nullptr);
     }
 }
 
@@ -1791,6 +1821,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     std::vector<std::string> passNames;
     std::vector<f64> frameMsList;
     frameMsList.reserve(frames);
+    RendererSettings runSettings = settings;
 
     auto stepFrame = [&](u32 simFrame, bool capture) -> f64 {
         m_accumFrameCount = 1; // strictly 1-SPP real-time moving frame
@@ -1813,9 +1844,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO.allocation, 0, instances.size() * sizeof(InstanceGPU));
         }
 
-        updateSceneBuffers(scene, camera, settings, 1.8f + static_cast<f32>(simFrame) * 0.016f, 0.016f);
+        updateSceneBuffers(scene, camera, runSettings, 1.8f + static_cast<f32>(simFrame) * 0.016f, 0.016f);
         updateSet0Bindings();
-        recordComputeGraph(m_cmd, camera, settings);
+        recordComputeGraph(m_cmd, camera, runSettings);
         AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1873,6 +1904,10 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     const glm::vec3 savedSunDir = scene.environment().sunDir;
     const glm::vec3 savedSunColor = scene.environment().sunColor;
     const f32 savedSunIntensity = scene.environment().sunIntensity;
+    const f32 savedSkyExp = scene.environment().skyExposure;
+    const f32 savedFogDensity = scene.environment().fogDensity;
+    const f32 savedGodRay = scene.environment().godRayStrength;
+    const bool isNightFlash = (camMotionMode == "flash-narrow" || camMotionMode == "flash-zoom" || camMotionMode == "flash-wide");
     if (camMotionMode == "sun-sweep") {
         f32 azR = glm::radians(-65.0f), elR = glm::radians(34.0f);
         scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
@@ -1884,6 +1919,45 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
         scene.environment().sunColor = glm::vec3(1.0f, 0.94f, 0.85f);
         scene.environment().sunIntensity = 98000.0f;
+    } else if (camMotionMode == "flashlight") {
+        // Moonlit twilight Sponza: dim cool moonlight so dynamic flashlight + moving fire torches drive live shadows & multi-bounce GI
+        f32 azR = glm::radians(-35.0f), elR = glm::radians(46.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(0.48f, 0.65f, 1.0f);
+        scene.environment().sunIntensity = 4200.0f;
+        scene.environment().skyExposure = 0.045f;
+        runSettings.flashlightEnabled = true;
+    } else if (isNightFlash) {
+        // Cinematic midnight Sponza: cool oblique silver-blue moonlight rimming upper arches + dark colonnade
+        // so the off-axis handheld flashlight carves bold cast shadows, raking relief & warm/cool depth separation.
+        f32 azR = glm::radians(-28.0f), elR = glm::radians(56.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(0.56f, 0.70f, 1.0f);
+        scene.environment().sunIntensity = 2200.0f;
+        scene.environment().skyExposure = 0.005f;
+        scene.environment().fogDensity = std::max(savedFogDensity, (camMotionMode == "flash-narrow") ? 0.014f : 0.011f);
+        scene.environment().godRayStrength = std::max(savedGodRay, 0.85f);
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = true;
+        if (camMotionMode == "flash-narrow") {
+            // High-candela tactical LED thrower (8 deg tight hotspot / 18 deg spill, crisp 6200K cold white)
+            runSettings.flashlightBeamDeg = 8.0f;
+            runSettings.flashlightSpillDeg = 18.0f;
+            runSettings.flashlightIntensity = 215000.0f;
+            runSettings.flashlightColor = glm::vec3(0.92f, 0.96f, 1.0f);
+        } else if (camMotionMode == "flash-zoom") {
+            // Live zoom-focus beam (animates smoothly 7.5 deg narrow -> 28 deg wide flood -> 8 deg narrow)
+            runSettings.flashlightBeamDeg = 7.5f;
+            runSettings.flashlightSpillDeg = 17.0f;
+            runSettings.flashlightIntensity = 200000.0f;
+            runSettings.flashlightColor = glm::vec3(0.99f, 0.95f, 0.88f);
+        } else {
+            // Wide warm halogen exploration beam (16 deg punchy hotspot / 42 deg wide spill, 3400K warm halogen)
+            runSettings.flashlightBeamDeg = 16.0f;
+            runSettings.flashlightSpillDeg = 42.0f;
+            runSettings.flashlightIntensity = 128000.0f;
+            runSettings.flashlightColor = glm::vec3(1.0f, 0.80f, 0.52f);
+        }
     }
 
     // Warm up 16 real-time frames at stationary hero pose so NRC & temporal reservoirs initialize cleanly
@@ -1992,6 +2066,81 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 }
             }
             simPhysics.step(scene, 1.0f / 30.0f, static_cast<f32>(f) / 30.0f);
+        } else if (camMotionMode == "flashlight") {
+            // Player walking through moonlit Sponza sweeping a live tactical spotlight flashlight across curtains & columns,
+            // accompanied by 3 moving dynamic fire/arcane point lights casting live soft shadows & multi-bounce colored GI
+            f32 s = smooth01(u);
+            f32 fwdDist = 6.6f * s;
+            f32 strafe  = 0.95f * std::sin(u * 3.14159265f * 2.0f);
+            f32 bobY    = 0.036f * std::sin(u * 2.0f * 3.14159265f * 8.0f);
+            camera.position = basePos + fwd0 * fwdDist + right0 * strafe + glm::vec3(0.0f, bobY, 0.0f);
+
+            // Sweep flashlight aim smoothly across left curtains -> sunlit ivy arch -> right blue/red curtains
+            f32 sweepYaw = -32.0f * std::sin(u * 6.2831853f) + 12.0f * std::sin(u * 12.56637f);
+            f32 sweepPitch = 4.0f + 10.0f * std::sin(u * 3.14159265f * 2.0f);
+            camera.yawDeg = glm::degrees(baseYawRad0) + sweepYaw;
+            camera.pitchDeg = std::clamp(sweepPitch, -60.0f, 60.0f);
+            f32 yr = glm::radians(camera.yawDeg);
+            f32 pr = glm::radians(camera.pitchDeg);
+            glm::vec3 lookDir(std::cos(pr) * std::cos(yr), std::sin(pr), std::cos(pr) * std::sin(yr));
+            camera.orbitTarget = camera.position + lookDir * 5.0f;
+            explicitAngles = true;
+
+            scene.clearDynamicLights();
+            f32 t = static_cast<f32>(f) / 30.0f;
+            f32 flicker1 = 1.0f + 0.10f * std::sin(t * 17.3f) + 0.06f * std::cos(t * 29.1f);
+            f32 flicker2 = 1.0f + 0.09f * std::cos(t * 19.7f) + 0.05f * std::sin(t * 31.4f);
+            // Moving warm fire torch gliding along left colonnade (casts warm amber GI & shadows through red/blue drapes)
+            scene.addPointLight(
+                glm::vec3(4.5f - 9.5f * s, 2.35f + 0.35f * std::sin(t * 2.8f), 2.15f + 0.45f * std::cos(t * 2.1f)),
+                glm::vec3(1.0f, 0.48f, 0.14f), 24000.0f * flicker1, 0.14f, 20.0f
+            );
+            // Moving warm golden brazier/orb orbiting right colonnade & curtains
+            scene.addPointLight(
+                glm::vec3(-4.0f + 8.5f * s, 2.55f + 0.40f * std::cos(t * 2.5f), -2.05f + 0.45f * std::sin(t * 1.9f)),
+                glm::vec3(1.0f, 0.62f, 0.22f), 22000.0f * flicker2, 0.14f, 20.0f
+            );
+            // Cool cyan arcane lantern floating high near the center arches & ivy
+            scene.addPointLight(
+                glm::vec3(-1.2f + 2.8f * std::sin(t * 1.4f), 4.65f + 0.55f * std::sin(t * 2.2f), 0.2f + 1.1f * std::cos(t * 1.7f)),
+                glm::vec3(0.28f, 0.78f, 1.0f), 19000.0f, 0.18f, 24.0f
+            );
+        } else if (isNightFlash) {
+            // Pitch-dark midnight horror/survival walk sweeping flashlight across dark curtains, pillars, vines & lion relief
+            f32 s = smooth01(u);
+            f32 t = static_cast<f32>(f) / 30.0f;
+            f32 fwdDist = 6.2f * s;
+            f32 strafe  = 0.85f * std::sin(u * 3.14159265f * 2.0f);
+            f32 bobY    = 0.032f * std::sin(u * 2.0f * 3.14159265f * 7.5f);
+            camera.position = basePos + fwd0 * fwdDist + right0 * strafe + glm::vec3(0.0f, bobY, 0.0f);
+
+            // Deliberate investigative flashlight sweep: left crimson/blue curtain -> floor -> vines/arches -> right curtains -> far lion relief
+            f32 sweepYaw = -34.0f * std::sin(u * 6.2831853f) + 8.0f * std::sin(u * 12.56637f);
+            f32 sweepPitch = 2.0f + 13.0f * std::sin(u * 3.14159265f * 2.0f - 0.5f);
+            camera.yawDeg = glm::degrees(baseYawRad0) + sweepYaw;
+            camera.pitchDeg = std::clamp(sweepPitch, -60.0f, 60.0f);
+            f32 yr = glm::radians(camera.yawDeg);
+            f32 pr = glm::radians(camera.pitchDeg);
+            glm::vec3 lookDir(std::cos(pr) * std::cos(yr), std::sin(pr), std::cos(pr) * std::sin(yr));
+            camera.orbitTarget = camera.position + lookDir * 5.0f;
+            explicitAngles = true;
+
+            scene.clearDynamicLights();
+            if (camMotionMode == "flash-zoom") {
+                // Smoothly zoom flashlight optics live from tight 7.5 deg spot -> wide 26 deg flood -> tight 7.5 deg spot
+                f32 zoomWave = 0.5f - 0.5f * std::cos(u * 6.2831853f);
+                runSettings.flashlightBeamDeg = glm::mix(7.5f, 26.0f, zoomWave);
+                runSettings.flashlightSpillDeg = glm::mix(17.0f, 46.0f, zoomWave);
+                // Conserve luminous flux feel: tighter beam = higher peak candela, wide beam = softer broader flood
+                runSettings.flashlightIntensity = glm::mix(210000.0f, 115000.0f, zoomWave);
+            } else if (camMotionMode == "flash-wide") {
+                // Subtle realistic incandescent battery micro-flicker + single distant warm ember brazier inside far dark apse
+                f32 batFlicker = 1.0f + 0.04f * std::sin(t * 23.0f);
+                if (f >= 74 && f <= 82) batFlicker = ((f % 2) == 0) ? 0.35f : 0.92f; // dramatic brief survival-horror flicker
+                runSettings.flashlightIntensity = 128000.0f * batFlicker;
+                scene.addPointLight(glm::vec3(-9.5f, 1.35f, 0.0f), glm::vec3(1.0f, 0.36f, 0.07f),
+                                    16000.0f * (1.0f + 0.12f * std::sin(t * 14.0f)), 0.12f, 16.0f);
+            }
         } else if (camMotionMode == "fps") {
             // Authentic first-person player walkthrough: WASD walk/strafe + mouse look-around + natural footstep bob
             f32 fwdDist = 0.0f;
@@ -2078,10 +2227,16 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
     }
 
-    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw") {
+    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw" || camMotionMode == "flashlight" || isNightFlash) {
         scene.environment().sunDir = savedSunDir;
         scene.environment().sunColor = savedSunColor;
         scene.environment().sunIntensity = savedSunIntensity;
+        scene.environment().skyExposure = savedSkyExp;
+        scene.environment().fogDensity = savedFogDensity;
+        scene.environment().godRayStrength = savedGodRay;
+    }
+    if (camMotionMode == "flashlight" || isNightFlash) {
+        scene.clearDynamicLights();
     }
     if (camMotionMode == "glass-throw") {
         scene.clearDynamicProjectiles();
@@ -2154,6 +2309,7 @@ void Renderer::shutdown() {
     destroyBuffer(m_ctx, m_materialSSBO);
     destroyBuffer(m_ctx, m_instanceSSBO);
     destroyBuffer(m_ctx, m_emissiveSSBO);
+    destroyBuffer(m_ctx, m_dynamicLightSSBO);
     destroyBuffer(m_ctx, m_radianceCacheSSBO);
     destroyBuffer(m_ctx, m_exposureSSBO);
 

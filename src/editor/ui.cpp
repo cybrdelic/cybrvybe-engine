@@ -155,6 +155,14 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         changed |= ImGui::Checkbox("Glass Dispersion", &settings.dispersionEnabled);
         ImGui::SameLine();
         changed |= ImGui::Checkbox("HDR Bloom##Zorah", &settings.bloomEnabled);
+        changed |= ImGui::Checkbox("Player Flashlight (Spot)", &settings.flashlightEnabled);
+        if (settings.flashlightEnabled) {
+            if (ImGui::SliderFloat("Beam Width (deg)", &settings.flashlightBeamDeg, 6.0f, 34.0f, "%.1f")) {
+                settings.flashlightSpillDeg = std::clamp(settings.flashlightBeamDeg * 2.1f, 14.0f, 56.0f);
+                changed = true;
+            }
+            changed |= ImGui::SliderFloat("Flashlight Power", &settings.flashlightIntensity, 15000.0f, 180000.0f, "%.0f");
+        }
 
         if (changed) renderer.resetAccumulation();
     }

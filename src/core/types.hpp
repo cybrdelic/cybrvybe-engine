@@ -110,6 +110,16 @@ struct alignas(16) EmissiveTriGPU {
 };
 static_assert(sizeof(EmissiveTriGPU) == 64, "EmissiveTriGPU must be 64 bytes");
 
+// 64 bytes — Real-Time Dynamic Analytic Point / Spot Light (flashlights, torches, muzzle flashes)
+struct alignas(16) DynamicLightGPU {
+    glm::vec4 posRadius{0.0f, 0.0f, 0.0f, 0.08f};       // xyz = worldPos, w = sphere radius (soft shadow penumbra)
+    glm::vec4 colorIntensity{1.0f, 0.95f, 0.85f, 0.0f}; // rgb = linear color, w = luminous intensity
+    glm::vec4 dirSpot{0.0f, -1.0f, 0.0f, -2.0f};        // xyz = normalized spot dir, w = cos(outerAngle) (< -1.5 => point)
+    glm::vec4 spotParams{0.0f, 32.0f, 0.0f, 0.0f};      // x = cos(innerAngle), y = maxRange, z = type (0=point, 1=spot), w = pad
+};
+static_assert(sizeof(DynamicLightGPU) == 64, "DynamicLightGPU must be 64 bytes");
+constexpr u32 MAX_DYNAMIC_LIGHTS = 128u;
+
 // 48 bytes — Spatiotemporal ReSTIR DI Reservoir
 struct alignas(16) DIReservoirGPU {
     glm::vec4 lightPosType{0.0f}; // xyz = pos or sun dir, w = type (0=none, 1=sun, 2=tri)
@@ -205,8 +215,13 @@ struct alignas(16) RenderSettingsUBO {
     glm::vec4 postFxB{0.0f, 0.28f, 800.0f, 203.0f};    // x=motionBlur, y=sharpen, z=hdrPeakNits, w=hdrPaperWhite
     glm::vec4 colorGrade{0.0f, 0.0f, 1.0f, 1.0f};      // x=temp, y=tint, z=contrast, w=saturation
     glm::vec4 envMapParams{0.0f, 0.0f, 0.0f, 0.0f};    // x=envScale (>0 active), y=rotRad, z=pad, w=mipCount
+
+    u32 dynamicLightCount = 0;
+    u32 dynPad0 = 0;
+    u32 dynPad1 = 0;
+    u32 dynPad2 = 0;
 };
-static_assert(sizeof(RenderSettingsUBO) == 192, "RenderSettingsUBO must be 192 bytes");
+static_assert(sizeof(RenderSettingsUBO) == 208, "RenderSettingsUBO must be 208 bytes");
 
 enum RenderFlags : u32 {
     RF_DENOISER             = 1u << 0,

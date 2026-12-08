@@ -309,6 +309,8 @@ int main(int argc, char** argv) {
     std::string camMotionMode = "default";
     std::string qualityPresetArg;
     f32 drsTargetFps = 0.0f;
+    f32 fogDensityOverride = -1.0f;
+    bool forceFlashlight = false;
     std::string gltfPath;
     bool neutralGltf = false;
     f32 sceneExposureScale = 0.0f;
@@ -341,6 +343,8 @@ int main(int argc, char** argv) {
         else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
         else if (arg == "--preset" && i + 1 < argc) qualityPresetArg = argv[++i];
         else if (arg == "--target-fps" && i + 1 < argc) drsTargetFps = std::clamp(std::stof(argv[++i]), 15.0f, 240.0f);
+        else if (arg == "--fog" && i + 1 < argc) fogDensityOverride = std::clamp(std::stof(argv[++i]), 0.0f, 0.25f);
+        else if (arg == "--flashlight") forceFlashlight = true;
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
         else if (arg == "--neutral-gltf") neutralGltf = true;
         else if (arg == "--authored-hdr" && i + 1 < argc) authoredHdrPath = argv[++i];
@@ -467,6 +471,15 @@ int main(int argc, char** argv) {
         if (drsTargetFps > 0.0f && !forceReference) {
             settings.dynamicResEnabled = true;
             settings.targetFps = drsTargetFps;
+        }
+        if (forceFlashlight) {
+            settings.flashlightEnabled = true;
+        }
+        if (fogDensityOverride >= 0.0f) {
+            scene.environment().fogDensity = fogDensityOverride;
+            scene.environment().fogHeightFalloff = 0.14f;
+            scene.environment().godRayStrength = (fogDensityOverride > 0.001f) ? 1.0f : 0.0f;
+            settings.volumetricEnabled = (fogDensityOverride > 0.001f);
         }
     };
 

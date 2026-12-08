@@ -197,8 +197,8 @@ void main() {
     float relDiffFloor = isCloth ? ((uSettings.accumFrameCount > 1u) ? 0.13 : 0.19)
                                  : (isFoliage ? 0.12 : ((uSettings.accumFrameCount > 1u) ? 0.15 : 0.21));
     float disoccBoost = (uSettings.accumFrameCount <= 1u) ? mix(1.45, 1.0, clamp((pixHistLen - 1.0) / 2.5, 0.0, 1.0)) : 1.0;
-    float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.022, centerLum * relDiffFloor)) * sampleTaper * hitScale * disoccBoost;
-    float phiSpec   = max(lMax * 0.014, specRefLum * (0.38 + centerRough * 0.72)) * sampleTaper * passTaper;
+    float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.005, centerLum * relDiffFloor)) * sampleTaper * hitScale * disoccBoost;
+    float phiSpec   = max(lMax * 0.004, specRefLum * (0.38 + centerRough * 0.72)) * sampleTaper * passTaper;
 
     const float kernel[2] = float[2](1.0, 0.5);
 
@@ -236,7 +236,7 @@ void main() {
                     float detailBoost = (uSettings.accumFrameCount > 4u) ? 1.35 : 1.0;
                     if (isCloth) {
                         float depthDiff = abs(centerGPos.w - qGPos.w);
-                        float sExp = ((pc.passIndex == 0) ? 5.0 : (pc.passIndex == 1 ? 3.0 : 1.2)) * detailBoost;
+                        float sExp = ((pc.passIndex == 0) ? 8.0 : (pc.passIndex == 1 ? 5.0 : 2.5)) * detailBoost;
                         wGeom = (gDot > 0.38) ? (pow(max(0.0, gDot), 2.5) * pow(sDot, sExp)) : 0.0;
                         wPlane = exp(-planeDist / (max(0.065, centerGPos.w * 0.028) * stepPlaneScale))
                                * exp(-depthDiff / max(0.070, centerGPos.w * 0.030));
@@ -247,7 +247,7 @@ void main() {
                                * exp(-depthDiff / max(0.045, centerGPos.w * 0.020));
                     } else {
                         float depthDiff = abs(centerGPos.w - qGPos.w);
-                        float sExp = ((pc.passIndex == 0) ? 4.0 : (pc.passIndex == 1 ? 2.4 : 1.0)) * detailBoost;
+                        float sExp = ((pc.passIndex == 0) ? 14.0 : (pc.passIndex == 1 ? 10.0 : 5.0)) * detailBoost;
                         wGeom = (gDot > 0.56) ? (pow(max(0.0, gDot), 4.5) * pow(sDot, sExp)) : 0.0;
                         wPlane = exp(-planeDist / (max(0.032, centerGPos.w * 0.016) * stepPlaneScale))
                                * exp(-depthDiff / max(0.060, centerGPos.w * 0.026));

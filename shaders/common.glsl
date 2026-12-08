@@ -98,6 +98,13 @@ struct EmissiveTriGPU {
     vec4 emission; // xyz = radiance, w = total power
 };
 
+struct DynamicLightGPU {
+    vec4 posRadius;      // xyz = worldPos, w = sphere radius
+    vec4 colorIntensity; // rgb = color, w = intensity
+    vec4 dirSpot;        // xyz = normalized spot dir, w = cos(outerAngle) (<-1.5 => point)
+    vec4 spotParams;     // x = cos(innerAngle), y = maxRange, z = type, w = pad
+};
+
 struct DIReservoirGPU {
     vec4 lightPosType; // xyz = pos or sunDir, w = 0:none, 1:sun, 2:tri
     vec4 radianceW;    // rgb = radiance/irradiance, w = W
@@ -180,6 +187,11 @@ layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
     vec4 postFxB;
     vec4 colorGrade;
     vec4 envMapParams;
+
+    uint dynamicLightCount;
+    uint dynPad0;
+    uint dynPad1;
+    uint dynPad2;
 } uSettings;
 
 layout(set = 0, binding = 2, std430) readonly buffer MaterialBuf {
@@ -221,6 +233,75 @@ layout(set = 0, binding = 12, std430) buffer GIReservoirPrevBuf {
 };
 
 layout(set = 0, binding = 13) uniform sampler2D uEnvMap;
+
+layout(set = 0, binding = 14, std430) readonly buffer DynamicLightBuf {
+    DynamicLightGPU dynamicLights[];
+};
+
+// Dual-lobe physical spotlight / tactical flashlight beam profile (hotspot + reflector ring + wide spill)
+vec3 evalDynamicSpotProfile(DynamicLightGPU dl, vec3 lightToPointDir) {
+    if (dl.dirSpot.w <= -1.5) return vec3(1.0); // omnidirectional point light
+    float cosTheta = dot(lightToPointDir, normalize(dl.dirSpot.xyz));
+    float outerCos = dl.dirSpot.w;
+    if (cosTheta <= outerCos) return vec3(0.0);
+    float innerCos = max(outerCos + 1e-4, dl.spotParams.x);
+
+    if (dl.spotParams.z > 1.5) {
+        // Dual-lobe tactical LED flashlight optics: intense hotspot + subtle TIR reflector ring + soft peripheral spill
+        float midCos = mix(outerCos, innerCos, 0.42);
+        float core = pow(smoothstep(midCos, innerCos, cosTheta), 1.35);
+        float ringW = max(0.004, (innerCos - midCos) * 0.22);
+        float ring = exp(-pow((cosTheta - innerCos) / ringW, 2.0)) * 0.14;
+        float spill = 0.14 * pow(smoothstep(outerCos, innerCos, cosTheta), 1.55);
+        float atten = core + ring + spill;
+        vec3 rimTint = mix(vec3(1.06, 0.96, 0.84), vec3(1.0), smoothstep(outerCos, innerCos, cosTheta));
+        return rimTint * atten;
+    }
+
+    float s = smoothstep(outerCos, innerCos, cosTheta);
+    return vec3(s * s);
+}
+
+// Evaluate analytic spherical point/spot light with soft-penumbra disk jitter + smooth range fade
+bool evalDynamicLightSample(DynamicLightGPU dl, vec3 P, vec2 xi,
+                            out vec3 outL, out float outDist, out vec3 outIrradiance) {
+    outL = vec3(0.0, 1.0, 0.0);
+    outDist = 0.0;
+    outIrradiance = vec3(0.0);
+    if (dl.colorIntensity.w <= 1e-4) return false;
+
+    vec3 toCenter = dl.posRadius.xyz - P;
+    float centerDist2 = dot(toCenter, toCenter);
+    float maxRange = max(1.0, dl.spotParams.y);
+    if (centerDist2 >= maxRange * maxRange || centerDist2 < 1e-6) return false;
+    float centerDist = sqrt(centerDist2);
+    vec3 centerDir = toCenter / centerDist;
+
+    vec3 spotProfile = evalDynamicSpotProfile(dl, -centerDir);
+    if (dot(spotProfile, spotProfile) <= 1e-10) return false;
+
+    // Soft-shadow area-disk jitter perpendicular to light vector
+    float radius = max(0.01, dl.posRadius.w);
+    vec3 lT, lB;
+    vec3 upA = (abs(centerDir.z) < 0.999) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    lT = normalize(cross(upA, centerDir));
+    lB = cross(centerDir, lT);
+    float rDisk = radius * sqrt(clamp(xi.x, 0.0, 1.0));
+    float phiDisk = TWO_PI * xi.y;
+    vec3 samplePos = dl.posRadius.xyz + (lT * cos(phiDisk) + lB * sin(phiDisk)) * rDisk;
+
+    vec3 toSample = samplePos - P;
+    float dist2 = dot(toSample, toSample);
+    outDist = sqrt(max(1e-6, dist2));
+    outL = toSample / outDist;
+
+    float rangeRatio = clamp(centerDist / maxRange, 0.0, 1.0);
+    float r2 = rangeRatio * rangeRatio;
+    float window = max(0.0, 1.0 - r2 * r2);
+    float invSq = 1.0 / max(0.04, centerDist2 + radius * radius);
+    outIrradiance = dl.colorIntensity.rgb * spotProfile * (dl.colorIntensity.w * invSq * window * window);
+    return (dot(outIrradiance, outIrradiance) > 1e-10);
+}
 
 // PCG32 RNG
 uint pcgHash(inout uint state) {

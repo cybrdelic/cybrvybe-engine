@@ -95,6 +95,29 @@ public:
     const std::vector<EmissiveTriGPU>& emissiveTris() const { return m_emissiveTris; }
     f32 totalEmissivePower() const { return m_totalEmissivePower; }
 
+    std::vector<DynamicLightGPU>& dynamicLights() { return m_dynamicLights; }
+    const std::vector<DynamicLightGPU>& dynamicLights() const { return m_dynamicLights; }
+    void clearDynamicLights() { m_dynamicLights.clear(); }
+    void addPointLight(glm::vec3 pos, glm::vec3 color, f32 intensity, f32 radius = 0.12f, f32 range = 22.0f) {
+        if (m_dynamicLights.size() >= MAX_DYNAMIC_LIGHTS) return;
+        DynamicLightGPU dl{};
+        dl.posRadius = glm::vec4(pos, radius);
+        dl.colorIntensity = glm::vec4(color, intensity);
+        dl.dirSpot = glm::vec4(0.0f, -1.0f, 0.0f, -2.0f);
+        dl.spotParams = glm::vec4(-2.0f, range, 0.0f, 0.0f);
+        m_dynamicLights.push_back(dl);
+    }
+    void addSpotLight(glm::vec3 pos, glm::vec3 dir, glm::vec3 color, f32 intensity,
+                      f32 innerDeg = 14.0f, f32 outerDeg = 28.0f, f32 radius = 0.06f, f32 range = 34.0f) {
+        if (m_dynamicLights.size() >= MAX_DYNAMIC_LIGHTS) return;
+        DynamicLightGPU dl{};
+        dl.posRadius = glm::vec4(pos, radius);
+        dl.colorIntensity = glm::vec4(color, intensity);
+        dl.dirSpot = glm::vec4(glm::normalize(dir), std::cos(glm::radians(outerDeg)));
+        dl.spotParams = glm::vec4(std::cos(glm::radians(innerDeg)), range, 1.0f, 0.0f);
+        m_dynamicLights.push_back(dl);
+    }
+
     SceneEnvironment& environment() { return m_env; }
     const SceneEnvironment& environment() const { return m_env; }
 
@@ -128,6 +151,7 @@ private:
     std::vector<MaterialEntry> m_materials;
     std::vector<TextureData> m_textures;
     std::vector<EmissiveTriGPU> m_emissiveTris;
+    std::vector<DynamicLightGPU> m_dynamicLights;
     f32 m_totalEmissivePower = 0.0f;
     SceneEnvironment m_env{};
     ShowcaseSceneId m_activeShowcase = ShowcaseSceneId::Courtyard;

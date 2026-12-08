@@ -386,6 +386,12 @@ void main() {
             }
         }
 
+        if ((uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.018 && uSettings.fogParams.z > 1e-5) {
+            float dFog = min(posDepth.w, 38.0);
+            float midY = 0.5 * (uCam.position.y + posDepth.y);
+            float sigFog = uSettings.fogParams.x * exp(-max(0.0, midY - 0.25) * (uSettings.fogParams.y * 1.35));
+            totalDiff *= exp(-dFog * sigFog * 0.55);
+        }
         vec3 demodDiff = totalDiff / max(vec3(0.002), gAlb.rgb);
         imageStore(uRawRadiance, px, vec4(isFiniteVec3(demodDiff) ? demodDiff : vec3(0.0), outHitT));
     }

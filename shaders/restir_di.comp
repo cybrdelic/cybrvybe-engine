@@ -345,6 +345,66 @@ void main() {
             }
         }
 
+        // Dynamic Analytic Point & Spot Lights (player flashlight, moving torches, muzzle flashes)
+        // Zero overhead when dynamicLightCount == 0; soft penumbra shadows + backlit curtain/ivy translucency.
+        if (uSettings.dynamicLightCount > 0u) {
+            uint nDyn = min(uSettings.dynamicLightCount, 128u);
+            float dynCap = min(uSettings.fireflyClamp, 14.0 * lMax);
+            if (nDyn <= 6u) {
+                for (uint li = 0u; li < nDyn; ++li) {
+                    vec2 xiDyn = blueNoise2D(px, uSettings.frameIndex + li * 17u, 2u);
+                    vec3 L; float lDist; vec3 irr;
+                    if (!evalDynamicLightSample(dynamicLights[li], posDepth.xyz, xiDyn, L, lDist, irr)) continue;
+                    float ng = dot(geomN, L);
+                    float ns = dot(surfN, L);
+                    if (ng > 0.0 && ns > 0.0) {
+                        if (traceShadow(offsetPos, L, max(0.02, lDist - 0.02))) {
+                            vec3 dL, sL; float pDum;
+                            evalOpaqueBSDFSplit(mat, surf, V, L, surfN, T, B, dL, sL, pDum);
+                            vec3 cD = dL * irr;
+                            vec3 cS = sL * irr;
+                            float cdL = fireflyMetric(cD);
+                            if (cdL > dynCap) cD *= (dynCap / cdL);
+                            float csCap = (mat.sheen > 0.05) ? min(dynCap, 3.5 * lMax) : dynCap;
+                            float csL = fireflyMetric(cS);
+                            if (csL > csCap) cS *= (csCap / csL);
+                            directDiff += cD;
+                            directSpec += cS;
+                        }
+                    } else if (mat.flags > 0.01 && ng < 0.0) {
+                        if (traceShadow(posDepth.xyz - geomN * 0.002, L, max(0.02, lDist - 0.02))) {
+                            directDiff += surf.albedo * INV_PI * abs(ns) * mat.flags * irr;
+                        }
+                    }
+                }
+            } else {
+                // RIS-like 2-sample stochastic evaluation for scenes with >6 dynamic lights
+                for (uint sIdx = 0u; sIdx < 2u; ++sIdx) {
+                    uint li = min(nDyn - 1u, uint(rand01(seed) * float(nDyn)));
+                    vec2 xiDyn = rand02(seed);
+                    vec3 L; float lDist; vec3 irr;
+                    if (!evalDynamicLightSample(dynamicLights[li], posDepth.xyz, xiDyn, L, lDist, irr)) continue;
+                    irr *= (float(nDyn) * 0.5);
+                    float ng = dot(geomN, L);
+                    float ns = dot(surfN, L);
+                    if (ng > 0.0 && ns > 0.0 && traceShadow(offsetPos, L, max(0.02, lDist - 0.02))) {
+                        vec3 dL, sL; float pDum;
+                        evalOpaqueBSDFSplit(mat, surf, V, L, surfN, T, B, dL, sL, pDum);
+                        vec3 cD = dL * irr;
+                        vec3 cS = sL * irr;
+                        float cdL = fireflyMetric(cD);
+                        if (cdL > dynCap) cD *= (dynCap / cdL);
+                        float csL = fireflyMetric(cS);
+                        if (csL > dynCap) cS *= (dynCap / csL);
+                        directDiff += cD;
+                        directSpec += cS;
+                    } else if (mat.flags > 0.01 && ng < 0.0 && traceShadow(posDepth.xyz - geomN * 0.002, L, max(0.02, lDist - 0.02))) {
+                        directDiff += surf.albedo * INV_PI * abs(ns) * mat.flags * irr;
+                    }
+                }
+            }
+        }
+
         imageStore(uDirectRadiance, px, vec4(isFiniteVec3(directDiff) ? directDiff : vec3(0.0), 1.0));
         imageStore(uDirectSpec,     px, vec4(isFiniteVec3(directSpec) ? directSpec : vec3(0.0), 1.0));
     }

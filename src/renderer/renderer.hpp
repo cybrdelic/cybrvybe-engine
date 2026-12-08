@@ -43,6 +43,11 @@ struct RendererSettings {
     bool radianceCacheEnabled = true;
     f32 renderScale = 1.0f;
     bool dynamicResEnabled = false;
+    bool flashlightEnabled = false;
+    f32 flashlightBeamDeg = 13.0f;       // hotspot inner half-angle (6..34 deg)
+    f32 flashlightSpillDeg = 28.0f;      // outer spill half-angle (14..54 deg)
+    f32 flashlightIntensity = 85000.0f;  // luminous intensity (cd-scale)
+    glm::vec3 flashlightColor{0.96f, 0.97f, 1.0f};
     f32 targetFps = 60.0f;
     f32 minRenderScale = 0.50f;
     f32 maxRenderScale = 0.85f;
@@ -232,6 +237,7 @@ private:
     GpuBuffer m_materialSSBO{};
     GpuBuffer m_instanceSSBO{};
     GpuBuffer m_emissiveSSBO{};
+    GpuBuffer m_dynamicLightSSBO{};
     GpuBuffer m_diReservoirCurr{};
     GpuBuffer m_diReservoirPrev{};
     GpuBuffer m_giReservoirCurr{};
