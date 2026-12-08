@@ -306,6 +306,7 @@ int main(int argc, char** argv) {
     ShowcaseSceneId sceneId = ShowcaseSceneId::Courtyard;
     std::string renderFramePath = "renders/frame.png";
     std::string recordRawPath;
+    std::string camMotionMode = "default";
     std::string gltfPath;
     bool neutralGltf = false;
     f32 sceneExposureScale = 0.0f;
@@ -335,6 +336,7 @@ int main(int argc, char** argv) {
         else if (arg == "--scene" && i + 1 < argc) { sceneId = parseSceneArg(argv[++i]); sceneExplicit = true; }
         else if (arg == "--render-frame" && i + 1 < argc) renderFramePath = argv[++i];
         else if (arg == "--record-raw" && i + 1 < argc) recordRawPath = argv[++i];
+        else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
         else if (arg == "--neutral-gltf") neutralGltf = true;
         else if (arg == "--authored-hdr" && i + 1 < argc) authoredHdrPath = argv[++i];
@@ -481,7 +483,7 @@ int main(int argc, char** argv) {
                 AETHER_ERROR("Main", "Video recording renderer initialization failed.");
                 return 1;
             }
-            bool ok = renderer.recordRealtimeRaw(scene, camera, settings, benchFrames, recordRawPath);
+            bool ok = renderer.recordRealtimeRaw(scene, camera, settings, benchFrames, recordRawPath, camMotionMode);
             renderer.shutdown();
             return ok ? 0 : 1;
         }

@@ -114,7 +114,7 @@ void main() {
 
     bool isCloth = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.20);
     bool isFoliage = (mat.flags > 0.15);
-    float wCap = isFoliage ? 42.0 : (isCloth ? 10.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0));
+    float wCap = isFoliage ? 42.0 : (isCloth ? 16.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0));
 
     if (pc.pass == 0) {
         // PASS 0: Unbiased Pairwise-MIS Temporal GI Reservoir Reuse (moving 1-SPP only; reads giResPrev read-only, writes giResCurr only)
@@ -197,7 +197,7 @@ void main() {
         if (mat.flags <= 0.20) {
             vec2 bn0 = blueNoise2D(px, uSettings.frameIndex, 2u);
             float baseAng = bn0.x * TWO_PI;
-            int maxTries = (uSettings.accumFrameCount > 1u) ? 3 : 4;
+            int maxTries = 3;
 
             vec3 qPosArr[4];
             vec3 qSurfNArr[4];
@@ -209,20 +209,20 @@ void main() {
 
             for (int tries = 0; tries < maxTries; ++tries) {
                 float ang = baseAng + float(tries) * (TWO_PI / float(maxTries));
-                float radScale = isCloth ? 3.5 : 2.5;
-                float radMin   = isCloth ? 1.5 : 1.0;
+                float radScale = isCloth ? 2.0 : 2.5;
+                float radMin   = 1.0;
                 float rad = radMin + fract(bn0.y + float(tries) * 0.61803399) * radScale;
                 ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
                 if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
                 if (q == px) continue;
 
                 vec4 qGeom = imageLoad(uGGeomNormal, q);
-                float geomDotMin = isCloth ? 0.62 : 0.78;
+                float geomDotMin = 0.78;
                 if (dot(geomN, qGeom.xyz) < geomDotMin) continue;
                 vec4 qPos = imageLoad(uGPosDepth, q);
-                float planeTol = max(isCloth ? 0.10 : 0.04, posDepth.w * (isCloth ? 0.035 : 0.014));
+                float planeTol = max(isCloth ? 0.05 : 0.04, posDepth.w * (isCloth ? 0.018 : 0.014));
                 if (qPos.w <= 0.0 || abs(dot(qPos.xyz - posDepth.xyz, geomN)) > planeTol) continue;
-                if (isCloth && abs(posDepth.w - qPos.w) > max(0.12, posDepth.w * 0.035)) continue;
+                if (isCloth && abs(posDepth.w - qPos.w) > max(0.08, posDepth.w * 0.025)) continue;
 
                 uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
                 GIReservoirGPU qr = giResCurr[qIdx];
@@ -249,25 +249,36 @@ void main() {
                 float wSum = 0.0;
                 float mCanonAccum = 0.0;
                 bool hasSample = false;
+                bool cIsSky = (uint(rCanon.meta.w + 0.5) & 1u) != 0u;
 
                 for (int i = 0; i < qCount; ++i) {
                     GIReservoirGPU qr = qResArr[i];
                     float Mi = qr.samplePosLen.w;
+                    bool sameCluster = (pHatC > 1e-6) && (qr.radiancePHat.w > 1e-6)
+                                    && (distance(qr.samplePosLen.xyz, rCanon.samplePosLen.xyz) <= 0.25);
 
-                    // Canonical pairwise MIS share for pair (c, i)
+                    // Canonical pairwise MIS share for pair (c, i) with exact symmetric visibility V(q_i, Y_c)
                     if (pHatC > 1e-6 && Wc > 0.0) {
                         float invJc2i; vec3 dQ; float distQ;
                         float pIofC = evalReconnectedTarget(qPosArr[i], qSurfNArr[i], qGeomNArr[i], posDepth.xyz, rCanon, qFlagsArr[i], invJc2i, dQ, distQ);
+                        if (pIofC > 1e-6 && !sameCluster) {
+                            float maxDQ = cIsSky ? 400.0 : max(0.02, distQ - 0.03);
+                            vec3 qRayStart = (dot(qGeomNArr[i], dQ) < 0.0)
+                                ? (qPosArr[i] - qGeomNArr[i] * 0.002)
+                                : (qPosArr[i] + qGeomNArr[i] * 0.002);
+                            if (!traceShadow(qRayStart, dQ, maxDQ)) {
+                                pIofC = 0.0;
+                            }
+                        }
                         float pIofC_shifted = pIofC * invJc2i;
                         mCanonAccum += (Mi / M_sum_n) * ((Mc * pHatC) / max(1e-8, Mc * pHatC + M_sum_n * pIofC_shifted));
                     }
 
-                    // Neighbor i pairwise MIS share (only visible reconnected samples contribute weight; occluded/dark samples still counted via M_sum_n!)
+                    // Neighbor i pairwise MIS share with exact symmetric visibility V(c, Y_i)
                     if (qr.radiancePHat.w > 1e-6 && qr.sampleNormalW.w > 0.0) {
                         float invJi2c; vec3 dR; float distR;
                         float pCofI = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPosArr[i], qr, mat.flags, invJi2c, dR, distR);
                         if (pCofI > 1e-6) {
-                            bool sameCluster = (pHatC > 1e-6) && (distance(qr.samplePosLen.xyz, rCanon.samplePosLen.xyz) <= 0.25);
                             bool qIsSky = (uint(qr.meta.w + 0.5) & 1u) != 0u;
                             float maxD = qIsSky ? 400.0 : max(0.02, distR - 0.03);
                             vec3 rayStart = (dot(geomN, dR) < 0.0) ? (posDepth.xyz - geomN * 0.002) : (posDepth.xyz + geomN * 0.002);
@@ -351,7 +362,7 @@ void main() {
                 }
             }
             float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
-            float giCapMult = isFoliage ? 28.0 : (isCloth ? 10.0 : 20.0);
+            float giCapMult = isFoliage ? 28.0 : (isCloth ? 16.0 : 20.0);
             float giCap = min(uSettings.fireflyClamp, giCapMult * lMax);
             float giLum = fireflyMetric(giContrib);
             if (giLum > giCap) giContrib *= (giCap / giLum);
@@ -359,7 +370,7 @@ void main() {
             outHitT = isSky ? 500.0 : distR;
 
             if (dot(roughSpecContrib, roughSpecContrib) > 1e-10) {
-                float sCap = min(uSettings.fireflyClamp, (isCloth ? 8.0 : 14.0) * lMax);
+                float sCap = min(uSettings.fireflyClamp, (isFoliage ? 24.0 : (isCloth ? 12.0 : 18.0)) * lMax);
                 float rsLum = fireflyMetric(roughSpecContrib);
                 if (rsLum > sCap) roughSpecContrib *= (sCap / rsLum);
                 vec4 prevSpec = imageLoad(uSpecRaw, px);

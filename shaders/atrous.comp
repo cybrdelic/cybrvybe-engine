@@ -59,20 +59,32 @@ void main() {
 
     float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
     float sampleTaper = (uSettings.accumFrameCount > 1u)
-        ? clamp(1.0 - float(max(0, int(totalSamples) - 8)) / 120.0, 0.45, 1.0)
+        ? clamp(1.0 - float(max(0, int(totalSamples) - 6)) / 96.0, 0.35, 1.0)
         : clamp(1.0 - (pixHistLen - 4.0) / 48.0, 0.82, 1.0);
-    float hitScale = (uSettings.accumFrameCount > 1u) ? 1.0 : mix(0.85, 1.20, normHitT);
+    float hitScale = (uSettings.accumFrameCount > 1u)
+        ? mix(0.75, 1.05, normHitT)
+        : mix(0.80, 1.20, normHitT);
     float passTaper = exp(-0.08 * float(min(pc.passIndex, 3)));
 
-    // Specular NRD-style roughness-adaptive footprint + Pass-0 3x3 outlier/edge-preserving clean for smooth mirror/glass/water
+    // ReBLUR-style hit-distance & sample-count adaptive spatial footprint (tight contact crevices, wide far GI)
+    float accumStepScale = (uSettings.accumFrameCount > 1u)
+        ? mix(1.0, 0.45, clamp(float(max(0, int(totalSamples) - 4)) / 36.0, 0.0, 1.0))
+        : 1.0;
+    float hitStepScale = useGeomGuides ? clamp(normHitT * 1.50, 0.25, 1.0) : 1.0;
+    int effStepDiff = (pc.stepSize > 2 && useGeomGuides)
+        ? max(1, int(round(float(pc.stepSize) * hitStepScale * accumStepScale)))
+        : pc.stepSize;
+    if (isFoliage && effStepDiff > 4) effStepDiff = 4;
+
+    // Specular ReBLUR-style roughness x hit-distance lobe footprint + Pass-0 3x3 outlier/edge-preserving clean
     bool isMirrorLike = (centerRough < 0.05) && useGeomGuides;
     bool runSpecMirrorPass0 = isMirrorLike && (pc.passIndex == 0) && (totalSamples < 64u);
     bool filterSpec = (centerRough >= 0.05) && useGeomGuides;
     bool anySpecFilter = filterSpec || runSpecMirrorPass0;
     float specHitT = clamp(cSpec.w, 0.1, 25.0);
-    float specFootprintScale = clamp(centerRough * 1.6, 0.14, 1.0) * clamp(specHitT * 0.5, 0.25, 1.0);
+    float specFootprintScale = clamp(centerRough * 1.50, 0.12, 1.0) * clamp(specHitT * 0.45, 0.18, 1.0);
     bool runSpecPass = (pc.passIndex < 4)
-                    && ((filterSpec && (centerRough >= 0.20 || pc.stepSize <= int(ceil(12.0 * specFootprintScale))))
+                    && ((filterSpec && (centerRough >= 0.25 || pc.stepSize <= max(1, int(ceil(12.0 * specFootprintScale)))))
                      || runSpecMirrorPass0);
 
     // Pass 0 (stepSize == 1): SVGF 3x3 geometry-guided variance filter + 2nd-order firefly / black-confetti suppression
@@ -145,9 +157,10 @@ void main() {
             float nbMean = nbDiffSum / nbDiffW;
             float dMax2Ref = (nbDiffW > 2.5) ? nbDiffMax2 : nbDiffMax1;
             float cLum = fireflyMetric(cDiff.rgb);
+            float accumBoost = (uSettings.accumFrameCount > 4u) ? 1.8 : 1.0;
             float fireflyThresh = isFoliage
-                ? max(nbMean * 4.5 + lMax * 0.06, dMax2Ref * 2.2 + lMax * 0.04)
-                : max(nbMean * 1.85 + lMax * 0.015, dMax2Ref * 1.25 + lMax * 0.012);
+                ? max(nbMean * (5.5 * accumBoost) + lMax * 0.10, dMax2Ref * (2.6 * accumBoost) + lMax * 0.06)
+                : max(nbMean * (3.2 * accumBoost) + lMax * 0.05, dMax2Ref * (1.85 * accumBoost) + lMax * 0.03);
             if (cLum > fireflyThresh) {
                 cDiff.rgb *= (fireflyThresh / cLum);
             }
@@ -158,9 +171,12 @@ void main() {
             float csLum = fireflyMetric(cSpec.rgb);
             float max2Ref = (nbSpecW > 2.5) ? nbSpecMax2 : nbSpecMax1;
             float min2Ref = (nbSpecW > 2.5) ? nbSpecMin2 : nbSpecMin1;
+            float accumBoost = (uSettings.accumFrameCount > 4u) ? 1.8 : 1.0;
             float sThresh = isMirrorLike
                 ? max(nbSpecMean * 1.85 + lMax * 0.008, max2Ref * 1.25 + lMax * 0.006)
-                : max(nbSpecMean * 2.30 + lMax * 0.025, max2Ref * 1.35 + lMax * 0.015);
+                : (isFoliage
+                    ? max(nbSpecMean * (5.0 * accumBoost) + lMax * 0.08, max2Ref * (2.5 * accumBoost) + lMax * 0.05)
+                    : max(nbSpecMean * (3.5 * accumBoost) + lMax * 0.05, max2Ref * (1.95 * accumBoost) + lMax * 0.03));
             if (csLum > sThresh) {
                 cSpec.rgb *= (sThresh / csLum);
             } else if (nbSpecW >= 3.2 && csLum < min2Ref * 0.48 && nbSpecMean > lMax * 0.003) {
@@ -191,7 +207,7 @@ void main() {
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             if (dx == 0 && dy == 0) continue;
-            ivec2 q = px + ivec2(dx, dy) * pc.stepSize;
+            ivec2 q = px + ivec2(dx, dy) * effStepDiff;
             if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
 
             vec4 qDiff = readPong ? imageLoad(uDenoisePong, q) : imageLoad(uDenoisePing, q);
@@ -211,7 +227,7 @@ void main() {
                     float gDot = dot(cGeomN, qGGeom.xyz);
                     float sDot = max(0.0, dot(centerND.xyz, qND.xyz));
                     float planeDist = abs(dot(qGPos.xyz - centerGPos.xyz, cGeomN));
-                    float stepPlaneScale = 1.0 + 0.25 * float(max(0, pc.stepSize - 1));
+                    float stepPlaneScale = 1.0 + 0.25 * float(max(0, effStepDiff - 1));
                     float detailBoost = (uSettings.accumFrameCount > 4u) ? 1.35 : 1.0;
                     if (isCloth) {
                         float depthDiff = abs(centerGPos.w - qGPos.w);
@@ -255,7 +271,10 @@ void main() {
                                             : exp(-abs(centerRough - qRough) * 3.0);
                 float usePhiSpec = isMirrorLike ? (max(lMax * 0.02, specRefLum * 0.42) * sampleTaper) : phiSpec;
                 float wSpecC = exp(-abs(cSpecLum - fireflyMetric(qSpec.rgb)) / usePhiSpec);
-                float ws = wKernel * wPlane * wSpecN * wRough * wSpecC;
+                float wHitSpec = (centerRough < 0.45)
+                    ? exp(-abs(cSpec.w - qSpec.w) / max(0.35, cSpec.w * 0.65))
+                    : 1.0;
+                float ws = wKernel * wPlane * wSpecN * wRough * wSpecC * wHitSpec;
                 sumSpec  += qSpec.rgb * ws;
                 sumSpecW += ws;
             }

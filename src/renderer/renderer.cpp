@@ -1631,7 +1631,8 @@ bool Renderer::runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const 
 }
 
 bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
-                                 u32 frames, const std::string& outRawPath) {
+                                 u32 frames, const std::string& outRawPath,
+                                 const std::string& camMotionMode) {
     if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
         destroyResolutionImages();
         createResolutionImages(m_width, m_height, settings.renderScale);
@@ -1677,6 +1678,10 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     const glm::vec3 baseTarget = camera.orbitTarget;
     const f32 baseOrbitYaw = camera.orbitYawDeg;
     const ShowcaseSceneId activeSc = scene.activeShowcase();
+    std::vector<f64> sumPassMs;
+    std::vector<std::string> passNames;
+    std::vector<f64> frameMsList;
+    frameMsList.reserve(frames);
 
     auto stepFrame = [&](u32 simFrame, bool capture) -> f64 {
         m_accumFrameCount = 1; // strictly 1-SPP real-time moving frame
@@ -1711,8 +1716,19 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
 
         m_renderGraph.resolveTimings(m_ctx);
+        const auto& timings = m_renderGraph.timings();
         f64 frameGpuMs = 0.0;
-        for (const auto& pt : m_renderGraph.timings()) {
+        if (capture) {
+            if (sumPassMs.empty()) {
+                sumPassMs.resize(timings.size(), 0.0);
+                passNames.reserve(timings.size());
+                for (const auto& pt : timings) passNames.push_back(pt.name);
+            }
+            for (std::size_t pi = 0; pi < timings.size() && pi < sumPassMs.size(); ++pi) {
+                sumPassMs[pi] += static_cast<f64>(timings[pi].gpuMs);
+            }
+        }
+        for (const auto& pt : timings) {
             frameGpuMs += static_cast<f64>(pt.gpuMs);
         }
 
@@ -1751,6 +1767,16 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         stepFrame(w, false);
     }
 
+    const glm::vec3 toTgt0 = baseTarget - basePos;
+    const glm::vec3 fwd0 = glm::normalize(glm::vec3(toTgt0.x, 0.0f, toTgt0.z) + glm::vec3(1e-5f, 0.0f, 0.0f));
+    const glm::vec3 right0 = glm::normalize(glm::cross(fwd0, glm::vec3(0.0f, 1.0f, 0.0f)));
+    const f32 baseYawRad0 = std::atan2(fwd0.z, fwd0.x);
+
+    auto smooth01 = [](f32 x) -> f32 {
+        x = std::clamp(x, 0.0f, 1.0f);
+        return x * x * (3.0f - 2.0f * x);
+    };
+
     f64 sumGpuMs = 0.0;
     for (u32 f = 0; f < frames; ++f) {
         f32 u = static_cast<f32>(f) / static_cast<f32>(std::max(1u, frames));
@@ -1758,7 +1784,65 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         f32 ease = 0.5f - 0.5f * std::cos(ang);
         f32 sway = std::sin(ang);
 
-        if (activeSc == ShowcaseSceneId::SponzaBase || activeSc == ShowcaseSceneId::Sponza) {
+        bool explicitAngles = false;
+        if (camMotionMode == "orbit") {
+            glm::vec3 off = basePos - baseTarget;
+            f32 rx = std::max(1.5f, std::hypot(off.x, off.z));
+            f32 rz = (rx > 3.5f) ? std::min(rx, 2.2f) : rx;
+            f32 ang0 = std::atan2(off.z / std::max(0.1f, rz), off.x / std::max(0.1f, rx));
+            f32 a = ang0 + ang;
+            camera.position = glm::vec3(
+                baseTarget.x + rx * std::cos(a),
+                basePos.y + 0.70f * std::sin(2.0f * ang),
+                baseTarget.z + rz * std::sin(a)
+            );
+            camera.orbitTarget = baseTarget + glm::vec3(0.0f, 0.35f * sway, 0.0f);
+        } else if (camMotionMode == "fps") {
+            // Authentic first-person player walkthrough: WASD walk/strafe + mouse look-around + natural footstep bob
+            f32 fwdDist = 0.0f;
+            f32 strafe  = 0.0f;
+            f32 lookYawDeg   = 0.0f;
+            f32 lookPitchDeg = 2.0f;
+            f32 moveSpeed = 1.0f;
+
+            if (u < 0.32f) {
+                f32 s = smooth01(u / 0.32f);
+                fwdDist = 5.2f * s;
+                strafe  = 0.85f * s;
+                lookYawDeg = -34.0f * std::sin(s * 3.14159265f * 0.85f);
+                lookPitchDeg = 2.0f + 7.0f * s;
+            } else if (u < 0.56f) {
+                f32 s = smooth01((u - 0.32f) / 0.24f);
+                fwdDist = 5.2f + 1.6f * s;
+                strafe  = 0.85f - 0.35f * s;
+                lookYawDeg = -30.0f + 72.0f * s;
+                lookPitchDeg = 9.0f + 17.0f * std::sin(s * 3.14159265f);
+                moveSpeed = 0.45f;
+            } else if (u < 0.80f) {
+                f32 s = smooth01((u - 0.56f) / 0.24f);
+                fwdDist = 6.8f + 3.4f * s;
+                strafe  = 0.50f - 1.55f * s;
+                lookYawDeg = 42.0f * (1.0f - s) - 10.0f * std::sin(s * 3.14159265f);
+                lookPitchDeg = 9.0f - 7.0f * s;
+                moveSpeed = 1.05f;
+            } else {
+                f32 s = smooth01((u - 0.80f) / 0.20f);
+                fwdDist = 10.2f - 1.6f * s;
+                strafe  = -1.05f + 0.95f * s;
+                lookYawDeg = 148.0f * s;
+                lookPitchDeg = 2.0f + 5.0f * std::sin(s * 3.14159265f);
+                moveSpeed = 0.75f;
+            }
+            f32 headBob = 0.042f * moveSpeed * std::sin(u * 2.0f * 3.14159265f * 9.0f);
+            camera.position = basePos + fwd0 * fwdDist + right0 * strafe + glm::vec3(0.0f, headBob, 0.0f);
+            camera.yawDeg   = glm::degrees(baseYawRad0) + lookYawDeg;
+            camera.pitchDeg = std::clamp(lookPitchDeg, -75.0f, 75.0f);
+            f32 yr = glm::radians(camera.yawDeg);
+            f32 pr = glm::radians(camera.pitchDeg);
+            glm::vec3 lookDir(std::cos(pr) * std::cos(yr), std::sin(pr), std::cos(pr) * std::sin(yr));
+            camera.orbitTarget = camera.position + lookDir * 5.0f;
+            explicitAngles = true;
+        } else if (activeSc == ShowcaseSceneId::SponzaBase || activeSc == ShowcaseSceneId::Sponza) {
             camera.position = basePos + glm::vec3(5.2f * ease, 0.30f * sway, 0.65f * sway);
             camera.orbitTarget = baseTarget + glm::vec3(1.8f * ease, 0.20f * sway, 0.0f);
         } else if (activeSc == ShowcaseSceneId::SponzaIvy) {
@@ -1780,13 +1864,16 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             camera.orbitTarget = baseTarget;
         }
 
-        glm::vec3 fwd = glm::normalize(camera.orbitTarget - camera.position);
-        camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
-        camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.99f, 0.99f)));
+        if (!explicitAngles) {
+            glm::vec3 fwd = glm::normalize(camera.orbitTarget - camera.position);
+            camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
+            camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.99f, 0.99f)));
+        }
         camera.updateBasis(m_renderWidth, m_renderHeight);
 
         f64 ms = stepFrame(f + 16, true);
         sumGpuMs += ms;
+        frameMsList.push_back(ms);
         if (csvFile) {
             f64 fps = (ms > 0.01) ? (1000.0 / ms) : 0.0;
             std::fprintf(csvFile, "%u,%.3f,%.1f\n", f, ms, fps);
@@ -1797,10 +1884,23 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     if (csvFile) std::fclose(csvFile);
     vmaDestroyBuffer(m_ctx.allocator(), readbackBuf, readbackAlloc);
 
-    f64 avgMs = sumGpuMs / static_cast<f64>(std::max(1u, frames));
+    f64 denom = static_cast<f64>(std::max(1u, frames));
+    f64 avgMs = sumGpuMs / denom;
     f64 avgFps = (avgMs > 0.01) ? (1000.0 / avgMs) : 0.0;
-    AETHER_INFO("Video", "Recorded %u 1-SPP real-time frames (%ux%u, scale=%.2f) -> %s | Avg GPU: %.3f ms (%.1f FPS)",
-        frames, m_outputLDR.width, m_outputLDR.height, m_activeRenderScale, outRawPath.c_str(), avgMs, avgFps);
+    std::vector<f64> sortedMs = frameMsList;
+    std::sort(sortedMs.begin(), sortedMs.end());
+    f64 minMs = sortedMs.empty() ? 0.0 : sortedMs.front();
+    f64 maxMs = sortedMs.empty() ? 0.0 : sortedMs.back();
+    f64 p95Ms = sortedMs.empty() ? 0.0 : sortedMs[std::min(sortedMs.size() - 1, static_cast<std::size_t>(sortedMs.size() * 0.95))];
+    f64 p99Ms = sortedMs.empty() ? 0.0 : sortedMs[std::min(sortedMs.size() - 1, static_cast<std::size_t>(sortedMs.size() * 0.99))];
+
+    AETHER_INFO("Video", "Recorded %u 1-SPP real-time frames [%s] (%ux%u internal -> %ux%u output, scale=%.2f) -> %s",
+        frames, camMotionMode.c_str(), m_renderWidth, m_renderHeight, m_outputLDR.width, m_outputLDR.height, m_activeRenderScale, outRawPath.c_str());
+    AETHER_INFO("Video", "  GPU Frame: avg=%.3f ms (%.1f FPS) | min=%.3f ms | p95=%.3f ms (%.1f FPS) | p99=%.3f ms | max=%.3f ms",
+        avgMs, avgFps, minMs, p95Ms, (p95Ms > 0.01 ? 1000.0 / p95Ms : 0.0), p99Ms, maxMs);
+    for (std::size_t pi = 0; pi < sumPassMs.size(); ++pi) {
+        AETHER_INFO("Video", "    %-16s : %.3f ms", passNames[pi].c_str(), sumPassMs[pi] / denom);
+    }
     return true;
 }
 

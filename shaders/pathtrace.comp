@@ -194,7 +194,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         vec3 V = -rd;
         SurfaceSample surf = resolveSurface(mat, hit, V);
         if (!startWasDelta || diffuseCount > 0u) {
-            surf.roughness = max(surf.roughness, 0.52);
+            surf.roughness = max(surf.roughness, (diffuseCount == 0u) ? 0.36 : 0.52);
         }
 
         bool isOpaqueCacheable = (mat.transmission < 0.1 && mat.subsurfaceColor.w < 0.1 && surf.roughness > 0.12);

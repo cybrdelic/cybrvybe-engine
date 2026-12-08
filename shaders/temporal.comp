@@ -190,14 +190,16 @@ void main() {
         float dMean = nbDiffMeanSum / nbDiffMeanW;
         float dMax2 = (nbDiffMeanW > 1.8) ? nbDiffMax2 : nbDiffMax1;
         diffPreCap = isFoliage
-            ? max(dMean * 5.0 + lMax * 0.08, dMax2 * 2.5 + lMax * 0.05)
-            : max(dMean * 3.0 + lMax * 0.025, dMax2 * 1.75 + lMax * 0.015);
+            ? max(dMean * 6.0 + lMax * 0.20, dMax2 * 3.0 + lMax * 0.12)
+            : max(dMean * 5.0 + lMax * 0.15, dMax2 * 2.6 + lMax * 0.10);
     }
     float specPreCap = 1e30;
     if (clipSpatial && nbSpecMeanW > 0.8) {
         float sMeanNb = nbSpecMeanSum / nbSpecMeanW;
         float sMax2 = (nbSpecMeanW > 1.8) ? nbSpecMax2 : nbSpecMax1;
-        specPreCap = max(sMeanNb * 1.9 + lMax * 0.015, sMax2 * 1.20 + lMax * 0.010);
+        specPreCap = isFoliage
+            ? max(sMeanNb * 6.0 + lMax * 0.15, sMax2 * 3.0 + lMax * 0.10)
+            : max(sMeanNb * 4.5 + lMax * 0.12, sMax2 * 2.4 + lMax * 0.08);
     }
 
     vec3 cCenterClamp = cArr[4];
@@ -266,14 +268,11 @@ void main() {
         vec3 prevDemod = imageLoad(uPrevHistoryRadiance, px).rgb;
         vec3 prevAlb   = max(vec3(0.002), imageLoad(uAlbedoHistory, px).rgb);
         vec3 prevMod   = prevDemod * prevAlb;
-        vec3 currUse   = clipSpatial ? cCenterClamp : curr;
-        vec3 currMod   = currUse * currAlb;
-
-        // Suppress extreme single-sample indirect fireflies during real-time accumulation while keeping reference unbiased
+        // Do NOT pre-clamp against noisy 1-frame 3x3 diffPreCap during progressive accumulation (would crush rare sunlit-bounce rays!).
+        // Only suppress extreme unphysical outliers (>12x Lmax) so progressive Zorah converges unbiased to Reference.
+        vec3 currMod   = curr * currAlb;
         if (clipSpatial) {
-            float accumMult = isFoliage ? 4.5 : 2.5;
-            float capLum = min(diffPreCap * fireflyMetric(currAlb) + lMax * 0.15,
-                               max(lMax * accumMult, max(fireflyMetric(prevMod), fireflyMetric(mean * currAlb)) * accumMult));
+            float capLum = max(lMax * 12.0, max(fireflyMetric(prevMod), fireflyMetric(mean * currAlb)) * 10.0);
             float cModLum = fireflyMetric(currMod);
             if (cModLum > capLum) currMod *= (capLum / cModLum);
         }
@@ -283,10 +282,9 @@ void main() {
         vec3 demodOut   = blendedMod / max(vec3(0.002), blendedAlb);
 
         vec3 prevSpec = imageLoad(uPrevSpecHistory, px).rgb;
-        vec3 useSpec  = (clipSpatial && rough >= 0.08) ? scCenterClamp : currSpec;
+        vec3 useSpec  = currSpec;
         if (clipSpatial && rough >= 0.08) {
-            float sCapLum = min(specPreCap + lMax * 0.15,
-                                max(lMax * 2.5, max(fireflyMetric(prevSpec), fireflyMetric(sMean)) * 2.5));
+            float sCapLum = max(lMax * 10.0, max(fireflyMetric(prevSpec), fireflyMetric(sMean)) * 8.0);
             float csLum = fireflyMetric(useSpec);
             if (csLum > sCapLum) useSpec *= (sCapLum / csLum);
         }
