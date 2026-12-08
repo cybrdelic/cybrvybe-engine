@@ -1,4 +1,5 @@
 #include "renderer/renderer.hpp"
+#include "physics/physics.hpp"
 #include "core/log.hpp"
 
 #include <stb_image.h>
@@ -1644,6 +1645,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         destroyResolutionImages();
         createResolutionImages(m_width, m_height, settings.renderScale);
     }
+    if (camMotionMode == "glass-throw") {
+        scene.ensureProjectileAssets();
+    }
     syncSceneResources(scene);
     resetCacheAndExposure(camera.computeManualEV100());
 
@@ -1768,6 +1772,22 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         return frameGpuMs;
     };
 
+    const glm::vec3 savedSunDir = scene.environment().sunDir;
+    const glm::vec3 savedSunColor = scene.environment().sunColor;
+    const f32 savedSunIntensity = scene.environment().sunIntensity;
+    if (camMotionMode == "sun-sweep") {
+        f32 azR = glm::radians(-65.0f), elR = glm::radians(34.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.78f, 0.50f);
+        scene.environment().sunIntensity = 76000.0f;
+    } else if (camMotionMode == "glass-throw") {
+        // High golden diagonal sun flooding Sponza's stone floor so bouncing glass balls catch bright caustics & reflections
+        f32 azR = glm::radians(25.0f), elR = glm::radians(58.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.94f, 0.85f);
+        scene.environment().sunIntensity = 98000.0f;
+    }
+
     // Warm up 16 real-time frames at stationary hero pose so NRC & temporal reservoirs initialize cleanly
     camera.updateBasis(m_renderWidth, m_renderHeight);
     for (u32 w = 0; w < 16; ++w) {
@@ -1783,6 +1803,8 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         x = std::clamp(x, 0.0f, 1.0f);
         return x * x * (3.0f - 2.0f * x);
     };
+
+    PhysicsWorld simPhysics;
 
     f64 sumGpuMs = 0.0;
     for (u32 f = 0; f < frames; ++f) {
@@ -1804,6 +1826,74 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 baseTarget.z + rz * std::sin(a)
             );
             camera.orbitTarget = baseTarget + glm::vec3(0.0f, 0.35f * sway, 0.0f);
+        } else if (camMotionMode == "sun-sweep") {
+            // Dynamic real-time time-of-day sweep: azimuth -65 -> +105 deg, elevation 34 -> 72 -> 34 deg
+            // Keeps golden sunbeams visibly sweeping across Sponza's walls, curtains, ivy & stone tiles all 6 seconds
+            f32 azDeg = -65.0f + 170.0f * u;
+            f32 elevWave = std::sin(u * 3.14159265f);
+            f32 elDeg = 34.0f + 38.0f * elevWave;
+            f32 azR = glm::radians(azDeg);
+            f32 elR = glm::radians(elDeg);
+            scene.environment().sunDir = glm::normalize(glm::vec3(
+                std::cos(elR) * std::cos(azR),
+                std::sin(elR),
+                std::cos(elR) * std::sin(azR)
+            ));
+            // Physical warm morning/evening -> crisp midday color & intensity
+            f32 noonT = std::clamp((elDeg - 34.0f) / 36.0f, 0.0f, 1.0f);
+            scene.environment().sunColor = glm::mix(glm::vec3(1.0f, 0.76f, 0.48f), glm::vec3(1.0f, 0.96f, 0.90f), noonT);
+            scene.environment().sunIntensity = glm::mix(76000.0f, 104000.0f, noonT);
+            // Gentle slow courtyard dolly so shadows + GI sweep dramatically across curtains, arches & floor
+            f32 s = smooth01(u);
+            camera.position = basePos + glm::vec3(-2.4f * s, 0.35f * std::sin(u * 3.14159265f), 0.75f * std::sin(u * 3.14159265f));
+            camera.orbitTarget = baseTarget + glm::vec3(-0.8f * s, 0.55f * std::sin(u * 3.14159265f), -0.35f * std::sin(u * 3.14159265f));
+        } else if (camMotionMode == "balcony") {
+            // 2nd-floor colonnade balcony walkthrough + leaning over stone railing looking down into courtyard
+            // Stays cleanly along the balustrade gap (x: 6.2 -> -2.6, z: -3.95 -> -2.85) with zero column occlusion
+            f32 s = smooth01(u);
+            f32 walkX = 6.2f - 8.8f * s;
+            f32 leanZ = -3.95f + 1.10f * std::sin(u * 3.14159265f);
+            f32 bobY  = 0.028f * std::sin(u * 2.0f * 3.14159265f * 8.0f);
+            camera.position = glm::vec3(walkX, 6.90f + bobY, leanZ);
+            // Sweep look target smoothly across the courtyard floor, opposite curtains, and sunlit upper arches
+            f32 lookX = glm::mix(0.4f, -3.2f, s) + 1.6f * std::sin(u * 6.2831853f);
+            f32 lookY = glm::mix(3.4f, 2.0f, std::sin(u * 3.14159265f)) + 0.6f * s;
+            f32 lookZ = glm::mix(2.6f, 2.0f, s);
+            camera.orbitTarget = glm::vec3(lookX, lookY, lookZ);
+        } else if (camMotionMode == "glass-throw") {
+            // Real-time interactive physics test: throw 10 dispersive crystal glass & gold balls across Sponza courtyard
+            f32 s = smooth01(u);
+            camera.position = basePos + glm::vec3(-1.4f * s, 0.08f * std::sin(u * 6.2831853f * 2.0f), 0.45f * std::sin(u * 3.14159265f));
+            camera.orbitTarget = baseTarget + glm::vec3(-1.2f * s, -0.35f * smooth01(u * 1.4f), -0.25f * std::sin(u * 3.14159265f));
+
+            // Throw a glass/gold sphere every 14 frames (10 balls total)
+            if (f >= 4 && f <= 130 && ((f - 4) % 14 == 0)) {
+                u32 idx = (f - 4) / 14;
+                glm::vec3 aimFwd = glm::normalize(camera.orbitTarget - camera.position);
+                glm::vec3 aimRight = glm::normalize(glm::cross(aimFwd, glm::vec3(0.0f, 1.0f, 0.0f)));
+                f32 sideSign = (idx % 2 == 0) ? 1.0f : -1.0f;
+                f32 spread = (static_cast<f32>(idx % 5) - 2.0f) * 0.42f;
+                glm::vec3 spawnPos = camera.position + aimFwd * 1.15f + aimRight * (0.38f * sideSign) + glm::vec3(0.0f, -0.22f, 0.0f);
+                f32 speed = 7.4f + static_cast<f32>(idx % 3) * 1.35f;
+                glm::vec3 throwVel = aimFwd * speed + aimRight * spread + glm::vec3(0.0f, 2.5f + static_cast<f32>(idx % 4) * 0.45f, 0.0f);
+                f32 radius = 0.24f + static_cast<f32>(idx % 3) * 0.035f;
+
+                u32 matIds[5] = {
+                    scene.glassBallMaterialId(),
+                    scene.emeraldGlassMaterialId(),
+                    scene.sapphireGlassMaterialId(),
+                    scene.amberGlassMaterialId(),
+                    scene.goldBallMaterialId()
+                };
+                Entity ball = scene.spawnPhysicsSphere(spawnPos, throwVel, radius, matIds[idx % 5], 2.2f);
+                if (scene.registry().has<RigidBody>(ball)) {
+                    auto& rb = scene.registry().get<RigidBody>(ball);
+                    rb.restitution = 0.68f;
+                    rb.friction = 0.35f;
+                    rb.angularVelocity = glm::vec3(sideSign * 5.0f, 2.5f, -4.0f);
+                }
+            }
+            simPhysics.step(scene, 1.0f / 30.0f, static_cast<f32>(f) / 30.0f);
         } else if (camMotionMode == "fps") {
             // Authentic first-person player walkthrough: WASD walk/strafe + mouse look-around + natural footstep bob
             f32 fwdDist = 0.0f;
@@ -1885,6 +1975,15 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             f64 fps = (ms > 0.01) ? (1000.0 / ms) : 0.0;
             std::fprintf(csvFile, "%u,%.3f,%.1f\n", f, ms, fps);
         }
+    }
+
+    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw") {
+        scene.environment().sunDir = savedSunDir;
+        scene.environment().sunColor = savedSunColor;
+        scene.environment().sunIntensity = savedSunIntensity;
+    }
+    if (camMotionMode == "glass-throw") {
+        scene.clearDynamicProjectiles();
     }
 
     std::fclose(rawFile);

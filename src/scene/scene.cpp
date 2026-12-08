@@ -16,6 +16,7 @@ void Scene::clear() {
     m_textures.clear();
     m_emissiveTris.clear();
     m_projectiles.clear();
+    m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;
     m_env.envMapPath.clear();
 
@@ -96,7 +97,22 @@ void Scene::rebuildEmissiveLights() {
     }
 }
 
+void Scene::ensureProjectileAssets() {
+    if (m_projectileAssetsReady) return;
+    m_sphereMeshId = addMesh(procedural::createUVSphere(0.35f, 40, 28));
+    m_boxMeshId = addMesh(procedural::createBeveledBox({0.35f, 0.35f, 0.35f}, 0.03f, 3));
+
+    m_glassBallMat     = addMaterial(materials::makeGlass("CrystalProjectile",  {0.96f, 0.99f, 0.98f}, 0.01f, 1.54f, {0.06f, 0.02f, 0.04f}, 0.035f));
+    m_emeraldGlassMat  = addMaterial(materials::makeGlass("EmeraldGlassBall",   {0.82f, 0.99f, 0.88f}, 0.015f, 1.56f, {0.55f, 0.06f, 0.38f}, 0.035f));
+    m_sapphireGlassMat = addMaterial(materials::makeGlass("SapphireGlassBall",  {0.82f, 0.91f, 0.99f}, 0.015f, 1.58f, {0.52f, 0.20f, 0.04f}, 0.040f));
+    m_amberGlassMat    = addMaterial(materials::makeGlass("AmberGlassBall",     {0.99f, 0.91f, 0.78f}, 0.02f, 1.52f, {0.05f, 0.28f, 0.65f}, 0.030f));
+    m_goldBallMat      = addMaterial(materials::makeMetal("BrushedGoldOrb",     {0.95f, 0.77f, 0.36f}, 0.14f, ProceduralMaterialType::BrushedMetal, 4.0f, 0.35f));
+    m_emissiveBallMat  = addMaterial(materials::makeEmissive("WarmTungstenOrb", {1.0f, 0.65f, 0.28f}, 4500.0f));
+    m_projectileAssetsReady = true;
+}
+
 Entity Scene::spawnPhysicsSphere(glm::vec3 pos, glm::vec3 vel, f32 radius, u32 materialId, f32 mass) {
+    ensureProjectileAssets();
     Entity e = m_registry.create();
     Transform tf{};
     tf.position = pos;
@@ -224,13 +240,7 @@ Entity Scene::createClothBanner(glm::vec3 origin, f32 width, f32 height, u32 seg
 void Scene::loadShowcase(ShowcaseSceneId id) {
     clear();
     m_activeShowcase = id;
-
-    m_sphereMeshId = addMesh(procedural::createUVSphere(0.35f, 40, 28));
-    m_boxMeshId = addMesh(procedural::createBeveledBox({0.35f, 0.35f, 0.35f}, 0.03f, 3));
-
-    m_glassBallMat = addMaterial(materials::makeGlass("CrystalProjectile", {0.93f, 0.99f, 0.96f}, 0.01f, 1.54f, {0.10f, 0.02f, 0.06f}, 0.03f));
-    m_goldBallMat = addMaterial(materials::makeMetal("BrushedGoldOrb", {0.95f, 0.77f, 0.36f}, 0.14f, ProceduralMaterialType::BrushedMetal, 4.0f, 0.35f));
-    m_emissiveBallMat = addMaterial(materials::makeEmissive("WarmTungstenOrb", {1.0f, 0.65f, 0.28f}, 4500.0f));
+    ensureProjectileAssets();
 
     if (id == ShowcaseSceneId::Courtyard) buildCourtyard();
     else if (id == ShowcaseSceneId::Cornell) buildCornell();

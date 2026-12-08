@@ -68,6 +68,7 @@ public:
 
     void rebuildEmissiveLights();
 
+    void ensureProjectileAssets();
     Entity spawnPhysicsSphere(glm::vec3 pos, glm::vec3 vel, f32 radius, u32 materialId, f32 mass = 2.5f);
     Entity spawnPhysicsBox(glm::vec3 pos, glm::vec3 halfExtents, u32 materialId, f32 mass = 3.0f);
     void clearDynamicProjectiles();
@@ -101,6 +102,9 @@ public:
     u32 glassBallMaterialId() const { return m_glassBallMat; }
     u32 goldBallMaterialId() const { return m_goldBallMat; }
     u32 emissiveBallMaterialId() const { return m_emissiveBallMat; }
+    u32 emeraldGlassMaterialId() const { return m_emeraldGlassMat; }
+    u32 sapphireGlassMaterialId() const { return m_sapphireGlassMat; }
+    u32 amberGlassMaterialId() const { return m_amberGlassMat; }
 
 private:
     void buildCourtyard();
@@ -123,11 +127,15 @@ private:
     u32 m_textureVersion = 1;
     bool m_materialsDirty = true;
 
+    bool m_projectileAssetsReady = false;
     u32 m_sphereMeshId = 0;
     u32 m_boxMeshId = 0;
     u32 m_glassBallMat = 0;
     u32 m_goldBallMat = 0;
     u32 m_emissiveBallMat = 0;
+    u32 m_emeraldGlassMat = 0;
+    u32 m_sapphireGlassMat = 0;
+    u32 m_amberGlassMat = 0;
     std::vector<Entity> m_projectiles;
 };
 

@@ -177,12 +177,12 @@ void sampleBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 geomN, vec3 N,
     // 1. Transmissive dielectric glass / water
     float transProb = (mat.transmission >= 0.99) ? 1.0 : clamp(mat.transmission, 0.0, 1.0);
     if (transProb > 0.01 && (transProb >= 0.99 || rand01(rng) < transProb)) {
-        outIsDelta = (rough < 0.06);
+        outIsDelta = (surf.roughness < 0.06);
         float iorChannel = max(1.02, mat.ior + dispersionIorShift * mat.absorptionSigma.w);
         float eta = frontFace ? (1.0 / iorChannel) : iorChannel;
 
         vec3 Ve = vec3(dot(V, T), dot(V, B), max(1e-4, dot(V, N)));
-        vec3 Hlocal = (rough < 0.03) ? vec3(0.0, 0.0, 1.0) : sampleGGX_VNDF(Ve, alpha, alpha, xi);
+        vec3 Hlocal = (surf.roughness < 0.03) ? vec3(0.0, 0.0, 1.0) : sampleGGX_VNDF(Ve, alpha, alpha, xi);
         vec3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
         if (dot(H, V) < 0.0) H = -H;
 
