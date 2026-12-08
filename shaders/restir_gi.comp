@@ -126,9 +126,9 @@ void main() {
                 vec4 prevND = imageLoad(uPrevNormalDepth, prevPx);
                 vec3 prevN = normalize(prevND.xyz);
                 float nDot = dot(geomN, prevN);
-                float expectedPrevDist = length(posDepth.xyz - uCam.prevPosition.xyz);
+                float expectedPrevDist = (abs(mot.z) > 1e-4) ? abs(mot.z) : length(posDepth.xyz - uCam.prevPosition.xyz);
                 float dDiff = abs(expectedPrevDist - prevND.w) / max(0.25, expectedPrevDist);
-                float tempNDotMin = isCloth ? 0.80 : 0.92;
+                float tempNDotMin = isCloth ? 0.80 : (mot.z < 0.0 ? 0.86 : 0.92);
                 if (nDot >= tempNDotMin && dDiff <= 0.06) {
                     uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
                     GIReservoirGPU prevR = giResPrev[prevIdx];

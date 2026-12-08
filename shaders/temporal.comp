@@ -342,7 +342,9 @@ void main() {
     vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
     ivec2 p00 = ivec2(floor(prevBase));
     vec2 frac = clamp(prevBase - vec2(p00), vec2(0.0), vec2(1.0));
-    float expectedPrevDist = (gpos.w > 0.0) ? length(gpos.xyz - uCam.prevPosition.xyz) : nd.w;
+    bool isDynMovingObj = (mot.z < 0.0);
+    float expectedPrevDist = (abs(mot.z) > 1e-4) ? abs(mot.z)
+                           : ((gpos.w > 0.0) ? length(gpos.xyz - uCam.prevPosition.xyz) : nd.w);
 
     vec3 histSum = vec3(0.0);
     vec4 momSum  = vec4(0.0);
@@ -429,9 +431,9 @@ void main() {
         histSpec = clamp(histSpec, sMean - 1.70 * sStd, sMean + 1.70 * sStd);
     }
 
-    float maxSpecHist = mix(8.0, 3.0, motFactor);
+    float maxSpecHist = isDynMovingObj ? 2.0 : mix(8.0, 3.0, motFactor);
     float specHistLen = validSpec ? min(maxSpecHist, histMom.w + 1.0) : 1.0;
-    float specAlpha   = max(mix(0.16, 0.34, motFactor), 1.0 / specHistLen);
+    float specAlpha   = max(isDynMovingObj ? 0.55 : mix(0.16, 0.34, motFactor), 1.0 / specHistLen);
     vec3 useSpecBase  = (clipSpatial && rough >= 0.08) ? scCenterClamp : currSpec;
     vec3 useSpecCurr  = (validSpec || rough < 0.08) ? useSpecBase : spatialSpec;
     if (clipSpatial && validSpec && specHistLen >= 3.0 && rough >= 0.08) {

@@ -352,7 +352,9 @@ void main() {
             }
         }
     }
-    vec2 motionUv = imageLoad(uMotionId, bestVelPx).xy;
+    vec4 bestMot = imageLoad(uMotionId, bestVelPx);
+    vec2 motionUv = bestMot.xy;
+    bool isDynObj = (bestMot.z < 0.0);
     float pixHistLen = max(1.0, imageLoad(uCurrMoments, internalPx).w);
 
     if (uSettings.debugView == 1u) {
@@ -486,8 +488,9 @@ void main() {
     float rawDiffLum = luminance(max(vec3(0.0), raw * albedo));
     float rawSpecLum = luminance(max(vec3(0.0), rawSpec));
     float reactiveMask = clamp(rawSpecLum / max(1e-4, rawDiffLum + rawSpecLum), 0.0, 1.0);
-    // Boost reactivity strongly on smooth transmissive glass / mirror highlights so moving glass balls never ghost
+    // Boost reactivity strongly on smooth transmissive glass / mirror highlights AND moving dynamic objects
     reactiveMask = smoothstep(0.32, 0.82, reactiveMask);
+    if (isDynObj) reactiveMask = max(reactiveMask, 0.58);
 
     vec3 taaClean = cAA;
     if (!isHdrOut && (uSettings.flags & RF_DENOISER) != 0u && uSettings.accumFrameCount <= 1u && uSettings.frameIndex > 0u && uSettings.debugView == 0u) {

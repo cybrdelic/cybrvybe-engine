@@ -74,10 +74,13 @@ void main() {
 
     vec4 prevClip = uCam.prevViewProj * vec4(hit.prevWorldPos, 1.0);
     vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+    float prevCamDist = max(1e-4, length(hit.prevWorldPos - uCam.prevPosition.xyz));
+    bool objMoved = (dot(hit.pos - hit.prevWorldPos, hit.pos - hit.prevWorldPos) > 1e-8);
+    float packedPrevDist = objMoved ? -prevCamDist : prevCamDist;
 
     imageStore(uGPosDepth, px, vec4(hit.pos, hit.t));
     imageStore(uNormalDepth, px, vec4(surf.normal, hit.t));
     imageStore(uGGeomNormal, px, vec4(hit.geomN, surf.roughness));
     imageStore(uAlbedo, px, vec4(primaryAlbedo, surf.metallic));
-    imageStore(uMotionId, px, vec4(uv - prevUV, float(hit.entityId), packPrimaryHitMeta(hit.materialId, hit.frontFace)));
+    imageStore(uMotionId, px, vec4(uv - prevUV, packedPrevDist, packPrimaryHitMeta(hit.materialId, hit.frontFace)));
 }

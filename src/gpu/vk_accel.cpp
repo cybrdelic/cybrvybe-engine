@@ -6,6 +6,12 @@
 namespace aether {
 
 void VkAccelManager::shutdown(const VkContext& ctx) {
+    if (m_tlasRebuildTotal + m_tlasRefitTotal + m_tlasSkipTotal > 0) {
+        AETHER_INFO("Accel", "TLAS summary: builds=%llu, in-place refits=%llu, static skips=%llu",
+            static_cast<unsigned long long>(m_tlasRebuildTotal),
+            static_cast<unsigned long long>(m_tlasRefitTotal),
+            static_cast<unsigned long long>(m_tlasSkipTotal));
+    }
     if (m_tlas) {
         vkDestroyAccelerationStructureKHR(ctx.device(), m_tlas, nullptr);
         m_tlas = VK_NULL_HANDLE;
@@ -14,6 +20,10 @@ void VkAccelManager::shutdown(const VkContext& ctx) {
     destroyBuffer(ctx, m_tlasBuffer);
     destroyBuffer(ctx, m_tlasScratch);
     m_tlasCapacity = 0;
+    m_tlasBuiltCount = 0;
+    m_tlasRefitsSinceBuild = 0;
+    m_tlasAllowsUpdate = false;
+    m_lastTlasHash = 0;
 
     for (auto& m : m_meshes) {
         if (m.blas) vkDestroyAccelerationStructureKHR(ctx.device(), m.blas, nullptr);
@@ -136,6 +146,10 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     }
 
     m_syncedTopologyVersion = scene.topologyVersion();
+    m_tlasBuiltCount = 0;
+    m_tlasRefitsSinceBuild = 0;
+    m_tlasAllowsUpdate = false;
+    m_lastTlasHash = 0;
     AETHER_INFO("Accel", "Built %zu BLASes", m_meshes.size());
 }
 
@@ -201,10 +215,14 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     outInstances.clear();
     std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
     const auto& reg = scene.registry();
+    bool hasDynamicObjects = anyRefit;
 
     for (Entity e : reg.view<MeshRenderer>()) {
         const auto& mr = reg.get<MeshRenderer>(e);
         if (!mr.visible || mr.meshId >= m_meshes.size()) continue;
+        if (!hasDynamicObjects && (reg.has<RigidBody>(e) || reg.has<ClothBody>(e))) {
+            hasDynamicObjects = true;
+        }
 
         glm::mat4 model = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
         glm::mat4 prevModel = reg.has<PrevTransform>(e) ? reg.get<PrevTransform>(e).matrix : model;
@@ -240,6 +258,23 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     u32 count = static_cast<u32>(vkInstances.size());
     if (count == 0) return;
 
+    // Fast FNV-1a 64-bit hash of TLAS instances so static scenes skip redundant TLAS builds (0.00 ms)
+    // and dynamic scenes use fast in-place VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR refits.
+    u64 instHash = 14695981039346656037ull;
+    const auto* hBytes = reinterpret_cast<const u8*>(vkInstances.data());
+    const std::size_t hLen = static_cast<std::size_t>(count) * sizeof(VkAccelerationStructureInstanceKHR);
+    for (std::size_t bi = 0; bi < hLen; bi += 4u) {
+        u32 word = 0;
+        std::memcpy(&word, hBytes + bi, sizeof(u32));
+        instHash ^= static_cast<u64>(word);
+        instHash *= 1099511628211ull;
+    }
+
+    if (m_tlas != VK_NULL_HANDLE && !anyRefit && count == m_tlasBuiltCount && instHash == m_lastTlasHash) {
+        ++m_tlasSkipTotal;
+        return;
+    }
+
     if (count > m_tlasCapacity) {
         m_tlasCapacity = std::max(count * 2, 64u);
         destroyBuffer(ctx, m_instanceBuffer);
@@ -258,10 +293,20 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     geom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
     geom.geometry.instances = instData;
 
+    const bool canRefit = (m_tlas != VK_NULL_HANDLE)
+                       && m_tlasAllowsUpdate
+                       && (count == m_tlasBuiltCount)
+                       && (m_tlasRefitsSinceBuild < 16u);
+    const bool wantUpdatable = hasDynamicObjects || canRefit;
+
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    buildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-    buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildInfo.flags = wantUpdatable
+        ? (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR)
+        : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    buildInfo.mode = canRefit ? VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR
+                              : VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    buildInfo.srcAccelerationStructure = canRefit ? m_tlas : VK_NULL_HANDLE;
     buildInfo.geometryCount = 1;
     buildInfo.pGeometries = &geom;
 
@@ -283,11 +328,14 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         asci.size = m_tlasBuffer.size;
         asci.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         AETHER_CHECK_VK(vkCreateAccelerationStructureKHR(ctx.device(), &asci, nullptr, &m_tlas));
+        buildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        buildInfo.srcAccelerationStructure = VK_NULL_HANDLE;
     }
 
-    if (m_tlasScratch.size < sizeInfo.buildScratchSize) {
+    VkDeviceSize needScratch = std::max(sizeInfo.buildScratchSize, sizeInfo.updateScratchSize);
+    if (m_tlasScratch.size < needScratch) {
         destroyBuffer(ctx, m_tlasScratch);
-        m_tlasScratch = createBuffer(ctx, sizeInfo.buildScratchSize * 2,
+        m_tlasScratch = createBuffer(ctx, needScratch * 2,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false, ctx.minScratchAlignment());
     }
 
@@ -298,6 +346,17 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     range.primitiveCount = count;
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
     vkCmdBuildAccelerationStructuresKHR(cmd, 1, &buildInfo, &pRange);
+
+    if (buildInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR) {
+        ++m_tlasRefitsSinceBuild;
+        ++m_tlasRefitTotal;
+    } else {
+        m_tlasBuiltCount = count;
+        m_tlasRefitsSinceBuild = 0;
+        m_tlasAllowsUpdate = wantUpdatable;
+        ++m_tlasRebuildTotal;
+    }
+    m_lastTlasHash = instHash;
 
     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     mb.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;

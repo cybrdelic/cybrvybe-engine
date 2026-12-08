@@ -41,6 +41,13 @@ private:
     GpuBuffer m_tlasScratch{};
     VkAccelerationStructureKHR m_tlas = VK_NULL_HANDLE;
     u32 m_tlasCapacity = 0;
+    u32 m_tlasBuiltCount = 0;
+    u32 m_tlasRefitsSinceBuild = 0;
+    bool m_tlasAllowsUpdate = false;
+    u64 m_lastTlasHash = 0;
+    u64 m_tlasRefitTotal = 0;
+    u64 m_tlasRebuildTotal = 0;
+    u64 m_tlasSkipTotal = 0;
 };
 
 } // namespace aether
