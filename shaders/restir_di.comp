@@ -10,6 +10,7 @@
 #include "sky.glsl"
 #include "bsdf.glsl"
 #include "rt_shared.glsl"
+#include "authored_diffuse_disk.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -305,6 +306,25 @@ void main() {
             } else if (mat.flags > 0.01 && dot(geomN, jitterSun) < 0.0 && traceShadow(posDepth.xyz - geomN * 0.002, jitterSun, 400.0)) {
                 float transCos = abs(dot(surfN, jitterSun));
                 directDiff += surf.albedo * INV_PI * transCos * mat.flags * sunIrradiance;
+            }
+        }
+
+        // Actual HDR radiance over only the explicitly owned directional support.
+        // Remaining sky and all specular/transmission paths keep their stock owners.
+        if (authoredDiffuseDiskEnabled(mat, surf)) {
+            uint diskSeed = seed ^ 0x58a39b7du;
+            float diskPdf;
+            vec3 L = sampleAuthoredDiffuseDisk(diskSeed, diskPdf);
+            float ng = dot(geomN, L);
+            float ns = dot(surfN, L);
+            if (ng > 0.0 && ns > 0.0 && traceShadow(offsetPos, L, 499.0)) {
+                vec3 d, s; float ignored;
+                evalOpaqueBSDFSplit(mat, surf, V, L, surfN, T, B, d, s, ignored);
+                directDiff += d * (evalSkyAtmosphere(L, false) / diskPdf);
+            } else if (mat.flags > 0.01 && ng < 0.0 &&
+                       traceShadow(posDepth.xyz - geomN * 0.0025, L, 499.0)) {
+                vec3 f = surf.albedo * INV_PI * abs(ns) * mat.flags;
+                directDiff += f * (evalSkyAtmosphere(L, false) / diskPdf);
             }
         }
 

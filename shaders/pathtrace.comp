@@ -10,6 +10,7 @@
 #include "sky.glsl"
 #include "bsdf.glsl"
 #include "rt_shared.glsl"
+#include "authored_diffuse_disk.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -841,6 +842,10 @@ void main() {
                                  false, vec3(0.0),
                                  useRadCache, isCacheQuery, seed,
                                  Lo, xsHitT, xsPos, xsNorm, xsSky);
+            // A first-hit sky miss in this support is the same camera-surface-dome
+            // path assigned to DI. A sky reached after an actual hit remains GI.
+            if (xsSky && authoredDiffuseDiskEnabled(mat, surf) && authoredDiffuseDiskContains(giDir))
+                Lo = vec3(0.0);
             if (!isFiniteVec3(Lo)) Lo = vec3(0.0);
             float giCap = min(uSettings.fireflyClamp, (uSettings.accumFrameCount <= 1u ? 18.0 : 32.0) * lMax);
             float loLum = fireflyMetric(Lo);
