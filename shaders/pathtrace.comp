@@ -701,9 +701,11 @@ void main() {
         bool isTransmissive = (mat.transmission > 0.05);
         bool isSubsurface = (!isTransmissive && mat.subsurfaceColor.w > 0.15);
         bool isTransOrDelta = isTransmissive || isSubsurface;
-        // Route smooth/clearcoat/transmissive AND glossy/metallic cloth embroidery (flags <= 0.15) into GGX VNDF uSpecRaw;
-        // eliminates cosine-vs-GGX specular fireflies on metallic gold curtain weave while keeping foliage fast.
+        // Route smooth/clearcoat/transmissive AND metallic cloth embroidery (roughness 0.45-0.65, flags <= 0.15)
+        // into dedicated GGX VNDF uSpecRaw; eliminates cosine-vs-GGX specular firefly blotches on gold curtain weave.
+        bool isCloth = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.15);
         bool needsSpecularRay = isTransOrDelta || (mat.clearcoat > 0.25)
+                             || (isCloth && surf.metallic > 0.35 && surf.roughness < 0.68)
                              || (mat.flags <= 0.15 && ((surf.metallic > 0.35 && surf.roughness < 0.42) || surf.roughness < 0.18));
 
         // 1. Specular / Refraction / SSS Secondary Ray -> uSpecRaw
@@ -853,14 +855,15 @@ void main() {
         }
 
         float specCap = (isTransOrDelta || surf.roughness < 0.08) ? min(uSettings.fireflyClamp, 18.0 * lMax)
-                                                                 : min(uSettings.fireflyClamp, 10.0 * lMax);
+                      : (isCloth ? min(uSettings.fireflyClamp, 4.5 * lMax)
+                                 : min(uSettings.fireflyClamp, 10.0 * lMax));
         float sLum = fireflyMetric(specTotal);
         if (sLum > specCap) specTotal *= (specCap / sLum);
         imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), specHitT));
 
         // 2. Diffuse + Rough-Metallic GI Sample -> ReSTIR GI Reservoir (or direct output if ReSTIR GI is disabled)
         bool hasDiffuse = (mat.transmission < 0.25 && mat.subsurfaceColor.w < 0.25)
-                       && (surf.metallic < 0.88 || surf.roughness >= 0.28);
+                       && (surf.metallic < 0.90 || (!needsSpecularRay && surf.roughness >= 0.28));
         if (hasDiffuse) {
             // Thin-walled foliage/fabric splits sampling between reflected hemisphere (+geomN) and transmitted opposite hemisphere (-geomN)
             float transThinP = (mat.flags > 0.20) ? clamp(mat.flags * 0.85, 0.0, 0.42) : 0.0;

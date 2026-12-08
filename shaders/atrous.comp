@@ -179,7 +179,9 @@ void main() {
                 ? max(nbSpecMean * 1.85 + lMax * 0.008, max2Ref * 1.25 + lMax * 0.006)
                 : (isFoliage
                     ? max(nbSpecMean * 4.0 + lMax * 0.05, max2Ref * 2.0 + lMax * 0.03)
-                    : max(nbSpecMean * 2.2 + lMax * 0.02, max2Ref * 1.38 + lMax * 0.012));
+                    : (isCloth
+                        ? max(nbSpecMean * 1.85 + lMax * 0.015, max2Ref * 1.25 + lMax * 0.010)
+                        : max(nbSpecMean * 2.2 + lMax * 0.02, max2Ref * 1.38 + lMax * 0.012)));
             if (csLum > sThresh) {
                 cSpec.rgb *= (sThresh / csLum);
             } else if (nbSpecW >= 3.2 && csLum < min2Ref * 0.48 && nbSpecMean > lMax * 0.003) {
@@ -272,7 +274,7 @@ void main() {
                 float roughSpecN = pow(sDotSpec, mix(10.0, 3.0, clamp(centerRough, 0.0, 1.0)));
                 float wSpecN = isMirrorLike ? (smoothSpecN * (wGeom > 0.25 ? 1.0 : 0.0)) : (wGeom * roughSpecN);
                 float wRough = isMirrorLike ? ((abs(centerRough - qRough) < 0.025) ? 1.0 : 0.0)
-                                            : exp(-abs(centerRough - qRough) * 3.0);
+                                            : exp(-abs(centerRough - qRough) * (isCloth ? 7.0 : 3.0));
                 float usePhiSpec = isMirrorLike ? (max(lMax * 0.02, specRefLum * 0.42) * sampleTaper) : phiSpec;
                 float wSpecC = exp(-abs(cSpecLum - fireflyMetric(qSpec.rgb)) / usePhiSpec);
                 float wHitSpec = (centerRough < 0.45)

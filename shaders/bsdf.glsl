@@ -118,10 +118,13 @@ void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, ve
     vec3 diff = kD * surf.albedo * INV_PI * (1.0 - mat.subsurfaceColor.w * 0.40);
 
     if (mat.sheen > 0.001) {
-        float Dsheen = D_Charlie(NdotH, max(0.32, rough));
-        float rim = pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.0);
-        vec3 sheenTint = mix(vec3(1.0), surf.albedo, 0.30);
-        diff += mat.sheen * sheenTint * min(Dsheen * rim * 0.18, 0.30);
+        float sheenMask = clamp(1.0 - metallic * 2.8, 0.0, 1.0);
+        if (sheenMask > 0.001) {
+            float Dsheen = D_Charlie(NdotH, max(0.32, rough));
+            float rim = pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.0);
+            vec3 sheenTint = mix(vec3(1.0), surf.albedo, 0.30);
+            spec += sheenMask * mat.sheen * sheenTint * min(Dsheen * rim * 0.18, 0.30);
+        }
     }
 
     float coatWeight = mat.clearcoat;
