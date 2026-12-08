@@ -253,7 +253,7 @@ SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
 
     float baseLod = log2(max(1.0, (h.t * 52.0) / max(240.0, float(uSettings.height))));
-    float mipLod = clamp(baseLod + 2.5, 2.0, 5.0);
+    float mipLod = clamp(baseLod + 1.0, 0.5, 4.0);
     if (mat.albedoTex >= 0) {
         surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
     }
@@ -262,7 +262,7 @@ SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint
         surf.roughness *= mr.g;
         surf.metallic *= mr.b;
     }
-    if (mat.normalTex >= 0 && diffuseCount == 0u && h.t < 4.0) {
+    if (mat.normalTex >= 0 && diffuseCount == 0u) {
         vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, mipLod).xyz * 2.0 - 1.0;
         nTex.xy *= mat.normalStrength;
         surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));

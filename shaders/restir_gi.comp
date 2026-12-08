@@ -262,9 +262,9 @@ void main() {
                         float invJc2i; vec3 dQ; float distQ;
                         float pIofC = evalReconnectedTarget(qPosArr[i], qSurfNArr[i], qGeomNArr[i], posDepth.xyz, rCanon, qFlagsArr[i], invJc2i, dQ, distQ);
                         if (pIofC > 1e-6 && !sameCluster) {
-                            bool needRevVis = isCloth || (dot(geomN, qGeomNArr[i]) < 0.96)
-                                           || (abs(dot(qPosArr[i] - posDepth.xyz, geomN)) > 0.015)
-                                           || (distQ < 0.65);
+                            bool needRevVis = isCloth || (dot(geomN, qGeomNArr[i]) < 0.985)
+                                           || (abs(dot(qPosArr[i] - posDepth.xyz, geomN)) > 0.008)
+                                           || (distQ < 1.5);
                             if (needRevVis) {
                                 float maxDQ = cIsSky ? 400.0 : max(0.02, distQ - 0.03);
                                 vec3 qRayStart = (dot(qGeomNArr[i], dQ) < 0.0)

@@ -89,7 +89,9 @@ void main() {
                      || runSpecMirrorPass0);
 
     // Pass 0 (stepSize == 1): SVGF 3x3 geometry-guided variance filter + 2nd-order firefly / black-confetti suppression
-    float var = max(1e-4, cDiff.w);
+    // uDenoisePing/Pong.w stores pre-exposed stddev (sqrt(var)/Lmax) so dark pixels never underflow FP16!
+    float cSd = max(0.0, cDiff.w);
+    float var = max(1e-10, cSd * cSd);
     float nbSpecMeanEst = fireflyMetric(cSpec.rgb);
     if (pc.passIndex == 0) {
         float nbVarSum = var;
@@ -131,7 +133,8 @@ void main() {
                 if (wg > 0.08) {
                     vec4 qD = imageLoad(uDenoisePong, q);
                     float ql = fireflyMetric(qD.rgb);
-                    nbVarSum += qD.w * wg;
+                    float qSd0 = max(0.0, qD.w);
+                    nbVarSum += (qSd0 * qSd0) * wg;
                     nbDiffSum += ql * wg;
                     if (ql > nbDiffMax1) { nbDiffMax2 = nbDiffMax1; nbDiffMax1 = ql; }
                     else if (ql > nbDiffMax2) { nbDiffMax2 = ql; }
@@ -259,7 +262,8 @@ void main() {
             float w = wKernel * wGeom * wPlane * wColor;
 
             sumDiff += qDiff.rgb * w;
-            sumVar  += qDiff.w * (w * w);
+            float qSd = max(0.0, qDiff.w);
+            sumVar  += (qSd * qSd) * (w * w);
             sumW    += w;
 
             if (runSpecPass) {
@@ -284,13 +288,14 @@ void main() {
 
     vec3 outDiff = sumDiff / max(1e-5, sumW);
     float outVar = max(sumVar / max(1e-5, sumW * sumW), var * 0.60);
+    float outSd  = clamp(sqrt(max(0.0, outVar)), 0.0, 60000.0);
     vec3 outSpec = sumSpec / max(1e-5, sumSpecW);
 
     if (readPong) {
-        imageStore(uDenoisePing, px, vec4(outDiff, outVar));
+        imageStore(uDenoisePing, px, vec4(outDiff, outSd));
         imageStore(uSpecPing,    px, vec4(outSpec, cSpec.w));
     } else {
-        imageStore(uDenoisePong, px, vec4(outDiff, outVar));
+        imageStore(uDenoisePong, px, vec4(outDiff, outSd));
         imageStore(uSpecPong,    px, vec4(outSpec, cSpec.w));
     }
 }
