@@ -216,6 +216,13 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     float minWeight = queryPrimary ? 0.45 : 0.25;
                     if (cached.w > minWeight) {
                         vec3 tail = surf.albedo * cached.rgb;
+                        if (mat.flags > 0.15) {
+                            uint backTag;
+                            uint backIdx = hashRadianceCellWithTag(queryPos, -queryN, uCam.position.xyz, backTag);
+                            if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > 0.20) {
+                                tail += surf.albedo * mat.flags * radCache[backIdx].resolvedRad.rgb;
+                            }
+                        }
                         outLo += throughput * tail;
                         if (!queryPrimary && recordCacheSample) suffixRadiance += suffixThroughput * tail;
                         break;

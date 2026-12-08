@@ -109,7 +109,8 @@ void main() {
     pcgHash(seed);
 
     bool isCloth = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.20);
-    float wCap = isCloth ? 10.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0);
+    bool isFoliage = (mat.flags > 0.15);
+    float wCap = isFoliage ? 42.0 : (isCloth ? 10.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0));
 
     if (pc.pass == 0) {
         // PASS 0: Temporal GI Reservoir Reuse (moving 1-SPP only; reads giResPrev read-only, writes giResCurr only)
@@ -242,7 +243,7 @@ void main() {
                 }
             }
             float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
-            float giCapMult = isCloth ? 10.0 : 20.0;
+            float giCapMult = isFoliage ? 28.0 : (isCloth ? 10.0 : 20.0);
             float giCap = min(uSettings.fireflyClamp, giCapMult * lMax);
             float giLum = fireflyMetric(giContrib);
             if (giLum > giCap) giContrib *= (giCap / giLum);

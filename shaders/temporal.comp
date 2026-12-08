@@ -92,6 +92,7 @@ void main() {
     vec4 mot  = imageLoad(uMotionId, px);
     uint matId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
     bool isCloth = ((uSettings.flags & RF_RESTIR_DI) != 0u) && (gpos.w > 0.0) && (materials[matId].sheen > 0.05);
+    bool isFoliage = ((uSettings.flags & RF_RESTIR_DI) != 0u) && (gpos.w > 0.0) && (materials[matId].flags > 0.15);
     vec3 matchN = ((uSettings.flags & RF_RESTIR_DI) != 0u) ? gnd.xyz : normalize(nd.xyz);
     float rough = gnd.w;
     float currLum = luminance(curr);
@@ -188,7 +189,9 @@ void main() {
     if (clipSpatial && nbDiffMeanW > 0.8) {
         float dMean = nbDiffMeanSum / nbDiffMeanW;
         float dMax2 = (nbDiffMeanW > 1.8) ? nbDiffMax2 : nbDiffMax1;
-        diffPreCap = max(dMean * 2.0 + lMax * 0.015, dMax2 * 1.25 + lMax * 0.010);
+        diffPreCap = isFoliage
+            ? max(dMean * 5.0 + lMax * 0.08, dMax2 * 2.5 + lMax * 0.05)
+            : max(dMean * 2.0 + lMax * 0.015, dMax2 * 1.25 + lMax * 0.010);
     }
     float specPreCap = 1e30;
     if (clipSpatial && nbSpecMeanW > 0.8) {
@@ -268,8 +271,9 @@ void main() {
 
         // Suppress extreme single-sample indirect fireflies during real-time accumulation while keeping reference unbiased
         if (clipSpatial) {
+            float accumMult = isFoliage ? 4.5 : 2.5;
             float capLum = min(diffPreCap * fireflyMetric(currAlb) + lMax * 0.15,
-                               max(lMax * 2.5, max(fireflyMetric(prevMod), fireflyMetric(mean * currAlb)) * 2.5));
+                               max(lMax * accumMult, max(fireflyMetric(prevMod), fireflyMetric(mean * currAlb)) * accumMult));
             float cModLum = fireflyMetric(currMod);
             if (cModLum > capLum) currMod *= (capLum / cModLum);
         }
