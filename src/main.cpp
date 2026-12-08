@@ -312,6 +312,7 @@ int main(int argc, char** argv) {
     std::string authoredHdrPath;
     f32 hdrRotate = 0.0f, hdrStrength = 1.0f, lensShiftY = 0.0f;
     glm::vec3 hdrSunDir(0.0f,1.0f,0.0f);
+    bool hasHdrPeakDir = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -341,12 +342,14 @@ int main(int argc, char** argv) {
         else if (arg == "--hdr-strength" && i + 1 < argc) hdrStrength = std::stof(argv[++i]);
         else if (arg == "--hdr-peak-dir" && i + 1 < argc) {
             if (!parseVec3(argv[++i], hdrSunDir) || !std::isfinite(glm::length(hdrSunDir)) || glm::length(hdrSunDir) < 0.01f) return 2;
+            hasHdrPeakDir = true;
         }
         else if (arg == "--lens-shift-up-ndc" && i + 1 < argc) lensShiftY = std::stof(argv[++i]);
         else if (arg == "--scene-exposure-scale" && i + 1 < argc)
             sceneExposureScale = std::stof(argv[++i]);
     }
 
+    const bool interactiveMode = (!benchmark && !headless && recordRawPath.empty());
     if ((!authoredHdrPath.empty() || lensShiftY != 0.0f) && !neutralGltf) return 2;
     if (!std::isfinite(hdrRotate) || !std::isfinite(hdrStrength) || hdrStrength <= 0.0f ||
         !std::isfinite(lensShiftY) || std::abs(lensShiftY) > 2.0f) return 2;
@@ -354,9 +357,10 @@ int main(int argc, char** argv) {
         AETHER_ERROR("Main", "Explicit authored HDR does not exist: %s", authoredHdrPath.c_str());
         return 2;
     }
-    if (neutralGltf && (gltfPath.empty() || sceneExplicit || !headless || !forceReference ||
+    if (neutralGltf && (gltfPath.empty() || sceneExplicit || interactiveMode ||
+                       (!forceReference && !forceZorah) ||
                        !std::isfinite(sceneExposureScale) || sceneExposureScale <= 0.0f)) {
-        AETHER_ERROR("Main", "--neutral-gltf requires standalone --gltf, --headless --reference, and positive --scene-exposure-scale.");
+        AETHER_ERROR("Main", "--neutral-gltf requires standalone --gltf, non-interactive --reference or --zorah, and positive --scene-exposure-scale.");
         return 2;
     }
     const bool offlineReference = headless && forceReference && !forceZorah &&
@@ -365,7 +369,6 @@ int main(int argc, char** argv) {
         return runSelfTest() ? 0 : 1;
     }
 
-    const bool interactiveMode = (!benchmark && !headless && recordRawPath.empty());
     if (interactiveMode && !sceneExplicit && gltfPath.empty()) {
         sceneId = ShowcaseSceneId::Sponza;
     }
@@ -401,6 +404,7 @@ int main(int argc, char** argv) {
                 env.envMapRotationDeg = hdrRotate;
                 env.envMapIntensity = hdrStrength;
                 env.envMapPreserveRadiance = true;
+                env.envMapAutoPeakDir = !hasHdrPeakDir;
                 env.sunDir = glm::normalize(hdrSunDir); // direction for sampling proposal only; intensity remains zero
                 AETHER_INFO("Scene", "Authored HDR sole source, yaw=%.3f, gain=%.4f, lens offset up %.6f (NDC); no separate sun.", hdrRotate, hdrStrength, lensShiftY);
             }
@@ -442,7 +446,7 @@ int main(int argc, char** argv) {
         }
         camera.applySceneDefaults(scene.environment());
         camera.lensShiftUpNdc = lensShiftY;
-        if (!forceReference && !(headless && samples > 1u)) {
+        if (!forceReference && !neutralGltf && !(headless && samples > 1u)) {
             settings.renderScale = scene.environment().defaultRenderScale;
         }
         if (renderScaleOverride > 0.0f) {

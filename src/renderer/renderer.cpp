@@ -72,7 +72,7 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
     sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-    sci.maxLod = 12.0f;
+    sci.maxLod = VK_LOD_CLAMP_NONE;
     AETHER_CHECK_VK(vkCreateSampler(m_ctx.device(), &sci, nullptr, &m_envSampler));
 
     {
@@ -731,11 +731,36 @@ void Renderer::syncSceneResources(Scene& scene) {
                 const float v = (static_cast<float>(peakY) + 0.5f) / static_cast<float>(ch);
                 const float theta = (u - 0.5f) * 6.28318530718f;
                 const float phi = v * 3.14159265359f;
-                const float dx = std::sin(phi) * std::cos(theta);
-                const float dy = std::cos(phi);
-                const float dz = -std::sin(phi) * std::sin(theta);
+                const glm::vec3 peakRaw(std::sin(phi) * std::cos(theta), std::cos(phi), -std::sin(phi) * std::sin(theta));
+                glm::dvec3 centroid(0.0);
+                const float minPeakLum = peakLum * 0.5f;
+                const float cosWin = std::cos(glm::radians(3.0f));
+                if (peakLum > 1e-4f) {
+                    for (u32 y = 0; y < ch / 2u; ++y) {
+                        const float vy = (static_cast<float>(y) + 0.5f) / static_cast<float>(ch);
+                        const float ph = vy * 3.14159265359f;
+                        const float sinPh = std::sin(ph);
+                        const float cosPh = std::cos(ph);
+                        for (u32 x = 0; x < cw; ++x) {
+                            const std::size_t idx = (static_cast<std::size_t>(y) * cw + x) * 4u;
+                            float r = std::max(0.0f, cur[idx + 0]);
+                            float g = std::max(0.0f, cur[idx + 1]);
+                            float b = std::max(0.0f, cur[idx + 2]);
+                            float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                            if (l < minPeakLum) continue;
+                            const float ux = (static_cast<float>(x) + 0.5f) / static_cast<float>(cw);
+                            const float th = (ux - 0.5f) * 6.28318530718f;
+                            const glm::vec3 d(sinPh * std::cos(th), cosPh, -sinPh * std::sin(th));
+                            if (glm::dot(d, peakRaw) >= cosWin) {
+                                centroid += glm::dvec3(d) * static_cast<double>(l * sinPh);
+                            }
+                        }
+                    }
+                }
+                const double cLen = glm::length(centroid);
+                m_envPeakDirLocal = (cLen > 1e-8) ? glm::vec3(centroid / cLen) : peakRaw;
                 AETHER_INFO("Renderer", "Loaded HDRI dome (%ux%u, %u mips): avgSkyL=%.3f, peakL=%.1f @ dir=(%.3f,%.3f,%.3f), clamp=%.1f",
-                            cw, ch, m_envMipLevels, avgSkyL, peakLum, dx, dy, dz, preserveRadiance ? 0.0f : spikeClampL);
+                            cw, ch, m_envMipLevels, avgSkyL, peakLum, m_envPeakDirLocal.x, m_envPeakDirLocal.y, m_envPeakDirLocal.z, preserveRadiance ? 0.0f : spikeClampL);
                 if (preserveRadiance) AETHER_INFO("Renderer", "Authored HDR preserved at source resolution; half storage reciprocal gain=%.6g", m_envStorageScale);
             } else {
                 if (rawF) stbi_image_free(rawF);
@@ -760,8 +785,17 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     f32 lMax = 1.2f * std::exp2(manualEV100);
 
     const auto& env = scene.environment();
+    const bool hasEnv = (m_envMap.view != VK_NULL_HANDLE) && (env.envMapIntensity > 0.0f);
+    glm::vec3 sunDirWorld = glm::normalize(env.sunDir);
+    if (hasEnv && env.envMapPreserveRadiance && env.envMapAutoPeakDir) {
+        const float rotRad = glm::radians(env.envMapRotationDeg);
+        const float cRot = std::cos(rotRad);
+        const float sRot = std::sin(rotRad);
+        const glm::vec3& p = m_envPeakDirLocal;
+        sunDirWorld = glm::normalize(glm::vec3(cRot * p.x + sRot * p.z, p.y, -sRot * p.x + cRot * p.z));
+    }
     RenderSettingsUBO sUbo{};
-    sUbo.sunDirIntensity = glm::vec4(glm::normalize(env.sunDir), env.sunIntensity);
+    sUbo.sunDirIntensity = glm::vec4(sunDirWorld, env.sunIntensity);
     sUbo.sunColorTurbidity = glm::vec4(env.sunColor, env.skyTurbidity);
     sUbo.fogParams = glm::vec4(env.fogDensity, env.fogHeightFalloff, env.godRayStrength, env.hgG);
     sUbo.width = m_renderWidth;
@@ -806,7 +840,6 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     sUbo.postFxA = glm::vec4(settings.chromaticAberration, settings.filmGrainStrength, settings.vignetteStrength, settings.lensFlareStrength);
     sUbo.postFxB = glm::vec4(settings.motionBlurStrength, settings.sharpenStrength, settings.hdrPeakNits, settings.hdrPaperWhiteNits);
     sUbo.colorGrade = glm::vec4(settings.colorTemperature, settings.colorTint, settings.colorContrast, settings.colorSaturation);
-    const bool hasEnv = (m_envMap.view != VK_NULL_HANDLE) && (env.envMapIntensity > 0.0f);
     sUbo.envMapParams = glm::vec4(hasEnv ? env.envMapIntensity * m_envStorageScale : 0.0f,
         glm::radians(env.envMapRotationDeg), env.envMapPreserveRadiance ? std::cos(glm::radians(2.0f)) : 0.0f,
         static_cast<f32>(m_envMipLevels));

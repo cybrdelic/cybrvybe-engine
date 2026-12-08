@@ -111,6 +111,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     bool dispApplied = false;
     bool lastWasDelta = startWasDelta;
     bool pureSpecularChain = startWasDelta;
+    bool prevAuthoredConeNee = false;
     float lastBsdfPdf = startPdf;
 
     bool recordCacheSample = false;
@@ -180,6 +181,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     float misW = powerHeuristic(lastBsdfPdf, sunPdf);
                     skyRad += sunDiskOnly * misW;
                 }
+            }
+            if (prevAuthoredConeNee && !lastWasDelta && authoredDiffuseDiskContains(rd)) {
+                skyRad = vec3(0.0);
             }
             outLo += throughput * skyRad;
             if (recordCacheSample) suffixRadiance += suffixThroughput * skyRad;
@@ -255,13 +259,15 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
 
         vec3 offsetPos = hit.pos + hit.geomN * 0.0018;
         bool isPureDelta = (mat.transmission > 0.5 && surf.roughness < 0.06) || (surf.metallic > 0.9 && surf.roughness < 0.05);
+        prevAuthoredConeNee = false;
         if (!isPureDelta) {
             vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
             bool hasSun = (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02);
             bool hasEmissive = (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5);
             // Always evaluate Sun NEE directly (eliminates 50% black/2x-bright coin-flip GI bounce noise)
             bool evalSun = hasSun;
-            bool evalEmissive = hasEmissive && (diffuseCount == 0u || !hasSun);
+            bool evalAuthoredCone = !hasSun && authoredHdrConeActive() && mat.transmission < 0.01 && mat.subsurfaceColor.w <= 0.15;
+            bool evalEmissive = hasEmissive && (diffuseCount == 0u || (!hasSun && !evalAuthoredCone));
             float lightScale = 1.0;
 
             if (evalSun) {
@@ -279,6 +285,24 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     vec3 sunC = surf.albedo * INV_PI * abs(dot(surf.normal, jitterSun)) * mat.flags * sunIrradiance * lightScale;
                     outLo += throughput * sunC;
                     if (recordCacheSample) suffixRadiance += suffixThroughput * sunC;
+                }
+            } else if (evalAuthoredCone) {
+                prevAuthoredConeNee = true;
+                vec3 coneL, coneRad; float coneW;
+                if (sampleAuthoredDiffuseDiskRIS(seed, 6u, coneL, coneRad, coneW)) {
+                    float ng = dot(hit.geomN, coneL);
+                    float ns = dot(surf.normal, coneL);
+                    if (ng > 0.0 && ns > 0.0 && traceShadow(offsetPos, coneL, 499.0)) {
+                        float bsdfPdf = 0.0;
+                        vec3 f = evalOpaqueBSDF(mat, surf, V, coneL, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
+                        vec3 coneC = f * (coneRad * coneW);
+                        outLo += throughput * coneC;
+                        if (recordCacheSample) suffixRadiance += suffixThroughput * coneC;
+                    } else if (mat.flags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.0025, coneL, 499.0)) {
+                        vec3 coneC = surf.albedo * INV_PI * abs(ns) * mat.flags * (coneRad * coneW);
+                        outLo += throughput * coneC;
+                        if (recordCacheSample) suffixRadiance += suffixThroughput * coneC;
+                    }
                 }
             }
 
@@ -359,6 +383,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 }
                 if (!h2.hit) {
                     vec3 sRad = evalSkyAtmosphere(rayD2, false);
+                    if (prevAuthoredConeNee && authoredDiffuseDiskContains(rayD2)) sRad = vec3(0.0);
                     indirectSum += fWeight * atten * sRad;
                 } else {
                     MaterialGPU m2 = materials[h2.materialId];
@@ -384,6 +409,14 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                                 float bp2 = 0.0;
                                 vec3 f2 = evalOpaqueBSDF(m2, sf2, -rayD2, jSun, sf2.normal, h2.tangent, h2.bitangent, bp2);
                                 bLo += f2 * (uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45) * powerHeuristic(1.0 / SUN_SOLID_ANGLE, bp2);
+                            }
+                        } else if (authoredHdrConeActive() && m2.transmission < 0.01 && m2.subsurfaceColor.w <= 0.15) {
+                            vec3 cL2, cRad2; float cW2;
+                            if (sampleAuthoredDiffuseDiskRIS(seed, 4u, cL2, cRad2, cW2) &&
+                                dot(sf2.normal, cL2) > 0.0 && dot(h2.geomN, cL2) > 0.0 && traceShadow(off2, cL2, 499.0)) {
+                                float bp2 = 0.0;
+                                vec3 f2 = evalOpaqueBSDF(m2, sf2, -rayD2, cL2, sf2.normal, h2.tangent, h2.bitangent, bp2);
+                                bLo += f2 * (cRad2 * cW2);
                             }
                         } else if (hasEm2) {
                             uint ti2 = sampleEmissiveCDF(rand01(seed));

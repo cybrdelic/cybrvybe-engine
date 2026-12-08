@@ -191,6 +191,7 @@ private:
     std::string m_loadedEnvMapPath{};
     bool m_loadedEnvPreservesRadiance = false;
     float m_envStorageScale = 1.0f;
+    glm::vec3 m_envPeakDirLocal{0.0f, 1.0f, 0.0f};
     u32 m_envMipLevels = 1;
 
     // Scene GPU buffers

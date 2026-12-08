@@ -21,4 +21,4 @@ From a checkout with the shaders available, pass the staged asset and fitted dom
   --render-frame sponza-reference.png
 ```
 
-Neutral glTF mode applies its own manual exposure. Do not add the old f/32 override. The fitted dome repositions the sun within the environment rather than relighting the scene with an extra emitter. The archived image was rendered on an RTX 4060 Laptop GPU. This branch keeps the stock RNG seed, so individual grain pixels are not expected to match that archived image byte for byte.
+Neutral glTF mode applies its own manual exposure. Do not add the old f/32 override. The fitted dome repositions the sun within the environment rather than relighting the scene with an extra emitter. `--hdr-peak-dir` is optional: when omitted, the renderer automatically computes the rotated HDRI peak centroid. The archived image was rendered on an RTX 4060 Laptop GPU. Aether keeps the stock RNG seed, so individual grain pixels are not expected to match that archived image byte for byte.

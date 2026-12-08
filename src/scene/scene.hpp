@@ -54,6 +54,7 @@ struct SceneEnvironment {
     f32 envMapIntensity = 1.0f;
     f32 envMapRotationDeg = 0.0f;
     bool envMapPreserveRadiance = false;
+    bool envMapAutoPeakDir = false;
 };
 
 class Scene {
