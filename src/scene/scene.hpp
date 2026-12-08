@@ -53,6 +53,7 @@ struct SceneEnvironment {
     std::string envMapPath{};
     f32 envMapIntensity = 1.0f;
     f32 envMapRotationDeg = 0.0f;
+    bool envMapPreserveRadiance = false;
 };
 
 class Scene {

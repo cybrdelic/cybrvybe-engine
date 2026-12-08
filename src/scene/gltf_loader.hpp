@@ -5,7 +5,13 @@
 
 namespace aether {
 
-bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset = glm::vec3(0.0f), f32 uniformScale = 1.0f);
+struct GltfImportOptions {
+    // Default preserves existing showcase authoring; conformance fixtures opt out.
+    bool authoredMaterialsOnly = false;
+};
+
+bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset = glm::vec3(0.0f),
+                   f32 uniformScale = 1.0f, GltfImportOptions options = {});
 
 void resetLoadProgress();
 void setLoadProgressStatus(const std::string& label, f32 fraction);

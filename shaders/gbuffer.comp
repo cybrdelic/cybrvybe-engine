@@ -46,10 +46,12 @@ void main() {
     MaterialGPU mat = materials[hit.materialId];
     vec3 V = -rd;
     SurfaceSample surf;
-    if (mat.baseColor.a < -0.001) {
+    if (mat.gltfAlphaMode == 3u || (mat.gltfAlphaMode == 0u && mat.baseColor.a < -0.001)) {
         vec4 dTex = (mat.albedoTex >= 0) ? textureLod(uTextures[nonuniformEXT(mat.albedoTex)], hit.uv, 0.0) : vec4(1.0);
-        float decalAlpha = clamp(dTex.a * min(1.0, (-mat.baseColor.a) * 1.85), 0.0, 0.92);
-        vec3 decalColor = mat.baseColor.rgb * dTex.rgb;
+        float decalAlpha = mat.gltfAlphaMode == 3u
+            ? clamp(dTex.a * mat.gltfAlphaFactor * hit.color.a, 0.0, 1.0)
+            : clamp(dTex.a * min(1.0, (-mat.baseColor.a) * 1.85), 0.0, 0.92);
+        vec3 decalColor = mat.baseColor.rgb * dTex.rgb * hit.color.rgb;
         HitSurface behind = traceRayQueryNoBlend(ro, rd, hit.t + 0.0005, 500.0, 0x01u);
         if (behind.hit) {
             hit = behind;

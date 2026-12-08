@@ -629,7 +629,10 @@ void Renderer::syncSceneResources(Scene& scene) {
         }
     }
 
-    if (resolvedEnvPath != m_loadedEnvMapPath) {
+    const bool preserveRadiance = scene.environment().envMapPreserveRadiance;
+    if (resolvedEnvPath != m_loadedEnvMapPath || preserveRadiance != m_loadedEnvPreservesRadiance) {
+        m_loadedEnvPreservesRadiance = preserveRadiance;
+        m_envStorageScale = 1.0f;
         vkDeviceWaitIdle(m_ctx.device());
         destroyImage(m_ctx, m_envMap);
         m_envMipLevels = 1;
@@ -643,7 +646,7 @@ void Renderer::syncSceneResources(Scene& scene) {
                 stbi_image_free(rawF);
                 u32 cw = static_cast<u32>(w);
                 u32 ch = static_cast<u32>(h);
-                while (cw > 2048u && ch > 1024u) {
+                while (!preserveRadiance && cw > 2048u && ch > 1024u) {
                     u32 nw = cw / 2u;
                     u32 nh = ch / 2u;
                     std::vector<float> next(static_cast<std::size_t>(nw) * nh * 4u);
@@ -692,22 +695,33 @@ void Renderer::syncSceneResources(Scene& scene) {
                 const float avgSkyL = (skyPxCount > 0) ? static_cast<float>(skyLumSum / static_cast<double>(skyPxCount)) : 0.7f;
                 const float spikeClampL = std::max(24.0f * avgSkyL, 18.0f);
 
+                if (preserveRadiance) {
+                    float peakChannel = 1.0f;
+                    for (std::size_t i = 0; i < cur.size(); ++i) if (i % 4u != 3u) peakChannel = std::max(peakChannel, cur[i]);
+                    m_envStorageScale = std::max(1.0f, peakChannel / 30000.0f);
+                }
                 std::vector<u16> halfData(static_cast<std::size_t>(cw) * ch * 4u);
                 for (u32 i = 0; i < cw * ch; ++i) {
                     float r = std::max(0.0f, cur[i * 4u + 0]);
                     float g = std::max(0.0f, cur[i * 4u + 1]);
                     float b = std::max(0.0f, cur[i * 4u + 2]);
                     float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                    if (l > spikeClampL) {
+                    if (!preserveRadiance && l > spikeClampL) {
                         float sc = spikeClampL / l;
                         r *= sc;
                         g *= sc;
                         b *= sc;
                     }
-                    halfData[i * 4u + 0] = floatToHalfBits(r);
-                    halfData[i * 4u + 1] = floatToHalfBits(g);
-                    halfData[i * 4u + 2] = floatToHalfBits(b);
-                    halfData[i * 4u + 3] = floatToHalfBits(1.0f);
+                    halfData[i * 4u + 0] = floatToHalfBits(r / m_envStorageScale);
+                    halfData[i * 4u + 1] = floatToHalfBits(g / m_envStorageScale);
+                    halfData[i * 4u + 2] = floatToHalfBits(b / m_envStorageScale);
+                    // Alpha is free for authored HDR maps. Multiplying by sin of row center
+                    // accounts for the equirectangular texel's exact spherical area up to
+                    // one constant; averaging mips then provides its sampling hierarchy.
+                    const float rowMid = (static_cast<float>(i / cw) + 0.5f) / static_cast<float>(ch);
+                    const float importance = (0.2126f*r + 0.7152f*g + 0.0722f*b)
+                        * std::sin(rowMid * 3.14159265359f) / m_envStorageScale;
+                    halfData[i * 4u + 3] = floatToHalfBits(preserveRadiance ? importance : 1.0f);
                 }
 
                 m_envMap = uploadTextureRGBA16F(m_ctx, cw, ch, halfData.data());
@@ -721,7 +735,8 @@ void Renderer::syncSceneResources(Scene& scene) {
                 const float dy = std::cos(phi);
                 const float dz = -std::sin(phi) * std::sin(theta);
                 AETHER_INFO("Renderer", "Loaded HDRI dome (%ux%u, %u mips): avgSkyL=%.3f, peakL=%.1f @ dir=(%.3f,%.3f,%.3f), clamp=%.1f",
-                            cw, ch, m_envMipLevels, avgSkyL, peakLum, dx, dy, dz, spikeClampL);
+                            cw, ch, m_envMipLevels, avgSkyL, peakLum, dx, dy, dz, preserveRadiance ? 0.0f : spikeClampL);
+                if (preserveRadiance) AETHER_INFO("Renderer", "Authored HDR preserved at source resolution; half storage reciprocal gain=%.6g", m_envStorageScale);
             } else {
                 if (rawF) stbi_image_free(rawF);
                 AETHER_WARN("Renderer", "Failed to decode HDRI dome: %s", resolvedEnvPath.c_str());
@@ -775,7 +790,8 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
                | (settings.motionBlurEnabled ? RF_MOTION_BLUR : 0u)
                | (settings.colorGradingEnabled ? RF_COLOR_GRADING : 0u)
                | (hdrPqActive ? RF_HDR_PQ : 0u)
-               | (hdrScrgbActive ? RF_HDR_SCRGB : 0u);
+               | (hdrScrgbActive ? RF_HDR_SCRGB : 0u)
+               | (settings.offlineReference && !settings.restirDIEnabled ? RF_OFFLINE_REFERENCE : 0u);
     sUbo.time = totalTime;
     sUbo.exposureEV100 = manualEV100;
     sUbo.bloomStrength = settings.bloomStrength;
@@ -791,7 +807,9 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     sUbo.postFxB = glm::vec4(settings.motionBlurStrength, settings.sharpenStrength, settings.hdrPeakNits, settings.hdrPaperWhiteNits);
     sUbo.colorGrade = glm::vec4(settings.colorTemperature, settings.colorTint, settings.colorContrast, settings.colorSaturation);
     const bool hasEnv = (m_envMap.view != VK_NULL_HANDLE) && (env.envMapIntensity > 0.0f);
-    sUbo.envMapParams = glm::vec4(hasEnv ? env.envMapIntensity : 0.0f, glm::radians(env.envMapRotationDeg), 0.0f, static_cast<f32>(m_envMipLevels));
+    sUbo.envMapParams = glm::vec4(hasEnv ? env.envMapIntensity * m_envStorageScale : 0.0f,
+        glm::radians(env.envMapRotationDeg), env.envMapPreserveRadiance ? std::cos(glm::radians(2.0f)) : 0.0f,
+        static_cast<f32>(m_envMipLevels));
 
     std::memcpy(m_settingsUBO.mapped, &sUbo, sizeof(RenderSettingsUBO));
     vmaFlushAllocation(m_ctx.allocator(), m_settingsUBO.allocation, 0, sizeof(RenderSettingsUBO));
@@ -1413,6 +1431,9 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
     camera.updateBasis(m_renderWidth, m_renderHeight);
 
     u32 samplesPerPass = settings.restirDIEnabled ? 1u : std::min(4u, std::max(1u, totalSamples));
+    // Reference batches must be equal-sized and total exactly the requested spp.
+    if (settings.offlineReference)
+        while (totalSamples % samplesPerPass != 0u) --samplesPerPass;
     u32 passes = std::max(1u, (totalSamples + samplesPerPass - 1) / samplesPerPass);
 
     RendererSettings passSettings = settings;

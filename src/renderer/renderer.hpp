@@ -26,6 +26,7 @@ struct RendererSettings {
     bool vignetteEnabled = false;
     bool dispersionEnabled = true;
     bool progressiveAccum = true;
+    bool offlineReference = false;
 
     // Zorah / RTX Kit real-time techniques
     bool restirDIEnabled = true;
@@ -93,6 +94,7 @@ struct RendererSettings {
     }
 
     void applyZorahRealtimePreset() {
+        offlineReference = false;
         restirDIEnabled = true;
         restirGIEnabled = true;
         radianceCacheEnabled = true;
@@ -187,6 +189,8 @@ private:
     GpuImage m_defaultEnvMap{};
     GpuImage m_envMap{};
     std::string m_loadedEnvMapPath{};
+    bool m_loadedEnvPreservesRadiance = false;
+    float m_envStorageScale = 1.0f;
     u32 m_envMipLevels = 1;
 
     // Scene GPU buffers

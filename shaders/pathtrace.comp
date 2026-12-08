@@ -475,6 +475,104 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     }
 }
 
+// Proposal samples the real HDRI; the concentrated cone does not add another light.
+float originalEnvironmentPdf(vec3 direction) {
+    const float coneProb = 0.82;
+    float c = uSettings.envMapParams.z;
+    bool inCone = dot(direction, normalize(uSettings.sunDirIntensity.xyz)) >= c;
+    return (1.0 - coneProb) / (4.0 * PI) + (inCone ? coneProb / (TWO_PI * (1.0 - c)) : 0.0);
+}
+vec3 sampleOriginalEnvironment(inout uint seed) {
+    bool cone = rand01(seed) < 0.82;
+    vec2 u = rand02(seed);
+    float c = cone ? mix(uSettings.envMapParams.z, 1.0, u.x) : (2.0 * u.x - 1.0);
+    float w = sqrt(max(0.0, 1.0 - c*c));
+    float phi = TWO_PI * u.y;
+    vec3 axis = normalize(uSettings.sunDirIntensity.xyz);
+    vec3 b, t;
+    buildONB(axis, t, b);
+    return normalize(axis*c + t*(w*cos(phi)) + b*(w*sin(phi)));
+}
+// The base HDR alpha channel stores scaled luminance times row solid angle.
+const float ENV_UNIFORM_WEIGHT = 0.03;
+int envImportanceTop(ivec2 dim) {
+    int top = int(uSettings.envMapParams.w) - 1;
+    if (top < 1 || any(lessThanEqual(dim, ivec2(0))) ||
+        any(notEqual(dim & (dim - 1), ivec2(0)))) return -1;
+    return all(equal(textureSize(uEnvMap, top), ivec2(1))) &&
+           texelFetch(uEnvMap, ivec2(0), top).a > 0.0 ? top : -1;
+}
+vec4 envCellMass(ivec2 child, int lod) {
+    ivec2 dim = textureSize(uEnvMap, lod);
+    vec4 w = vec4(texelFetch(uEnvMap, child, lod).a, 0.0, 0.0, 0.0);
+    if (child.x+1 < dim.x) w.y=texelFetch(uEnvMap,child+ivec2(1,0),lod).a;
+    if (child.y+1 < dim.y) {
+        w.z=texelFetch(uEnvMap,child+ivec2(0,1),lod).a;
+        if (child.x+1 < dim.x) w.w=texelFetch(uEnvMap,child+ivec2(1,1),lod).a;
+    }
+    // A quantized parent may be positive even if all its children rounded to zero.
+    if (dot(w,vec4(1.0)) == 0.0)
+        w=vec4(1.0,float(child.x+1<dim.x),float(child.y+1<dim.y),
+               float(child.x+1<dim.x && child.y+1<dim.y));
+    return w;
+}
+vec3 envRotate(vec3 d, float angle) {
+    float c=cos(angle),s=sin(angle);
+    return vec3(c*d.x-s*d.z,d.y,s*d.x+c*d.z);
+}
+float authoredEnvironmentPdf(vec3 d) {
+    ivec2 dim=textureSize(uEnvMap,0);
+    int top=envImportanceTop(dim);
+    if (top<0) return originalEnvironmentPdf(d);
+    vec3 q=envRotate(d,uSettings.envMapParams.y);
+    vec2 uv=vec2(fract(atan(-q.z,q.x)/TWO_PI+0.5),
+                 acos(clamp(q.y,-1.0,1.0))/PI);
+    ivec2 pix=clamp(ivec2(uv*vec2(dim)),ivec2(0),dim-1);
+    float pmf=1.0;
+    for (int l=top-1;l>=0;--l) {
+        ivec2 target=pix>>l;
+        ivec2 child=(target>>1)<<1;
+        vec4 w=envCellMass(child,l);
+        ivec2 offset=target-child;
+        pmf*=w[offset.x+2*offset.y]/dot(w,vec4(1.0));
+        if (pmf==0.0) break;
+    }
+    float step=PI/float(dim.y);
+    float area=(TWO_PI/float(dim.x))*2.0*sin((float(pix.y)+0.5)*step)*sin(0.5*step);
+    return (1.0-ENV_UNIFORM_WEIGHT)*pmf/area + ENV_UNIFORM_WEIGHT/(4.0*PI);
+}
+vec3 sampleAuthoredEnvironment(inout uint seed) {
+    ivec2 dim=textureSize(uEnvMap,0);
+    int top=envImportanceTop(dim);
+    if (top<0) return sampleOriginalEnvironment(seed);
+    float y,phi;
+    if (rand01(seed) < ENV_UNIFORM_WEIGHT) {
+        vec2 u=rand02(seed);
+        y=2.0*u.x-1.0; phi=TWO_PI*(u.y-0.5);
+    } else {
+        ivec2 cell=ivec2(0);
+        for (int l=top-1;l>=0;--l) {
+            cell*=2;
+            vec4 w=envCellMass(cell,l);
+            float x=rand01(seed)*dot(w,vec4(1.0));
+            // Never select a zero-mass sibling, even at a rounded interval boundary.
+            int i=3;
+            for (int j=0;j<4;++j) if(w[j]>0.0) i=j;
+            for (int j=0;j<4;++j) {
+                if(x<w[j]) { i=j; break; }
+                x-=w[j];
+            }
+            cell+=ivec2(i&1,i>>1);
+        }
+        vec2 u=clamp(rand02(seed),vec2(1e-4),vec2(1.0-1e-4));
+        float step=PI/float(dim.y);
+        y=mix(cos(float(cell.y)*step),cos(float(cell.y+1)*step),u.y);
+        phi=TWO_PI*((float(cell.x)+u.x)/float(dim.x)-0.5);
+    }
+    float r=sqrt(max(0.0,1.0-y*y));
+    return envRotate(vec3(r*cos(phi),y,-r*sin(phi)),-uSettings.envMapParams.y);
+}
+
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
@@ -821,6 +919,8 @@ void main() {
         bool lastWasDelta = true;
         float lastBsdfPdf = 1.0;
 
+        bool authoredDome = uSettings.envMapParams.x > 0.0 && uSettings.envMapParams.z > 0.0;
+        bool previousEnvNee = false;
         uint maxSteps = uSettings.maxBounces + 6u;
         for (uint bounce = 0u; bounce <= maxSteps; ++bounce) {
             HitSurface hit = traceRayQueryStochastic(ro, rd, 0.0012, 500.0, 0x01u, seed);
@@ -866,7 +966,9 @@ void main() {
                     if (lastWasDelta) skyRad += sunDiskOnly;
                     else skyRad += sunDiskOnly * powerHeuristic(lastBsdfPdf, 1.0 / SUN_SOLID_ANGLE);
                 }
-                pathRadiance += throughput * skyRad;
+                float wEnv = (authoredDome && previousEnvNee && !lastWasDelta)
+                    ? powerHeuristic(lastBsdfPdf, authoredEnvironmentPdf(rd)) : 1.0;
+                pathRadiance += throughput * skyRad * wEnv;
                 if (bounce == 0u && s == 0u) {
                     outAlbedo = vec3(1.0);
                     outNormalDepth = vec4(-rd, 1000.0);
@@ -907,6 +1009,16 @@ void main() {
 
             vec3 offsetPos = hit.pos + hit.geomN * 0.0018;
             bool isPureDelta = (mat.transmission > 0.5 && surf.roughness < 0.06) || (surf.metallic > 0.9 && surf.roughness < 0.05);
+            previousEnvNee = authoredDome && !isPureDelta && mat.transmission < 0.01;
+            if (previousEnvNee) {
+                vec3 L = sampleAuthoredEnvironment(seed);
+                if (dot(surf.normal, L) > 0.0 && dot(hit.geomN,L) > 0.0 && traceShadow(offsetPos, L, 499.0)) {
+                    float bsdfPdf = 0.0;
+                    vec3 f = evalOpaqueBSDF(mat, surf, V, L, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
+                    float envPdf = authoredEnvironmentPdf(L);
+                    pathRadiance += throughput * f * evalSkyAtmosphere(L, false) * powerHeuristic(envPdf, bsdfPdf) / envPdf;
+                }
+            }
             if (!isPureDelta) {
                 vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
                 if (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02) {
@@ -986,9 +1098,14 @@ void main() {
             }
         }
 
-        float clampLim = (uSettings.accumFrameCount > 2u) ? max(uSettings.fireflyClamp, 800000.0) : uSettings.fireflyClamp;
-        float lum = luminance(pathRadiance);
-        if (lum > clampLim) pathRadiance *= (clampLim / lum);
+        // The reference measures the energy of the estimator, including rare paths.
+        // Preserve the old cap for the non-ReSTIR realtime/fallback mode.
+        if ((uSettings.flags & RF_OFFLINE_REFERENCE) == 0u) {
+            float clampLim = (uSettings.accumFrameCount > 2u)
+                ? max(uSettings.fireflyClamp, 800000.0) : uSettings.fireflyClamp;
+            float lum = luminance(pathRadiance);
+            if (lum > clampLim) pathRadiance *= (clampLim / lum);
+        }
         if (isFiniteVec3(pathRadiance)) {
             sumRadiance += pathRadiance;
         }

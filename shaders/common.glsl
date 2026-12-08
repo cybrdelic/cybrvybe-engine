@@ -28,6 +28,7 @@ const uint RF_MOTION_BLUR          = 1u << 13;
 const uint RF_COLOR_GRADING        = 1u << 14;
 const uint RF_HDR_PQ               = 1u << 15;
 const uint RF_HDR_SCRGB            = 1u << 16;
+const uint RF_OFFLINE_REFERENCE    = 1u << 17;
 
 const uint RADIANCE_CACHE_SIZE = 262144u;
 
@@ -37,6 +38,7 @@ struct VertexGPU {
     vec3 normal;
     float v;
     vec4 tangent;
+    vec4 color;
 };
 
 layout(buffer_reference, scalar) readonly buffer VertexBuffer {
@@ -72,6 +74,10 @@ struct MaterialGPU {
     float proceduralScale;
     float normalStrength;
     float flags;
+    uint gltfAlphaMode;
+    float gltfAlphaFactor;
+    float gltfAlphaCutoff;
+    uint gltfAuthored;
 };
 
 struct InstanceGPU {

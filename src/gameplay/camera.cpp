@@ -159,6 +159,7 @@ void PhysicalCamera::updateBasis(u32 width, u32 height) {
     m_view = glm::lookAt(position, position + m_forward, m_up);
     m_proj = glm::perspective(fovY, aspect, 0.05f, 1000.0f);
     m_proj[1][1] *= -1.0f;
+    m_proj[2][1] = -lensShiftUpNdc;
 
     if (!m_hasPrev) {
         m_prevViewProj = m_proj * m_view;

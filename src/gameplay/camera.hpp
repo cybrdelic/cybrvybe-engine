@@ -48,6 +48,7 @@ public:
     // Calibrated ISO 2720 Photography Parameters
     f32 focalLengthMm = 36.0f;
     f32 sensorHeightMm = 24.0f;
+    f32 lensShiftUpNdc = 0.0f; // positive slides the central ray along camera up
     SensorFormat sensorFormat = SensorFormat::FullFrame35mm;
     f32 fStop = 5.6f;            // Aperture f-number
     f32 shutterSpeedInv = 125.0f;// 1 / shutterSpeedInv seconds

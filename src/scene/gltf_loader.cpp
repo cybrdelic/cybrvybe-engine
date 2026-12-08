@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cctype>
 #include <filesystem>
 #include <glm/gtc/type_ptr.hpp>
@@ -128,6 +129,8 @@ static void downsampleBox2x(std::vector<u8>& pixels, u32& w, u32& h, bool srgb) 
     }
 }
 
+using TextureRoles = std::array<std::unordered_map<const cgltf_image*, i32>, 2>;
+
 struct PendingTex {
     const cgltf_image* image = nullptr;
     bool srgb = true;
@@ -136,7 +139,8 @@ struct PendingTex {
 };
 
 static i32 lookupQueuedTex(const cgltf_texture* tex,
-                           const std::unordered_map<const cgltf_image*, i32>& texIndexMap) {
+                           const TextureRoles& roles, bool srgb) {
+    const auto& texIndexMap = roles[srgb ? 1 : 0];
     if (!tex || !tex->image) return -1;
     auto it = texIndexMap.find(tex->image);
     return (it != texIndexMap.end()) ? it->second : -1;
@@ -148,7 +152,9 @@ static glm::mat4 nodeWorldMatrix(const cgltf_node* node) {
     return glm::make_mat4(m);
 }
 
-bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 uniformScale) {
+bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 uniformScale,
+                   GltfImportOptions importOptions) {
+    const bool authored = importOptions.authoredMaterialsOnly;
     const std::string fileLabel = std::filesystem::path(path).filename().string();
     setLoadProgressStatus("Parsing " + fileLabel + "...", std::max(0.05f, g_loadProgFraction.load(std::memory_order_relaxed)));
 
@@ -171,11 +177,10 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
     // Collect unique images across materials and decode + downsample in parallel across JobSystem threads
     std::vector<PendingTex> pendingTexs;
-    std::unordered_map<const cgltf_image*, std::size_t> pendingSlot;
+    std::array<std::unordered_set<const cgltf_image*>, 2> pendingRoles;
     auto enqueueTex = [&](const cgltf_texture* tex, bool srgb) {
         if (!tex || !tex->image) return;
-        if (pendingSlot.find(tex->image) != pendingSlot.end()) return;
-        pendingSlot[tex->image] = pendingTexs.size();
+        if (!pendingRoles[srgb ? 1 : 0].insert(tex->image).second) return;
         PendingTex pt;
         pt.image = tex->image;
         pt.srgb = srgb;
@@ -220,7 +225,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             pt.data.srgb = pt.srgb;
             pt.data.pixels.assign(pixels, pixels + static_cast<std::size_t>(w) * h * 4u);
             stbi_image_free(pixels);
-            downsampleBox2x(pt.data.pixels, pt.data.width, pt.data.height, pt.srgb);
+            if (!authored) downsampleBox2x(pt.data.pixels, pt.data.width, pt.data.height, pt.srgb);
             pt.valid = true;
 
             u32 done = g_loadTexDone.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -230,11 +235,11 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
         });
     }
 
-    std::unordered_map<const cgltf_image*, i32> texIndexMap;
+    TextureRoles texIndexMap;
     for (auto& pt : pendingTexs) {
         if (pt.valid) {
             i32 id = scene.addTexture(std::move(pt.data));
-            texIndexMap[pt.image] = id;
+            texIndexMap[pt.srgb ? 1 : 0][pt.image] = id;
         }
     }
 
@@ -260,16 +265,23 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             const auto& mr = cm.pbr_metallic_roughness;
             entry.gpu.baseColor = glm::make_vec4(mr.base_color_factor);
             entry.gpu.metallic = mr.metallic_factor;
-            entry.gpu.roughness = std::max(0.03f, mr.roughness_factor);
-            entry.gpu.albedoTex = lookupQueuedTex(mr.base_color_texture.texture, texIndexMap);
-            entry.gpu.mrTex = lookupQueuedTex(mr.metallic_roughness_texture.texture, texIndexMap);
+            entry.gpu.roughness = authored ? mr.roughness_factor : std::max(0.03f, mr.roughness_factor);
+            entry.gpu.albedoTex = lookupQueuedTex(mr.base_color_texture.texture, texIndexMap, true);
+            entry.gpu.mrTex = lookupQueuedTex(mr.metallic_roughness_texture.texture, texIndexMap, false);
+        }
+
+        entry.gpu.gltfAuthored = authored ? 1u : 0u;
+        if (authored) {
+            entry.gpu.gltfAlphaMode = cm.alpha_mode == cgltf_alpha_mode_mask ? 2u : (cm.alpha_mode == cgltf_alpha_mode_blend ? 3u : 1u);
+            entry.gpu.gltfAlphaFactor = cm.has_pbr_metallic_roughness ? cm.pbr_metallic_roughness.base_color_factor[3] : 1.0f;
+            entry.gpu.gltfAlphaCutoff = cm.alpha_cutoff;
         }
 
         if (cm.alpha_mode == cgltf_alpha_mode_mask) {
             f32 cutoff = (cm.alpha_cutoff > 0.0f) ? cm.alpha_cutoff : 0.5f;
-            if (lowerName.find("moss") != std::string::npos ||
+            if (!authored && (lowerName.find("moss") != std::string::npos ||
                 lowerName.find("grass_01") != std::string::npos ||
-                lowerName.find("shrub") != std::string::npos) {
+                lowerName.find("shrub") != std::string::npos)) {
                 cutoff = std::min(cutoff, 0.30f);
             }
             entry.gpu.baseColor.a = std::clamp(cutoff, 0.05f, 0.95f);
@@ -280,16 +292,17 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             entry.gpu.baseColor.a = 0.0f;
         }
 
-        entry.gpu.normalTex = lookupQueuedTex(cm.normal_texture.texture, texIndexMap);
-        entry.gpu.normalStrength = cm.normal_texture.scale > 0.0f ? cm.normal_texture.scale : 1.0f;
-        entry.gpu.emissiveTex = lookupQueuedTex(cm.emissive_texture.texture, texIndexMap);
+        entry.gpu.normalTex = lookupQueuedTex(cm.normal_texture.texture, texIndexMap, false);
+        entry.gpu.normalStrength = cm.normal_texture.texture ? cm.normal_texture.scale : 1.0f;
+        entry.gpu.emissiveTex = lookupQueuedTex(cm.emissive_texture.texture, texIndexMap, true);
 
         bool hasEmissive = (entry.gpu.emissiveTex >= 0)
                         || (cm.emissive_factor[0] > 1e-4f || cm.emissive_factor[1] > 1e-4f || cm.emissive_factor[2] > 1e-4f);
-        if (hasEmissive && !(daytimeUnlitLamps && lowerName.find("light_bulb") != std::string::npos)) {
-            f32 eStr = (cm.has_emissive_strength && cm.emissive_strength.emissive_strength > 0.0f)
-                     ? cm.emissive_strength.emissive_strength * 400.0f
-                     : 600.0f;
+        if (hasEmissive && (authored || !(daytimeUnlitLamps && lowerName.find("light_bulb") != std::string::npos))) {
+            const f32 eStr = authored
+                ? (cm.has_emissive_strength ? cm.emissive_strength.emissive_strength : 1.0f)
+                : ((cm.has_emissive_strength && cm.emissive_strength.emissive_strength > 0.0f)
+                   ? cm.emissive_strength.emissive_strength * 400.0f : 600.0f);
             entry.gpu.emissive = glm::vec4(cm.emissive_factor[0], cm.emissive_factor[1], cm.emissive_factor[2], eStr);
         } else {
             entry.gpu.emissive = glm::vec4(0.0f);
@@ -302,7 +315,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             entry.gpu.clearcoatRoughness = std::max(0.02f, cm.clearcoat.clearcoat_roughness_factor);
         }
 
-        if (entry.gpu.transmission <= 0.01f && entry.gpu.albedoTex < 0) {
+        if (!authored && entry.gpu.transmission <= 0.01f && entry.gpu.albedoTex < 0) {
             if (lowerName == "glass") {
                 entry.gpu.baseColor = {0.01f, 0.012f, 0.015f, 0.0f};
                 entry.gpu.metallic = 0.0f;
@@ -317,23 +330,25 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 entry.gpu.transmission = 0.88f;
             }
         }
-        if (hasEmissive && !daytimeUnlitLamps && !cm.has_emissive_strength && lowerName.find("light_bulb") != std::string::npos) {
+        if (!authored && hasEmissive && !daytimeUnlitLamps && !cm.has_emissive_strength && lowerName.find("light_bulb") != std::string::npos) {
             entry.gpu.emissive = glm::vec4(1.0f, 0.56f, 0.20f, 35000.0f);
         }
 
-        // Thin-walled backlit & sky-transmitting translucency (glTF 2.0 lacks thin-walled leaf transmission)
-        if (lowerName.find("ivyleaf") != std::string::npos ||
-            lowerName.find("moss") != std::string::npos ||
-            lowerName.find("leaf") != std::string::npos ||
-            lowerName.find("leaves") != std::string::npos) {
-            entry.gpu.flags = 0.35f;
-        } else if (lowerName.find("grass") != std::string::npos ||
-                   lowerName.find("shrub") != std::string::npos ||
-                   lowerName.find("sorrel") != std::string::npos) {
-            entry.gpu.flags = 0.25f;
-        } else if (lowerName.find("curtain_") != std::string::npos) {
-            entry.gpu.flags = 0.03f;
-            entry.gpu.sheen = 0.12f;
+        // Thin-walled backlit & sky-transmitting translucency for built-in showcase material names.
+        if (!authored) {
+            if (lowerName.find("ivyleaf") != std::string::npos ||
+                lowerName.find("moss") != std::string::npos ||
+                lowerName.find("leaf") != std::string::npos ||
+                lowerName.find("leaves") != std::string::npos) {
+                entry.gpu.flags = 0.35f;
+            } else if (lowerName.find("grass") != std::string::npos ||
+                       lowerName.find("shrub") != std::string::npos ||
+                       lowerName.find("sorrel") != std::string::npos) {
+                entry.gpu.flags = 0.25f;
+            } else if (lowerName.find("curtain_") != std::string::npos) {
+                entry.gpu.flags = 0.03f;
+                entry.gpu.sheen = 0.12f;
+            }
         }
 
         u32 matId = scene.addMaterial(std::move(entry));
@@ -344,7 +359,6 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
     glm::mat4 rootAdjust = glm::translate(glm::mat4(1.0f), offset) * glm::scale(glm::mat4(1.0f), glm::vec3(uniformScale));
 
     std::unordered_map<const cgltf_primitive*, u32> primMeshCache;
-    std::unordered_set<u32> vcolBakedMats;
     glm::vec3 sceneMin( std::numeric_limits<f32>::max());
     glm::vec3 sceneMax(-std::numeric_limits<f32>::max());
     u32 importedPrims = 0;
@@ -382,26 +396,6 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 }
                 if (!posAcc) continue;
 
-                if (colAcc && colAcc->count > 0 && prim.material) {
-                    auto mit = matMap.find(prim.material);
-                    if (mit != matMap.end() && vcolBakedMats.find(mit->second) == vcolBakedMats.end()) {
-                        auto& gmat = scene.materials()[mit->second].gpu;
-                        if (gmat.albedoTex < 0) {
-                            glm::vec3 meanCol(0.0f);
-                            for (cgltf_size vi = 0; vi < colAcc->count; ++vi) {
-                                f32 rgba[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-                                cgltf_accessor_read_float(colAcc, vi, rgba, 3);
-                                meanCol += glm::vec3(rgba[0], rgba[1], rgba[2]);
-                            }
-                            meanCol /= static_cast<f32>(colAcc->count);
-                            gmat.baseColor.r *= meanCol.r;
-                            gmat.baseColor.g *= meanCol.g;
-                            gmat.baseColor.b *= meanCol.b;
-                        }
-                        vcolBakedMats.insert(mit->second);
-                    }
-                }
-
                 MeshData mesh;
                 mesh.name = node->mesh->name ? node->mesh->name : "glTF_Mesh";
                 bool isTrans = false;
@@ -429,6 +423,9 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                         cgltf_accessor_read_float(uvAcc, vi, uv, 2);
                         v.u = uv[0];
                         v.v = uv[1];
+                    }
+                    if (colAcc && vi < colAcc->count) {
+                        cgltf_accessor_read_float(colAcc, vi, &v.color.x, 4);
                     }
                     if (tanAcc) {
                         cgltf_accessor_read_float(tanAcc, vi, &v.tangent.x, 4);
@@ -500,7 +497,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
     cgltf_free(data);
     scene.rebuildEmissiveLights();
     AETHER_INFO("glTF", "Loaded %u primitives (%llu tris, %zu unique BLASes, %zu textures) from %s | bounds [%.2f, %.2f, %.2f] -> [%.2f, %.2f, %.2f]",
-                importedPrims, static_cast<unsigned long long>(totalTris), primMeshCache.size(), texIndexMap.size(), path.c_str(),
+                importedPrims, static_cast<unsigned long long>(totalTris), primMeshCache.size(), texIndexMap[0].size() + texIndexMap[1].size(), path.c_str(),
                 sceneMin.x, sceneMin.y, sceneMin.z, sceneMax.x, sceneMax.y, sceneMax.z);
     return importedPrims > 0;
 }

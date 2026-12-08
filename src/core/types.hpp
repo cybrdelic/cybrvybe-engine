@@ -44,17 +44,18 @@ enum class DebugViewMode : u32 {
     RawNoisy = 6
 };
 
-// 48 bytes, scalar/std430 aligned
+// 64 bytes, scalar/std430 aligned
 struct alignas(16) VertexGPU {
     glm::vec3 position{0.0f};
     f32 u = 0.0f;
     glm::vec3 normal{0.0f, 1.0f, 0.0f};
     f32 v = 0.0f;
     glm::vec4 tangent{1.0f, 0.0f, 0.0f, 1.0f};
+    glm::vec4 color{1.0f}; // glTF COLOR_0, already linear.
 };
-static_assert(sizeof(VertexGPU) == 48, "VertexGPU must be 48 bytes");
+static_assert(sizeof(VertexGPU) == 64 && offsetof(VertexGPU, color) == 48, "VertexGPU layout mismatch");
 
-// 128 bytes
+// 144 bytes
 struct alignas(16) MaterialGPU {
     glm::vec4 baseColor{0.8f, 0.8f, 0.8f, 1.0f};
     glm::vec4 emissive{0.0f, 0.0f, 0.0f, 0.0f};
@@ -80,8 +81,12 @@ struct alignas(16) MaterialGPU {
     f32 proceduralScale = 1.0f;
     f32 normalStrength = 1.0f;
     f32 flags = 0.0f;
+    u32 gltfAlphaMode = 0; // 0=native, 1=OPAQUE, 2=MASK, 3=BLEND
+    f32 gltfAlphaFactor = 1.0f;
+    f32 gltfAlphaCutoff = 0.5f;
+    u32 gltfAuthored = 0;
 };
-static_assert(sizeof(MaterialGPU) == 128, "MaterialGPU must be 128 bytes");
+static_assert(sizeof(MaterialGPU) == 144, "MaterialGPU layout mismatch");
 
 // 160 bytes
 struct alignas(16) InstanceGPU {
@@ -220,7 +225,8 @@ enum RenderFlags : u32 {
     RF_MOTION_BLUR          = 1u << 13,
     RF_COLOR_GRADING        = 1u << 14,
     RF_HDR_PQ               = 1u << 15,
-    RF_HDR_SCRGB            = 1u << 16
+    RF_HDR_SCRGB            = 1u << 16,
+    RF_OFFLINE_REFERENCE    = 1u << 17
 };
 
 } // namespace aether

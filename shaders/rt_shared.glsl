@@ -14,6 +14,7 @@ struct HitSurface {
     vec3 tangent;
     vec3 bitangent;
     vec2 uv;
+    vec4 color;
     bool frontFace;
     uint materialId;
     uint entityId;
@@ -34,6 +35,24 @@ bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bo
     InstanceGPU inst = instances[instIdx];
     MaterialGPU mat = materials[inst.materialId];
     if (isShadow && mat.transmission > 0.5) return false;
+    if (mat.gltfAlphaMode == 1u) return true;
+    if (mat.gltfAlphaMode > 1u) {
+        if (mat.gltfAlphaMode == 3u && skipBlend) return false;
+        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+        IndexBuffer ib = IndexBuffer(inst.indexAddress);
+        VertexGPU v0 = vb.v[ib.i[primIdx * 3u + 0u]];
+        VertexGPU v1 = vb.v[ib.i[primIdx * 3u + 1u]];
+        VertexGPU v2 = vb.v[ib.i[primIdx * 3u + 2u]];
+        vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+        float alpha = mat.gltfAlphaFactor * dot(vec3(v0.color.a, v1.color.a, v2.color.a), b);
+        if (mat.albedoTex >= 0) {
+            vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
+            alpha *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], uv, 0.0).a;
+        }
+        if (mat.gltfAlphaMode == 2u) return alpha >= mat.gltfAlphaCutoff;
+        if (isShadow) return false; // authored BLEND stays a non-shadowing decal in this backend
+        return rng == 0u ? alpha > 0.0 : rand01(rng) < clamp(alpha, 0.0, 1.0);
+    }
     if (abs(mat.baseColor.a) <= 0.001) return true;
     if (mat.baseColor.a < -0.001) {
         if (isShadow || skipBlend) return false;
@@ -120,6 +139,7 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         res.geomN = normalize(normMat * localGeomN);
         res.normal = normalize(normMat * localN);
         res.uv = uv;
+        res.color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
         res.materialId = inst.materialId;
         res.entityId = inst.entityId;
 
@@ -178,7 +198,7 @@ bool traceShadow(vec3 origin, vec3 dir, float maxDist) {
 
 SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
     SurfaceSample surf;
-    surf.albedo = mat.baseColor.rgb;
+    surf.albedo = mat.baseColor.rgb * h.color.rgb;
     surf.roughness = mat.roughness;
     surf.metallic = mat.metallic;
     surf.normal = h.normal;
@@ -203,7 +223,9 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
         surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
         // Geometric specular anti-aliasing: widen roughness where high-freq normal map deviates from vertex normal
         float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
-        surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.18, normDev * 0.28)));
+        if (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u) {
+            surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.18, normDev * 0.28)));
+        }
     }
     if (mat.emissiveTex >= 0) {
         surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, mipLod).rgb;
