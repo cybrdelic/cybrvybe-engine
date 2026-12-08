@@ -33,7 +33,10 @@ void uploadBufferStaged(const VkContext& ctx, GpuBuffer& dst, const void* data, 
 GpuImage createImage2D(const VkContext& ctx, u32 width, u32 height, VkFormat format, VkImageUsageFlags usage, u32 mipLevels = 1);
 void destroyImage(const VkContext& ctx, GpuImage& img);
 
+struct TextureData;
+
 GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u8* pixels, bool srgb);
+GpuImage uploadTexture(const VkContext& ctx, const TextureData& td);
 GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels);
 u16 floatToHalfBits(f32 f);
 

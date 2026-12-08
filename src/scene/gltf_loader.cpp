@@ -4,6 +4,9 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
+#define STB_DXT_IMPLEMENTATION
+#include <stb_dxt.h>
+
 #include "scene/gltf_loader.hpp"
 #include "core/job_system.hpp"
 #include "core/log.hpp"
@@ -12,7 +15,10 @@
 #include <atomic>
 #include <array>
 #include <cctype>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <glm/gtc/type_ptr.hpp>
 #include <limits>
 #include <mutex>
@@ -93,39 +99,358 @@ static std::string decodeUriPath(const char* uri) {
     return out;
 }
 
-static void downsampleBox2x(std::vector<u8>& pixels, u32& w, u32& h, bool srgb) {
-    while (std::max(w, h) > 2048u) {
-        u32 nw = std::max(1u, w / 2u);
-        u32 nh = std::max(1u, h / 2u);
-        std::vector<u8> dst(static_cast<std::size_t>(nw) * nh * 4u);
-        for (u32 y = 0; y < nh; ++y) {
-            u32 y0 = std::min(h - 1u, y * 2u);
-            u32 y1 = std::min(h - 1u, y * 2u + 1u);
-            for (u32 x = 0; x < nw; ++x) {
-                u32 x0 = std::min(w - 1u, x * 2u);
-                u32 x1 = std::min(w - 1u, x * 2u + 1u);
-                const u8* p00 = &pixels[(static_cast<std::size_t>(y0) * w + x0) * 4u];
-                const u8* p10 = &pixels[(static_cast<std::size_t>(y0) * w + x1) * 4u];
-                const u8* p01 = &pixels[(static_cast<std::size_t>(y1) * w + x0) * 4u];
-                const u8* p11 = &pixels[(static_cast<std::size_t>(y1) * w + x1) * 4u];
-                u8* d = &dst[(static_cast<std::size_t>(y) * nw + x) * 4u];
-                for (int c = 0; c < 4; ++c) {
-                    if (srgb && c < 3) {
-                        // Approximate sRGB gamma-2.0 averaging for crisp albedo downsample
-                        u32 s = static_cast<u32>(p00[c]) * p00[c]
-                              + static_cast<u32>(p10[c]) * p10[c]
-                              + static_cast<u32>(p01[c]) * p01[c]
-                              + static_cast<u32>(p11[c]) * p11[c];
-                        d[c] = static_cast<u8>(std::min<u32>(255u, static_cast<u32>(std::sqrt(s * 0.25f) + 0.5f)));
-                    } else {
-                        d[c] = static_cast<u8>((static_cast<u32>(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
-                    }
+static void downsampleOneLevel(const std::vector<u8>& src, u32 w, u32 h,
+                               std::vector<u8>& dst, u32& nw, u32& nh, bool srgb) {
+    nw = std::max(1u, w / 2u);
+    nh = std::max(1u, h / 2u);
+    dst.resize(static_cast<std::size_t>(nw) * nh * 4u);
+    for (u32 y = 0; y < nh; ++y) {
+        u32 y0 = std::min(h - 1u, y * 2u);
+        u32 y1 = std::min(h - 1u, y * 2u + 1u);
+        for (u32 x = 0; x < nw; ++x) {
+            u32 x0 = std::min(w - 1u, x * 2u);
+            u32 x1 = std::min(w - 1u, x * 2u + 1u);
+            const u8* p00 = &src[(static_cast<std::size_t>(y0) * w + x0) * 4u];
+            const u8* p10 = &src[(static_cast<std::size_t>(y0) * w + x1) * 4u];
+            const u8* p01 = &src[(static_cast<std::size_t>(y1) * w + x0) * 4u];
+            const u8* p11 = &src[(static_cast<std::size_t>(y1) * w + x1) * 4u];
+            u8* d = &dst[(static_cast<std::size_t>(y) * nw + x) * 4u];
+            for (int c = 0; c < 4; ++c) {
+                if (srgb && c < 3) {
+                    u32 s = static_cast<u32>(p00[c]) * p00[c]
+                          + static_cast<u32>(p10[c]) * p10[c]
+                          + static_cast<u32>(p01[c]) * p01[c]
+                          + static_cast<u32>(p11[c]) * p11[c];
+                    d[c] = static_cast<u8>(std::min<u32>(255u, static_cast<u32>(std::sqrt(s * 0.25f) + 0.5f)));
+                } else {
+                    d[c] = static_cast<u8>((static_cast<u32>(p00[c]) + p10[c] + p01[c] + p11[c] + 2u) >> 2u);
                 }
             }
         }
+    }
+}
+
+static void downsampleBox2x(std::vector<u8>& pixels, u32& w, u32& h, bool srgb) {
+    while (std::max(w, h) > 2048u) {
+        std::vector<u8> dst;
+        u32 nw = 1u, nh = 1u;
+        downsampleOneLevel(pixels, w, h, dst, nw, nh, srgb);
         pixels = std::move(dst);
         w = nw;
         h = nh;
+    }
+}
+
+// Block-compress RGBA8 texture + pre-bake full mip chain into GPU-ready BC1 (opaque sRGB, 8x) or BC3 (alpha/linear, 4x)
+static void cookTextureToBC(TextureData& td) {
+    if (td.width < 16u || td.height < 16u || td.pixels.size() != static_cast<std::size_t>(td.width) * td.height * 4u) {
+        td.format = TextureFormat::RGBA8;
+        td.mipLevels = 1u;
+        return;
+    }
+
+    bool hasAlpha = false;
+    const std::size_t pxCount = static_cast<std::size_t>(td.width) * td.height;
+    for (std::size_t i = 0; i < pxCount; ++i) {
+        if (td.pixels[i * 4u + 3u] < 252u) {
+            hasAlpha = true;
+            break;
+        }
+    }
+
+    const bool useBC1 = td.srgb && !hasAlpha;
+    const u32 blockBytes = useBC1 ? 8u : 16u;
+    const int dxtAlpha = useBC1 ? 0 : 1;
+    const u32 mipLevels = static_cast<u32>(std::floor(std::log2(static_cast<f32>(std::max(td.width, td.height))))) + 1u;
+
+    std::size_t totalBytes = 0;
+    {
+        u32 mw = td.width, mh = td.height;
+        for (u32 m = 0; m < mipLevels; ++m) {
+            totalBytes += static_cast<std::size_t>((mw + 3u) / 4u) * ((mh + 3u) / 4u) * blockBytes;
+            mw = std::max(1u, mw / 2u);
+            mh = std::max(1u, mh / 2u);
+        }
+    }
+
+    std::vector<u8> cooked(totalBytes);
+    std::vector<u8> cur = std::move(td.pixels);
+    std::vector<u8> next;
+    u32 mw = td.width, mh = td.height;
+    std::size_t outOff = 0;
+
+    for (u32 m = 0; m < mipLevels; ++m) {
+        const u32 bxCount = (mw + 3u) / 4u;
+        const u32 byCount = (mh + 3u) / 4u;
+        u8 block[64];
+        for (u32 by = 0; by < byCount; ++by) {
+            for (u32 bx = 0; bx < bxCount; ++bx) {
+                for (u32 py = 0; py < 4u; ++py) {
+                    u32 sy = std::min(mh - 1u, by * 4u + py);
+                    for (u32 px = 0; px < 4u; ++px) {
+                        u32 sx = std::min(mw - 1u, bx * 4u + px);
+                        const u8* sp = &cur[(static_cast<std::size_t>(sy) * mw + sx) * 4u];
+                        u8* dp = &block[(py * 4u + px) * 4u];
+                        dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = useBC1 ? 255u : sp[3];
+                    }
+                }
+                stb_compress_dxt_block(&cooked[outOff], block, dxtAlpha, STB_DXT_HIGHQUAL);
+                outOff += blockBytes;
+            }
+        }
+        if (m + 1u < mipLevels) {
+            u32 nw = 1u, nh = 1u;
+            downsampleOneLevel(cur, mw, mh, next, nw, nh, td.srgb);
+            cur.swap(next);
+            mw = nw;
+            mh = nh;
+        }
+    }
+
+    td.format = useBC1 ? TextureFormat::BC1 : TextureFormat::BC3;
+    td.mipLevels = mipLevels;
+    td.pixels = std::move(cooked);
+}
+
+// Binary .aether cooked scene pack header (version 1)
+struct AetherPackHeader {
+    char magic[8];        // "AETHPACK"
+    u32 version;          // 1
+    u32 authored;         // 0 or 1
+    u64 srcFileSize;
+    i64 srcWriteTimeTicks;
+    f32 offset[3];
+    f32 uniformScale;
+    u32 texCount;
+    u32 matCount;
+    u32 meshCount;
+    u32 entityCount;
+    f32 sceneMin[3];
+    f32 sceneMax[3];
+};
+
+struct AetherPackEntity {
+    Transform tf;
+    glm::mat4 prevWorld;
+    u32 localMeshId;
+    u32 localMatId;
+    u32 castShadows;
+    u32 visible;
+};
+
+static std::filesystem::path cookedPackPathFor(const std::string& gltfPath, bool authored) {
+    std::filesystem::path p(gltfPath);
+    p += authored ? ".authored.aether" : ".aether";
+    return p;
+}
+
+static bool writeStringBin(std::ofstream& ofs, const std::string& s) {
+    u32 len = static_cast<u32>(s.size());
+    ofs.write(reinterpret_cast<const char*>(&len), sizeof(len));
+    if (len > 0) ofs.write(s.data(), len);
+    return static_cast<bool>(ofs);
+}
+
+static bool readStringBin(std::ifstream& ifs, std::string& s) {
+    u32 len = 0;
+    if (!ifs.read(reinterpret_cast<char*>(&len), sizeof(len))) return false;
+    if (len > (1u << 20)) return false;
+    s.resize(len);
+    if (len > 0 && !ifs.read(s.data(), len)) return false;
+    return true;
+}
+
+static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::vec3 offset,
+                              f32 uniformScale, bool authored) {
+    std::error_code ec;
+    if (!std::filesystem::exists(gltfPath, ec)) return false;
+    std::filesystem::path packPath = cookedPackPathFor(gltfPath, authored);
+    if (!std::filesystem::exists(packPath, ec)) return false;
+
+    u64 srcSize = static_cast<u64>(std::filesystem::file_size(gltfPath, ec));
+    i64 srcMtime = static_cast<i64>(std::filesystem::last_write_time(gltfPath, ec).time_since_epoch().count());
+    if (ec) return false;
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::ifstream ifs(packPath, std::ios::binary);
+    if (!ifs) return false;
+
+    AetherPackHeader hdr{};
+    if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+    if (std::memcmp(hdr.magic, "AETHPACK", 8) != 0 || hdr.version != 1u) return false;
+    if (hdr.authored != (authored ? 1u : 0u)) return false;
+    if (hdr.srcFileSize != srcSize || hdr.srcWriteTimeTicks != srcMtime) return false;
+    if (std::abs(hdr.offset[0] - offset.x) > 1e-5f || std::abs(hdr.offset[1] - offset.y) > 1e-5f ||
+        std::abs(hdr.offset[2] - offset.z) > 1e-5f || std::abs(hdr.uniformScale - uniformScale) > 1e-5f) {
+        return false;
+    }
+
+    const i32 texBase = static_cast<i32>(scene.textures().size());
+    const u32 matBase = static_cast<u32>(scene.materials().size());
+    const u32 meshBase = static_cast<u32>(scene.meshes().size());
+
+    // 1. Cooked textures (BC1/BC3/RGBA8 with pre-baked mip chains)
+    u64 totalTexBytes = 0;
+    for (u32 i = 0; i < hdr.texCount; ++i) {
+        TextureData td{};
+        if (!readStringBin(ifs, td.name)) return false;
+        u8 flags[2] = {0, 0};
+        u64 dataBytes = 0;
+        if (!ifs.read(reinterpret_cast<char*>(&td.width), sizeof(td.width))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&td.height), sizeof(td.height))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&td.mipLevels), sizeof(td.mipLevels))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(flags), sizeof(flags))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&dataBytes), sizeof(dataBytes))) return false;
+        td.srgb = (flags[0] != 0);
+        td.format = static_cast<TextureFormat>(flags[1]);
+        td.pixels.resize(static_cast<std::size_t>(dataBytes));
+        if (dataBytes > 0 && !ifs.read(reinterpret_cast<char*>(td.pixels.data()), static_cast<std::streamsize>(dataBytes))) return false;
+        totalTexBytes += dataBytes;
+        scene.addTexture(std::move(td));
+    }
+
+    // 2. Materials (re-base local texture indices -> global scene texture indices)
+    for (u32 i = 0; i < hdr.matCount; ++i) {
+        MaterialEntry entry{};
+        if (!readStringBin(ifs, entry.name)) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&entry.gpu), sizeof(entry.gpu))) return false;
+        if (entry.gpu.albedoTex >= 0) entry.gpu.albedoTex += texBase;
+        if (entry.gpu.normalTex >= 0) entry.gpu.normalTex += texBase;
+        if (entry.gpu.mrTex >= 0) entry.gpu.mrTex += texBase;
+        if (entry.gpu.emissiveTex >= 0) entry.gpu.emissiveTex += texBase;
+        scene.addMaterial(std::move(entry));
+    }
+
+    // 3. Meshes (precomputed vertices, tangents, indices, AABBs)
+    u64 totalTris = 0;
+    for (u32 i = 0; i < hdr.meshCount; ++i) {
+        MeshData mesh{};
+        if (!readStringBin(ifs, mesh.name)) return false;
+        u8 flags[2] = {0, 0};
+        u32 vCount = 0, iCount = 0;
+        if (!ifs.read(reinterpret_cast<char*>(flags), sizeof(flags))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&mesh.aabbMin), sizeof(mesh.aabbMin))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&mesh.aabbMax), sizeof(mesh.aabbMax))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&vCount), sizeof(vCount))) return false;
+        if (!ifs.read(reinterpret_cast<char*>(&iCount), sizeof(iCount))) return false;
+        mesh.dynamic = (flags[0] != 0);
+        mesh.alphaTested = (flags[1] != 0);
+        mesh.vertices.resize(vCount);
+        mesh.indices.resize(iCount);
+        if (vCount > 0 && !ifs.read(reinterpret_cast<char*>(mesh.vertices.data()), static_cast<std::streamsize>(vCount * sizeof(VertexGPU)))) return false;
+        if (iCount > 0 && !ifs.read(reinterpret_cast<char*>(mesh.indices.data()), static_cast<std::streamsize>(iCount * sizeof(u32)))) return false;
+        totalTris += iCount / 3u;
+        scene.addMesh(std::move(mesh));
+    }
+
+    // 4. Entities
+    std::vector<AetherPackEntity> ents(hdr.entityCount);
+    if (hdr.entityCount > 0 && !ifs.read(reinterpret_cast<char*>(ents.data()), static_cast<std::streamsize>(hdr.entityCount * sizeof(AetherPackEntity)))) {
+        return false;
+    }
+    for (const auto& pe : ents) {
+        Entity e = scene.registry().create();
+        scene.registry().emplace<Transform>(e, pe.tf);
+        scene.registry().emplace<PrevTransform>(e, PrevTransform{pe.prevWorld});
+        scene.registry().emplace<MeshRenderer>(e, MeshRenderer{
+            meshBase + pe.localMeshId, matBase + pe.localMatId, pe.castShadows != 0u, pe.visible != 0u
+        });
+    }
+
+    scene.rebuildEmissiveLights();
+    f64 loadSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
+    AETHER_INFO("glTF", "Loaded cooked .aether pack in %.2f s (%u primitives, %llu tris, %u BLASes, %u textures [%.1f MB]) from %s",
+                loadSec, hdr.entityCount, static_cast<unsigned long long>(totalTris), hdr.meshCount, hdr.texCount,
+                static_cast<f64>(totalTexBytes) / (1024.0 * 1024.0), packPath.string().c_str());
+    return hdr.entityCount > 0;
+}
+
+static void saveCookedPack(const std::string& gltfPath, const Scene& scene,
+                           u32 texBase, u32 matBase, u32 meshBase,
+                           const std::vector<AetherPackEntity>& entities,
+                           glm::vec3 offset, f32 uniformScale, bool authored,
+                           glm::vec3 sceneMin, glm::vec3 sceneMax) {
+    std::error_code ec;
+    u64 srcSize = static_cast<u64>(std::filesystem::file_size(gltfPath, ec));
+    i64 srcMtime = static_cast<i64>(std::filesystem::last_write_time(gltfPath, ec).time_since_epoch().count());
+    if (ec) return;
+
+    std::filesystem::path packPath = cookedPackPathFor(gltfPath, authored);
+    std::filesystem::path tmpPath = packPath;
+    tmpPath += ".tmp";
+
+    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!ofs) return;
+
+    const auto& textures = scene.textures();
+    const auto& materials = scene.materials();
+    const auto& meshes = scene.meshes();
+
+    AetherPackHeader hdr{};
+    std::memcpy(hdr.magic, "AETHPACK", 8);
+    hdr.version = 1u;
+    hdr.authored = authored ? 1u : 0u;
+    hdr.srcFileSize = srcSize;
+    hdr.srcWriteTimeTicks = srcMtime;
+    hdr.offset[0] = offset.x; hdr.offset[1] = offset.y; hdr.offset[2] = offset.z;
+    hdr.uniformScale = uniformScale;
+    hdr.texCount = static_cast<u32>(textures.size() - texBase);
+    hdr.matCount = static_cast<u32>(materials.size() - matBase);
+    hdr.meshCount = static_cast<u32>(meshes.size() - meshBase);
+    hdr.entityCount = static_cast<u32>(entities.size());
+    hdr.sceneMin[0] = sceneMin.x; hdr.sceneMin[1] = sceneMin.y; hdr.sceneMin[2] = sceneMin.z;
+    hdr.sceneMax[0] = sceneMax.x; hdr.sceneMax[1] = sceneMax.y; hdr.sceneMax[2] = sceneMax.z;
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+
+    for (std::size_t i = texBase; i < textures.size(); ++i) {
+        const auto& td = textures[i];
+        writeStringBin(ofs, td.name);
+        u8 flags[2] = { static_cast<u8>(td.srgb ? 1 : 0), static_cast<u8>(td.format) };
+        u64 dataBytes = static_cast<u64>(td.pixels.size());
+        ofs.write(reinterpret_cast<const char*>(&td.width), sizeof(td.width));
+        ofs.write(reinterpret_cast<const char*>(&td.height), sizeof(td.height));
+        ofs.write(reinterpret_cast<const char*>(&td.mipLevels), sizeof(td.mipLevels));
+        ofs.write(reinterpret_cast<const char*>(flags), sizeof(flags));
+        ofs.write(reinterpret_cast<const char*>(&dataBytes), sizeof(dataBytes));
+        if (dataBytes > 0) ofs.write(reinterpret_cast<const char*>(td.pixels.data()), static_cast<std::streamsize>(dataBytes));
+    }
+
+    for (std::size_t i = matBase; i < materials.size(); ++i) {
+        const auto& m = materials[i];
+        writeStringBin(ofs, m.name);
+        MaterialGPU g = m.gpu;
+        if (g.albedoTex >= static_cast<i32>(texBase)) g.albedoTex -= static_cast<i32>(texBase);
+        if (g.normalTex >= static_cast<i32>(texBase)) g.normalTex -= static_cast<i32>(texBase);
+        if (g.mrTex >= static_cast<i32>(texBase)) g.mrTex -= static_cast<i32>(texBase);
+        if (g.emissiveTex >= static_cast<i32>(texBase)) g.emissiveTex -= static_cast<i32>(texBase);
+        ofs.write(reinterpret_cast<const char*>(&g), sizeof(g));
+    }
+
+    for (std::size_t i = meshBase; i < meshes.size(); ++i) {
+        const auto& mesh = meshes[i];
+        writeStringBin(ofs, mesh.name);
+        u8 flags[2] = { static_cast<u8>(mesh.dynamic ? 1 : 0), static_cast<u8>(mesh.alphaTested ? 1 : 0) };
+        u32 vCount = static_cast<u32>(mesh.vertices.size());
+        u32 iCount = static_cast<u32>(mesh.indices.size());
+        ofs.write(reinterpret_cast<const char*>(flags), sizeof(flags));
+        ofs.write(reinterpret_cast<const char*>(&mesh.aabbMin), sizeof(mesh.aabbMin));
+        ofs.write(reinterpret_cast<const char*>(&mesh.aabbMax), sizeof(mesh.aabbMax));
+        ofs.write(reinterpret_cast<const char*>(&vCount), sizeof(vCount));
+        ofs.write(reinterpret_cast<const char*>(&iCount), sizeof(iCount));
+        if (vCount > 0) ofs.write(reinterpret_cast<const char*>(mesh.vertices.data()), static_cast<std::streamsize>(vCount * sizeof(VertexGPU)));
+        if (iCount > 0) ofs.write(reinterpret_cast<const char*>(mesh.indices.data()), static_cast<std::streamsize>(iCount * sizeof(u32)));
+    }
+
+    if (!entities.empty()) {
+        ofs.write(reinterpret_cast<const char*>(entities.data()), static_cast<std::streamsize>(entities.size() * sizeof(AetherPackEntity)));
+    }
+    ofs.close();
+    if (ofs) {
+        std::filesystem::rename(tmpPath, packPath, ec);
+        if (!ec) {
+            f64 mb = static_cast<f64>(std::filesystem::file_size(packPath, ec)) / (1024.0 * 1024.0);
+            AETHER_INFO("glTF", "Saved cooked .aether pack (%.1f MB) -> %s", mb, packPath.string().c_str());
+        }
     }
 }
 
@@ -156,7 +481,18 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                    GltfImportOptions importOptions) {
     const bool authored = importOptions.authoredMaterialsOnly;
     const std::string fileLabel = std::filesystem::path(path).filename().string();
-    setLoadProgressStatus("Parsing " + fileLabel + "...", std::max(0.05f, g_loadProgFraction.load(std::memory_order_relaxed)));
+    setLoadProgressStatus("Loading " + fileLabel + "...", std::max(0.05f, g_loadProgFraction.load(std::memory_order_relaxed)));
+
+    // Fast path: load pre-cooked binary .aether pack (BC1/BC3 mipmapped textures + precomputed tangents/AABBs)
+    if (tryLoadCookedPack(path, scene, offset, uniformScale, authored)) {
+        return true;
+    }
+
+    auto loadT0 = std::chrono::steady_clock::now();
+    const u32 packTexBase  = static_cast<u32>(scene.textures().size());
+    const u32 packMatBase  = static_cast<u32>(scene.materials().size());
+    const u32 packMeshBase = static_cast<u32>(scene.meshes().size());
+    std::vector<AetherPackEntity> packEntities;
 
     cgltf_options options{};
     cgltf_data* data = nullptr;
@@ -225,7 +561,10 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             pt.data.srgb = pt.srgb;
             pt.data.pixels.assign(pixels, pixels + static_cast<std::size_t>(w) * h * 4u);
             stbi_image_free(pixels);
-            if (!authored) downsampleBox2x(pt.data.pixels, pt.data.width, pt.data.height, pt.srgb);
+            if (!authored) {
+                downsampleBox2x(pt.data.pixels, pt.data.width, pt.data.height, pt.srgb);
+                cookTextureToBC(pt.data);
+            }
             pt.valid = true;
 
             u32 done = g_loadTexDone.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -490,15 +829,21 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             scene.registry().emplace<Transform>(e, tf);
             scene.registry().emplace<PrevTransform>(e, PrevTransform{world});
             scene.registry().emplace<MeshRenderer>(e, MeshRenderer{meshId, matId, true, true});
+            packEntities.push_back(AetherPackEntity{tf, world, meshId - packMeshBase, matId - packMatBase, 1u, 1u});
             ++importedPrims;
         }
     }
 
     cgltf_free(data);
     scene.rebuildEmissiveLights();
-    AETHER_INFO("glTF", "Loaded %u primitives (%llu tris, %zu unique BLASes, %zu textures) from %s | bounds [%.2f, %.2f, %.2f] -> [%.2f, %.2f, %.2f]",
-                importedPrims, static_cast<unsigned long long>(totalTris), primMeshCache.size(), texIndexMap[0].size() + texIndexMap[1].size(), path.c_str(),
+    f64 loadSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - loadT0).count();
+    AETHER_INFO("glTF", "Loaded %u primitives (%llu tris, %zu unique BLASes, %zu textures) in %.2f s from %s | bounds [%.2f, %.2f, %.2f] -> [%.2f, %.2f, %.2f]",
+                importedPrims, static_cast<unsigned long long>(totalTris), primMeshCache.size(), texIndexMap[0].size() + texIndexMap[1].size(), loadSec, path.c_str(),
                 sceneMin.x, sceneMin.y, sceneMin.z, sceneMax.x, sceneMax.y, sceneMax.z);
+    if (importedPrims > 0) {
+        saveCookedPack(path, scene, packTexBase, packMatBase, packMeshBase, packEntities,
+                       offset, uniformScale, authored, sceneMin, sceneMax);
+    }
     return importedPrims > 0;
 }
 

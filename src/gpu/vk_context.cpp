@@ -211,9 +211,14 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     vk12.hostQueryReset = VK_TRUE;
     vk12.pNext = &vk13;
 
+    VkPhysicalDeviceFeatures availFeatures{};
+    vkGetPhysicalDeviceFeatures(m_physicalDevice, &availFeatures);
+    m_supportsBC = (availFeatures.textureCompressionBC == VK_TRUE);
+
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feat2.features.shaderInt64 = VK_TRUE;
     feat2.features.samplerAnisotropy = VK_TRUE;
+    feat2.features.textureCompressionBC = m_supportsBC ? VK_TRUE : VK_FALSE;
     feat2.pNext = &vk12;
 
     f32 queuePriority = 1.0f;

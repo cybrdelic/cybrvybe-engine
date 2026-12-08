@@ -256,6 +256,7 @@ private:
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomUpSets{};
 
     // Compute Pipelines
+    VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
     VkPipelineLayout m_mainPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_restirPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_atrousPipeLayout = VK_NULL_HANDLE;

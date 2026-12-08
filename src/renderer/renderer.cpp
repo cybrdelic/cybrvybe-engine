@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 
 namespace aether {
 
@@ -331,11 +332,33 @@ bool Renderer::createDescriptorsAndPipelines() {
     plBloom.pPushConstantRanges = &pcBloom;
     AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plBloom, nullptr, &m_bloomPipeLayout));
 
+    // Load persistent Vulkan driver pipeline cache from disk
+    {
+        std::vector<u8> cacheBytes;
+        std::filesystem::path pipeCachePath = m_shaderCompiler.shaderDir() / ".cache" / "vulkan_pipelines.bin";
+        if (std::filesystem::exists(pipeCachePath)) {
+            std::ifstream ifs(pipeCachePath, std::ios::binary | std::ios::ate);
+            if (ifs) {
+                std::streamsize sz = ifs.tellg();
+                if (sz > 0) {
+                    ifs.seekg(0, std::ios::beg);
+                    cacheBytes.resize(static_cast<std::size_t>(sz));
+                    if (!ifs.read(reinterpret_cast<char*>(cacheBytes.data()), sz)) cacheBytes.clear();
+                }
+            }
+        }
+        VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        pcci.initialDataSize = cacheBytes.size();
+        pcci.pInitialData = cacheBytes.empty() ? nullptr : cacheBytes.data();
+        AETHER_CHECK_VK(vkCreatePipelineCache(m_ctx.device(), &pcci, nullptr, &m_pipelineCache));
+    }
+
     return reloadShaders();
 }
 
 bool Renderer::reloadShaders() {
     vkDeviceWaitIdle(m_ctx.device());
+    auto t0 = std::chrono::steady_clock::now();
 
     auto buildCompute = [&](const char* file, VkPipelineLayout layout, VkPipeline& target) -> bool {
         VkShaderModule mod = m_shaderCompiler.createComputeShaderModule(m_ctx.device(), file);
@@ -349,7 +372,7 @@ bool Renderer::reloadShaders() {
         cpci.layout = layout;
 
         VkPipeline newPipe = VK_NULL_HANDLE;
-        VkResult res = vkCreateComputePipelines(m_ctx.device(), VK_NULL_HANDLE, 1, &cpci, nullptr, &newPipe);
+        VkResult res = vkCreateComputePipelines(m_ctx.device(), m_pipelineCache, 1, &cpci, nullptr, &newPipe);
         vkDestroyShaderModule(m_ctx.device(), mod, nullptr);
         if (res != VK_SUCCESS) return false;
 
@@ -372,8 +395,30 @@ bool Renderer::reloadShaders() {
     ok &= buildCompute("tonemap.comp", m_mainPipeLayout, m_tonemapPipe);
 
     if (ok) {
-        AETHER_INFO("Renderer", "All 11 Zorah/RT compute pipelines compiled and loaded from %s",
-            m_shaderCompiler.shaderDir().string().c_str());
+        // Persist updated driver pipeline cache back to disk
+        if (m_pipelineCache) {
+            std::size_t dataSize = 0;
+            if (vkGetPipelineCacheData(m_ctx.device(), m_pipelineCache, &dataSize, nullptr) == VK_SUCCESS && dataSize > 0) {
+                std::vector<u8> data(dataSize);
+                if (vkGetPipelineCacheData(m_ctx.device(), m_pipelineCache, &dataSize, data.data()) == VK_SUCCESS) {
+                    std::error_code ec;
+                    std::filesystem::path cacheDir = m_shaderCompiler.shaderDir() / ".cache";
+                    std::filesystem::create_directories(cacheDir, ec);
+                    std::filesystem::path outPath = cacheDir / "vulkan_pipelines.bin";
+                    std::filesystem::path tmpPath = outPath;
+                    tmpPath += ".tmp";
+                    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+                    if (ofs) {
+                        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(dataSize));
+                        ofs.close();
+                        std::filesystem::rename(tmpPath, outPath, ec);
+                    }
+                }
+            }
+        }
+        f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        AETHER_INFO("Renderer", "All 11 Zorah/RT compute pipelines loaded in %.1f ms from %s",
+            ms, m_shaderCompiler.shaderDir().string().c_str());
         resetAccumulation();
     }
     return ok;
@@ -599,15 +644,24 @@ void Renderer::syncSceneResources(Scene& scene) {
     m_accel.syncSceneMeshes(m_ctx, scene);
 
     if (m_syncedTexVersion != scene.textureVersion() || m_syncedTexCount != scene.textures().size() || m_sceneTextures.empty()) {
+        auto texT0 = std::chrono::steady_clock::now();
         vkDeviceWaitIdle(m_ctx.device());
         for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
         m_sceneTextures.clear();
 
+        u64 totalVramBytes = 0;
+        u32 bc1Count = 0, bc3Count = 0;
         for (const auto& td : scene.textures()) {
-            m_sceneTextures.push_back(uploadTextureRGBA8(m_ctx, td.width, td.height, td.pixels.data(), td.srgb));
+            m_sceneTextures.push_back(uploadTexture(m_ctx, td));
+            totalVramBytes += td.pixels.size();
+            if (td.format == TextureFormat::BC1) ++bc1Count;
+            else if (td.format == TextureFormat::BC3) ++bc3Count;
         }
         m_syncedTexCount = static_cast<u32>(m_sceneTextures.size());
         m_syncedTexVersion = scene.textureVersion();
+        f64 texMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - texT0).count();
+        AETHER_INFO("Renderer", "Uploaded %u textures (BC1=%u, BC3=%u, %.1f MB VRAM) in %.1f ms",
+            m_syncedTexCount, bc1Count, bc3Count, static_cast<f64>(totalVramBytes) / (1024.0 * 1024.0), texMs);
     }
 
     namespace fs = std::filesystem;
@@ -2032,6 +2086,7 @@ void Renderer::shutdown() {
     if (m_renderDoneSem) vkDestroySemaphore(m_ctx.device(), m_renderDoneSem, nullptr);
 
     destroyPipelines();
+    if (m_pipelineCache) { vkDestroyPipelineCache(m_ctx.device(), m_pipelineCache, nullptr); m_pipelineCache = VK_NULL_HANDLE; }
     if (m_mainPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_mainPipeLayout, nullptr);
     if (m_restirPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_restirPipeLayout, nullptr);
     if (m_atrousPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_atrousPipeLayout, nullptr);

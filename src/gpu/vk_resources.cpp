@@ -2,6 +2,7 @@
 #include <stb_image_write.h>
 
 #include "gpu/vk_resources.hpp"
+#include "scene/scene.hpp"
 #include "core/log.hpp"
 
 #include <algorithm>
@@ -198,6 +199,91 @@ GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u
         barrierMip(mipLevels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    });
+    img.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    destroyBuffer(ctx, staging);
+    return img;
+}
+
+GpuImage uploadTexture(const VkContext& ctx, const TextureData& td) {
+    if (td.format == TextureFormat::RGBA8 || !ctx.supportsBC()) {
+        return uploadTextureRGBA8(ctx, td.width, td.height, td.pixels.data(), td.srgb);
+    }
+
+    VkFormat fmt = VK_FORMAT_UNDEFINED;
+    u32 blockBytes = 16u;
+    if (td.format == TextureFormat::BC1) {
+        fmt = td.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
+        blockBytes = 8u;
+    } else {
+        fmt = td.srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
+        blockBytes = 16u;
+    }
+
+    u32 mipLevels = std::max(1u, td.mipLevels);
+    GpuImage img = createImage2D(ctx, td.width, td.height, fmt,
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mipLevels);
+
+    VkDeviceSize totalBytes = static_cast<VkDeviceSize>(td.pixels.size());
+    GpuBuffer staging = createBuffer(ctx, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO, true);
+    std::memcpy(staging.mapped, td.pixels.data(), static_cast<std::size_t>(totalBytes));
+    vmaFlushAllocation(ctx.allocator(), staging.allocation, 0, totalBytes);
+
+    std::vector<VkBufferImageCopy> copies;
+    copies.reserve(mipLevels);
+    VkDeviceSize offset = 0;
+    u32 mw = td.width;
+    u32 mh = td.height;
+    for (u32 m = 0; m < mipLevels; ++m) {
+        u32 bx = (mw + 3u) / 4u;
+        u32 by = (mh + 3u) / 4u;
+        VkDeviceSize mipBytes = static_cast<VkDeviceSize>(bx) * by * blockBytes;
+        if (offset + mipBytes > totalBytes) break;
+
+        VkBufferImageCopy c{};
+        c.bufferOffset = offset;
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+        c.imageExtent = {mw, mh, 1};
+        copies.push_back(c);
+
+        offset += mipBytes;
+        mw = std::max(1u, mw / 2u);
+        mh = std::max(1u, mh / 2u);
+    }
+
+    ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+        VkImageMemoryBarrier2 b0{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b0.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        b0.srcAccessMask = VK_ACCESS_2_NONE;
+        b0.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b0.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b0.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b0.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b0.image = img.image;
+        b0.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1};
+        VkDependencyInfo d0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        d0.imageMemoryBarrierCount = 1;
+        d0.pImageMemoryBarriers = &b0;
+        vkCmdPipelineBarrier2(cmd, &d0);
+
+        if (!copies.empty()) {
+            vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                static_cast<u32>(copies.size()), copies.data());
+        }
+
+        VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        b1.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b1.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        b1.image = img.image;
+        b1.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mipLevels, 0, 1};
+        VkDependencyInfo d1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        d1.imageMemoryBarrierCount = 1;
+        d1.pImageMemoryBarriers = &b1;
+        vkCmdPipelineBarrier2(cmd, &d1);
     });
     img.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     destroyBuffer(ctx, staging);

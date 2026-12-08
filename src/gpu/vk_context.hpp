@@ -29,11 +29,13 @@ public:
     u32 minScratchAlignment() const { return m_minScratchAlignment; }
     const std::string& deviceName() const { return m_deviceName; }
     bool isHeadless() const { return m_headless; }
+    bool supportsBC() const { return m_supportsBC; }
 
     void immediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const;
 
 private:
     bool m_headless = false;
+    bool m_supportsBC = false;
     VkInstance m_instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT m_debugMessenger = VK_NULL_HANDLE;
     VkSurfaceKHR m_surface = VK_NULL_HANDLE;

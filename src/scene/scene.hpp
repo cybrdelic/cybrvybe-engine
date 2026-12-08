@@ -20,11 +20,19 @@ enum class ShowcaseSceneId : u32 {
     JungleRuins = 6  // Intel Jungle Ruins (Pyramid + Instanced Foliage)
 };
 
+enum class TextureFormat : u8 {
+    RGBA8 = 0,
+    BC1   = 1, // 8 bytes per 4x4 block (opaque RGB, 8x VRAM reduction)
+    BC3   = 2  // 16 bytes per 4x4 block (RGBA / linear maps, 4x VRAM reduction)
+};
+
 struct TextureData {
     std::string name;
     u32 width = 1;
     u32 height = 1;
+    u32 mipLevels = 1;
     bool srgb = true;
+    TextureFormat format = TextureFormat::RGBA8;
     std::vector<u8> pixels;
 };
 

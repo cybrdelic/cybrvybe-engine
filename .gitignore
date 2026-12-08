@@ -18,3 +18,5 @@ renders/*
 renders/videos/
 *.raw
 *.mp4
+*.aether
+shaders/.cache/

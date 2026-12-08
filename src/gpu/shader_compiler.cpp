@@ -6,9 +6,52 @@
 #include <SPIRV/GlslangToSpv.h>
 
 #include <fstream>
+#include <iomanip>
 #include <sstream>
+#include <unordered_set>
 
 namespace aether {
+
+static u64 fnv1a64(u64 h, const void* data, std::size_t len) {
+    const auto* p = static_cast<const u8*>(data);
+    for (std::size_t i = 0; i < len; ++i) {
+        h ^= static_cast<u64>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static void hashShaderRecursive(const std::filesystem::path& file, const std::filesystem::path& root,
+                                std::unordered_set<std::string>& visited, u64& hash) {
+    std::error_code ec;
+    std::filesystem::path canon = std::filesystem::weakly_canonical(file, ec);
+    std::string key = canon.string();
+    if (!visited.insert(key).second) return;
+
+    std::ifstream ifs(file, std::ios::binary);
+    if (!ifs) return;
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    std::string content = ss.str();
+
+    hash = fnv1a64(hash, key.data(), key.size());
+    hash = fnv1a64(hash, content.data(), content.size());
+
+    std::istringstream lines(content);
+    std::string line;
+    while (std::getline(lines, line)) {
+        std::size_t pos = line.find("#include");
+        if (pos == std::string::npos) continue;
+        std::size_t q0 = line.find('"', pos + 8);
+        if (q0 == std::string::npos) continue;
+        std::size_t q1 = line.find('"', q0 + 1);
+        if (q1 == std::string::npos || q1 <= q0 + 1) continue;
+        std::string incName = line.substr(q0 + 1, q1 - q0 - 1);
+        std::filesystem::path incPath = file.parent_path() / incName;
+        if (!std::filesystem::exists(incPath)) incPath = root / incName;
+        hashShaderRecursive(incPath, root, visited, hash);
+    }
+}
 
 class ShaderIncluder : public glslang::TShader::Includer {
 public:
@@ -84,6 +127,33 @@ bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vec
     ss << ifs.rdbuf();
     std::string source = ss.str();
 
+    // Content-addressed disk SPIR-V cache (tracks main shader + all recursive #include headers)
+    u64 contentHash = 14695981039346656037ull;
+    const char* versionSalt = "AETHER_SPV_V1_VK13_SPV16";
+    contentHash = fnv1a64(contentHash, versionSalt, std::strlen(versionSalt));
+    {
+        std::unordered_set<std::string> visited;
+        hashShaderRecursive(fullPath, m_shaderDir, visited, contentHash);
+    }
+    std::ostringstream hexHash;
+    hexHash << std::hex << std::setfill('0') << std::setw(16) << contentHash;
+    std::filesystem::path cacheDir = m_shaderDir / ".cache";
+    std::filesystem::path cachePath = cacheDir / (filename + "." + hexHash.str() + ".spv");
+
+    if (std::filesystem::exists(cachePath)) {
+        std::ifstream cfs(cachePath, std::ios::binary | std::ios::ate);
+        if (cfs) {
+            std::streamsize sz = cfs.tellg();
+            if (sz >= 20 && (sz % 4 == 0)) {
+                cfs.seekg(0, std::ios::beg);
+                outSpirv.resize(static_cast<std::size_t>(sz / 4));
+                if (cfs.read(reinterpret_cast<char*>(outSpirv.data()), sz) && outSpirv[0] == 0x07230203u) {
+                    return true;
+                }
+            }
+        }
+    }
+
     glslang::TShader shader(EShLangCompute);
     std::string fullPathStr = fullPath.string();
     const char* srcPtr = source.c_str();
@@ -115,6 +185,20 @@ bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vec
     spvOpts.generateDebugInfo = false;
     spvOpts.disableOptimizer = false;
     glslang::GlslangToSpv(*program.getIntermediate(EShLangCompute), outSpirv, &spvOpts);
+
+    if (!outSpirv.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(cacheDir, ec);
+        std::filesystem::path tmpPath = cachePath;
+        tmpPath += ".tmp";
+        std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs.write(reinterpret_cast<const char*>(outSpirv.data()),
+                      static_cast<std::streamsize>(outSpirv.size() * sizeof(u32)));
+            ofs.close();
+            std::filesystem::rename(tmpPath, cachePath, ec);
+        }
+    }
     return !outSpirv.empty();
 }
 
