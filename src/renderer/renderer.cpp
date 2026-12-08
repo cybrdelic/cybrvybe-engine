@@ -1207,12 +1207,15 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipe);
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeLayout, 0, 2, sets, 0, nullptr);
-        const int steps[6] = {1, 2, 4, 8, 12, 3};
-        for (int p = 0; p < 6; ++p) {
+        const int steps6[6] = {1, 2, 4, 8, 12, 3};
+        const int steps4[4] = {1, 2, 4, 8};
+        const int passCount = (settings.atrousPasses <= 4u) ? 4 : 6;
+        const int* steps = (passCount == 4) ? steps4 : steps6;
+        for (int p = 0; p < passCount; ++p) {
             i32 pc[2] = {steps[p], p};
             vkCmdPushConstants(c, m_atrousPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
             vkCmdDispatch(c, gx, gy, 1);
-            if (p < 5) {
+            if (p < passCount - 1) {
                 VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
                 mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                 mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -1399,12 +1402,48 @@ void Renderer::renderLoadingFrame(const std::function<void(VkCommandBuffer)>& dr
     }
 }
 
+void Renderer::updateDynamicResolution(const RendererSettings& settings, f64 lastGpuMs) {
+    if (!settings.dynamicResEnabled || lastGpuMs <= 0.1 || settings.targetFps < 15.0f) return;
+    m_drsAvgGpuMs = (m_drsAvgGpuMs <= 0.1f) ? static_cast<f32>(lastGpuMs)
+                                            : (m_drsAvgGpuMs * 0.82f + static_cast<f32>(lastGpuMs) * 0.18f);
+    if (m_drsCooldown > 0u) { --m_drsCooldown; return; }
+
+    static constexpr f32 kScaleLadder[7] = {0.50f, 0.55f, 0.60f, 0.67f, 0.75f, 0.85f, 1.00f};
+    const f32 budgetMs = 1000.0f / std::max(15.0f, settings.targetFps);
+    const f32 minS = std::clamp(settings.minRenderScale, 0.50f, 1.00f);
+    const f32 maxS = std::clamp(settings.maxRenderScale, minS, 1.00f);
+
+    int curIdx = 0;
+    f32 bestDist = 1e9f;
+    for (int i = 0; i < 7; ++i) {
+        f32 d = std::abs(kScaleLadder[i] - m_activeRenderScale);
+        if (d < bestDist) { bestDist = d; curIdx = i; }
+    }
+
+    int nextIdx = curIdx;
+    if (m_drsAvgGpuMs > budgetMs * 1.06f && curIdx > 0) {
+        nextIdx = curIdx - 1;
+    } else if (m_drsAvgGpuMs < budgetMs * 0.82f && curIdx < 6) {
+        nextIdx = curIdx + 1;
+    }
+
+    f32 desired = std::clamp(kScaleLadder[nextIdx], minS, maxS);
+    if (std::abs(desired - m_activeRenderScale) > 0.01f) {
+        vkDeviceWaitIdle(m_ctx.device());
+        destroyResolutionImages();
+        createResolutionImages(m_width, m_height, desired);
+        m_drsCooldown = 18u;
+        AETHER_INFO("DRS", "Adjusted render scale -> %.2f (%ux%u internal, avg GPU %.2f ms vs %.1f ms target)",
+            m_activeRenderScale, m_renderWidth, m_renderHeight, m_drsAvgGpuMs, budgetMs);
+    }
+}
+
 void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                                       f32 totalTime, f32 dt, bool sceneSimulating,
                                       const std::function<void(VkCommandBuffer)>& drawImGuiOverlay) {
     AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
 
-    if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
+    if (!settings.dynamicResEnabled && std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
         vkDeviceWaitIdle(m_ctx.device());
         destroyResolutionImages();
         createResolutionImages(m_width, m_height, settings.renderScale);
@@ -1421,6 +1460,11 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
 
     AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
     m_renderGraph.resolveTimings(m_ctx);
+    if (settings.dynamicResEnabled) {
+        f64 lastMs = 0.0;
+        for (const auto& pt : m_renderGraph.timings()) lastMs += static_cast<f64>(pt.gpuMs);
+        updateDynamicResolution(settings, lastMs);
+    }
 
     syncSceneResources(scene);
 
@@ -2023,6 +2067,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         camera.updateBasis(m_renderWidth, m_renderHeight);
 
         f64 ms = stepFrame(f + 16, true);
+        if (settings.dynamicResEnabled) {
+            updateDynamicResolution(settings, ms);
+        }
         sumGpuMs += ms;
         frameMsList.push_back(ms);
         if (csvFile) {

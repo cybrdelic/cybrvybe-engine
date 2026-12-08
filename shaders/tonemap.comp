@@ -480,7 +480,15 @@ void main() {
     vec3 amp = sqrt(clamp(min(mn, 1.0 - mx) / max(mx, vec3(1e-4)), 0.0, 1.0));
     vec3 wt = amp * (-0.125 * casBase);
 
-    // 1. Clean Display-Resolution Halton-8 TAAU BEFORE CAS (zero recursive sharpening feedback in m_taaHistory)
+    // 1. FSR-Grade Display-Resolution Temporal Super Resolution (Halton-8 + Reactive Mask + YCoCg Variance Clip)
+    // Computed cleanly BEFORE RCAS so sharpening never feeds back into m_taaHistory.
+    float scaleRatio = float(outSize.x) / max(1.0, float(uSettings.width));
+    float rawDiffLum = luminance(max(vec3(0.0), raw * albedo));
+    float rawSpecLum = luminance(max(vec3(0.0), rawSpec));
+    float reactiveMask = clamp(rawSpecLum / max(1e-4, rawDiffLum + rawSpecLum), 0.0, 1.0);
+    // Boost reactivity strongly on smooth transmissive glass / mirror highlights so moving glass balls never ghost
+    reactiveMask = smoothstep(0.32, 0.82, reactiveMask);
+
     vec3 taaClean = cAA;
     if (!isHdrOut && (uSettings.flags & RF_DENOISER) != 0u && uSettings.accumFrameCount <= 1u && uSettings.frameIndex > 0u && uSettings.debugView == 0u) {
         vec2 prevUv = uv - motionUv;
@@ -499,19 +507,26 @@ void main() {
             vec3 ySig = sqrt(max(vec3(0.0), yM2 - yMu * yMu));
 
             float motDisp = length(motionUv * vec2(outSize));
-            float gamma = mix(1.15, 0.85, clamp(motDisp / 8.0, 0.0, 1.0));
+            float motNorm = clamp(motDisp / 8.0, 0.0, 1.0);
+            float gamma = mix(1.18, 0.78, max(motNorm, reactiveMask * 0.75));
             vec3 hist = sampleCatmullRom(uTaaHistory, prevUv, vec2(outSize));
             vec3 histClipped = max(vec3(0.0), ycocgToRgb(clipToYCoCgAABB(rgbToYCoCg(hist), yMu, gamma * ySig)));
             float disocc = 1.0 - clamp((pixHistLen - 1.0) / 2.0, 0.0, 1.0);
-            float taaAlpha = max(mix(0.12, 0.28, clamp(motDisp / 10.0, 0.0, 1.0)), mix(0.0, 0.68, disocc));
+            // Scale-aware subpixel accumulation (gathers more subpixel samples at 0.50x-0.67x for crisp 1080p reconstruction)
+            float stillAlpha = clamp(1.0 / (scaleRatio * scaleRatio * 2.1 + 3.0), 0.08, 0.20);
+            float moveAlpha  = mix(stillAlpha, 0.30, clamp(motDisp / 10.0, 0.0, 1.0));
+            float taaAlpha   = max(moveAlpha, max(mix(0.0, 0.68, disocc), reactiveMask * 0.45));
             taaClean = mix(histClipped, cAA, taaAlpha);
         }
     }
     imageStore(uTaaOut, px, vec4(max(vec3(0.0), taaClean), 1.0));
 
-    // 2. Output-only FidelityFX CAS micro-contrast detail lift on top of clean TAAU (gently attenuated on AA edges)
+    // 2. Output-only FidelityFX RCAS micro-contrast detail lift scaled cleanly for 0.50x-1.00x upscaling
     vec3 casDelta = ((cAA + wt * (n + s + e + w)) / max(vec3(1e-4), 1.0 + 4.0 * wt)) - cAA;
-    vec3 sharpened = max(vec3(0.0), taaClean + casDelta * ((hasHaltonJitter ? 0.30 : 1.0) * (1.0 - 0.60 * aaMask)));
+    float rcasScale = hasHaltonJitter
+        ? mix(0.32, 0.72, clamp((scaleRatio - 1.0) / 0.85, 0.0, 1.0))
+        : 1.0;
+    vec3 sharpened = max(vec3(0.0), taaClean + casDelta * (rcasScale * (1.0 - 0.55 * aaMask)));
 
     if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
         float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);

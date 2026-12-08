@@ -16,9 +16,18 @@
 
 namespace aether {
 
+enum class QualityPreset : u32 {
+    Ultra  = 0, // 0.75x Ultra Quality, 3 bounces, 6 Atrous passes
+    High   = 1, // 0.67x FSR Quality,   3 bounces, 6 Atrous passes
+    Medium = 2, // 0.58x FSR Balanced,  2 bounces, 4 Atrous passes
+    Low    = 3  // 0.50x FSR Perf,      2 bounces, 4 Atrous passes
+};
+
 struct RendererSettings {
     u32 spp = 1;
     u32 maxBounces = 6;
+    u32 atrousPasses = 6;
+    QualityPreset qualityPreset = QualityPreset::Ultra;
     bool denoiserEnabled = true;
     bool dofEnabled = false;
     bool volumetricEnabled = true;
@@ -28,11 +37,15 @@ struct RendererSettings {
     bool progressiveAccum = true;
     bool offlineReference = false;
 
-    // Zorah / RTX Kit real-time techniques
+    // Zorah / RTX Kit real-time techniques & Dynamic Resolution Scaling (DRS)
     bool restirDIEnabled = true;
     bool restirGIEnabled = true;
     bool radianceCacheEnabled = true;
     f32 renderScale = 1.0f;
+    bool dynamicResEnabled = false;
+    f32 targetFps = 60.0f;
+    f32 minRenderScale = 0.50f;
+    f32 maxRenderScale = 0.85f;
 
     // AAA Game Post-FX & HDR Display
     bool chromaticAberrationEnabled = false;
@@ -93,16 +106,30 @@ struct RendererSettings {
         sharpenStrength = 0.22f;
     }
 
-    void applyZorahRealtimePreset() {
+    void applyQualityPreset(QualityPreset p) {
+        qualityPreset = p;
         offlineReference = false;
         restirDIEnabled = true;
         restirGIEnabled = true;
         radianceCacheEnabled = true;
         denoiserEnabled = true;
         dofEnabled = false;
-        renderScale = 1.0f;
         spp = 1;
-        maxBounces = 3;
+        switch (p) {
+            case QualityPreset::Ultra:
+                renderScale = 0.75f; maxBounces = 3; atrousPasses = 6; sharpenStrength = 0.26f; break;
+            case QualityPreset::High:
+                renderScale = 0.67f; maxBounces = 3; atrousPasses = 6; sharpenStrength = 0.30f; break;
+            case QualityPreset::Medium:
+                renderScale = 0.58f; maxBounces = 2; atrousPasses = 4; sharpenStrength = 0.34f; break;
+            case QualityPreset::Low:
+                renderScale = 0.50f; maxBounces = 2; atrousPasses = 4; sharpenStrength = 0.38f; break;
+        }
+    }
+
+    void applyZorahRealtimePreset() {
+        applyQualityPreset(QualityPreset::Ultra);
+        renderScale = 1.0f;
     }
 
     void applyUnbiasedReferencePreset() {
@@ -166,6 +193,7 @@ private:
     void updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt);
     void updateSet0Bindings();
     void updateStaticDescriptorBindings();
+    void updateDynamicResolution(const RendererSettings& settings, f64 lastGpuMs);
     void recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings);
 
     VkContext m_ctx;
@@ -180,6 +208,8 @@ private:
     u32 m_renderWidth = 1280;
     u32 m_renderHeight = 720;
     f32 m_activeRenderScale = 1.0f;
+    f32 m_drsAvgGpuMs = 16.0f;
+    u32 m_drsCooldown = 0;
     u32 m_frameIndex = 0;
     u32 m_accumFrameCount = 1;
     u32 m_emissiveCount = 0;

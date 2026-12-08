@@ -307,6 +307,8 @@ int main(int argc, char** argv) {
     std::string renderFramePath = "renders/frame.png";
     std::string recordRawPath;
     std::string camMotionMode = "default";
+    std::string qualityPresetArg;
+    f32 drsTargetFps = 0.0f;
     std::string gltfPath;
     bool neutralGltf = false;
     f32 sceneExposureScale = 0.0f;
@@ -337,6 +339,8 @@ int main(int argc, char** argv) {
         else if (arg == "--render-frame" && i + 1 < argc) renderFramePath = argv[++i];
         else if (arg == "--record-raw" && i + 1 < argc) recordRawPath = argv[++i];
         else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
+        else if (arg == "--preset" && i + 1 < argc) qualityPresetArg = argv[++i];
+        else if (arg == "--target-fps" && i + 1 < argc) drsTargetFps = std::clamp(std::stof(argv[++i]), 15.0f, 240.0f);
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
         else if (arg == "--neutral-gltf") neutralGltf = true;
         else if (arg == "--authored-hdr" && i + 1 < argc) authoredHdrPath = argv[++i];
@@ -451,8 +455,18 @@ int main(int argc, char** argv) {
         if (!forceReference && !neutralGltf && !(headless && samples > 1u)) {
             settings.renderScale = scene.environment().defaultRenderScale;
         }
+        if (!qualityPresetArg.empty() && !forceReference) {
+            if (qualityPresetArg == "ultra")       settings.applyQualityPreset(QualityPreset::Ultra);
+            else if (qualityPresetArg == "high")   settings.applyQualityPreset(QualityPreset::High);
+            else if (qualityPresetArg == "medium") settings.applyQualityPreset(QualityPreset::Medium);
+            else if (qualityPresetArg == "low")    settings.applyQualityPreset(QualityPreset::Low);
+        }
         if (renderScaleOverride > 0.0f) {
             settings.renderScale = renderScaleOverride;
+        }
+        if (drsTargetFps > 0.0f && !forceReference) {
+            settings.dynamicResEnabled = true;
+            settings.targetFps = drsTargetFps;
         }
     };
 

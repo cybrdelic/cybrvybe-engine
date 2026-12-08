@@ -115,7 +115,24 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             renderer.resetAccumulation();
         }
 
+        const char* presets[] = {
+            "Ultra (0.75x, 3b, 6-pass)",
+            "High - FSR Quality (0.67x, 3b, 6-pass)",
+            "Medium - FSR Balanced (0.58x, 2b, 4-pass)",
+            "Low - FSR Performance (0.50x, 2b, 4-pass)"
+        };
+        int curPreset = static_cast<int>(settings.qualityPreset);
+        if (ImGui::Combo("Quality Preset", &curPreset, presets, 4)) {
+            settings.applyQualityPreset(static_cast<QualityPreset>(curPreset));
+            renderer.resetAccumulation();
+        }
         bool changed = false;
+        changed |= ImGui::Checkbox("Dynamic Resolution (DRS)", &settings.dynamicResEnabled);
+        if (settings.dynamicResEnabled) {
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(110.0f);
+            ImGui::SliderFloat("Target FPS", &settings.targetFps, 30.0f, 120.0f, "%.0f");
+        }
         changed |= ImGui::Checkbox("ReSTIR DI (Sun + Local)", &settings.restirDIEnabled);
         if (ImGui::Checkbox("ReSTIR GI (Spatiotemporal)", &settings.restirGIEnabled)) {
             if (settings.restirGIEnabled) settings.restirDIEnabled = true;
