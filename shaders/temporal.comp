@@ -10,15 +10,15 @@ layout(set = 1, binding = 2, rgba32f)  uniform readonly image2D uNormalDepth;
 layout(set = 1, binding = 3, rgba32f)  uniform readonly image2D uMotionId;
 layout(set = 1, binding = 4, rgba32f)  uniform writeonly image2D uHistoryRadiance;
 layout(set = 1, binding = 5, rgba32f)  uniform writeonly image2D uHistoryMoments;
-layout(set = 1, binding = 7, rgba32f)  uniform writeonly image2D uDenoisePong;
+layout(set = 1, binding = 7, rgba16f)  uniform writeonly image2D uDenoisePong;
 layout(set = 1, binding = 8, rgba32f)  uniform writeonly image2D uCurrMoments;
 layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
 layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth;
 layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
 layout(set = 1, binding = 18, rgba32f) uniform writeonly image2D uSpecHistory;
-layout(set = 1, binding = 20, rgba32f) uniform writeonly image2D uSpecPong;
-layout(set = 1, binding = 23, rgba32f) uniform image2D uAlbedoHistory;
+layout(set = 1, binding = 20, rgba16f) uniform writeonly image2D uSpecPong;
+layout(set = 1, binding = 23, rgba16f) uniform image2D uAlbedoHistory;
 layout(set = 1, binding = 26, rgba32f) uniform readonly image2D uPrevHistoryRadiance;
 layout(set = 1, binding = 27, rgba32f) uniform readonly image2D uPrevSpecHistory;
 layout(set = 1, binding = 28, rgba32f) uniform readonly image2D uPrevHistoryMoments;
@@ -68,13 +68,14 @@ void main() {
         if (uSettings.accumFrameCount > 1u)
             value = mix(imageLoad(uPrevHistoryRadiance, px).rgb, value,
                         1.0 / float(uSettings.accumFrameCount));
+        float invLMaxOff = 1.0 / max(1.0, 1.2 * exp2(uSettings.exposureEV100));
         imageStore(uHistoryRadiance, px, vec4(value, 1.0));
         imageStore(uSpecHistory, px, vec4(0.0));
         imageStore(uAlbedoHistory, px, vec4(1.0));
         imageStore(uAlbedo, px, vec4(vec3(1.0), 0.0));
         imageStore(uHistoryMoments, px, vec4(0.0));
         imageStore(uCurrMoments, px, vec4(0.0));
-        imageStore(uDenoisePong, px, vec4(value, 0.0));
+        imageStore(uDenoisePong, px, vec4(clamp(value * invLMaxOff, vec3(0.0), vec3(60000.0)), 0.0));
         imageStore(uSpecPong, px, vec4(0.0));
         imageStore(uCurrNormalDepthOut, px, imageLoad(uNormalDepth, px));
         return;
@@ -97,6 +98,7 @@ void main() {
     float rough = gnd.w;
     float currLum = luminance(curr);
     float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    float invLMax = 1.0 / lMax;
     float normHitT = clamp(rawDiffHit.w / max(1.0, nd.w * 0.55 + 1.5), 0.08, 1.0);
 
     // Sky miss passthrough (preserve subpixel edge AA modulation when statically accumulating)
@@ -120,8 +122,8 @@ void main() {
         imageStore(uAlbedo,             px, vec4(outAlb, currAlb4.a));
         imageStore(uHistoryMoments,     px, vec4(luminance(outSky), luminance(outSky) * luminance(outSky), 32.0, 16.0));
         imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, 0.0, 32.0));
-        imageStore(uDenoisePong,        px, vec4(outSky, 0.0));
-        imageStore(uSpecPong,           px, vec4(outSp, specHitT));
+        imageStore(uDenoisePong,        px, vec4(clamp(outSky * invLMax, vec3(0.0), vec3(60000.0)), 0.0));
+        imageStore(uSpecPong,           px, vec4(clamp(outSp * invLMax, vec3(0.0), vec3(60000.0)), specHitT));
         imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
         return;
     }
@@ -305,8 +307,8 @@ void main() {
         imageStore(uSpecHistory,        px, vec4(blendedSpec, 1.0));
         imageStore(uHistoryMoments,     px, vec4(mom, float(uSettings.accumFrameCount), float(uSettings.accumFrameCount)));
         imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, var, float(uSettings.accumFrameCount)));
-        imageStore(uDenoisePong,        px, vec4(demodOut, var));
-        imageStore(uSpecPong,           px, vec4(blendedSpec, specHitT));
+        imageStore(uDenoisePong,        px, vec4(clamp(demodOut * invLMax, vec3(0.0), vec3(60000.0)), clamp(var * invLMax * invLMax, 0.0, 60000.0)));
+        imageStore(uSpecPong,           px, vec4(clamp(blendedSpec * invLMax, vec3(0.0), vec3(60000.0)), specHitT));
         imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
         return;
     }
@@ -325,8 +327,8 @@ void main() {
         imageStore(uSpecHistory,        px, vec4(initSpec, 1.0));
         imageStore(uHistoryMoments,     px, momOut);
         imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, initVar, 1.0));
-        imageStore(uDenoisePong,        px, vec4(initDiff, initVar));
-        imageStore(uSpecPong,           px, vec4(initSpec, specHitT));
+        imageStore(uDenoisePong,        px, vec4(clamp(initDiff * invLMax, vec3(0.0), vec3(60000.0)), clamp(initVar * invLMax * invLMax, 0.0, 60000.0)));
+        imageStore(uSpecPong,           px, vec4(clamp(initSpec * invLMax, vec3(0.0), vec3(60000.0)), specHitT));
         imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
         return;
     }
@@ -442,7 +444,7 @@ void main() {
     imageStore(uSpecHistory,        px, vec4(outSpec, 1.0));
     imageStore(uHistoryMoments,     px, vec4(outMom, histLen, specHistLen));
     imageStore(uCurrMoments,        px, vec4(normHitT, 0.0, variance, histLen));
-    imageStore(uDenoisePong,        px, vec4(outCol, variance));
-    imageStore(uSpecPong,           px, vec4(outSpec, specHitT));
+    imageStore(uDenoisePong,        px, vec4(clamp(outCol * invLMax, vec3(0.0), vec3(60000.0)), clamp(variance * invLMax * invLMax, 0.0, 60000.0)));
+    imageStore(uSpecPong,           px, vec4(clamp(outSpec * invLMax, vec3(0.0), vec3(60000.0)), specHitT));
     imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
 }

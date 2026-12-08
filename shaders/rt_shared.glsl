@@ -133,7 +133,8 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-12) ? normalize(edgeCross) : vec3(0.0, 1.0, 0.0);
         vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
 
-        mat3 normMat = transpose(inverse(mat3(inst.model)));
+        mat3 m3 = mat3(inst.model);
+        mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
         res.prevWorldPos = (inst.prevModel * vec4(localPos, 1.0)).xyz;
         res.geomN = normalize(normMat * localGeomN);
@@ -233,6 +234,45 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
 
     evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
 
+    if (dot(surf.normal, h.geomN) < 0.18) {
+        surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));
+    }
+    if (dot(surf.normal, V) < 0.08) {
+        surf.normal = normalize(mix(surf.normal, V, 0.22));
+    }
+    return surf;
+}
+
+// Fast secondary-bounce surface resolve for 1-SPP real-time moving paths (mip-biased cache-friendly textures, skip deep normal maps)
+SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint diffuseCount) {
+    SurfaceSample surf;
+    surf.albedo = mat.baseColor.rgb * h.color.rgb;
+    surf.roughness = mat.roughness;
+    surf.metallic = mat.metallic;
+    surf.normal = h.normal;
+    surf.emissive = mat.emissive.rgb * mat.emissive.w;
+
+    float baseLod = log2(max(1.0, (h.t * 52.0) / max(240.0, float(uSettings.height))));
+    float mipLod = clamp(baseLod + 2.5, 2.0, 5.0);
+    if (mat.albedoTex >= 0) {
+        surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
+    }
+    if (mat.mrTex >= 0 && (diffuseCount == 0u || mat.metallic > 0.05)) {
+        vec4 mr = textureLod(uTextures[nonuniformEXT(mat.mrTex)], h.uv, mipLod);
+        surf.roughness *= mr.g;
+        surf.metallic *= mr.b;
+    }
+    if (mat.normalTex >= 0 && diffuseCount == 0u && h.t < 4.0) {
+        vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, mipLod).xyz * 2.0 - 1.0;
+        nTex.xy *= mat.normalStrength;
+        surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
+    }
+    if (mat.emissiveTex >= 0) {
+        surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, mipLod).rgb;
+    }
+    if (mat.proceduralType != 0u) {
+        evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
+    }
     if (dot(surf.normal, h.geomN) < 0.18) {
         surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));
     }

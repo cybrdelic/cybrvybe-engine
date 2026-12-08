@@ -5,8 +5,8 @@
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(set = 1, binding = 1, rgba16f) uniform readonly image2D uAlbedo;
-layout(set = 1, binding = 7, rgba32f) uniform readonly image2D uDenoisePong;
-layout(set = 1, binding = 20, rgba32f) uniform readonly image2D uSpecPong;
+layout(set = 1, binding = 7, rgba16f) uniform readonly image2D uDenoisePong;
+layout(set = 1, binding = 20, rgba16f) uniform readonly image2D uSpecPong;
 
 shared float sWeightedLogLum[256];
 shared float sWeights[256];
@@ -21,8 +21,9 @@ void main() {
     );
     px = clamp(px, ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
 
-    vec3 rad = imageLoad(uDenoisePong, px).rgb;
-    vec3 spec = imageLoad(uSpecPong, px).rgb;
+    float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    vec3 rad = imageLoad(uDenoisePong, px).rgb * preLMax;
+    vec3 spec = imageLoad(uSpecPong, px).rgb * preLMax;
     vec3 alb = imageLoad(uAlbedo, px).rgb;
     float lum = clamp(luminance(rad * alb + spec), 1e-3, 1e5);
 

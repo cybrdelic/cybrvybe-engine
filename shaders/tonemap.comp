@@ -8,7 +8,7 @@ layout(set = 1, binding = 0, rgba32f) uniform readonly image2D uRawRadiance;
 layout(set = 1, binding = 1, rgba16f) uniform readonly image2D uAlbedo;
 layout(set = 1, binding = 2, rgba32f) uniform readonly image2D uNormalDepth;
 layout(set = 1, binding = 3, rgba32f) uniform readonly image2D uMotionId;
-layout(set = 1, binding = 7, rgba32f) uniform readonly image2D uDenoisePong;
+layout(set = 1, binding = 7, rgba16f) uniform readonly image2D uDenoisePong;
 layout(set = 1, binding = 8, rgba32f) uniform readonly image2D uCurrMoments;
 layout(set = 1, binding = 9, rgba16f) uniform writeonly image2D uOutputLDR;
 layout(set = 1, binding = 10) uniform sampler2D uBloomTex;
@@ -175,8 +175,9 @@ vec3 linearNitsToPQ(vec3 rec709Linear, float paperWhiteNits) {
 }
 
 vec3 fetchModHDR(ivec2 ip) {
-    return texelFetch(uDenoisePongSampler, ip, 0).rgb * texelFetch(uAlbedoSampler, ip, 0).rgb
-         + texelFetch(uSpecPongSampler, ip, 0).rgb;
+    float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    return (texelFetch(uDenoisePongSampler, ip, 0).rgb * texelFetch(uAlbedoSampler, ip, 0).rgb
+          + texelFetch(uSpecPongSampler, ip, 0).rgb) * preLMax;
 }
 
 vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
@@ -334,6 +335,7 @@ void main() {
     vec3 albedo = texture(uAlbedoSampler, sampleUv).rgb;
     vec4 nd = imageLoad(uNormalDepth, internalPx);
     vec4 denoisedDiff = texture(uDenoisePongSampler, sampleUv);
+    denoisedDiff.rgb *= max(1.0, 1.2 * exp2(uSettings.exposureEV100));
     vec3 raw = imageLoad(uRawRadiance, internalPx).rgb;
     vec3 rawSpec = imageLoad(uSpecRaw, internalPx).rgb;
 

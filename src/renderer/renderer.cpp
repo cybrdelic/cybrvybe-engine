@@ -419,12 +419,12 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_historyMoments     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
     m_historyMomentsPrev = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
     m_currNormalDepthOut = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_denoisePing        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_denoisePong     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_specPing        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_specPong        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_denoisePing        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_denoisePong     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_specPing        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_specPong        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_currMoments     = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
-    m_albedoHistory   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32G32B32A32_SFLOAT, rwStorage);
+    m_albedoHistory   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_outputLDR       = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_taaCurr         = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_taaHistory      = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
@@ -827,6 +827,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     sUbo.spp = settings.spp;
     sUbo.maxBounces = settings.maxBounces;
     sUbo.emissiveCount = static_cast<u32>(scene.emissiveTris().size());
+    m_emissiveCount = sUbo.emissiveCount;
     const bool hdrPqActive = !m_headless && settings.hdrOutputEnabled && (m_swapchain.hdrMode() == HdrDisplayMode::HDR10_PQ);
     const bool hdrScrgbActive = !m_headless && settings.hdrOutputEnabled && (m_swapchain.hdrMode() == HdrDisplayMode::SCRGB_Linear);
 
@@ -982,32 +983,38 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             vkCmdDispatch(c, gx, gy, 1);
         });
 
-        m_renderGraph.addPass("ReSTIR_DI_Init", {
-            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {ndRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
-        }, [&](VkCommandBuffer c) {
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirDIPipe);
-            VkDescriptorSet sets[2] = {s0, s1};
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
-            i32 pass = 0;
-            vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &pass);
-            vkCmdDispatch(c, gx, gy, 1);
+        if (m_emissiveCount > 0u) {
+            m_renderGraph.addPass("ReSTIR_DI_Init", {
+                {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+                {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+                {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+                {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+                {ndRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
+            }, [&](VkCommandBuffer c) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirDIPipe);
+                VkDescriptorSet sets[2] = {s0, s1};
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
+                i32 pass = 0;
+                vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &pass);
+                vkCmdDispatch(c, gx, gy, 1);
 
-            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            dep.memoryBarrierCount = 1;
-            dep.pMemoryBarriers = &mb;
-            vkCmdPipelineBarrier2(c, &dep);
-        });
+                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(c, &dep);
+            });
+        }
 
         m_renderGraph.addPass("ReSTIR_DI_Spat", {
+            {&m_gPosDepth,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_motionId,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
             {&m_directRadiance, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
             {&m_directSpec,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
         }, [&](VkCommandBuffer c) {
@@ -1019,6 +1026,10 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             vkCmdDispatch(c, gx, gy, 1);
         });
     }
+
+    const bool quarterGI = settings.restirDIEnabled && settings.restirGIEnabled && (m_accumFrameCount <= 1u);
+    const u32 ptGx = quarterGI ? (((m_renderWidth + 1u) / 2u + 7u) / 8u) : gx;
+    const u32 ptGy = quarterGI ? (((m_renderHeight + 1u) / 2u + 7u) / 8u) : gy;
 
     m_renderGraph.addPass("PathTrace_GI", {
         {&m_rawRadiance,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
@@ -1032,7 +1043,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtracePipe);
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-        vkCmdDispatch(c, gx, gy, 1);
+        vkCmdDispatch(c, ptGx, ptGy, 1);
     });
 
     if (settings.radianceCacheEnabled) {
@@ -1146,11 +1157,12 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeLayout, 0, 2, sets, 0, nullptr);
         const int steps[6] = {1, 2, 4, 8, 12, 3};
-        for (int p = 0; p < 6; ++p) {
+        const int passCount = (settings.restirDIEnabled && m_accumFrameCount <= 1u) ? 4 : 6;
+        for (int p = 0; p < passCount; ++p) {
             i32 pc[2] = {steps[p], p};
             vkCmdPushConstants(c, m_atrousPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
             vkCmdDispatch(c, gx, gy, 1);
-            if (p < 5) {
+            if (p + 1 < passCount) {
                 VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
                 mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                 mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;

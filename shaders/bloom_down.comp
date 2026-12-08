@@ -28,7 +28,8 @@ vec3 karisPrefilter(vec3 c) {
 vec3 sampleSrc(vec2 uv) {
     vec3 col = texture(uBloomSrc, uv).rgb;
     if (pc.mipLevel == 0) {
-        col = col * texture(uAlbedoSampler, uv).rgb + texture(uSpecPongSampler, uv).rgb;
+        float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        col = (col * texture(uAlbedoSampler, uv).rgb + texture(uSpecPongSampler, uv).rgb) * preLMax;
     }
     return col;
 }

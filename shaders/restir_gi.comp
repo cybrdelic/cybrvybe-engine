@@ -116,9 +116,11 @@ void main() {
     bool isFoliage = (mat.flags > 0.15);
     float wCap = isFoliage ? 42.0 : (isCloth ? 16.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0));
 
+    bool isInactiveCB = (uint(r.meta.w + 0.5) & 4u) != 0u;
+
     if (pc.pass == 0) {
         // PASS 0: Unbiased Pairwise-MIS Temporal GI Reservoir Reuse (moving 1-SPP only; reads giResPrev read-only, writes giResCurr only)
-        if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && r.samplePosLen.w > 0.0) {
+        if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && (r.samplePosLen.w > 0.0 || isInactiveCB)) {
             vec2 jitDiff = halton23(uSettings.frameIndex) - halton23(uSettings.frameIndex - 1u);
             vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
             ivec2 prevPx = ivec2(round(prevBase));
@@ -133,11 +135,11 @@ void main() {
                     uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
                     GIReservoirGPU prevR = giResPrev[prevIdx];
                     if (prevR.samplePosLen.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
-                        float Mc = r.samplePosLen.w;
+                        float Mc = isInactiveCB ? 0.0 : r.samplePosLen.w;
                         float Mp = min(prevR.samplePosLen.w, 5.0);
-                        float Wc = min(r.sampleNormalW.w, wCap);
+                        float Wc = isInactiveCB ? 0.0 : min(r.sampleNormalW.w, wCap);
                         float Wp = min(prevR.sampleNormalW.w, wCap);
-                        float pHatC = r.radiancePHat.w;
+                        float pHatC = isInactiveCB ? 0.0 : r.radiancePHat.w;
                         float pHatPrevNative = prevR.radiancePHat.w;
 
                         float pHatPrevAtC = 0.0;
@@ -146,12 +148,12 @@ void main() {
                             pHatPrevAtC = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, invJ, dR, distR);
                         }
                         float pPrevOfC = 0.0;
-                        if (Wc > 0.0 && pHatC > 1e-6) {
+                        if (Mc > 0.0 && Wc > 0.0 && pHatC > 1e-6) {
                             vec3 dirC = normalize(r.samplePosLen.xyz - posDepth.xyz);
                             pPrevOfC = computeGITargetPHat(prevN, prevN, dirC, r.radiancePHat.rgb, mat.flags);
                         }
 
-                        float mCurr = (pHatC > 1e-6)
+                        float mCurr = (Mc > 0.0 && pHatC > 1e-6)
                             ? ((Mc * pHatC) / max(1e-8, Mc * pHatC + Mp * pPrevOfC)) : 0.0;
                         float mPrev = (pHatPrevAtC > 1e-6 && pHatPrevNative > 1e-6)
                             ? ((Mp * pHatPrevNative) / max(1e-8, Mp * pHatPrevNative + Mc * pHatPrevAtC)) : 0.0;
@@ -160,12 +162,15 @@ void main() {
                         float wPrev = mPrev * pHatPrevAtC * Wp;
                         float wTotal = wCurr + wPrev;
 
-                        if (wTotal > 0.0 && rand01(seed) * wTotal < wPrev) {
+                        if (wPrev > 0.0 && (wCurr <= 0.0 || rand01(seed) * wTotal < wPrev)) {
                             r.samplePosLen.xyz = prevR.samplePosLen.xyz;
                             r.sampleNormalW.xyz = prevR.sampleNormalW.xyz;
                             r.radiancePHat = vec4(prevR.radiancePHat.rgb, pHatPrevAtC);
                             r.meta.z = prevR.meta.z;
                             r.meta.w = prevR.meta.w;
+                        } else if (isInactiveCB) {
+                            // Inherited valid dark temporal history -> clear inactive checkerboard marker
+                            r.meta.w = 0.0;
                         }
                         float newM = Mc + Mp;
                         float newW = (r.radiancePHat.w > 1e-6 && wTotal > 0.0)
@@ -179,25 +184,26 @@ void main() {
         }
         giResCurr[idx] = r;
     } else {
-        // PASS 1: Unbiased Pairwise-MIS Spatial Reuse + Visibility + Demodulated Diffuse Combine (never overwrites giResPrev)
+        // PASS 1: Unbiased Pairwise-MIS Spatial Reuse + Checkerboard Reconstruction + Demodulated Diffuse Combine
         vec4 gAlb = imageLoad(uAlbedo, px);
         vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
 
-        if (r.samplePosLen.w <= 0.0) {
+        if (r.samplePosLen.w <= 0.0 && !isInactiveCB) {
             vec3 outD = diffDirect / max(vec3(0.002), gAlb.rgb);
             imageStore(uRawRadiance, px, vec4(isFiniteVec3(outD) ? outD : vec3(0.0), 100.0));
             return;
         }
 
         GIReservoirGPU rCanon = r;
-        float Mc = rCanon.samplePosLen.w;
-        float Wc = min(rCanon.sampleNormalW.w, wCap);
-        float pHatC = rCanon.radiancePHat.w;
+        float Mc = isInactiveCB ? 0.0 : rCanon.samplePosLen.w;
+        float Wc = isInactiveCB ? 0.0 : min(rCanon.sampleNormalW.w, wCap);
+        float pHatC = isInactiveCB ? 0.0 : rCanon.radiancePHat.w;
 
-        if (mat.flags <= 0.20) {
+        if (mat.flags <= 0.20 || isInactiveCB) {
             vec2 bn0 = blueNoise2D(px, uSettings.frameIndex, 2u);
             float baseAng = bn0.x * TWO_PI;
-            int maxTries = 3;
+            int maxTries = isInactiveCB ? 4 : ((uSettings.accumFrameCount <= 1u) ? 1 : 3);
+            int maxAccept = isInactiveCB ? 2 : maxTries;
 
             vec3 qPosArr[4];
             vec3 qSurfNArr[4];
@@ -207,26 +213,36 @@ void main() {
             int qCount = 0;
             float M_sum_n = 0.0;
 
-            for (int tries = 0; tries < maxTries; ++tries) {
-                float ang = baseAng + float(tries) * (TWO_PI / float(maxTries));
-                float radScale = isCloth ? 2.0 : 2.5;
-                float radMin   = 1.0;
-                float rad = radMin + fract(bn0.y + float(tries) * 0.61803399) * radScale;
-                ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
+            const ivec2 qOrder[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
+            ivec2 ownActive = (px & ~1) + qOrder[uSettings.frameIndex & 3u];
+            const ivec2 adjDir[4] = ivec2[4](ivec2(2, 0), ivec2(-2, 0), ivec2(0, 2), ivec2(0, -2));
+            int adjRot = int((uSettings.frameIndex + uint(px.x) + uint(px.y)) & 3u);
+
+            for (int tries = 0; tries < maxTries && qCount < maxAccept; ++tries) {
+                ivec2 q;
+                if (isInactiveCB) {
+                    q = (tries == 0) ? ownActive : (ownActive + adjDir[(adjRot + tries - 1) & 3]);
+                } else {
+                    float ang = baseAng + float(tries) * (TWO_PI / float(maxTries));
+                    float radScale = isCloth ? 2.0 : 2.5;
+                    float radMin   = 1.0;
+                    float rad = radMin + fract(bn0.y + float(tries) * 0.61803399) * radScale;
+                    q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
+                }
                 if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
                 if (q == px) continue;
 
                 vec4 qGeom = imageLoad(uGGeomNormal, q);
-                float geomDotMin = 0.78;
+                float geomDotMin = isFoliage ? 0.65 : 0.78;
                 if (dot(geomN, qGeom.xyz) < geomDotMin) continue;
                 vec4 qPos = imageLoad(uGPosDepth, q);
                 float planeTol = max(isCloth ? 0.05 : 0.04, posDepth.w * (isCloth ? 0.018 : 0.014));
                 if (qPos.w <= 0.0 || abs(dot(qPos.xyz - posDepth.xyz, geomN)) > planeTol) continue;
-                if (isCloth && abs(posDepth.w - qPos.w) > max(0.08, posDepth.w * 0.025)) continue;
+                if ((isCloth || isFoliage) && abs(posDepth.w - qPos.w) > max(0.08, posDepth.w * 0.025)) continue;
 
                 uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
                 GIReservoirGPU qr = giResCurr[qIdx];
-                if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 2u) != 0u) continue;
+                if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 6u) != 0u) continue;
 
                 qr.samplePosLen.w = min(qr.samplePosLen.w, 4.0);
                 qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
@@ -254,27 +270,32 @@ void main() {
                 for (int i = 0; i < qCount; ++i) {
                     GIReservoirGPU qr = qResArr[i];
                     float Mi = qr.samplePosLen.w;
-                    bool sameCluster = (pHatC > 1e-6) && (qr.radiancePHat.w > 1e-6)
+                    bool sameCluster = (Mc > 0.0) && (pHatC > 1e-6) && (qr.radiancePHat.w > 1e-6)
                                     && (distance(qr.samplePosLen.xyz, rCanon.samplePosLen.xyz) <= 0.25);
 
-                    // Canonical pairwise MIS share for pair (c, i) with exact symmetric visibility V(q_i, Y_c)
-                    if (pHatC > 1e-6 && Wc > 0.0) {
+                    // Canonical pairwise MIS share for pair (c, i) with smart coplanar reverse-visibility skip
+                    if (Mc > 0.0 && pHatC > 1e-6 && Wc > 0.0) {
                         float invJc2i; vec3 dQ; float distQ;
                         float pIofC = evalReconnectedTarget(qPosArr[i], qSurfNArr[i], qGeomNArr[i], posDepth.xyz, rCanon, qFlagsArr[i], invJc2i, dQ, distQ);
                         if (pIofC > 1e-6 && !sameCluster) {
-                            float maxDQ = cIsSky ? 400.0 : max(0.02, distQ - 0.03);
-                            vec3 qRayStart = (dot(qGeomNArr[i], dQ) < 0.0)
-                                ? (qPosArr[i] - qGeomNArr[i] * 0.002)
-                                : (qPosArr[i] + qGeomNArr[i] * 0.002);
-                            if (!traceShadow(qRayStart, dQ, maxDQ)) {
-                                pIofC = 0.0;
+                            bool needRevVis = isCloth || (dot(geomN, qGeomNArr[i]) < 0.96)
+                                           || (abs(dot(qPosArr[i] - posDepth.xyz, geomN)) > 0.015)
+                                           || (distQ < 0.65);
+                            if (needRevVis) {
+                                float maxDQ = cIsSky ? 400.0 : max(0.02, distQ - 0.03);
+                                vec3 qRayStart = (dot(qGeomNArr[i], dQ) < 0.0)
+                                    ? (qPosArr[i] - qGeomNArr[i] * 0.002)
+                                    : (qPosArr[i] + qGeomNArr[i] * 0.002);
+                                if (!traceShadow(qRayStart, dQ, maxDQ)) {
+                                    pIofC = 0.0;
+                                }
                             }
                         }
                         float pIofC_shifted = pIofC * invJc2i;
                         mCanonAccum += (Mi / M_sum_n) * ((Mc * pHatC) / max(1e-8, Mc * pHatC + M_sum_n * pIofC_shifted));
                     }
 
-                    // Neighbor i pairwise MIS share with exact symmetric visibility V(c, Y_i)
+                    // Neighbor i pairwise MIS share with exact visibility V(c, Y_i)
                     if (qr.radiancePHat.w > 1e-6 && qr.sampleNormalW.w > 0.0) {
                         float invJi2c; vec3 dR; float distR;
                         float pCofI = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPosArr[i], qr, mat.flags, invJi2c, dR, distR);
@@ -316,10 +337,10 @@ void main() {
                                      ? min(wSum / outR.radiancePHat.w, wCap) : 0.0;
                 r = outR;
             } else {
-                r.sampleNormalW.w = (pHatC > 1e-6) ? Wc : 0.0;
+                r.sampleNormalW.w = (Mc > 0.0 && pHatC > 1e-6) ? Wc : 0.0;
             }
         } else {
-            r.sampleNormalW.w = (pHatC > 1e-6) ? Wc : 0.0;
+            r.sampleNormalW.w = (Mc > 0.0 && pHatC > 1e-6) ? Wc : 0.0;
         }
 
         vec3 totalDiff = diffDirect;

@@ -182,6 +182,7 @@ private:
     f32 m_activeRenderScale = 1.0f;
     u32 m_frameIndex = 0;
     u32 m_accumFrameCount = 1;
+    u32 m_emissiveCount = 0;
     u32 m_stillFrames = 0;
 
     VkSampler m_linearSampler = VK_NULL_HANDLE;

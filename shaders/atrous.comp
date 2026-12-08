@@ -12,13 +12,13 @@ layout(push_constant) uniform AtrousPC {
 layout(set = 1, binding = 1, rgba16f)  uniform readonly image2D uAlbedo;
 layout(set = 1, binding = 2, rgba32f)  uniform readonly image2D uNormalDepth;
 layout(set = 1, binding = 3, rgba32f)  uniform readonly image2D uMotionId;
-layout(set = 1, binding = 6, rgba32f)  uniform image2D uDenoisePing;
-layout(set = 1, binding = 7, rgba32f)  uniform image2D uDenoisePong;
+layout(set = 1, binding = 6, rgba16f)  uniform image2D uDenoisePing;
+layout(set = 1, binding = 7, rgba16f)  uniform image2D uDenoisePong;
 layout(set = 1, binding = 8, rgba32f)  uniform readonly image2D uCurrMoments;
 layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
-layout(set = 1, binding = 19, rgba32f) uniform image2D uSpecPing;
-layout(set = 1, binding = 20, rgba32f) uniform image2D uSpecPong;
+layout(set = 1, binding = 19, rgba16f) uniform image2D uSpecPing;
+layout(set = 1, binding = 20, rgba16f) uniform image2D uSpecPong;
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
@@ -57,7 +57,8 @@ void main() {
     bool isCloth = useGeomGuides && (materials[centerMatId].sheen > 0.05);
     bool isFoliage = useGeomGuides && (materials[centerMatId].flags > 0.15);
 
-    float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    // Denoise/Spec Ping & Pong are pre-exposed by 1/Lmax into RGBA16F (white = 1.0)
+    float lMax = 1.0;
     float sampleTaper = (uSettings.accumFrameCount > 1u)
         ? clamp(1.0 - float(max(0, int(totalSamples) - 6)) / 96.0, 0.35, 1.0)
         : clamp(1.0 - (pixHistLen - 4.0) / 48.0, 0.82, 1.0);
@@ -83,14 +84,17 @@ void main() {
     bool anySpecFilter = filterSpec || runSpecMirrorPass0;
     float specHitT = clamp(cSpec.w, 0.1, 25.0);
     float specFootprintScale = clamp(centerRough * 1.50, 0.12, 1.0) * clamp(specHitT * 0.45, 0.18, 1.0);
-    bool runSpecPass = (pc.passIndex < 4)
+    int maxSpecPasses = (uSettings.accumFrameCount <= 1u) ? 3 : 4;
+    bool runSpecPass = (pc.passIndex < maxSpecPasses)
                     && ((filterSpec && (centerRough >= 0.25 || pc.stepSize <= max(1, int(ceil(12.0 * specFootprintScale)))))
                      || runSpecMirrorPass0);
 
     // Pass 0 (stepSize == 1): SVGF 3x3 geometry-guided variance filter + 2nd-order firefly / black-confetti suppression
+    // In 1-SPP moving mode TemporalSVGF already applied 3x3 firefly pre-clamping; only run the extra Pass-0 3x3 clamp
+    // in static mode, on mirrors, or on newly-disoccluded edge pixels (pixHistLen <= 2.5).
     float var = max(1e-4, cDiff.w);
     float nbSpecMeanEst = fireflyMetric(cSpec.rgb);
-    if (pc.passIndex == 0) {
+    if (pc.passIndex == 0 && (uSettings.accumFrameCount > 1u || isMirrorLike || pixHistLen <= 2.5)) {
         float nbVarSum = var;
         float nbDiffSum = 0.0;
         float nbDiffMax1 = 0.0;
