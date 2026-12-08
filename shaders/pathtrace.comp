@@ -701,9 +701,10 @@ void main() {
         bool isTransmissive = (mat.transmission > 0.05);
         bool isSubsurface = (!isTransmissive && mat.subsurfaceColor.w > 0.15);
         bool isTransOrDelta = isTransmissive || isSubsurface;
-        // Only route smooth/clearcoat/transmissive specular into uSpecRaw; thin backlit cloth & rough surfaces use ReSTIR GI + demodulated SVGF
+        // Route smooth/clearcoat/transmissive AND glossy/metallic cloth embroidery (flags <= 0.15) into GGX VNDF uSpecRaw;
+        // eliminates cosine-vs-GGX specular fireflies on metallic gold curtain weave while keeping foliage fast.
         bool needsSpecularRay = isTransOrDelta || (mat.clearcoat > 0.25)
-                             || (mat.flags < 0.01 && ((surf.metallic > 0.45 && surf.roughness < 0.35) || surf.roughness < 0.14));
+                             || (mat.flags <= 0.15 && ((surf.metallic > 0.35 && surf.roughness < 0.42) || surf.roughness < 0.18));
 
         // 1. Specular / Refraction / SSS Secondary Ray -> uSpecRaw
         if (needsSpecularRay) {

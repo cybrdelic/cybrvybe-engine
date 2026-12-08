@@ -317,7 +317,7 @@ void main() {
             float diskW;
             if (sampleAuthoredDiffuseDiskRIS(diskSeed, 12u, L, hdrRad, diskW)) {
                 bool needsSpecularRay = (mat.clearcoat > 0.25)
-                    || (mat.flags < 0.01 && ((surf.metallic > 0.45 && surf.roughness < 0.35) || surf.roughness < 0.14));
+                    || (mat.flags <= 0.15 && ((surf.metallic > 0.35 && surf.roughness < 0.42) || surf.roughness < 0.18));
                 float ng = dot(geomN, L);
                 float ns = dot(surfN, L);
                 if (ng > 0.0 && ns > 0.0 && traceShadow(offsetPos, L, 499.0)) {

@@ -200,8 +200,8 @@ void main() {
         float sMeanNb = nbSpecMeanSum / nbSpecMeanW;
         float sMax2 = (nbSpecMeanW > 1.8) ? nbSpecMax2 : nbSpecMax1;
         specPreCap = isFoliage
-            ? max(sMeanNb * 6.0 + lMax * 0.15, sMax2 * 3.0 + lMax * 0.10)
-            : max(sMeanNb * 4.5 + lMax * 0.12, sMax2 * 2.4 + lMax * 0.08);
+            ? max(sMeanNb * 4.5 + lMax * 0.08, sMax2 * 2.2 + lMax * 0.05)
+            : max(sMeanNb * 2.4 + lMax * 0.03, sMax2 * 1.45 + lMax * 0.02);
     }
 
     vec3 cCenterClamp = cArr[4];

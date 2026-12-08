@@ -161,10 +161,10 @@ void main() {
             float nbMean = nbDiffSum / nbDiffW;
             float dMax2Ref = (nbDiffW > 2.5) ? nbDiffMax2 : nbDiffMax1;
             float cLum = fireflyMetric(cDiff.rgb);
-            float accumBoost = (uSettings.accumFrameCount > 4u) ? 1.8 : 1.0;
+            float accumBoost = (uSettings.accumFrameCount > 4u) ? 1.35 : 1.0;
             float fireflyThresh = isFoliage
-                ? max(nbMean * (5.5 * accumBoost) + lMax * 0.10, dMax2Ref * (2.6 * accumBoost) + lMax * 0.06)
-                : max(nbMean * (3.2 * accumBoost) + lMax * 0.05, dMax2Ref * (1.85 * accumBoost) + lMax * 0.03);
+                ? max(nbMean * (4.5 * accumBoost) + lMax * 0.08, dMax2Ref * (2.2 * accumBoost) + lMax * 0.05)
+                : max(nbMean * (2.5 * accumBoost) + lMax * 0.03, dMax2Ref * (1.50 * accumBoost) + lMax * 0.02);
             if (cLum > fireflyThresh) {
                 cDiff.rgb *= (fireflyThresh / cLum);
             }
@@ -175,12 +175,11 @@ void main() {
             float csLum = fireflyMetric(cSpec.rgb);
             float max2Ref = (nbSpecW > 2.5) ? nbSpecMax2 : nbSpecMax1;
             float min2Ref = (nbSpecW > 2.5) ? nbSpecMin2 : nbSpecMin1;
-            float accumBoost = (uSettings.accumFrameCount > 4u) ? 1.8 : 1.0;
             float sThresh = isMirrorLike
                 ? max(nbSpecMean * 1.85 + lMax * 0.008, max2Ref * 1.25 + lMax * 0.006)
                 : (isFoliage
-                    ? max(nbSpecMean * (5.0 * accumBoost) + lMax * 0.08, max2Ref * (2.5 * accumBoost) + lMax * 0.05)
-                    : max(nbSpecMean * (3.5 * accumBoost) + lMax * 0.05, max2Ref * (1.95 * accumBoost) + lMax * 0.03));
+                    ? max(nbSpecMean * 4.0 + lMax * 0.05, max2Ref * 2.0 + lMax * 0.03)
+                    : max(nbSpecMean * 2.2 + lMax * 0.02, max2Ref * 1.38 + lMax * 0.012));
             if (csLum > sThresh) {
                 cSpec.rgb *= (sThresh / csLum);
             } else if (nbSpecW >= 3.2 && csLum < min2Ref * 0.48 && nbSpecMean > lMax * 0.003) {

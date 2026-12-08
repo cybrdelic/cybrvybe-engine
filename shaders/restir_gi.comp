@@ -361,7 +361,7 @@ void main() {
                 evalOpaqueBSDFSplit(mat, surf, V, dirR, surfN, T, B, dBRDF, sBRDF, pDummy);
                 giContrib = dBRDF * r.radiancePHat.rgb * r.sampleNormalW.w;
                 bool hasSpecRay = (mat.transmission > 0.05) || (mat.subsurfaceColor.w > 0.15) || (mat.clearcoat > 0.25)
-                               || (mat.flags < 0.01 && ((surf.metallic > 0.45 && surf.roughness < 0.35) || surf.roughness < 0.14));
+                               || (mat.flags <= 0.15 && ((surf.metallic > 0.35 && surf.roughness < 0.42) || surf.roughness < 0.18));
                 if (!hasSpecRay) {
                     roughSpecContrib = sBRDF * r.radiancePHat.rgb * r.sampleNormalW.w;
                 }
@@ -375,7 +375,7 @@ void main() {
             outHitT = isSky ? 500.0 : distR;
 
             if (dot(roughSpecContrib, roughSpecContrib) > 1e-10) {
-                float sCap = min(uSettings.fireflyClamp, (isFoliage ? 24.0 : (isCloth ? 12.0 : 18.0)) * lMax);
+                float sCap = min(uSettings.fireflyClamp, (isFoliage ? 10.0 : (isCloth ? 3.5 : 6.0)) * lMax);
                 float rsLum = fireflyMetric(roughSpecContrib);
                 if (rsLum > sCap) roughSpecContrib *= (sCap / rsLum);
                 vec4 prevSpec = imageLoad(uSpecRaw, px);
