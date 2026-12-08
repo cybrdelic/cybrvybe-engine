@@ -1027,10 +1027,6 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
-    const bool quarterGI = settings.restirDIEnabled && settings.restirGIEnabled && (m_accumFrameCount <= 1u);
-    const u32 ptGx = quarterGI ? (((m_renderWidth + 1u) / 2u + 7u) / 8u) : gx;
-    const u32 ptGy = quarterGI ? (((m_renderHeight + 1u) / 2u + 7u) / 8u) : gy;
-
     m_renderGraph.addPass("PathTrace_GI", {
         {&m_rawRadiance,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
         {&m_specRaw,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
@@ -1043,7 +1039,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtracePipe);
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-        vkCmdDispatch(c, ptGx, ptGy, 1);
+        vkCmdDispatch(c, gx, gy, 1);
     });
 
     if (settings.radianceCacheEnabled) {
@@ -1157,12 +1153,11 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeLayout, 0, 2, sets, 0, nullptr);
         const int steps[6] = {1, 2, 4, 8, 12, 3};
-        const int passCount = (settings.restirDIEnabled && m_accumFrameCount <= 1u) ? 4 : 6;
-        for (int p = 0; p < passCount; ++p) {
+        for (int p = 0; p < 6; ++p) {
             i32 pc[2] = {steps[p], p};
             vkCmdPushConstants(c, m_atrousPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
             vkCmdDispatch(c, gx, gy, 1);
-            if (p + 1 < passCount) {
+            if (p < 5) {
                 VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
                 mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                 mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;

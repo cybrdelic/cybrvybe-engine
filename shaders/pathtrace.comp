@@ -119,13 +119,13 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     vec3 suffixThroughput = vec3(1.0);
     vec3 suffixRadiance = vec3(0.0);
 
-    // Opaque diffuse paths keep exact maxBounces depth in static mode;
-    // in 1-SPP real-time moving mode, warm radCache query tiles terminate after 1 bounce and training tiles cap at 3 bounces.
+    // Opaque diffuse paths keep exact maxBounces depth (0 ms cost on Sponza/Jungle),
+    // while refractive glass/water/SSS/mirror chains extend up to +4 delta steps so rays cleanly exit geometry.
     uint diffuseCount = 0u;
-    bool coldCache = (uSettings.frameIndex < 4u);
+    bool coldCache = (uSettings.frameIndex < 6u);
     uint maxDiffuse = (uSettings.accumFrameCount > 1u)
                     ? 5u
-                    : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 1u : min(3u, max(2u, uSettings.maxBounces)));
+                    : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces));
     uint hardMaxSteps = maxDiffuse + 4u;
     for (uint step = 0u; step <= hardMaxSteps; ++step) {
         HitSurface hit = traceRayQueryNoBlend(ro, rd, 0.0012, 500.0, 0x01u);
@@ -201,7 +201,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
 
         bool isOpaqueCacheable = (mat.transmission < 0.1 && mat.subsurfaceColor.w < 0.1 && surf.roughness > 0.12);
         if (useRadCache && isOpaqueCacheable) {
-            bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 0.45);
+            bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 1.5);
             bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 4u) : (diffuseCount >= 1u);
             if (queryPrimary || queryDeep) {
                 float qDist = max(1.0, length(hit.pos - uCam.position.xyz));
@@ -617,97 +617,24 @@ vec3 sampleAuthoredEnvironment(inout uint seed) {
 }
 
 void main() {
-    bool useRestirDI = (uSettings.flags & RF_RESTIR_DI) != 0u;
-    bool useRestirGI = (uSettings.flags & RF_RESTIR_GI) != 0u;
-    bool useRadCache = (uSettings.flags & RF_RADIANCE_CACHE) != 0u;
-    bool quarterGI = useRestirDI && useRestirGI && (uSettings.accumFrameCount <= 1u);
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
 
-    ivec2 tid = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 px = tid;
-    ivec2 blockBase = tid * 2;
-    const ivec2 qOrder[4] = ivec2[4](ivec2(0, 0), ivec2(1, 1), ivec2(1, 0), ivec2(0, 1));
-    ivec2 activeOff = qOrder[uSettings.frameIndex & 3u];
-    if (quarterGI) {
-        if (blockBase.x >= int(uSettings.width) || blockBase.y >= int(uSettings.height)) return;
-        px = blockBase + activeOff;
-    } else {
-        if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
-    }
-
+    uint idx = uint(px.y) * uSettings.width + uint(px.x);
     uint seed = uint(px.x) * 1973u + uint(px.y) * 9277u + uSettings.frameIndex * 26699u + 17u;
     pcgHash(seed);
 
-    // 8x8 tile-coherent lockstep assignment eliminates NRC training warp divergence (warm up during frames 0..3)
+    bool useRestirDI = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    bool useRestirGI = (uSettings.flags & RF_RESTIR_GI) != 0u;
+    bool useRadCache = (uSettings.flags & RF_RADIANCE_CACHE) != 0u;
+
+    // 8x8 tile-coherent lockstep assignment eliminates NRC training warp divergence (warm up all tiles during frames 0..5)
     uvec2 wgTile = uvec2(px) >> 3u;
     uint tileHash = (wgTile.x * 73856093u) ^ (wgTile.y * 19349663u) ^ (uSettings.frameIndex * 83492791u);
-    uint trainMask = (uSettings.accumFrameCount <= 1u) ? 7u : 3u;
-    bool isCacheQuery = useRadCache && (uSettings.frameIndex >= 4u) && ((tileHash & trainMask) != 0u);
+    bool isCacheQuery = useRadCache && (uSettings.frameIndex >= 6u) && ((tileHash & 3u) != 0u);
 
     // ZORAH REAL-TIME SPLIT MODE (G-Buffer + ReSTIR DI + ReSTIR GI + NRD Split + NRC)
     if (useRestirDI) {
-        // Initialize the 3 inactive pixels in this 2x2 rotating tile (zero diffuse rays; ReSTIR GI reconstructs temporally/spatially)
-        if (quarterGI) {
-            for (int oy = 0; oy < 2; ++oy) {
-                for (int ox = 0; ox < 2; ++ox) {
-                    if (ox == activeOff.x && oy == activeOff.y) continue;
-                    ivec2 ipx = blockBase + ivec2(ox, oy);
-                    if (ipx.x >= int(uSettings.width) || ipx.y >= int(uSettings.height)) continue;
-                    uint iIdx = uint(ipx.y) * uSettings.width + uint(ipx.x);
-                    vec4 igpos = imageLoad(uGPosDepth, ipx);
-                    if (igpos.w <= 0.0) {
-                        vec3 iSkyRd = normalize(igpos.xyz);
-                        vec3 iSkyCol = evalSkyAtmosphere(iSkyRd, true);
-                        if (!isFiniteVec3(iSkyCol)) iSkyCol = vec3(0.0);
-                        GIReservoirGPU ir;
-                        ir.samplePosLen = vec4(uCam.position.xyz + iSkyRd * 500.0, 0.0);
-                        ir.sampleNormalW = vec4(-iSkyRd, 0.0);
-                        ir.radiancePHat = vec4(iSkyCol, 0.0);
-                        ir.meta = vec4(0.0, 1000.0, 1000.0, 2.0);
-                        giResCurr[iIdx] = ir;
-                        imageStore(uSpecRaw, ipx, vec4(0.0, 0.0, 0.0, 1000.0));
-                    } else {
-                        vec4 igmot = imageLoad(uMotionId, ipx);
-                        uint iMatId; bool iFF;
-                        unpackPrimaryHitMeta(igmot.w, iMatId, iFF);
-                        MaterialGPU iMat = materials[iMatId];
-                        vec4 iggnd = imageLoad(uGGeomNormal, ipx);
-                        vec4 igAlb = imageLoad(uAlbedo, ipx);
-                        float iRough = iggnd.w;
-                        float iMet = igAlb.a;
-                        vec3 iEmit = (iFF && length(iMat.emissive.rgb * iMat.emissive.w) > 1e-4) ? (iMat.emissive.rgb * iMat.emissive.w) : vec3(0.0);
-                        vec3 iSpec = imageLoad(uDirectSpec, ipx).rgb + iEmit;
-                        float iSpecHitT = 100.0;
-                        bool iNeedsSpec = (iMat.transmission > 0.05) || (iMat.subsurfaceColor.w > 0.15) || (iMat.clearcoat > 0.25)
-                                       || (iMat.flags < 0.01 && ((iMet > 0.45 && iRough < 0.35) || iRough < 0.14));
-                        if (iNeedsSpec) {
-                            vec3 iSurfN = imageLoad(uNormalDepth, ipx).xyz;
-                            vec3 iGeomN = iggnd.xyz;
-                            vec3 iV = normalize(uCam.position.xyz - igpos.xyz);
-                            vec3 iRefl = reflect(-iV, iSurfN);
-                            if (dot(iRefl, iGeomN) <= 0.0) iRefl = reflect(-iV, iGeomN);
-                            vec3 iSubLo, iFPos, iFGN; float iFHitT; bool iFSky;
-                            uint iSeed = seed ^ (uint(ox * 2 + oy + 1) * 0x9e3779b9u);
-                            traceIndirectSubpath(igpos.xyz + iGeomN * 0.002, normalize(iRefl), (iRough < 0.05), 1.0, 0.0, vec3(1.0),
-                                                 false, vec3(0.0), useRadCache, true, iSeed, iSubLo, iFHitT, iFPos, iFGN, iFSky);
-                            float iF0d = pow((iMat.ior - 1.0) / (iMat.ior + 1.0), 2.0);
-                            vec3 iF0 = mix(vec3(iF0d), iMat.baseColor.rgb, clamp(iMet, 0.0, 1.0));
-                            vec3 iF = fresnelSchlickVec3(max(0.0, dot(iSurfN, iV)), iF0);
-                            iSpec += iF * iSubLo;
-                            iSpecHitT = iFHitT;
-                        }
-                        imageStore(uSpecRaw, ipx, vec4(isFiniteVec3(iSpec) ? iSpec : vec3(0.0), iSpecHitT));
-                        GIReservoirGPU ir;
-                        ir.samplePosLen = vec4(0.0);
-                        ir.sampleNormalW = vec4(0.0, 1.0, 0.0, 0.0);
-                        ir.radiancePHat = vec4(0.0);
-                        ir.meta = vec4(0.0, igpos.w, 100.0, 4.0); // bit 2 = inactive quarter-res pixel
-                        giResCurr[iIdx] = ir;
-                    }
-                }
-            }
-            if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
-        }
-        uint idx = uint(px.y) * uSettings.width + uint(px.x);
         vec3 ro, rd; vec2 uv;
         uint sampleIdx = (uSettings.accumFrameCount - 1u) * max(1u, uSettings.spp);
         generatePrimaryCameraRay(px, sampleIdx, seed, ro, rd, uv);

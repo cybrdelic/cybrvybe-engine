@@ -84,17 +84,14 @@ void main() {
     bool anySpecFilter = filterSpec || runSpecMirrorPass0;
     float specHitT = clamp(cSpec.w, 0.1, 25.0);
     float specFootprintScale = clamp(centerRough * 1.50, 0.12, 1.0) * clamp(specHitT * 0.45, 0.18, 1.0);
-    int maxSpecPasses = (uSettings.accumFrameCount <= 1u) ? 3 : 4;
-    bool runSpecPass = (pc.passIndex < maxSpecPasses)
+    bool runSpecPass = (pc.passIndex < 4)
                     && ((filterSpec && (centerRough >= 0.25 || pc.stepSize <= max(1, int(ceil(12.0 * specFootprintScale)))))
                      || runSpecMirrorPass0);
 
     // Pass 0 (stepSize == 1): SVGF 3x3 geometry-guided variance filter + 2nd-order firefly / black-confetti suppression
-    // In 1-SPP moving mode TemporalSVGF already applied 3x3 firefly pre-clamping; only run the extra Pass-0 3x3 clamp
-    // in static mode, on mirrors, or on newly-disoccluded edge pixels (pixHistLen <= 2.5).
     float var = max(1e-4, cDiff.w);
     float nbSpecMeanEst = fireflyMetric(cSpec.rgb);
-    if (pc.passIndex == 0 && (uSettings.accumFrameCount > 1u || isMirrorLike || pixHistLen <= 2.5)) {
+    if (pc.passIndex == 0) {
         float nbVarSum = var;
         float nbDiffSum = 0.0;
         float nbDiffMax1 = 0.0;
