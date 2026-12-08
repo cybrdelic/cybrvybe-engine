@@ -695,33 +695,55 @@ void Renderer::syncSceneResources(Scene& scene) {
                 const float avgSkyL = (skyPxCount > 0) ? static_cast<float>(skyLumSum / static_cast<double>(skyPxCount)) : 0.7f;
                 const float spikeClampL = std::max(24.0f * avgSkyL, 18.0f);
 
+                std::vector<float> envLum;
                 if (preserveRadiance) {
                     float peakChannel = 1.0f;
-                    for (std::size_t i = 0; i < cur.size(); ++i) if (i % 4u != 3u) peakChannel = std::max(peakChannel, cur[i]);
+                    envLum.resize(static_cast<std::size_t>(cw) * ch);
+                    for (u32 i = 0; i < cw * ch; ++i) {
+                        const float r = std::max(0.0f, cur[i * 4u + 0]);
+                        const float g = std::max(0.0f, cur[i * 4u + 1]);
+                        const float b = std::max(0.0f, cur[i * 4u + 2]);
+                        peakChannel = std::max(peakChannel, std::max(r, std::max(g, b)));
+                        envLum[i] = std::max(0.2126f * r + 0.7152f * g + 0.0722f * b,
+                                             std::max(r, std::max(g, b)) * 0.25f);
+                    }
                     m_envStorageScale = std::max(1.0f, peakChannel / 30000.0f);
                 }
                 std::vector<u16> halfData(static_cast<std::size_t>(cw) * ch * 4u);
-                for (u32 i = 0; i < cw * ch; ++i) {
-                    float r = std::max(0.0f, cur[i * 4u + 0]);
-                    float g = std::max(0.0f, cur[i * 4u + 1]);
-                    float b = std::max(0.0f, cur[i * 4u + 2]);
-                    float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                    if (!preserveRadiance && l > spikeClampL) {
-                        float sc = spikeClampL / l;
-                        r *= sc;
-                        g *= sc;
-                        b *= sc;
+                for (u32 y = 0; y < ch; ++y) {
+                    const float rowSin = std::sin(((static_cast<float>(y) + 0.5f) / static_cast<float>(ch)) * 3.14159265359f);
+                    for (u32 x = 0; x < cw; ++x) {
+                        const u32 i = y * cw + x;
+                        float r = std::max(0.0f, cur[i * 4u + 0]);
+                        float g = std::max(0.0f, cur[i * 4u + 1]);
+                        float b = std::max(0.0f, cur[i * 4u + 2]);
+                        float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                        if (!preserveRadiance && l > spikeClampL) {
+                            float sc = spikeClampL / l;
+                            r *= sc;
+                            g *= sc;
+                            b *= sc;
+                        }
+                        halfData[i * 4u + 0] = floatToHalfBits(r / m_envStorageScale);
+                        halfData[i * 4u + 1] = floatToHalfBits(g / m_envStorageScale);
+                        halfData[i * 4u + 2] = floatToHalfBits(b / m_envStorageScale);
+                        // Alpha stores spherical-area-weighted importance for the mip hierarchy.
+                        // Dilate by 3x3 max so piecewise-constant texel PDFs strictly upper-bound
+                        // bilinearly filtered HDR lookups at sharp solar-disk boundaries (zero bias).
+                        float importance = 1.0f;
+                        if (preserveRadiance) {
+                            float maxL = envLum[i];
+                            for (int dy = -1; dy <= 1; ++dy) {
+                                const u32 ny = static_cast<u32>(std::clamp(static_cast<int>(y) + dy, 0, static_cast<int>(ch) - 1));
+                                for (int dx = -1; dx <= 1; ++dx) {
+                                    const u32 nx = static_cast<u32>((static_cast<int>(x) + dx + static_cast<int>(cw)) % static_cast<int>(cw));
+                                    maxL = std::max(maxL, envLum[static_cast<std::size_t>(ny) * cw + nx]);
+                                }
+                            }
+                            importance = maxL * rowSin / m_envStorageScale;
+                        }
+                        halfData[i * 4u + 3] = floatToHalfBits(importance);
                     }
-                    halfData[i * 4u + 0] = floatToHalfBits(r / m_envStorageScale);
-                    halfData[i * 4u + 1] = floatToHalfBits(g / m_envStorageScale);
-                    halfData[i * 4u + 2] = floatToHalfBits(b / m_envStorageScale);
-                    // Alpha is free for authored HDR maps. Multiplying by sin of row center
-                    // accounts for the equirectangular texel's exact spherical area up to
-                    // one constant; averaging mips then provides its sampling hierarchy.
-                    const float rowMid = (static_cast<float>(i / cw) + 0.5f) / static_cast<float>(ch);
-                    const float importance = (0.2126f*r + 0.7152f*g + 0.0722f*b)
-                        * std::sin(rowMid * 3.14159265359f) / m_envStorageScale;
-                    halfData[i * 4u + 3] = floatToHalfBits(preserveRadiance ? importance : 1.0f);
                 }
 
                 m_envMap = uploadTextureRGBA16F(m_ctx, cw, ch, halfData.data());
