@@ -149,14 +149,17 @@ void main() {
                 if (useGeomGuides) {
                     vec4 qGPos = imageLoad(uGPosDepth, q);
                     vec4 qGeom = imageLoad(uGGeomNormal, q);
+                    vec4 qND   = imageLoad(uNormalDepth, q);
                     float nCos = dot(gnd.xyz, qGeom.xyz);
+                    float sCos = max(0.0, dot(nd.xyz, qND.xyz));
                     float planeDist = abs(dot(qGPos.xyz - gpos.xyz, gnd.xyz));
                     bool curvedRough = isCloth;
                     float nCosMin = curvedRough ? 0.50 : 0.72;
                     float nPow = curvedRough ? 3.0 : 8.0;
+                    float sPow = curvedRough ? 3.5 : 2.5;
                     float pScale = max(curvedRough ? 0.06 : 0.025, gpos.w * (curvedRough ? 0.024 : 0.010));
                     float dGuard = curvedRough ? exp(-abs(gpos.w - qGPos.w) / max(0.08, gpos.w * 0.030)) : 1.0;
-                    wG = (qGPos.w > 0.0 && nCos > nCosMin) ? (pow(max(0.0, nCos), nPow) * exp(-planeDist / pScale) * dGuard) : 0.0;
+                    wG = (qGPos.w > 0.0 && nCos > nCosMin) ? (pow(max(0.0, nCos), nPow) * pow(sCos, sPow) * exp(-planeDist / pScale) * dGuard) : 0.0;
                 } else {
                     vec4 qND = imageLoad(uNormalDepth, q);
                     wG = pow(max(0.0, dot(nd.xyz, qND.xyz)), 14.0) * exp(-abs(nd.w - qND.w) / max(0.04, nd.w * 0.05));

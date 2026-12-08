@@ -171,7 +171,8 @@ void main() {
     float centerLum = fireflyMetric(cDiff.rgb);
     float cSpecLum  = fireflyMetric(cSpec.rgb);
     float specRefLum = max(cSpecLum, min(nbSpecMeanEst * 1.35, max(cSpecLum, lMax * 0.02) * 2.5));
-    float relDiffFloor = isCloth ? 0.24 : (isFoliage ? 0.12 : ((uSettings.accumFrameCount > 1u) ? 0.16 : 0.22));
+    float relDiffFloor = isCloth ? ((uSettings.accumFrameCount > 1u) ? 0.13 : 0.19)
+                                 : (isFoliage ? 0.12 : ((uSettings.accumFrameCount > 1u) ? 0.15 : 0.21));
     float disoccBoost = (uSettings.accumFrameCount <= 1u) ? mix(1.45, 1.0, clamp((pixHistLen - 1.0) / 2.5, 0.0, 1.0)) : 1.0;
     float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.022, centerLum * relDiffFloor)) * sampleTaper * hitScale * disoccBoost;
     float phiSpec   = max(lMax * 0.014, specRefLum * (0.38 + centerRough * 0.72)) * sampleTaper * passTaper;
@@ -206,11 +207,14 @@ void main() {
                     wGeom = 0.0;
                 } else {
                     float gDot = dot(cGeomN, qGGeom.xyz);
+                    float sDot = max(0.0, dot(centerND.xyz, qND.xyz));
                     float planeDist = abs(dot(qGPos.xyz - centerGPos.xyz, cGeomN));
                     float stepPlaneScale = 1.0 + 0.25 * float(max(0, pc.stepSize - 1));
+                    float detailBoost = (uSettings.accumFrameCount > 4u) ? 1.35 : 1.0;
                     if (isCloth) {
                         float depthDiff = abs(centerGPos.w - qGPos.w);
-                        wGeom = (gDot > 0.38) ? pow(max(0.0, gDot), 2.5) : 0.0;
+                        float sExp = ((pc.passIndex == 0) ? 5.0 : (pc.passIndex == 1 ? 3.0 : 1.2)) * detailBoost;
+                        wGeom = (gDot > 0.38) ? (pow(max(0.0, gDot), 2.5) * pow(sDot, sExp)) : 0.0;
                         wPlane = exp(-planeDist / (max(0.065, centerGPos.w * 0.028) * stepPlaneScale))
                                * exp(-depthDiff / max(0.070, centerGPos.w * 0.030));
                     } else if (isFoliage) {
@@ -220,7 +224,8 @@ void main() {
                                * exp(-depthDiff / max(0.045, centerGPos.w * 0.020));
                     } else {
                         float depthDiff = abs(centerGPos.w - qGPos.w);
-                        wGeom = (gDot > 0.56) ? pow(max(0.0, gDot), 4.5) : 0.0;
+                        float sExp = ((pc.passIndex == 0) ? 4.0 : (pc.passIndex == 1 ? 2.4 : 1.0)) * detailBoost;
+                        wGeom = (gDot > 0.56) ? (pow(max(0.0, gDot), 4.5) * pow(sDot, sExp)) : 0.0;
                         wPlane = exp(-planeDist / (max(0.032, centerGPos.w * 0.016) * stepPlaneScale))
                                * exp(-depthDiff / max(0.060, centerGPos.w * 0.026));
                     }
@@ -240,8 +245,10 @@ void main() {
 
             if (runSpecPass) {
                 vec4 qSpec = readPong ? imageLoad(uSpecPong, q) : imageLoad(uSpecPing, q);
-                float smoothSpecN = pow(max(0.0, dot(centerND.xyz, qND.xyz)), 18.0);
-                float wSpecN = isMirrorLike ? (smoothSpecN * (wGeom > 0.25 ? 1.0 : 0.0)) : wGeom;
+                float sDotSpec = max(0.0, dot(centerND.xyz, qND.xyz));
+                float smoothSpecN = pow(sDotSpec, 18.0);
+                float roughSpecN = pow(sDotSpec, mix(10.0, 3.0, clamp(centerRough, 0.0, 1.0)));
+                float wSpecN = isMirrorLike ? (smoothSpecN * (wGeom > 0.25 ? 1.0 : 0.0)) : (wGeom * roughSpecN);
                 float wRough = isMirrorLike ? ((abs(centerRough - qRough) < 0.025) ? 1.0 : 0.0)
                                             : exp(-abs(centerRough - qRough) * 3.0);
                 float usePhiSpec = isMirrorLike ? (max(lMax * 0.02, specRefLum * 0.42) * sampleTaper) : phiSpec;

@@ -895,13 +895,23 @@ void main() {
             } else {
                 vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
                 vec3 giContrib = vec3(0.0);
+                vec3 roughSpecGI = vec3(0.0);
                 if (sampleTrans) {
                     giContrib = surf.albedo * INV_PI * cosSurf * Lo / srcPdf;
                 } else {
                     vec3 dGI, sGI; float pDummy;
                     evalOpaqueBSDFSplit(mat, surf, V, giDir, surfN, T, B, dGI, sGI, pDummy);
-                    vec3 roughMetalGI = (!needsSpecularRay && surf.roughness >= 0.28) ? (sGI * surf.metallic) : vec3(0.0);
-                    giContrib = (dGI + roughMetalGI) * Lo / srcPdf;
+                    giContrib = dGI * Lo / srcPdf;
+                    if (!needsSpecularRay) {
+                        roughSpecGI = sGI * Lo / srcPdf;
+                    }
+                }
+                if (dot(roughSpecGI, roughSpecGI) > 1e-10 && isFiniteVec3(roughSpecGI)) {
+                    float rsCap = min(uSettings.fireflyClamp, 12.0 * lMax);
+                    float rsLum = fireflyMetric(roughSpecGI);
+                    if (rsLum > rsCap) roughSpecGI *= (rsCap / rsLum);
+                    specTotal += roughSpecGI;
+                    imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), min(specHitT, xsHitT)));
                 }
                 vec3 totalDiff = diffDirect + giContrib;
                 vec3 demod = totalDiff / max(vec3(0.002), gAlb.rgb);
