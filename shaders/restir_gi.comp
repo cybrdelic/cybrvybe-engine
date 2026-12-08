@@ -60,9 +60,13 @@ float evalReconnectedTarget(vec3 rPos, vec3 surfN, vec3 geomN, vec3 qPos, GIRese
         vec3 oldVec = src.samplePosLen.xyz - qPos;
         float distQ2 = max(1e-4, dot(oldVec, oldVec));
         vec3 dirQ = oldVec * inversesqrt(distQ2);
-        float cosPhiQ = max(0.01, abs(dot(n_s, -dirQ)));
+        float cosPhiQ = dot(n_s, -dirQ);
+        if (cosPhiQ <= 0.01) return 0.0;
 
-        outInvJ = clamp((cosPhiR * distQ2) / max(1e-4, cosPhiQ * distR2), 0.35, 1.8);
+        float rawInvJ = (cosPhiR * distQ2) / max(1e-4, cosPhiQ * distR2);
+        // Strictly invertible Jacobian gate: T_{q->r} valid iff T_{r->q} valid (eliminates asymmetric clamp bias)
+        if (rawInvJ < 0.20 || rawInvJ > 5.0) return 0.0;
+        outInvJ = rawInvJ;
     }
     return targetPHat;
 }
@@ -113,39 +117,69 @@ void main() {
     float wCap = isFoliage ? 42.0 : (isCloth ? 10.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0));
 
     if (pc.pass == 0) {
-        // PASS 0: Temporal GI Reservoir Reuse (moving 1-SPP only; reads giResPrev read-only, writes giResCurr only)
+        // PASS 0: Unbiased Pairwise-MIS Temporal GI Reservoir Reuse (moving 1-SPP only; reads giResPrev read-only, writes giResCurr only)
         if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && r.samplePosLen.w > 0.0) {
             vec2 jitDiff = halton23(uSettings.frameIndex) - halton23(uSettings.frameIndex - 1u);
             vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
             ivec2 prevPx = ivec2(round(prevBase));
             if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
                 vec4 prevND = imageLoad(uPrevNormalDepth, prevPx);
-                float nDot = dot(geomN, normalize(prevND.xyz));
+                vec3 prevN = normalize(prevND.xyz);
+                float nDot = dot(geomN, prevN);
                 float expectedPrevDist = length(posDepth.xyz - uCam.prevPosition.xyz);
                 float dDiff = abs(expectedPrevDist - prevND.w) / max(0.25, expectedPrevDist);
                 float tempNDotMin = isCloth ? 0.80 : 0.92;
                 if (nDot >= tempNDotMin && dDiff <= 0.06) {
                     uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
                     GIReservoirGPU prevR = giResPrev[prevIdx];
-                    if (prevR.samplePosLen.w > 0.0 && prevR.sampleNormalW.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
-                        float maxPrevM = 5.0;
-                        prevR.samplePosLen.w = min(prevR.samplePosLen.w, maxPrevM);
-                        float invJ; vec3 dR; float distR;
-                        float pHatPrev = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, invJ, dR, distR);
-                        if (pHatPrev > 1e-6) {
-                            mergeGI(r, prevR, pHatPrev, 1.0, seed);
-                            float newW = (r.radiancePHat.w > 1e-6 && r.samplePosLen.w > 0.0)
-                                       ? (r.meta.x / (r.samplePosLen.w * r.radiancePHat.w)) : 0.0;
-                            r.sampleNormalW.w = min(newW, wCap);
-                            r.meta.x = r.sampleNormalW.w * r.samplePosLen.w * r.radiancePHat.w;
+                    if (prevR.samplePosLen.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
+                        float Mc = r.samplePosLen.w;
+                        float Mp = min(prevR.samplePosLen.w, 5.0);
+                        float Wc = min(r.sampleNormalW.w, wCap);
+                        float Wp = min(prevR.sampleNormalW.w, wCap);
+                        float pHatC = r.radiancePHat.w;
+                        float pHatPrevNative = prevR.radiancePHat.w;
+
+                        float pHatPrevAtC = 0.0;
+                        if (Wp > 0.0 && pHatPrevNative > 1e-6) {
+                            float invJ; vec3 dR; float distR;
+                            pHatPrevAtC = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, invJ, dR, distR);
                         }
+                        float pPrevOfC = 0.0;
+                        if (Wc > 0.0 && pHatC > 1e-6) {
+                            vec3 dirC = normalize(r.samplePosLen.xyz - posDepth.xyz);
+                            pPrevOfC = computeGITargetPHat(prevN, prevN, dirC, r.radiancePHat.rgb, mat.flags);
+                        }
+
+                        float mCurr = (pHatC > 1e-6)
+                            ? ((Mc * pHatC) / max(1e-8, Mc * pHatC + Mp * pPrevOfC)) : 0.0;
+                        float mPrev = (pHatPrevAtC > 1e-6 && pHatPrevNative > 1e-6)
+                            ? ((Mp * pHatPrevNative) / max(1e-8, Mp * pHatPrevNative + Mc * pHatPrevAtC)) : 0.0;
+
+                        float wCurr = mCurr * pHatC * Wc;
+                        float wPrev = mPrev * pHatPrevAtC * Wp;
+                        float wTotal = wCurr + wPrev;
+
+                        if (wTotal > 0.0 && rand01(seed) * wTotal < wPrev) {
+                            r.samplePosLen.xyz = prevR.samplePosLen.xyz;
+                            r.sampleNormalW.xyz = prevR.sampleNormalW.xyz;
+                            r.radiancePHat = vec4(prevR.radiancePHat.rgb, pHatPrevAtC);
+                            r.meta.z = prevR.meta.z;
+                            r.meta.w = prevR.meta.w;
+                        }
+                        float newM = Mc + Mp;
+                        float newW = (r.radiancePHat.w > 1e-6 && wTotal > 0.0)
+                                   ? min(wTotal / r.radiancePHat.w, wCap) : 0.0;
+                        r.samplePosLen.w = newM;
+                        r.sampleNormalW.w = newW;
+                        r.meta.x = newW * newM * r.radiancePHat.w;
                     }
                 }
             }
         }
         giResCurr[idx] = r;
     } else {
-        // PASS 1: Pre-Shadowed Tight Spatial Reuse + Demodulated Diffuse Combine (never overwrites giResPrev)
+        // PASS 1: Unbiased Pairwise-MIS Spatial Reuse + Visibility + Demodulated Diffuse Combine (never overwrites giResPrev)
         vec4 gAlb = imageLoad(uAlbedo, px);
         vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
 
@@ -155,14 +189,25 @@ void main() {
             return;
         }
 
+        GIReservoirGPU rCanon = r;
+        float Mc = rCanon.samplePosLen.w;
+        float Wc = min(rCanon.sampleNormalW.w, wCap);
+        float pHatC = rCanon.radiancePHat.w;
+
         if (mat.flags <= 0.20) {
-            int mergedCount = 0;
             vec2 bn0 = blueNoise2D(px, uSettings.frameIndex, 2u);
             float baseAng = bn0.x * TWO_PI;
             int maxTries = (uSettings.accumFrameCount > 1u) ? 3 : 4;
-            int maxMerge = (uSettings.accumFrameCount > 1u) ? 2 : 3;
 
-            for (int tries = 0; tries < maxTries && mergedCount < maxMerge; ++tries) {
+            vec3 qPosArr[4];
+            vec3 qSurfNArr[4];
+            vec3 qGeomNArr[4];
+            float qFlagsArr[4];
+            GIReservoirGPU qResArr[4];
+            int qCount = 0;
+            float M_sum_n = 0.0;
+
+            for (int tries = 0; tries < maxTries; ++tries) {
                 float ang = baseAng + float(tries) * (TWO_PI / float(maxTries));
                 float radScale = isCloth ? 3.5 : 2.5;
                 float radMin   = isCloth ? 1.5 : 1.0;
@@ -181,27 +226,90 @@ void main() {
 
                 uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
                 GIReservoirGPU qr = giResCurr[qIdx];
-                if (qr.samplePosLen.w <= 0.0 || qr.sampleNormalW.w <= 0.0 || (uint(qr.meta.w + 0.5) & 2u) != 0u) continue;
+                if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 2u) != 0u) continue;
 
                 qr.samplePosLen.w = min(qr.samplePosLen.w, 4.0);
                 qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
-                float invJ; vec3 dR; float distR;
-                float pHatQ = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPos.xyz, qr, mat.flags, invJ, dR, distR);
-                if (pHatQ > 1e-6) {
-                    bool sameCluster = distance(qr.samplePosLen.xyz, r.samplePosLen.xyz) <= 0.25;
-                    bool qIsSky = (uint(qr.meta.w + 0.5) & 1u) != 0u;
-                    float maxD = qIsSky ? 400.0 : max(0.02, distR - 0.03);
-                    if (sameCluster || traceShadow(posDepth.xyz + geomN * 0.002, dR, maxD)) {
-                        mergeGI(r, qr, pHatQ, invJ, seed);
-                        ++mergedCount;
+
+                vec4 qMot = imageLoad(uMotionId, q);
+                uint qMatId; bool qFF;
+                unpackPrimaryHitMeta(qMot.w, qMatId, qFF);
+
+                qPosArr[qCount]   = qPos.xyz;
+                qSurfNArr[qCount] = imageLoad(uNormalDepth, q).xyz;
+                qGeomNArr[qCount] = qGeom.xyz;
+                qFlagsArr[qCount] = materials[qMatId].flags;
+                qResArr[qCount]   = qr;
+                M_sum_n += qr.samplePosLen.w;
+                qCount++;
+            }
+
+            if (qCount > 0 && M_sum_n > 0.0) {
+                GIReservoirGPU outR = rCanon;
+                float wSum = 0.0;
+                float mCanonAccum = 0.0;
+                bool hasSample = false;
+
+                for (int i = 0; i < qCount; ++i) {
+                    GIReservoirGPU qr = qResArr[i];
+                    float Mi = qr.samplePosLen.w;
+
+                    // Canonical pairwise MIS share for pair (c, i)
+                    if (pHatC > 1e-6 && Wc > 0.0) {
+                        float invJc2i; vec3 dQ; float distQ;
+                        float pIofC = evalReconnectedTarget(qPosArr[i], qSurfNArr[i], qGeomNArr[i], posDepth.xyz, rCanon, qFlagsArr[i], invJc2i, dQ, distQ);
+                        float pIofC_shifted = pIofC * invJc2i;
+                        mCanonAccum += (Mi / M_sum_n) * ((Mc * pHatC) / max(1e-8, Mc * pHatC + M_sum_n * pIofC_shifted));
+                    }
+
+                    // Neighbor i pairwise MIS share (only visible reconnected samples contribute weight; occluded/dark samples still counted via M_sum_n!)
+                    if (qr.radiancePHat.w > 1e-6 && qr.sampleNormalW.w > 0.0) {
+                        float invJi2c; vec3 dR; float distR;
+                        float pCofI = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPosArr[i], qr, mat.flags, invJi2c, dR, distR);
+                        if (pCofI > 1e-6) {
+                            bool sameCluster = (pHatC > 1e-6) && (distance(qr.samplePosLen.xyz, rCanon.samplePosLen.xyz) <= 0.25);
+                            bool qIsSky = (uint(qr.meta.w + 0.5) & 1u) != 0u;
+                            float maxD = qIsSky ? 400.0 : max(0.02, distR - 0.03);
+                            vec3 rayStart = (dot(geomN, dR) < 0.0) ? (posDepth.xyz - geomN * 0.002) : (posDepth.xyz + geomN * 0.002);
+                            if (sameCluster || traceShadow(rayStart, dR, maxD)) {
+                                float m_i = (Mi * qr.radiancePHat.w) / max(1e-8, M_sum_n * qr.radiancePHat.w + Mc * pCofI * invJi2c);
+                                float w_i = m_i * pCofI * invJi2c * qr.sampleNormalW.w;
+                                if (w_i > 0.0) {
+                                    wSum += w_i;
+                                    if (!hasSample || rand01(seed) * wSum < w_i) {
+                                        outR.samplePosLen.xyz  = qr.samplePosLen.xyz;
+                                        outR.sampleNormalW.xyz = qr.sampleNormalW.xyz;
+                                        outR.radiancePHat      = vec4(qr.radiancePHat.rgb, pCofI);
+                                        outR.meta.z            = qr.meta.z;
+                                        outR.meta.w            = qr.meta.w;
+                                        hasSample = true;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            }
-        }
 
-        float rawW = (r.radiancePHat.w > 1e-6 && r.samplePosLen.w > 0.0)
-                   ? (r.meta.x / (r.samplePosLen.w * r.radiancePHat.w)) : 0.0;
-        r.sampleNormalW.w = min(rawW, wCap);
+                // Stream canonical sample with its exact pairwise MIS weight
+                float w_c = mCanonAccum * pHatC * Wc;
+                if (w_c > 0.0) {
+                    wSum += w_c;
+                    if (!hasSample || rand01(seed) * wSum < w_c) {
+                        outR = rCanon;
+                        hasSample = true;
+                    }
+                }
+
+                outR.samplePosLen.w = Mc + M_sum_n;
+                outR.sampleNormalW.w = (hasSample && outR.radiancePHat.w > 1e-6)
+                                     ? min(wSum / outR.radiancePHat.w, wCap) : 0.0;
+                r = outR;
+            } else {
+                r.sampleNormalW.w = (pHatC > 1e-6) ? Wc : 0.0;
+            }
+        } else {
+            r.sampleNormalW.w = (pHatC > 1e-6) ? Wc : 0.0;
+        }
 
         vec3 totalDiff = diffDirect;
         float outHitT = r.meta.z;

@@ -236,7 +236,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 if (existingTag == 0u || existingTag == cellTag) {
                     recordCacheSample = true;
                     cacheRecordCell = cellIdx;
-                    suffixThroughput = 1.0 / max(vec3(0.10), surf.albedo);
+                    suffixThroughput = 1.0 / max(vec3(0.02), surf.albedo);
                     suffixRadiance = vec3(0.0);
                 }
             }

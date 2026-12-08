@@ -191,7 +191,7 @@ void main() {
         float dMax2 = (nbDiffMeanW > 1.8) ? nbDiffMax2 : nbDiffMax1;
         diffPreCap = isFoliage
             ? max(dMean * 5.0 + lMax * 0.08, dMax2 * 2.5 + lMax * 0.05)
-            : max(dMean * 2.0 + lMax * 0.015, dMax2 * 1.25 + lMax * 0.010);
+            : max(dMean * 3.0 + lMax * 0.025, dMax2 * 1.75 + lMax * 0.015);
     }
     float specPreCap = 1e30;
     if (clipSpatial && nbSpecMeanW > 0.8) {
@@ -363,7 +363,7 @@ void main() {
     vec4 histMom   = validDiff ? (momSum / wSum)  : vec4(currLum, currLum * currLum, 0.0, 0.0);
 
     if (validDiff) {
-        vec3 yMargin = 2.25 * yStd + vec3(lMax * 0.025, lMax * 0.015, lMax * 0.015);
+        vec3 yMargin = 2.65 * yStd + vec3(lMax * 0.030, lMax * 0.018, lMax * 0.018);
         hist = max(vec3(0.0), ycocgToRgb(clipToAABB(rgbToYCoCg(hist), yMean, yMargin)));
     }
 
@@ -375,7 +375,7 @@ void main() {
     vec3 useCurrRaw = clipSpatial ? cCenterClamp : curr;
     vec3 useCurr    = validDiff ? useCurrRaw : mix(useCurrRaw, spatialDiff, 0.70);
     if (clipSpatial && validDiff && histLen >= 3.0) {
-        float tCap = max(fireflyMetric(hist) * 3.0 + lMax * 0.05, lMax * 2.5);
+        float tCap = max(fireflyMetric(hist) * 4.2 + lMax * 0.06, lMax * 3.0);
         float ul = fireflyMetric(useCurr);
         if (ul > tCap) useCurr *= (tCap / ul);
     }
