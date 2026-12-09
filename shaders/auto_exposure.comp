@@ -17,7 +17,7 @@ void main() {
     ivec2 coord = ivec2(gl_LocalInvocationID.xy);
 
     vec2 sampleUv = (vec2(coord) + 0.5) / 16.0;
-    float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    float preLMax = preExposureLMax();
     float lum;
     if ((uSettings.flags & RF_DLSS_RR) != 0u) {
         vec3 dlssHDR = max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb) * preLMax;

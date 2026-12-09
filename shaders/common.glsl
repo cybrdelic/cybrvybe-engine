@@ -430,4 +430,42 @@ uint hashRadianceCell(vec3 worldPos, vec3 N, vec3 camPos) {
     return hashRadianceCellWithTag(worldPos, N, camPos, dummyTag);
 }
 
+// --- Canonical Cross-Shader Constants & Classification Helpers (Single Source of Truth) ---
+
+// Pre-exposed diffuse irradiance cache E/(pi*Lmax) range & quantization (12-bit shadow precision, overflow-proof >52K hits/cell/frame)
+const float RAD_CACHE_QUANT = 4096.0;
+const float RAD_CACHE_MAX   = 20.0;
+
+float preExposureLMax() {
+    return max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+}
+
+// Zero-copy macro helpers (avoids passing 192-byte MaterialGPU by value in unoptimized SPIR-V!)
+#define isClothMaterial(mat) (((mat).sheen > 0.05) || ((mat).flags > 0.015 && (mat).flags <= 0.15))
+#define isFoliageMaterial(mat) ((mat).flags > 0.15)
+#define isSpecularLikeMaterial(mat, met, rgh, baseAlb, emis) ( \
+    ((mat).transmission > 0.25) \
+    || ((mat).albedoTex < 0 && (met) > 0.7 && (rgh) < 0.22) \
+    || ((mat).clearcoat > 0.35 && (mat).clearcoatRoughness < 0.08 && luminance(baseAlb) < 0.15) \
+    || (length(emis) > 0.1) \
+    || ((mat).subsurfaceColor.w > 0.25) \
+)
+#define needsDedicatedSpecularRay(mat, met, rgh) ( \
+    ((mat).transmission > 0.05) \
+    || ((mat).subsurfaceColor.w > 0.15) \
+    || ((mat).clearcoat > 0.25) \
+    || (isClothMaterial(mat) && (met) > 0.35 && (rgh) < 0.68) \
+    || ((mat).flags <= 0.15 && (((met) > 0.35 && (rgh) < 0.42) || (rgh) < 0.18)) \
+)
+
+float computeFogTransmittance(vec3 ro, vec3 rd, float maxDist) {
+    if ((uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 0.018 || uSettings.fogParams.z <= 1e-5) {
+        return 1.0;
+    }
+    float d = max(0.0, min(maxDist, 42.0) - 6.0);
+    float midY = ro.y + rd.y * (min(maxDist, 42.0) * 0.5);
+    float sigma = uSettings.fogParams.x * exp(-max(0.0, midY - 0.35) * (uSettings.fogParams.y * 1.5));
+    return exp(-d * sigma * 0.24);
+}
+
 #endif

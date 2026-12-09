@@ -176,14 +176,14 @@ vec3 linearNitsToPQ(vec3 rec709Linear, float paperWhiteNits) {
 }
 
 vec3 fetchModHDR(ivec2 ip) {
-    float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    float preLMax = preExposureLMax();
     return (texelFetch(uDenoisePongSampler, ip, 0).rgb * texelFetch(uAlbedoSampler, ip, 0).rgb
           + texelFetch(uSpecPongSampler, ip, 0).rgb) * preLMax;
 }
 
 vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
     if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
-        float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        float preLMax = preExposureLMax();
         vec3 c = max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb);
         if ((uSettings.flags & RF_DLSS_RR) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u) {
             c += max(vec3(0.0), texture(uSpecPongSampler, sampleUv).rgb);

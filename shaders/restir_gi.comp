@@ -300,8 +300,8 @@ void main() {
     uint seed = uint(px.x) * 4099u + uint(px.y) * 7919u + uSettings.frameIndex * 31337u + uint(pc.pass) * 541u + 29u;
     pcgHash(seed);
 
-    bool isCloth = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.20);
-    bool isFoliage = (mat.flags > 0.15);
+    bool isCloth = isClothMaterial(mat);
+    bool isFoliage = isFoliageMaterial(mat);
     // Preserve full cosine-hemisphere horizon energy (1/srcPdf up to ~14 at grazing cosG) so dark columns/curtains never lose bounce light
     float wCap = isDlssRR
         ? (isFoliage ? 32.0 : (isCloth ? 14.0 : 14.0))
@@ -415,11 +415,7 @@ void main() {
             surf.metallic = gAlb.a;
             surf.normal = surfN;
             surf.emissive = mat.emissive.rgb * mat.emissive.w;
-            bool isSpecularLike = (mat.transmission > 0.25)
-                               || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
-                               || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(mat.baseColor.rgb) < 0.15)
-                               || (length(surf.emissive) > 0.1)
-                               || (mat.subsurfaceColor.w > 0.25);
+            bool isSpecularLike = isSpecularLikeMaterial(mat, surf.metallic, surf.roughness, mat.baseColor.rgb, surf.emissive);
             surf.albedo = isSpecularLike ? mat.baseColor.rgb : gAlb.rgb;
             vec3 T, B; buildONB(surfN, T, B);
 
@@ -433,14 +429,12 @@ void main() {
                 vec3 dBRDF, sBRDF; float pDummy;
                 evalOpaqueBSDFSplit(mat, surf, V, dirR, surfN, T, B, dBRDF, sBRDF, pDummy);
                 giContrib = dBRDF * r.radiancePHat.rgb * r.sampleNormalW.w;
-                bool hasSpecRay = (mat.transmission > 0.05) || (mat.subsurfaceColor.w > 0.15) || (mat.clearcoat > 0.25)
-                               || (isCloth && surf.metallic > 0.35 && surf.roughness < 0.68)
-                               || (mat.flags <= 0.15 && ((surf.metallic > 0.35 && surf.roughness < 0.42) || surf.roughness < 0.18));
+                bool hasSpecRay = needsDedicatedSpecularRay(mat, surf.metallic, surf.roughness);
                 if (!hasSpecRay) {
                     roughSpecContrib = sBRDF * r.radiancePHat.rgb * r.sampleNormalW.w;
                 }
             }
-            float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+            float lMax = preExposureLMax();
             float giCapMult = isDlssRR
                 ? (isFoliage ? 20.0 : (isCloth ? 12.0 : 14.0))
                 : (isFoliage ? 28.0 : (isCloth ? 16.0 : 20.0));
@@ -466,12 +460,8 @@ void main() {
             }
         }
 
-        if ((uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.018 && uSettings.fogParams.z > 1e-5) {
-            float dFog = max(0.0, min(posDepth.w, 42.0) - 6.0);
-            float midY = 0.5 * (uCam.position.y + posDepth.y);
-            float sigFog = uSettings.fogParams.x * exp(-max(0.0, midY - 0.35) * (uSettings.fogParams.y * 1.5));
-            totalDiff *= exp(-dFog * sigFog * 0.24);
-        }
+        vec3 viewRd = normalize(posDepth.xyz - uCam.position.xyz);
+        totalDiff *= computeFogTransmittance(uCam.position.xyz, viewRd, posDepth.w);
         vec3 demodDiff = totalDiff / max(vec3(0.002), gAlb.rgb);
         imageStore(uRawRadiance, px, vec4(isFiniteVec3(demodDiff) ? demodDiff : vec3(0.0), outHitT));
     }

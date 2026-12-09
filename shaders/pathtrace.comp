@@ -81,17 +81,6 @@ float phaseFogDualLobe(float cosTheta, float gFwd) {
     return mix(iso, fwd, 0.82);
 }
 
-float computeFogTransmittance(vec3 ro, vec3 rd, float maxDist) {
-    if ((uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 0.018 || uSettings.fogParams.z <= 1e-5) {
-        return 1.0;
-    }
-    // Keep foreground & mid-ground dark surfaces contrasty (never wash floors into flat grey-beige soup)
-    float d = max(0.0, min(maxDist, 42.0) - 6.0);
-    float midY = ro.y + rd.y * (min(maxDist, 42.0) * 0.5);
-    float sigma = uSettings.fogParams.x * exp(-max(0.0, midY - 0.35) * (uSettings.fogParams.y * 1.5));
-    return exp(-d * sigma * 0.24);
-}
-
 vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint rng) {
     if ((uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 1e-5 || uSettings.fogParams.z <= 1e-5) {
         return vec3(0.0);
@@ -267,7 +256,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     uint cacheRecordCell = 0u;
     vec3 suffixThroughput = vec3(1.0);
     vec3 suffixRadiance = vec3(0.0);
-    float cacheLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    float cacheLMax = preExposureLMax();
 
     // Opaque diffuse paths keep exact maxBounces depth (0 ms cost on Sponza/Jungle),
     // while refractive glass/water/SSS/mirror chains extend up to +4 delta steps so rays cleanly exit geometry.
@@ -722,9 +711,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     }
 
     if (recordCacheSample && isFiniteVec3(suffixRadiance)) {
-        // Store pre-exposed diffuse irradiance E/(pi*Lmax) in [0, 20] quantized by *4096 (12-bit shadow precision, overflow-proof up to >52K hits/cell/frame)
-        vec3 cachePre = clamp(max(vec3(0.0), suffixRadiance) / cacheLMax, vec3(0.0), vec3(20.0));
-        uvec3 qRad = uvec3(cachePre * 4096.0 + 0.5);
+        // Store pre-exposed diffuse irradiance E/(pi*Lmax) using canonical RAD_CACHE_QUANT / RAD_CACHE_MAX from common.glsl
+        vec3 cachePre = clamp(max(vec3(0.0), suffixRadiance) / cacheLMax, vec3(0.0), vec3(RAD_CACHE_MAX));
+        uvec3 qRad = uvec3(cachePre * RAD_CACHE_QUANT + 0.5);
         atomicAdd(radCache[cacheRecordCell].accumR, qRad.r);
         atomicAdd(radCache[cacheRecordCell].accumG, qRad.g);
         atomicAdd(radCache[cacheRecordCell].accumB, qRad.b);
@@ -903,11 +892,7 @@ void main() {
         surf.metallic = gAlb.a;
         surf.normal = surfN;
         surf.emissive = mat.emissive.rgb * mat.emissive.w;
-        bool isSpecularLike = (mat.transmission > 0.25)
-                           || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
-                           || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(mat.baseColor.rgb) < 0.15)
-                           || (length(surf.emissive) > 0.1)
-                           || (mat.subsurfaceColor.w > 0.25);
+        bool isSpecularLike = isSpecularLikeMaterial(mat, surf.metallic, surf.roughness, mat.baseColor.rgb, surf.emissive);
         vec3 T, B;
         buildONB(surfN, T, B);
         surf.albedo = isSpecularLike ? mat.baseColor.rgb : gAlb.rgb;
@@ -932,16 +917,12 @@ void main() {
         vec3 specTotal = (imageLoad(uDirectSpec, px).rgb + emitContrib) * fogTrans + (splitVolForRR ? vec3(0.0) : volContrib);
         float specHitT = 0.0;
 
-        float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        float lMax = preExposureLMax();
         bool isTransmissive = (mat.transmission > 0.05);
         bool isSubsurface = (!isTransmissive && mat.subsurfaceColor.w > 0.15);
         bool isTransOrDelta = isTransmissive || isSubsurface;
-        // Route smooth/clearcoat/transmissive AND metallic cloth embroidery (roughness 0.45-0.65, flags <= 0.15)
-        // into dedicated GGX VNDF uSpecRaw; eliminates cosine-vs-GGX specular firefly blotches on gold curtain weave.
-        bool isCloth = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.15);
-        bool needsSpecularRay = isTransOrDelta || (mat.clearcoat > 0.25)
-                             || (isCloth && surf.metallic > 0.35 && surf.roughness < 0.68)
-                             || (mat.flags <= 0.15 && ((surf.metallic > 0.35 && surf.roughness < 0.42) || surf.roughness < 0.18));
+        bool isCloth = isClothMaterial(mat);
+        bool needsSpecularRay = needsDedicatedSpecularRay(mat, surf.metallic, surf.roughness);
 
         // 1. Specular / Refraction / SSS Secondary Ray -> uSpecRaw
         if (needsSpecularRay) {

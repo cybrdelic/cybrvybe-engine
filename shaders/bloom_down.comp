@@ -28,7 +28,7 @@ vec3 karisPrefilter(vec3 c) {
 
 vec3 sampleSrc(vec2 uv) {
     if (pc.mipLevel == 0) {
-        float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        float preLMax = preExposureLMax();
         if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
             vec3 c = max(vec3(0.0), texture(uDlssOutputSampler, uv).rgb);
             if ((uSettings.flags & RF_DLSS_RR) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u) {

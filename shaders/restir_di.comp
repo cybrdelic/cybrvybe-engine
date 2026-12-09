@@ -115,11 +115,7 @@ void main() {
     surf.metallic = gAlb.a;
     surf.normal = surfN;
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
-    bool isSpecularLike = (mat.transmission > 0.25)
-                       || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
-                       || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(mat.baseColor.rgb) < 0.15)
-                       || (length(surf.emissive) > 0.1)
-                       || (mat.subsurfaceColor.w > 0.25);
+    bool isSpecularLike = isSpecularLikeMaterial(mat, surf.metallic, surf.roughness, mat.baseColor.rgb, surf.emissive);
     surf.albedo = isSpecularLike ? mat.baseColor.rgb : gAlb.rgb;
     vec3 T, B;
     buildONB(surfN, T, B);
@@ -237,7 +233,7 @@ void main() {
         // PASS 1: Local Spatial Reuse + Separate Analytical Sun Split
         vec3 directDiff = vec3(0.0);
         vec3 directSpec = vec3(0.0);
-        float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+        float lMax = preExposureLMax();
         float emissiveFireflyCap = min(uSettings.fireflyClamp, 12.0 * lMax);
 
         if (hasEmissive) {
@@ -332,10 +328,7 @@ void main() {
             vec3 L, hdrRad;
             float diskW;
             if (sampleAuthoredDiffuseDiskRIS(diskSeed, 12u, L, hdrRad, diskW)) {
-                bool isClothDi = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.15);
-                bool needsSpecularRay = (mat.clearcoat > 0.25)
-                    || (isClothDi && surf.metallic > 0.35 && surf.roughness < 0.68)
-                    || (mat.flags <= 0.15 && ((surf.metallic > 0.35 && surf.roughness < 0.42) || surf.roughness < 0.18));
+                bool needsSpecularRay = needsDedicatedSpecularRay(mat, surf.metallic, surf.roughness);
                 float ng = dot(geomN, L);
                 float ns = dot(surfN, L);
                 if (ng > 0.0 && ns > 0.0 && traceShadow(offsetPos, L, 499.0)) {

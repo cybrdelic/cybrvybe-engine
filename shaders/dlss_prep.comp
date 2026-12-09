@@ -69,7 +69,7 @@ void main() {
     vec4 mot  = imageLoad(uMotionId, px);
     bool isSky = (gpos.w <= 0.0) || (nd.w > 900.0);
 
-    float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    float lMax = preExposureLMax();
     float invLMax = 1.0 / lMax;
 
     vec3 colorHDR;

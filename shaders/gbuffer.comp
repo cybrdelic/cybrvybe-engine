@@ -68,11 +68,7 @@ void main() {
         surf = resolveSurface(mat, hit, V);
     }
 
-    bool isSpecularLike = (mat.transmission > 0.25)
-                       || (mat.albedoTex < 0 && surf.metallic > 0.7 && surf.roughness < 0.22)
-                       || (mat.clearcoat > 0.35 && mat.clearcoatRoughness < 0.08 && luminance(surf.albedo) < 0.15)
-                       || (length(surf.emissive) > 0.1)
-                       || (mat.subsurfaceColor.w > 0.25);
+    bool isSpecularLike = isSpecularLikeMaterial(mat, surf.metallic, surf.roughness, surf.albedo, surf.emissive);
     vec3 primaryAlbedo = isSpecularLike ? vec3(1.0) : max(vec3(0.002), surf.albedo);
 
     vec4 prevClip = uCam.prevViewProj * vec4(hit.prevWorldPos, 1.0);
