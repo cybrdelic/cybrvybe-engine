@@ -27,22 +27,74 @@ layout(set = 1, binding = 17, rgba32f) uniform image2D uSpecRaw;
 // Ultra-Lean Real-Time Diffuse GI + Radiance Cache Kernel (Zorah Split Mode)
 // Specular/Glass/SSS lives in pathtrace_spec.comp, Volumetrics in volumetrics.comp, Reference in pathtrace_ref.comp.
 void main() {
-    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
-    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+    ivec2 tid = ivec2(gl_GlobalInvocationID.xy);
+    bool isDlssRR    = (uSettings.flags & RF_DLSS_RR) != 0u;
+    bool useRestirGI = (uSettings.flags & RF_RESTIR_GI) != 0u;
+    bool useRadCache = (uSettings.flags & RF_RADIANCE_CACHE) != 0u;
+    bool isChecker   = isDlssRR && useRestirGI;
+
+    ivec2 px = tid;
+    if (isChecker) {
+        int halfW = (int(uSettings.width) + 1) >> 1;
+        if (tid.x >= halfW || tid.y >= int(uSettings.height)) return;
+        int parity = int((uint(tid.y) + uSettings.frameIndex) & 1u);
+        px = ivec2(tid.x * 2 + parity, tid.y);
+
+        // Initialize the paired UNTRACED checkerboard pixel (0 rays!) for race-free ReSTIR-GI / bilateral fill
+        ivec2 px2 = ivec2(tid.x * 2 + (parity ^ 1), tid.y);
+        if (px2.x < int(uSettings.width)) {
+            uint idx2 = uint(px2.y) * uSettings.width + uint(px2.x);
+            vec4 gpos2 = imageLoad(uGPosDepth, px2);
+            GIReservoirGPU r2;
+            r2.samplePosLen  = vec4(0.0);
+            r2.sampleNormalW = vec4(0.0, 1.0, 0.0, 0.0);
+            r2.radiancePHat  = vec4(0.0);
+            if (gpos2.w <= 0.0) {
+                vec3 skyRd2 = normalize(gpos2.xyz);
+                vec3 skyCol2 = evalSkyAtmosphere(skyRd2, true);
+                if (!isFiniteVec3(skyCol2)) skyCol2 = vec3(0.0);
+                r2.samplePosLen  = vec4(uCam.position.xyz + skyRd2 * 500.0, 0.0);
+                r2.sampleNormalW = vec4(-skyRd2, 0.0);
+                r2.radiancePHat  = vec4(skyCol2, 0.0);
+                r2.meta          = vec4(0.0, 1000.0, 1000.0, 2.0);
+            } else {
+                vec4 gmot2 = imageLoad(uMotionId, px2);
+                vec4 ggnd2 = imageLoad(uGGeomNormal, px2);
+                vec4 gAlb2 = imageLoad(uAlbedo, px2);
+                uint matId2; bool ff2;
+                unpackPrimaryHitMeta(gmot2.w, matId2, ff2);
+                MaterialGPU m2 = materials[matId2];
+                bool needSpec2 = needsDedicatedSpecularRay(m2, gAlb2.a, ggnd2.w);
+                bool hasDiff2 = (m2.transmission < 0.25 && m2.subsurfaceColor.w < 0.25)
+                             && (gAlb2.a < 0.90 || (!needSpec2 && ggnd2.w >= 0.28));
+                if (!hasDiff2) {
+                    r2.meta = vec4(0.0, gpos2.w, 100.0, 0.0);
+                } else {
+                    bool isDyn2 = (gmot2.z < 0.0);
+                    bool directCF2 = !isDyn2 && (isClothMaterial(m2) || m2.flags > 0.20);
+                    // bit 3 (8.0) = untraced direct cloth/foliage; bit 4 (16.0) = untraced ReSTIR-GI diffuse
+                    r2.meta = vec4(0.0, gpos2.w, 100.0, directCF2 ? 8.0 : 16.0);
+                }
+            }
+            giResCurr[idx2] = r2;
+        }
+        if (px.x >= int(uSettings.width)) return;
+    } else {
+        if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+    }
 
     uint idx = uint(px.y) * uSettings.width + uint(px.x);
     uint seed = uint(px.x) * 1973u + uint(px.y) * 9277u + uSettings.frameIndex * 26699u + 17u;
     pcgHash(seed);
 
-    bool isDlssRR    = (uSettings.flags & RF_DLSS_RR) != 0u;
-    bool useRestirGI = (uSettings.flags & RF_RESTIR_GI) != 0u;
-    bool useRadCache = (uSettings.flags & RF_RADIANCE_CACHE) != 0u;
-
     // Hardware 8x4 warp-aligned cache scheduling (32 threads/warp share isCacheQuery -> 7/8 warps retire in 1 ray without SIMD stall!)
     // Randomized per-frame via prime frame hash so there are zero static tile patterns under DLSS-RR.
-    uvec2 cCoord = isDlssRR ? uvec2(px.x >> 3u, px.y >> 2u) : (uvec2(px) >> 3u);
+    uvec2 cCoord = isChecker ? uvec2(tid.x >> 3u, tid.y >> 2u)
+                             : (isDlssRR ? uvec2(px.x >> 3u, px.y >> 2u) : (uvec2(px) >> 3u));
     uint tileHash = (cCoord.x * 73856093u) ^ (cCoord.y * 19349663u) ^ (uSettings.frameIndex * 83492791u);
-    uint qMask = (uSettings.frameIndex >= 16u) ? 7u : 3u;
+    // Keep total screen radCache training rate at 12.5% steady-state even at half-width checkerboard (25% of 50% = 12.5%!)
+    uint qMask = isChecker ? ((uSettings.frameIndex >= 16u) ? 3u : 1u)
+                           : ((uSettings.frameIndex >= 16u) ? 7u : 3u);
     bool isCacheQuery = useRadCache && (uSettings.frameIndex >= 6u) && ((tileHash & qMask) != 0u);
 
     vec4 gpos = imageLoad(uGPosDepth, px);
@@ -191,18 +243,11 @@ void main() {
                                  ? (wrsWSum / (wrsR.samplePosLen.w * wrsR.radiancePHat.w)) : 0.0;
             giResCurr[idx] = wrsR;
         } else {
-            if (useRestirGI) {
-                GIReservoirGPU passR;
-                passR.samplePosLen = vec4(0.0);
-                passR.sampleNormalW = vec4(0.0, 1.0, 0.0, 0.0);
-                passR.radiancePHat = vec4(0.0);
-                passR.meta = vec4(0.0, hitT, minHitT, 4.0);
-                giResCurr[idx] = passR;
-            }
             vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
             float invN = 1.0 / float(nGiRays);
             vec3 giContrib = giSum * invN;
             vec3 roughSpecGI = roughSpecSum * invN;
+            vec3 storedRoughSpec = vec3(0.0);
             if (dot(roughSpecGI, roughSpecGI) > 1e-10 && isFiniteVec3(roughSpecGI)) {
                 float localDiffE = max(0.0, luminance(diffDirect + giContrib));
                 float maxSpecRatio = mix(0.42, 0.10, smoothstep(0.22, 0.82, surf.roughness));
@@ -210,10 +255,19 @@ void main() {
                 float rsCap = min(uSettings.fireflyClamp, isDlssRR ? dlssCap : (12.0 * lMax));
                 float rsLum = fireflyMetric(roughSpecGI);
                 if (rsLum > rsCap) roughSpecGI *= (rsCap / rsLum);
+                storedRoughSpec = roughSpecGI * fogTrans;
                 vec4 curSpec = imageLoad(uSpecRaw, px);
-                vec3 newSpec = curSpec.rgb + roughSpecGI * fogTrans;
+                vec3 newSpec = curSpec.rgb + storedRoughSpec;
                 float outSpecT = isDlssRR ? curSpec.w : ((surf.roughness < 0.35) ? minHitT : curSpec.w);
                 imageStore(uSpecRaw, px, vec4(isFiniteVec3(newSpec) ? newSpec : curSpec.rgb, outSpecT));
+            }
+            if (useRestirGI) {
+                GIReservoirGPU passR;
+                passR.samplePosLen = vec4(0.0);
+                passR.sampleNormalW = vec4(0.0, 1.0, 0.0, 0.0);
+                passR.radiancePHat = vec4(storedRoughSpec, 0.0); // carries indirect rough-spec/sheen for checkerboard cloth fill!
+                passR.meta = vec4(0.0, hitT, minHitT, 4.0);
+                giResCurr[idx] = passR;
             }
             vec3 totalDiff = (diffDirect + giContrib) * fogTrans;
             vec3 demod = totalDiff / max(vec3(0.002), gAlb.rgb);

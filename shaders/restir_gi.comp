@@ -16,7 +16,7 @@ layout(push_constant) uniform ReSTIRGIPC {
     int pass; // 0 = Temporal GI Reuse, 1 = Spatial GI Reuse + Visibility + Diffuse Combine -> uRawRadiance
 } pc;
 
-layout(set = 1, binding = 0, rgba32f)  uniform writeonly image2D uRawRadiance;
+layout(set = 1, binding = 0, rgba32f)  uniform image2D uRawRadiance;
 layout(set = 1, binding = 1, rgba16f)  uniform readonly image2D uAlbedo;
 layout(set = 1, binding = 2, rgba32f)  uniform readonly image2D uNormalDepth;
 layout(set = 1, binding = 3, rgba32f)  uniform readonly image2D uMotionId;
@@ -104,6 +104,7 @@ GIReservoirGPU runSpatialGIReuse(
     // Under DLSS-RR, Pass 0 (Temporal) is skipped (0.0 temporal correlation -> zero moving noise/fireflies!).
     // Pass 1 runs ONE single temporally-independent wide-ring spatial RIS pass (4 fresh candidates static / 6 dynamic)
     // reading directly from pathtrace.comp's fresh giResCurr -> <0.3% neighbor overlap (0 clouds) & 0 dark-alcove white boiling!
+    bool isCheckerUntraced = isDlssRR && (Mc <= 0.0);
     int maxTries = isDlssRR ? (isDynPix ? 8 : 6) : 3;
     int targetQ  = isDlssRR ? (isDynPix ? 4 : 3) : 3;
 
@@ -115,12 +116,13 @@ GIReservoirGPU runSpatialGIReuse(
     int qCount = 0;
     float M_sum_n = 0.0;
 
+    // Sample wide uncorrelated spatial ring first (zero 1-px cluster correlation -> zero DLSS-RR boiling/clouds!)
     for (int tries = 0; tries < maxTries && qCount < targetQ; ++tries) {
         float ang = isDlssRR ? (rand01(seed) * TWO_PI) : (baseAng + float(tries) * (TWO_PI / float(targetQ)));
         float radMin, radScale;
         if (isDlssRR) {
-            radMin   = isCloth ? 1.5 : (isDynPix ? 3.0 : 5.0);
-            radScale = isCloth ? 5.0 : (isDynPix ? 8.0 : 14.0);
+            radMin   = isCloth ? 3.5 : (isDynPix ? 4.0 : 6.5);
+            radScale = isCloth ? 8.5 : (isDynPix ? 10.0 : 18.0);
         } else {
             radMin   = 1.0;
             radScale = isCloth ? 2.0 : 2.5;
@@ -128,6 +130,12 @@ GIReservoirGPU runSpatialGIReuse(
         float rad = radMin + (isDlssRR ? sqrt(rand01(seed)) : fract(bn0.y + float(tries) * 0.61803399)) * radScale;
         ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
         if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+        // Snap spatial probe to traced checkerboard parity under DLSS-RR so 100% of probes land on valid traced reservoirs!
+        if (isDlssRR) {
+            if (((uint(q.x) + uint(q.y) + uSettings.frameIndex) & 1u) != 0u) {
+                q.x += (q.x + 1 < int(uSettings.width)) ? 1 : -1;
+            }
+        }
         if (q == px) continue;
 
         vec4 qGeom = imageLoad(uGGeomNormal, q);
@@ -142,7 +150,7 @@ GIReservoirGPU runSpatialGIReuse(
 
         uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
         GIReservoirGPU qr = readPrev ? giResPrev[qIdx] : giResCurr[qIdx];
-        if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 6u) != 0u) continue;
+        if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 30u) != 0u) continue;
 
         qr.samplePosLen.w = min(qr.samplePosLen.w, isDlssRR ? 6.0 : 4.0);
         qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
@@ -159,6 +167,36 @@ GIReservoirGPU runSpatialGIReuse(
         qResArr[qCount]   = qr;
         M_sum_n += qr.samplePosLen.w;
         qCount++;
+    }
+
+    // Fallback ONLY when an untraced pixel on a thin molding/corner found 0 wide-ring neighbors: check 1-px traced cardinals
+    if (isCheckerUntraced && qCount == 0) {
+        const ivec2 cardOff[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+        int startC = int(seed & 3u);
+        for (int ci = 0; ci < 4 && qCount < 1; ++ci) {
+            ivec2 q = px + cardOff[(startC + ci) & 3];
+            if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+            vec4 qGeom = imageLoad(uGGeomNormal, q);
+            if (dot(geomN, qGeom.xyz) < 0.65) continue;
+            vec4 qPos = imageLoad(uGPosDepth, q);
+            if (qPos.w <= 0.0 || abs(posDepth.w - qPos.w) > max(0.12, posDepth.w * 0.04)) continue;
+            uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
+            GIReservoirGPU qr = readPrev ? giResPrev[qIdx] : giResCurr[qIdx];
+            if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 30u) != 0u) continue;
+            vec4 qMot = imageLoad(uMotionId, q);
+            if ((qMot.z < 0.0) != isDynPix) continue;
+            qr.samplePosLen.w = min(qr.samplePosLen.w, 6.0);
+            qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
+            uint qMatId; bool qFF;
+            unpackPrimaryHitMeta(qMot.w, qMatId, qFF);
+            qPosArr[qCount]   = qPos.xyz;
+            qSurfNArr[qCount] = imageLoad(uNormalDepth, q).xyz;
+            qGeomNArr[qCount] = qGeom.xyz;
+            qFlagsArr[qCount] = materials[qMatId].flags;
+            qResArr[qCount]   = qr;
+            M_sum_n += qr.samplePosLen.w;
+            qCount++;
+        }
     }
 
     if (qCount > 0 && M_sum_n > 0.0) {
@@ -287,6 +325,100 @@ void main() {
         return;
     }
 
+    // Untraced checkerboard direct cloth/foliage (bit 3): pick ONE uncorrelated wide-ring traced neighbor's indirect GI
+    // (zero 5-px '+' spatial correlation -> zero DLSS-RR sparkle/sequin artifacts!) + own 100% full-res direct light!
+    if ((metaFlags & 8u) != 0u) {
+        if (pc.pass >= 1) {
+            vec4 posDepth = imageLoad(uGPosDepth, px);
+            vec4 gnd = imageLoad(uGGeomNormal, px);
+            vec4 gAlb = imageLoad(uAlbedo, px);
+            vec3 geomN = gnd.xyz;
+            uint cSeed = uint(px.x) * 4099u + uint(px.y) * 7919u + uSettings.frameIndex * 31337u + 97u;
+            pcgHash(cSeed);
+
+            vec3 chosenInd = vec3(0.0);
+            vec3 chosenRoughSpec = vec3(0.0);
+            float chosenHitT = 100.0;
+            bool found = false;
+
+            // Try 10 uncorrelated wide-ring traced neighbors (rad 4.5..14.0 px) matching depth & orientation -> zero curtain boiling!
+            for (int tries = 0; tries < 10; ++tries) {
+                float ang = rand01(cSeed) * TWO_PI;
+                float rad = 4.5 + sqrt(rand01(cSeed)) * 9.5;
+                ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
+                if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+                if (((uint(q.x) + uint(q.y) + uSettings.frameIndex) & 1u) != 0u) {
+                    q.x += (q.x + 1 < int(uSettings.width)) ? 1 : -1;
+                }
+                uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
+                GIReservoirGPU qr = giResCurr[qIdx];
+                if ((uint(qr.meta.w + 0.5) & 4u) == 0u) continue;
+                vec4 qPos = imageLoad(uGPosDepth, q);
+                if (qPos.w <= 0.0) continue;
+                float relD = abs(qPos.w - posDepth.w) / max(0.30, min(posDepth.w, qPos.w));
+                if (relD > 0.16) continue;
+                vec3 qGeom = imageLoad(uGGeomNormal, q).xyz;
+                if (dot(geomN, qGeom) < 0.45) continue;
+
+                vec4 qRaw = imageLoad(uRawRadiance, q);
+                vec3 qDir = imageLoad(uDirectRadiance, q).rgb;
+                vec3 qAlb = imageLoad(uAlbedo, q).rgb;
+                vec3 qViewRd = normalize(qPos.xyz - uCam.position.xyz);
+                float qFog = computeFogTransmittance(uCam.position.xyz, qViewRd, qPos.w);
+                vec3 qDirDemod = (qDir * qFog) / max(vec3(0.002), qAlb);
+                vec3 qIndDemod = max(vec3(0.0), qRaw.rgb - qDirDemod);
+                if (isFiniteVec3(qIndDemod)) {
+                    chosenInd = qIndDemod;
+                    chosenRoughSpec = qr.radiancePHat.rgb;
+                    chosenHitT = qRaw.w;
+                    found = true;
+                    break;
+                }
+            }
+
+            // Fallback: 1 random cardinal traced neighbor (thin silhouette edges / 1-px leaf tips)
+            if (!found) {
+                const ivec2 cardOff[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
+                int s0 = int(cSeed & 3u);
+                for (int k = 0; k < 4; ++k) {
+                    ivec2 q = px + cardOff[(s0 + k) & 3];
+                    if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+                    uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
+                    GIReservoirGPU qr = giResCurr[qIdx];
+                    if ((uint(qr.meta.w + 0.5) & 4u) == 0u) continue;
+                    vec4 qPos = imageLoad(uGPosDepth, q);
+                    if (qPos.w <= 0.0) continue;
+                    vec4 qRaw = imageLoad(uRawRadiance, q);
+                    vec3 qDir = imageLoad(uDirectRadiance, q).rgb;
+                    vec3 qAlb = imageLoad(uAlbedo, q).rgb;
+                    vec3 qViewRd = normalize(qPos.xyz - uCam.position.xyz);
+                    float qFog = computeFogTransmittance(uCam.position.xyz, qViewRd, qPos.w);
+                    vec3 qDirDemod = (qDir * qFog) / max(vec3(0.002), qAlb);
+                    vec3 qIndDemod = max(vec3(0.0), qRaw.rgb - qDirDemod);
+                    if (isFiniteVec3(qIndDemod)) {
+                        chosenInd = qIndDemod;
+                        chosenRoughSpec = qr.radiancePHat.rgb;
+                        chosenHitT = qRaw.w;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+
+            if (dot(chosenRoughSpec, chosenRoughSpec) > 1e-10 && isFiniteVec3(chosenRoughSpec)) {
+                vec4 curSpec = imageLoad(uSpecRaw, px);
+                vec3 newSpec = curSpec.rgb + chosenRoughSpec;
+                imageStore(uSpecRaw, px, vec4(isFiniteVec3(newSpec) ? newSpec : curSpec.rgb, curSpec.w));
+            }
+            vec3 viewRd = normalize(posDepth.xyz - uCam.position.xyz);
+            float fogT = computeFogTransmittance(uCam.position.xyz, viewRd, posDepth.w);
+            vec3 selfDirDemod = (imageLoad(uDirectRadiance, px).rgb * fogT) / max(vec3(0.002), gAlb.rgb);
+            vec3 outDiff = selfDirDemod + chosenInd;
+            imageStore(uRawRadiance, px, vec4(isFiniteVec3(outDiff) ? outDiff : vec3(0.0), chosenHitT));
+        }
+        return;
+    }
+
     vec4 posDepth = imageLoad(uGPosDepth, px);
     vec4 nd = imageLoad(uNormalDepth, px);
     vec4 gnd = imageLoad(uGGeomNormal, px);
@@ -387,7 +519,7 @@ void main() {
         vec4 gAlb = imageLoad(uAlbedo, px);
         vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
 
-        if (r.samplePosLen.w <= 0.0) {
+        if (r.samplePosLen.w <= 0.0 && (metaFlags & 16u) == 0u) {
             vec3 outD = diffDirect / max(vec3(0.002), gAlb.rgb);
             imageStore(uRawRadiance, px, vec4(isFiniteVec3(outD) ? outD : vec3(0.0), 100.0));
             return;
