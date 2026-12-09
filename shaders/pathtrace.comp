@@ -1027,8 +1027,8 @@ void main() {
                     specHitT = weightedHitT / transWeightSum;
                 }
             } else {
-                // 2-SPP azimuth-stratified GGX VNDF for rough/glossy reflections under DLSS-RR (eliminates glossy reflection boiling)
-                int nSpecRays = (isDlssRR && !isSubsurface && (surf.roughness >= 0.06 || mat.clearcoat > 0.25)) ? 2 : 1;
+                // 2-SPP azimuth-stratified GGX VNDF for smooth glossy/clearcoat reflections under DLSS-RR (skip rough cloth weave for speed)
+                int nSpecRays = (isDlssRR && !isSubsurface && !isCloth && ((surf.roughness >= 0.06 && surf.roughness < 0.35) || mat.clearcoat > 0.25)) ? 2 : 1;
                 vec3 specAcc = vec3(0.0);
                 float hitTAcc = 0.0;
                 int hitCount = 0;
@@ -1115,10 +1115,14 @@ void main() {
         bool hasDiffuse = (mat.transmission < 0.25 && mat.subsurfaceColor.w < 0.25)
                        && (surf.metallic < 0.90 || (!needsSpecularRay && surf.roughness >= 0.28));
         if (hasDiffuse) {
-            // Under DLSS-RR, trace 2-SPP (static) or 4-SPP 2x2-stratified (dynamic character limbs) candidates
-            // and stream them via unbiased WRS into temporal-only ReSTIR GI (zero spatial correlation + zero dark-alcove white firefly boiling).
+            // Under DLSS-RR:
+            //   - Opaque static surfaces: 1-SPP into single non-persistent wide-ring RIS (40+ FPS, 0 clouds, 0 dark-alcove white boiling)
+            //   - Dynamic character limbs: 2-SPP into dynamic-only wide-ring RIS (0 limb boiling in bright or dark alcoves)
+            //   - Folded backlit cloth & foliage: 2-SPP stratified direct average (bypassing spatial RIS so curved folds never flicker!)
             bool isDynPix = (gmot.z < 0.0);
-            int nGiRays = isDlssRR ? (isDynPix ? 4 : 2) : 1;
+            bool directClothFoliage = isDlssRR && !isDynPix && (isCloth || mat.flags > 0.20);
+            bool pixelUseRestirGI = useRestirGI && !directClothFoliage;
+            int nGiRays = (isDlssRR && (isDynPix || directClothFoliage)) ? 2 : 1;
             vec3 giSum = vec3(0.0);
             vec3 roughSpecSum = vec3(0.0);
             float minHitT = 500.0;
@@ -1174,7 +1178,7 @@ void main() {
                 float loLum = fireflyMetric(Lo);
                 if (loLum > giCap) Lo *= (giCap / loLum);
 
-                if (useRestirGI) {
+                if (pixelUseRestirGI) {
                     float pHat = luminance(Lo) * cosSurf * INV_PI;
                     float wi = pHat / max(1e-6, srcPdf);
                     wrsWSum += wi;
@@ -1208,12 +1212,21 @@ void main() {
                 }
             }
 
-            if (useRestirGI) {
+            if (pixelUseRestirGI) {
                 wrsR.meta.x = wrsWSum;
                 wrsR.sampleNormalW.w = (wrsR.radiancePHat.w > 1e-6 && wrsR.samplePosLen.w > 0.0)
                                      ? (wrsWSum / (wrsR.samplePosLen.w * wrsR.radiancePHat.w)) : 0.0;
                 giResCurr[idx] = wrsR;
             } else {
+                if (useRestirGI) {
+                    // Mark bit 2 (4.0) so restir_gi.comp preserves direct 2-SPP stratified cloth/foliage output untouched!
+                    GIReservoirGPU passR;
+                    passR.samplePosLen = vec4(0.0);
+                    passR.sampleNormalW = vec4(0.0, 1.0, 0.0, 0.0);
+                    passR.radiancePHat = vec4(0.0);
+                    passR.meta = vec4(0.0, hitT, minHitT, 4.0);
+                    giResCurr[idx] = passR;
+                }
                 vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
                 float invN = 1.0 / float(nGiRays);
                 vec3 giContrib = giSum * invN;

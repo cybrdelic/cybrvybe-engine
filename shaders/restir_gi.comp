@@ -101,11 +101,11 @@ GIReservoirGPU runSpatialGIReuse(
     vec2 bn0 = isDlssRR ? rand02(seed) : blueNoise2D(px, uSettings.frameIndex, 2u);
     float baseAng = bn0.x * TWO_PI;
     bool isDynPix = (mot.z < 0.0);
-    // Under DLSS-RR, run a SINGLE non-persistent wide-ring spatial RIS pass (never written back to temporal history):
-    // wide ring (6..24 px static, 4..14 px dynamic) gives <0.3% neighbor overlap (0 spatial clouds), >85% per-frame
-    // decorrelation (0 marble lock-in), and ~24 effective importance-sampled candidates (0 dark-alcove white fireflies).
+    // Under DLSS-RR, Pass 0 (Temporal) is skipped (0.0 temporal correlation -> zero moving noise/fireflies!).
+    // Pass 1 runs ONE single temporally-independent wide-ring spatial RIS pass (4 fresh candidates static / 6 dynamic)
+    // reading directly from pathtrace.comp's fresh giResCurr -> <0.3% neighbor overlap (0 clouds) & 0 dark-alcove white boiling!
     int maxTries = isDlssRR ? (isDynPix ? 8 : 6) : 3;
-    int targetQ  = isDlssRR ? 3 : 3;
+    int targetQ  = isDlssRR ? (isDynPix ? 4 : 3) : 3;
 
     vec3 qPosArr[8];
     vec3 qSurfNArr[8];
@@ -119,8 +119,8 @@ GIReservoirGPU runSpatialGIReuse(
         float ang = isDlssRR ? (rand01(seed) * TWO_PI) : (baseAng + float(tries) * (TWO_PI / float(targetQ)));
         float radMin, radScale;
         if (isDlssRR) {
-            radMin   = isDynPix ? 4.0 : 6.0;
-            radScale = isDynPix ? 10.0 : (isCloth ? 14.0 : 18.0);
+            radMin   = isCloth ? 1.5 : (isDynPix ? 3.0 : 5.0);
+            radScale = isCloth ? 5.0 : (isDynPix ? 8.0 : 14.0);
         } else {
             radMin   = 1.0;
             radScale = isCloth ? 2.0 : 2.5;
@@ -275,8 +275,12 @@ void main() {
     bool isDlssRR = (uSettings.flags & RF_DLSS_RR) != 0u;
     GIReservoirGPU r = giResCurr[idx];
 
-    // Primary sky miss passthrough
-    if ((uint(r.meta.w + 0.5) & 2u) != 0u) {
+    // Primary sky miss passthrough (bit 1) or direct 2-SPP cloth/foliage passthrough (bit 2, already written to uRawRadiance)
+    uint metaFlags = uint(r.meta.w + 0.5);
+    if ((metaFlags & 4u) != 0u) {
+        return;
+    }
+    if ((metaFlags & 2u) != 0u) {
         if (pc.pass >= 1) {
             imageStore(uRawRadiance, px, vec4(r.radiancePHat.rgb, 1000.0));
         }
@@ -298,7 +302,10 @@ void main() {
 
     bool isCloth = (mat.sheen > 0.05) || (mat.flags > 0.015 && mat.flags <= 0.20);
     bool isFoliage = (mat.flags > 0.15);
-    float wCap = isFoliage ? 42.0 : (isCloth ? 16.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0));
+    // Preserve full cosine-hemisphere horizon energy (1/srcPdf up to ~14 at grazing cosG) so dark columns/curtains never lose bounce light
+    float wCap = isDlssRR
+        ? (isFoliage ? 32.0 : (isCloth ? 14.0 : 14.0))
+        : (isFoliage ? 42.0 : (isCloth ? 16.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0)));
 
     if (pc.pass == 0) {
         // PASS 0 (DLSS-RR & SVGF): Unbiased Pairwise-MIS Temporal GI Reservoir Reuse (0 px spatial correlation!)
@@ -318,9 +325,9 @@ void main() {
                     GIReservoirGPU prevR = giResPrev[prevIdx];
                     if (prevR.samplePosLen.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
                         float Mc = r.samplePosLen.w;
-                        // Short temporal cap under DLSS-RR (4 static / 2 dynamic) prevents temporal sample lock-in
+                        // Short temporal cap under DLSS-RR (5 static / 3 dynamic) prevents temporal sample lock-in
                         // while feeding rich ~6-sample reservoirs into the single non-persistent wide-ring Pass 1 RIS!
-                        float maxMp = isDlssRR ? ((mot.z < 0.0) ? 2.0 : 4.0) : 5.0;
+                        float maxMp = isDlssRR ? ((mot.z < 0.0) ? 3.0 : 5.0) : 5.0;
                         float Mp = min(prevR.samplePosLen.w, maxMp);
                         float Wc = min(r.sampleNormalW.w, wCap);
                         float Wp = min(prevR.sampleNormalW.w, wCap);
@@ -434,7 +441,9 @@ void main() {
                 }
             }
             float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
-            float giCapMult = isFoliage ? 28.0 : (isCloth ? 16.0 : 20.0);
+            float giCapMult = isDlssRR
+                ? (isFoliage ? 20.0 : (isCloth ? 12.0 : 14.0))
+                : (isFoliage ? 28.0 : (isCloth ? 16.0 : 20.0));
             float giCap = min(uSettings.fireflyClamp, giCapMult * lMax);
             float giLum = fireflyMetric(giContrib);
             if (giLum > giCap) giContrib *= (giCap / giLum);

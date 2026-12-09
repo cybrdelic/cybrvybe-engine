@@ -117,10 +117,10 @@ void main() {
                 }
             }
             if (nbW >= 3.0) {
-                // Trimmed mean + luminance-proportional floor kills isolated 1-px diffuse & specular fireflies even in deep dark corners
+                // Energy-preserving diffuse outlier clamp (kills only extreme >4.5x fireflies; preserves full indirect bounce brightness!)
                 float dTrim = (dSum - dMax1) / max(1.0, nbW - 1.0);
-                float dFloor = 0.0025 + 0.15 * dTrim;
-                float dCap = max(dTrim * 1.85 + dFloor, min(dMax2 * 1.12 + dFloor, dTrim * 2.6 + dFloor * 1.5));
+                float dFloor = 0.012 + 0.20 * dTrim;
+                float dCap = max(dTrim * 4.5 + dFloor, dMax2 * 1.35 + dFloor);
                 float cdL = fireflyMetric(cDiff);
                 if (cdL > dCap) cDiff *= (dCap / cdL);
 
@@ -128,7 +128,7 @@ void main() {
                     float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
                     // Luminance-proportional specular firefly clamp kills 1-px GGX/skin/cloth blotches even in dark shadows
                     float sFloor = 0.002 + 0.14 * dTrim;
-                    float sCap = max(sTrim * 1.8 + sFloor, min(sMax2 * 1.10 + sFloor, sTrim * 2.8 + sFloor * 1.5));
+                    float sCap = max(sTrim * 2.0 + sFloor, min(sMax2 * 1.15 + sFloor, sTrim * 3.0 + sFloor * 1.5));
                     float csL = fireflyMetric(cSpec);
                     if (csL > sCap) cSpec *= (sCap / csL);
                 }
