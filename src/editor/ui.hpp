@@ -12,6 +12,8 @@ class StudioUI {
 public:
     bool visible = true;
     bool debugMode = false;
+    int activeCameraPreset = 0;
+    ShowcaseSceneId lastPresetScene = ShowcaseSceneId::Courtyard;
 
     void draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
               Renderer& renderer, RendererSettings& settings,

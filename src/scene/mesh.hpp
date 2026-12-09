@@ -36,5 +36,12 @@ MeshData createSculptureStand(f32 baseRadius = 0.42f, f32 height = 0.24f);
 MeshData createCurtainRod(f32 width = 2.65f, f32 radius = 0.032f);
 MeshData createCurvedBackdrop(f32 width = 28.0f, f32 depth = 22.0f, f32 backHeight = 9.0f, f32 curveRadius = 4.5f);
 
+// Spectrocity procedural flat-faceted gemstone cuts (exact outward facet normals for spectral dispersion & TIR fire)
+MeshData createBrilliantCutGem(f32 radius = 0.14f);
+MeshData createEmeraldCutGem(f32 radius = 0.14f);
+MeshData createCushionCutGem(f32 radius = 0.14f);
+MeshData createPearCutGem(f32 radius = 0.14f);
+MeshData createPrincessCutGem(f32 radius = 0.14f);
+
 } // namespace procedural
 } // namespace aether

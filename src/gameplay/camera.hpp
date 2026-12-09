@@ -65,6 +65,7 @@ public:
     void applyExposurePreset(int presetIdx); // 0=Sunny-16, 1=GoldenHour, 2=Studio, 3=ShallowBokeh
 
     void applySceneDefaults(const SceneEnvironment& env);
+    void applyCameraPreset(const CameraPreset& preset);
     void setMode(CameraMode newMode);
     void stepOrbitDamping(f32 dt);
     void updateBasis(u32 width, u32 height);

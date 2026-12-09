@@ -753,5 +753,258 @@ MeshData createCurvedBackdrop(f32 width, f32 depth, f32 backHeight, f32 curveRad
     return mesh;
 }
 
+namespace {
+// Append a crisp flat-shaded convex polygon with exact outward winding & per-facet normal
+void appendGemFacet(MeshData& mesh, const std::vector<glm::vec3>& poly, glm::vec3 interiorCenter) {
+    if (poly.size() < 3) return;
+    glm::vec3 centroid(0.0f);
+    for (const auto& p : poly) centroid += p;
+    centroid /= static_cast<f32>(poly.size());
+
+    glm::vec3 n = glm::cross(poly[1] - poly[0], poly[2] - poly[0]);
+    if (glm::dot(n, n) < 1e-12f) return;
+    n = glm::normalize(n);
+
+    bool flip = (glm::dot(n, centroid - interiorCenter) < 0.0f);
+    if (flip) n = -n;
+
+    glm::vec3 ref = (std::abs(n.y) < 0.9f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+    glm::vec3 t = glm::normalize(glm::cross(ref, n));
+    glm::vec3 b = glm::cross(n, t);
+
+    u32 base = static_cast<u32>(mesh.vertices.size());
+    for (const auto& p : poly) {
+        VertexGPU v{};
+        v.position = p;
+        v.normal = n;
+        v.u = glm::dot(p - centroid, t) * 2.0f + 0.5f;
+        v.v = glm::dot(p - centroid, b) * 2.0f + 0.5f;
+        v.tangent = glm::vec4(t, 1.0f);
+        v.color = glm::vec4(1.0f);
+        mesh.vertices.push_back(v);
+    }
+    for (std::size_t i = 1; i + 1 < poly.size(); ++i) {
+        if (!flip) {
+            mesh.indices.push_back(base);
+            mesh.indices.push_back(base + static_cast<u32>(i));
+            mesh.indices.push_back(base + static_cast<u32>(i + 1));
+        } else {
+            mesh.indices.push_back(base);
+            mesh.indices.push_back(base + static_cast<u32>(i + 1));
+            mesh.indices.push_back(base + static_cast<u32>(i));
+        }
+    }
+}
+
+MeshData buildFacetedRingGem(const std::string& name, const std::vector<std::vector<glm::vec3>>& rings,
+                             glm::vec3 culet, bool capTop) {
+    MeshData mesh;
+    mesh.name = name;
+    glm::vec3 center(0.0f);
+    u32 count = 0;
+    for (const auto& r : rings) {
+        for (const auto& p : r) { center += p; ++count; }
+    }
+    center += culet;
+    center /= static_cast<f32>(count + 1);
+
+    if (capTop && !rings.empty()) {
+        appendGemFacet(mesh, rings.front(), center);
+    }
+    for (std::size_t ri = 0; ri + 1 < rings.size(); ++ri) {
+        const auto& a = rings[ri];
+        const auto& b = rings[ri + 1];
+        std::size_t n = a.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            std::size_t j = (i + 1) % n;
+            appendGemFacet(mesh, {a[i], a[j], b[j], b[i]}, center);
+        }
+    }
+    if (!rings.empty()) {
+        const auto& last = rings.back();
+        std::size_t n = last.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            std::size_t j = (i + 1) % n;
+            appendGemFacet(mesh, {last[i], last[j], culet}, center);
+        }
+    }
+    computeBounds(mesh);
+    return mesh;
+}
+} // namespace
+
+MeshData createBrilliantCutGem(f32 radius) {
+    // Authentic 57-facet Tolkowsky Round Brilliant cut (table + 8 star + 8 kite/bezel + 16 upper girdle + girdle + 16 lower girdle + 8 pavilion mains)
+    MeshData mesh;
+    mesh.name = "BrilliantCutGem";
+
+    const f32 yCulet   = 0.0f;
+    const f32 yPavMid  = radius * 0.56f;
+    const f32 yGirdBot = radius * 0.86f;
+    const f32 yGirdTop = radius * 0.90f;
+    const f32 yStar    = radius * 1.07f;
+    const f32 yTable   = radius * 1.22f;
+
+    const f32 rTable   = radius * 0.57f;
+    const f32 rStar    = radius * 0.78f;
+    const f32 rGird    = radius;
+    const f32 rPavMid  = radius * 0.44f;
+
+    auto pt = [](f32 r, f32 y, f32 ang) {
+        return glm::vec3(r * std::cos(ang), y, r * std::sin(ang));
+    };
+
+    glm::vec3 culet(0.0f, yCulet, 0.0f);
+    glm::vec3 center(0.0f, radius * 0.72f, 0.0f);
+
+    std::vector<glm::vec3> tablePts(8), starPts(8), pavMidPts(8);
+    std::vector<glm::vec3> gTop(16), gBot(16);
+    for (int i = 0; i < 8; ++i) {
+        f32 a0 = (static_cast<f32>(i) / 8.0f) * glm::two_pi<f32>();
+        f32 aHalf = ((static_cast<f32>(i) + 0.5f) / 8.0f) * glm::two_pi<f32>();
+        tablePts[i]  = pt(rTable, yTable, a0);
+        starPts[i]   = pt(rStar,  yStar,  aHalf);
+        pavMidPts[i] = pt(rPavMid, yPavMid, aHalf);
+    }
+    for (int i = 0; i < 16; ++i) {
+        f32 a = (static_cast<f32>(i) / 16.0f) * glm::two_pi<f32>();
+        gTop[i] = pt(rGird, yGirdTop, a);
+        gBot[i] = pt(rGird, yGirdBot, a);
+    }
+
+    // 1. Octagonal Table
+    appendGemFacet(mesh, tablePts, center);
+
+    // 2. 8 Star facets + 8 Bezel (kite) facets + 16 Upper Girdle facets
+    for (int i = 0; i < 8; ++i) {
+        int iNext = (i + 1) % 8;
+        int iPrev = (i + 7) % 8;
+        int g0 = (i * 2) % 16;
+        int g1 = (i * 2 + 1) % 16;
+        int g2 = (i * 2 + 2) % 16;
+        // Star triangle between table edge and star vertex
+        appendGemFacet(mesh, {tablePts[i], tablePts[iNext], starPts[i]}, center);
+        // Bezel kite facet (table[i] -> star[i] -> gTop[g0] -> star[iPrev])
+        appendGemFacet(mesh, {tablePts[i], starPts[i], gTop[g0], starPts[iPrev]}, center);
+        // Two upper girdle triangles flanking star[i]
+        appendGemFacet(mesh, {starPts[i], gTop[g1], gTop[g0]}, center);
+        appendGemFacet(mesh, {starPts[i], gTop[g2], gTop[g1]}, center);
+    }
+
+    // 3. 16 Girdle strip facets
+    for (int i = 0; i < 16; ++i) {
+        int j = (i + 1) % 16;
+        appendGemFacet(mesh, {gTop[i], gTop[j], gBot[j], gBot[i]}, center);
+    }
+
+    // 4. 16 Lower Girdle facets + 8 Pavilion Main kites
+    for (int i = 0; i < 8; ++i) {
+        int iPrev = (i + 7) % 8;
+        int g0 = (i * 2) % 16;
+        int g1 = (i * 2 + 1) % 16;
+        int g2 = (i * 2 + 2) % 16;
+        // Two lower girdle triangles
+        appendGemFacet(mesh, {gBot[g0], gBot[g1], pavMidPts[i]}, center);
+        appendGemFacet(mesh, {gBot[g1], gBot[g2], pavMidPts[i]}, center);
+        // Pavilion main kite (gBot[g0] -> pavMid[i] -> culet -> pavMid[iPrev])
+        appendGemFacet(mesh, {gBot[g0], pavMidPts[i], culet, pavMidPts[iPrev]}, center);
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createEmeraldCutGem(f32 radius) {
+    // Classic elongated octagonal 3-step Emerald cut
+    auto makeOctRing = [&](f32 sx, f32 sz, f32 chamfer, f32 y) {
+        f32 cx = sx * (1.0f - chamfer);
+        f32 cz = sz * (1.0f - chamfer);
+        return std::vector<glm::vec3>{
+            { cx, y,  sz}, { sx, y,  cz}, { sx, y, -cz}, { cx, y, -sz},
+            {-cx, y, -sz}, {-sx, y, -cz}, {-sx, y,  cz}, {-cx, y,  sz}
+        };
+    };
+    f32 rx = radius * 1.18f;
+    f32 rz = radius * 0.86f;
+    std::vector<std::vector<glm::vec3>> rings = {
+        makeOctRing(rx * 0.62f, rz * 0.60f, 0.24f, radius * 1.18f), // Table
+        makeOctRing(rx * 0.78f, rz * 0.77f, 0.24f, radius * 1.07f), // Crown step 1
+        makeOctRing(rx * 0.92f, rz * 0.91f, 0.24f, radius * 0.94f), // Crown step 2
+        makeOctRing(rx * 1.00f, rz * 1.00f, 0.24f, radius * 0.84f), // Girdle top
+        makeOctRing(rx * 1.00f, rz * 1.00f, 0.24f, radius * 0.78f), // Girdle bottom
+        makeOctRing(rx * 0.74f, rz * 0.72f, 0.24f, radius * 0.48f), // Pavilion step 1
+        makeOctRing(rx * 0.42f, rz * 0.38f, 0.24f, radius * 0.20f)  // Pavilion step 2
+    };
+    return buildFacetedRingGem("EmeraldCutGem", rings, {0.0f, 0.0f, 0.0f}, true);
+}
+
+MeshData createCushionCutGem(f32 radius) {
+    // Rounded pillow-shaped Cushion brilliant cut (16-sided superellipse rings)
+    auto makeCushionRing = [&](f32 r, f32 y, f32 phase) {
+        std::vector<glm::vec3> pts(16);
+        for (int i = 0; i < 16; ++i) {
+            f32 a = (static_cast<f32>(i) / 16.0f) * glm::two_pi<f32>() + phase;
+            f32 ca = std::cos(a), sa = std::sin(a);
+            f32 sx = (ca >= 0.0f ? 1.0f : -1.0f) * std::pow(std::abs(ca), 0.72f);
+            f32 sz = (sa >= 0.0f ? 1.0f : -1.0f) * std::pow(std::abs(sa), 0.72f);
+            pts[i] = glm::vec3(sx * r * 1.06f, y, sz * r * 0.96f);
+        }
+        return pts;
+    };
+    std::vector<std::vector<glm::vec3>> rings = {
+        makeCushionRing(radius * 0.58f, radius * 1.24f, 0.0f),
+        makeCushionRing(radius * 0.82f, radius * 1.08f, glm::pi<f32>() / 16.0f),
+        makeCushionRing(radius * 1.00f, radius * 0.88f, 0.0f),
+        makeCushionRing(radius * 1.00f, radius * 0.83f, 0.0f),
+        makeCushionRing(radius * 0.62f, radius * 0.44f, glm::pi<f32>() / 16.0f)
+    };
+    return buildFacetedRingGem("CushionCutGem", rings, {0.0f, 0.0f, 0.0f}, true);
+}
+
+MeshData createPearCutGem(f32 radius) {
+    // Teardrop Pear brilliant cut (16-sided pear profile rings)
+    auto makePearRing = [&](f32 r, f32 y, f32 phase) {
+        std::vector<glm::vec3> pts(16);
+        for (int i = 0; i < 16; ++i) {
+            f32 a = (static_cast<f32>(i) / 16.0f) * glm::two_pi<f32>() + phase;
+            f32 ca = std::cos(a), sa = std::sin(a);
+            // Taper sharply toward +X point, full rounded lobe toward -X
+            f32 pinch = 1.0f - 0.34f * std::max(0.0f, ca) - 0.14f * std::pow(std::max(0.0f, ca), 2.0f);
+            f32 x = (ca > 0.0f ? ca * 1.38f : ca * 0.92f) * r;
+            f32 z = sa * pinch * 0.88f * r;
+            pts[i] = glm::vec3(x, y, z);
+        }
+        return pts;
+    };
+    std::vector<std::vector<glm::vec3>> rings = {
+        makePearRing(radius * 0.56f, radius * 1.20f, 0.0f),
+        makePearRing(radius * 0.80f, radius * 1.04f, glm::pi<f32>() / 16.0f),
+        makePearRing(radius * 1.00f, radius * 0.84f, 0.0f),
+        makePearRing(radius * 1.00f, radius * 0.80f, 0.0f),
+        makePearRing(radius * 0.56f, radius * 0.42f, glm::pi<f32>() / 16.0f)
+    };
+    return buildFacetedRingGem("PearCutGem", rings, {0.0f, 0.0f, 0.0f}, true);
+}
+
+MeshData createPrincessCutGem(f32 radius) {
+    // Sharp square Princess cut with chevron crown & deep inverted-pyramid pavilion
+    auto makeSqRing = [&](f32 s, f32 y, f32 midBulge) {
+        f32 m = s * midBulge;
+        return std::vector<glm::vec3>{
+            { s, y,  s}, { m, y,  0}, { s, y, -s}, { 0, y, -m},
+            {-s, y, -s}, {-m, y,  0}, {-s, y,  s}, { 0, y,  m}
+        };
+    };
+    std::vector<std::vector<glm::vec3>> rings = {
+        makeSqRing(radius * 0.64f, radius * 1.28f, 1.00f),
+        makeSqRing(radius * 0.86f, radius * 1.10f, 1.04f),
+        makeSqRing(radius * 0.96f, radius * 0.96f, 1.00f),
+        makeSqRing(radius * 0.96f, radius * 0.91f, 1.00f),
+        makeSqRing(radius * 0.62f, radius * 0.50f, 1.06f),
+        makeSqRing(radius * 0.30f, radius * 0.22f, 1.04f)
+    };
+    return buildFacetedRingGem("PrincessCutGem", rings, {0.0f, 0.0f, 0.0f}, true);
+}
+
 } // namespace procedural
 } // namespace aether

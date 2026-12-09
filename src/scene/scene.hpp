@@ -15,10 +15,21 @@ enum class ShowcaseSceneId : u32 {
     Courtyard = 0,
     Cornell = 1,
     Calibration = 2,
-    Sponza = 3,      // Intel 2022 Sponza + Colorful Curtains
-    SponzaBase = 4,  // Intel 2022 Sponza Base Scene
-    SponzaIvy = 5,   // Intel 2022 Sponza + Ivy Growth (West Corner)
-    JungleRuins = 6  // Intel Jungle Ruins (Pyramid + Instanced Foliage)
+    Sponza = 3,              // Intel 2022 Sponza + Colorful Curtains + Ivy
+    SponzaBase = 4,          // Intel 2022 Sponza Base Scene
+    SponzaIvy = 5,           // Intel 2022 Sponza + Ivy Growth (West Corner)
+    JungleRuins = 6,         // Intel Jungle Ruins (Pyramid + Instanced Foliage)
+    SpectrocityGems = 7,     // Spectrocity Procedural Faceted Gemstones Studio
+    FirearmsStudio = 8,      // Modeled CYBR-Geo Firearms & Optics Dark Studio
+    AutomotiveShowroom = 9   // 5-Car Modeled Automotive Studio Showroom
+};
+
+struct CameraPreset {
+    std::string name;
+    glm::vec3 position{0.0f};
+    glm::vec3 target{0.0f};
+    f32 focalMm = 36.0f;
+    f32 fStop = 4.0f;
 };
 
 enum class TextureFormat : u8 {
@@ -64,6 +75,7 @@ struct SceneEnvironment {
     f32 envMapRotationDeg = 0.0f;
     bool envMapPreserveRadiance = false;
     bool envMapAutoPeakDir = false;
+    std::vector<CameraPreset> cameraPresets;
 };
 
 class Scene {
@@ -171,6 +183,9 @@ private:
     void buildCalibration();
     void buildSponza(bool withCurtains, bool withIvy, bool ivyCamera);
     void buildJungleRuins();
+    void buildSpectrocityGems();
+    void buildFirearmsStudio();
+    void buildAutomotiveShowroom();
 
     Entity createClothBanner(glm::vec3 origin, f32 width, f32 height, u32 segsX, u32 segsY, u32 matId);
 

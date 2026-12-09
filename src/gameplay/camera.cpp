@@ -47,13 +47,43 @@ void PhysicalCamera::applySceneDefaults(const SceneEnvironment& env) {
     targetOrbitPoint = env.defaultOrbitTarget;
 
     glm::vec3 offset = position - orbitTarget;
-    orbitDistance = std::max(0.5f, glm::length(offset));
+    orbitDistance = std::max(0.12f, glm::length(offset));
     targetOrbitDist = orbitDistance;
     glm::vec3 dir = offset / orbitDistance;
     orbitPitchDeg = glm::degrees(std::asin(std::clamp(dir.y, -0.98f, 0.98f)));
     orbitYawDeg = glm::degrees(std::atan2(dir.x, dir.z));
     targetOrbitPitchDeg = orbitPitchDeg;
     targetOrbitYawDeg = orbitYawDeg;
+
+    droneVelocity = glm::vec3(0.0f);
+    droneRollDeg = 0.0f;
+    dronePitchTiltDeg = 0.0f;
+    m_hasPrev = false;
+    m_dirtyMotion = true;
+}
+
+void PhysicalCamera::applyCameraPreset(const CameraPreset& preset) {
+    mode = CameraMode::Orbit;
+    position = preset.position;
+    orbitTarget = preset.target;
+    targetOrbitPoint = preset.target;
+    focalLengthMm = preset.focalMm;
+    fStop = preset.fStop;
+
+    glm::vec3 offset = position - orbitTarget;
+    orbitDistance = std::max(0.12f, glm::length(offset));
+    targetOrbitDist = orbitDistance;
+    focusDistance = orbitDistance;
+
+    glm::vec3 dir = offset / orbitDistance;
+    orbitPitchDeg = glm::degrees(std::asin(std::clamp(dir.y, -0.98f, 0.98f)));
+    orbitYawDeg = glm::degrees(std::atan2(dir.x, dir.z));
+    targetOrbitPitchDeg = orbitPitchDeg;
+    targetOrbitYawDeg = orbitYawDeg;
+
+    glm::vec3 fwd = glm::normalize(orbitTarget - position);
+    yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
+    pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.98f, 0.98f)));
 
     droneVelocity = glm::vec3(0.0f);
     droneRollDeg = 0.0f;

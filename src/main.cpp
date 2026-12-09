@@ -208,6 +208,9 @@ ShowcaseSceneId parseSceneArg(const std::string& s) {
     if (s == "sponza_base" || s == "sponza-base") return ShowcaseSceneId::SponzaBase;
     if (s == "sponza_ivy" || s == "sponza-ivy" || s == "ivy") return ShowcaseSceneId::SponzaIvy;
     if (s == "jungle_ruins" || s == "jungle-ruins" || s == "pyramid" || s == "jungle") return ShowcaseSceneId::JungleRuins;
+    if (s == "gems" || s == "spectrocity" || s == "spectrocity_gems") return ShowcaseSceneId::SpectrocityGems;
+    if (s == "firearms" || s == "guns" || s == "armory") return ShowcaseSceneId::FirearmsStudio;
+    if (s == "cars" || s == "automotive" || s == "showroom" || s == "vehicles") return ShowcaseSceneId::AutomotiveShowroom;
     if (s == "sponza" || s == "sponza_curtains" || s == "sponza-curtains") return ShowcaseSceneId::Sponza;
     return ShowcaseSceneId::Courtyard;
 }
@@ -243,8 +246,11 @@ const char* showcaseTitle(ShowcaseSceneId id) {
     case ShowcaseSceneId::Calibration: return "Calibration Studio";
     case ShowcaseSceneId::Sponza:      return "Full-Fledged Sponza (Main + Curtains + Ivy)";
     case ShowcaseSceneId::SponzaBase:  return "Intel Sponza Architecture (3.7M tris)";
-    case ShowcaseSceneId::SponzaIvy:   return "Intel Sponza + Ivy Growth";
-    case ShowcaseSceneId::JungleRuins: return "Intel Jungle Ruins";
+    case ShowcaseSceneId::SponzaIvy:          return "Intel Sponza + Ivy Growth";
+    case ShowcaseSceneId::JungleRuins:        return "Intel Jungle Ruins";
+    case ShowcaseSceneId::SpectrocityGems:    return "Spectrocity Gems Studio";
+    case ShowcaseSceneId::FirearmsStudio:     return "CYBR-Geo Firearms Studio";
+    case ShowcaseSceneId::AutomotiveShowroom: return "5-Car Automotive Showroom";
     }
     return "Aether Scene";
 }

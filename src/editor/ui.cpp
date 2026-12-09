@@ -61,19 +61,62 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
     }
     if (!isRealtime) ImGui::PopStyleColor();
 
-    // 2. Scene Switcher Dropdown (Full-Fledged Sponza <-> Jungle Ruins)
-    const char* sceneItems[] = {
-        "Full-Fledged Sponza",
-        "Jungle Ruins"
+    // 2. Scene Switcher Dropdown
+    struct SceneOpt { const char* label; ShowcaseSceneId id; };
+    const SceneOpt sceneOpts[] = {
+        {"Full-Fledged Sponza",  ShowcaseSceneId::Sponza},
+        {"Jungle Ruins",         ShowcaseSceneId::JungleRuins},
+        {"Spectrocity Gems",     ShowcaseSceneId::SpectrocityGems},
+        {"Firearms Studio",      ShowcaseSceneId::FirearmsStudio},
+        {"Automotive Showroom",  ShowcaseSceneId::AutomotiveShowroom},
     };
-    int curSceneIdx = (scene.activeShowcase() == ShowcaseSceneId::JungleRuins) ? 1 : 0;
-    ImGui::SetNextItemWidth(btnW * 2.0f + ImGui::GetStyle().ItemSpacing.x);
-    if (ImGui::Combo("##SceneSwitcher", &curSceneIdx, sceneItems, 2)) {
-        actions.switchScene = true;
-        actions.targetScene = (curSceneIdx == 1) ? ShowcaseSceneId::JungleRuins : ShowcaseSceneId::Sponza;
+    const int numScenes = static_cast<int>(sizeof(sceneOpts) / sizeof(sceneOpts[0]));
+    int curSceneIdx = 0;
+    for (int i = 0; i < numScenes; ++i) {
+        if (sceneOpts[i].id == scene.activeShowcase()) { curSceneIdx = i; break; }
+    }
+    const f32 fullW = btnW * 2.0f + ImGui::GetStyle().ItemSpacing.x;
+    ImGui::SetNextItemWidth(fullW);
+    if (ImGui::BeginCombo("##SceneSwitcher", sceneOpts[curSceneIdx].label)) {
+        for (int i = 0; i < numScenes; ++i) {
+            bool sel = (i == curSceneIdx);
+            if (ImGui::Selectable(sceneOpts[i].label, sel)) {
+                actions.switchScene = true;
+                actions.targetScene = sceneOpts[i].id;
+                activeCameraPreset = 0;
+            }
+            if (sel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
     }
 
-    // 3. Debug Mode Toggle
+    // 3. Per-Scene Camera Location Presets (cars, firearms, gems, architecture vantages)
+    if (lastPresetScene != scene.activeShowcase()) {
+        lastPresetScene = scene.activeShowcase();
+        activeCameraPreset = 0;
+    }
+    const auto& presets = scene.environment().cameraPresets;
+    if (!presets.empty()) {
+        if (activeCameraPreset < 0 || activeCameraPreset >= static_cast<int>(presets.size())) {
+            activeCameraPreset = 0;
+        }
+        ImGui::SetNextItemWidth(fullW);
+        if (ImGui::BeginCombo("##CameraPreset", presets[activeCameraPreset].name.c_str())) {
+            for (int i = 0; i < static_cast<int>(presets.size()); ++i) {
+                bool sel = (i == activeCameraPreset);
+                if (ImGui::Selectable(presets[i].name.c_str(), sel)) {
+                    activeCameraPreset = i;
+                    camera.applyCameraPreset(presets[i]);
+                    controller.playMode = false;
+                    renderer.resetAccumulation();
+                }
+                if (sel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+    }
+
+    // 4. Debug Mode Toggle
     if (ImGui::Checkbox("Debug Mode", &debugMode)) {
         if (!debugMode && settings.debugView != DebugViewMode::Beauty) {
             settings.debugView = DebugViewMode::Beauty;

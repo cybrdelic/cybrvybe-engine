@@ -150,7 +150,8 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) panMove -= glm::vec3(0.0f, 1.0f, 0.0f);
 
             if (glm::dot(panMove, panMove) > 1e-6f) {
-                f32 spd = cam.moveSpeed * (shift ? 2.4f : 1.0f);
+                f32 distScale = std::clamp(cam.orbitDistance / 3.5f, 0.12f, 1.4f);
+                f32 spd = cam.moveSpeed * distScale * (shift ? 2.4f : 1.0f);
                 glm::vec3 delta = glm::normalize(panMove) * (spd * std::min(dt, 0.05f));
                 cam.targetOrbitPoint += delta;
                 cam.orbitTarget += delta;
@@ -176,7 +177,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
             }
             if (std::abs(io.MouseWheel) > 0.001f) {
                 f32 zoomFactor = std::pow(0.88f, io.MouseWheel);
-                cam.targetOrbitDist = std::clamp(cam.targetOrbitDist * zoomFactor, 0.8f, 60.0f);
+                cam.targetOrbitDist = std::clamp(cam.targetOrbitDist * zoomFactor, 0.15f, 60.0f);
                 cam.focusDistance = cam.targetOrbitDist;
                 cam.markMoved();
             }
