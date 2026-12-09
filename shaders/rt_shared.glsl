@@ -296,7 +296,8 @@ uint sampleEmissiveCDF(float u) {
 
 void generatePrimaryCameraRay(ivec2 px, uint sampleIdx, inout uint rng, out vec3 ro, out vec3 rd, out vec2 uv) {
     bool isZorah = (uSettings.flags & RF_RESTIR_DI) != 0u;
-    bool dofActive = (uSettings.flags & RF_DOF) != 0u && uCam.forward.w < 32.0;
+    // Per NVIDIA DLSS-RR Guide 3.1: stochastic primary-ray DoF must not run before DLSS (noises G-Buffer guides)
+    bool dofActive = (uSettings.flags & RF_DOF) != 0u && (uSettings.flags & RF_DLSS_ACTIVE) == 0u && uCam.forward.w < 32.0;
     vec2 cpShift = vec2(hash21(vec2(px) + 0.13), hash21(vec2(px) + 7.91));
     // Use Halton-8 subpixel jitter for Zorah TAAU/ReBLUR real-time super-resolution, R2 when statically accumulating
     vec2 jitter;
@@ -309,8 +310,8 @@ void generatePrimaryCameraRay(ivec2 px, uint sampleIdx, inout uint rng, out vec3
             (u.y < 0.5) ? (sqrt(2.0 * u.y) - 0.5) : (1.5 - sqrt(2.0 * (1.0 - u.y)))
         );
         jitter = 0.5 + 0.50 * (tent - 0.5);
-    } else if (dofActive || (uSettings.flags & RF_DENOISER) != 0u) {
-        jitter = halton23(uSettings.frameIndex);
+    } else if (dofActive || (uSettings.flags & RF_DENOISER) != 0u || (uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
+        jitter = cameraJitter(uSettings.frameIndex);
     } else {
         jitter = vec2(0.5);
     }

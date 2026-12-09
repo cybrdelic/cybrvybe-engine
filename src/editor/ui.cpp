@@ -126,6 +126,19 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             settings.applyQualityPreset(static_cast<QualityPreset>(curPreset));
             renderer.resetAccumulation();
         }
+        const char* upscalers[] = {
+            "Native FSR-Grade TSR + SVGF",
+            "NVIDIA DLSS 4.5 Super Resolution (Transformer)",
+            "NVIDIA DLSS 4.5 Ray Reconstruction (RR2 AI Denoiser)"
+        };
+        int curUp = static_cast<int>(settings.upscalerMode);
+        if (ImGui::Combo("Upscaler / Denoiser", &curUp, upscalers, 3)) {
+            settings.upscalerMode = static_cast<UpscalerMode>(curUp);
+            renderer.resetAccumulation();
+        }
+        ImGui::Text("  Hardware DLSS 4.5: SR=%s | RR=%s",
+            renderer.isDlssSRAvailable() ? "Ready" : "N/A",
+            renderer.isDlssRRAvailable() ? "Ready" : "N/A");
         bool changed = false;
         changed |= ImGui::Checkbox("Dynamic Resolution (DRS)", &settings.dynamicResEnabled);
         if (settings.dynamicResEnabled) {

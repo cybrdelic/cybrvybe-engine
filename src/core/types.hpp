@@ -241,7 +241,9 @@ enum RenderFlags : u32 {
     RF_COLOR_GRADING        = 1u << 14,
     RF_HDR_PQ               = 1u << 15,
     RF_HDR_SCRGB            = 1u << 16,
-    RF_OFFLINE_REFERENCE    = 1u << 17
+    RF_OFFLINE_REFERENCE    = 1u << 17,
+    RF_DLSS_ACTIVE          = 1u << 18,
+    RF_DLSS_RR              = 1u << 19
 };
 
 } // namespace aether

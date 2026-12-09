@@ -3,6 +3,7 @@
 #include <vk_mem_alloc.h>
 
 #include "gpu/vk_context.hpp"
+#include "gpu/dlss_context.hpp"
 #include "core/log.hpp"
 
 #include <cstring>
@@ -87,6 +88,28 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
         }
     }
 #endif
+
+    // Append optional NVIDIA NGX / DLSS required instance extensions if supported
+    std::vector<std::string> ngxInstExtStorage = DlssContext::queryRequiredInstanceExtensions();
+    if (!ngxInstExtStorage.empty()) {
+        uint32_t extCount = 0;
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
+        std::vector<VkExtensionProperties> availExts(extCount);
+        vkEnumerateInstanceExtensionProperties(nullptr, &extCount, availExts.data());
+        for (const auto& req : ngxInstExtStorage) {
+            bool already = false;
+            for (const char* e : instanceExts) {
+                if (std::strcmp(e, req.c_str()) == 0) { already = true; break; }
+            }
+            if (already) continue;
+            for (const auto& ep : availExts) {
+                if (std::strcmp(ep.extensionName, req.c_str()) == 0) {
+                    instanceExts.push_back(req.c_str());
+                    break;
+                }
+            }
+        }
+    }
 
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &appInfo;
@@ -234,6 +257,28 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     };
     if (!headless) {
         deviceExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }
+
+    // Append optional NVIDIA NGX / DLSS required device extensions if supported by the chosen GPU
+    std::vector<std::string> ngxDevExtStorage = DlssContext::queryRequiredDeviceExtensions(m_instance, m_physicalDevice);
+    if (!ngxDevExtStorage.empty()) {
+        uint32_t devExtCount = 0;
+        vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &devExtCount, nullptr);
+        std::vector<VkExtensionProperties> availDevExts(devExtCount);
+        vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &devExtCount, availDevExts.data());
+        for (const auto& req : ngxDevExtStorage) {
+            bool already = false;
+            for (const char* e : deviceExts) {
+                if (std::strcmp(e, req.c_str()) == 0) { already = true; break; }
+            }
+            if (already) continue;
+            for (const auto& ep : availDevExts) {
+                if (std::strcmp(ep.extensionName, req.c_str()) == 0) {
+                    deviceExts.push_back(req.c_str());
+                    break;
+                }
+            }
+        }
     }
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};

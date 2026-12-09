@@ -337,8 +337,8 @@ void main() {
 
     // 3. Real-Time 1-SPP Bilinear Diffuse Temporal Reprojection (race-free + jitter- & parallax-compensated)
     bool hasHalton = ((uSettings.flags & RF_RESTIR_DI) != 0u);
-    vec2 prevJit = hasHalton ? halton23(uSettings.frameIndex - 1u) : vec2(0.5);
-    vec2 jitDiff = hasHalton ? (halton23(uSettings.frameIndex) - prevJit) : vec2(0.0);
+    vec2 prevJit = hasHalton ? cameraJitter(uSettings.frameIndex - 1u) : vec2(0.5);
+    vec2 jitDiff = hasHalton ? (cameraJitter(uSettings.frameIndex) - prevJit) : vec2(0.0);
     vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
     ivec2 p00 = ivec2(floor(prevBase));
     vec2 frac = clamp(prevBase - vec2(p00), vec2(0.0), vec2(1.0));

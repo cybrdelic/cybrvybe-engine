@@ -93,7 +93,7 @@ void main() {
 
     // Primary sky miss passthrough
     if ((uint(r.meta.w + 0.5) & 2u) != 0u) {
-        if (pc.pass == 1) {
+        if (pc.pass >= 1) {
             imageStore(uRawRadiance, px, vec4(r.radiancePHat.rgb, 1000.0));
         }
         return;
@@ -119,7 +119,7 @@ void main() {
     if (pc.pass == 0) {
         // PASS 0: Unbiased Pairwise-MIS Temporal GI Reservoir Reuse (moving 1-SPP only; reads giResPrev read-only, writes giResCurr only)
         if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && r.samplePosLen.w > 0.0) {
-            vec2 jitDiff = halton23(uSettings.frameIndex) - halton23(uSettings.frameIndex - 1u);
+            vec2 jitDiff = cameraJitter(uSettings.frameIndex) - cameraJitter(uSettings.frameIndex - 1u);
             vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
             ivec2 prevPx = ivec2(round(prevBase));
             if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
@@ -194,7 +194,7 @@ void main() {
         float Wc = min(rCanon.sampleNormalW.w, wCap);
         float pHatC = rCanon.radiancePHat.w;
 
-        if (mat.flags <= 0.20) {
+        if (pc.pass == 1 && mat.flags <= 0.20) {
             vec2 bn0 = blueNoise2D(px, uSettings.frameIndex, 2u);
             float baseAng = bn0.x * TWO_PI;
             int maxTries = 3;
@@ -387,10 +387,10 @@ void main() {
         }
 
         if ((uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.018 && uSettings.fogParams.z > 1e-5) {
-            float dFog = min(posDepth.w, 38.0);
+            float dFog = max(0.0, min(posDepth.w, 42.0) - 6.0);
             float midY = 0.5 * (uCam.position.y + posDepth.y);
-            float sigFog = uSettings.fogParams.x * exp(-max(0.0, midY - 0.25) * (uSettings.fogParams.y * 1.35));
-            totalDiff *= exp(-dFog * sigFog * 0.55);
+            float sigFog = uSettings.fogParams.x * exp(-max(0.0, midY - 0.35) * (uSettings.fogParams.y * 1.5));
+            totalDiff *= exp(-dFog * sigFog * 0.24);
         }
         vec3 demodDiff = totalDiff / max(vec3(0.002), gAlb.rgb);
         imageStore(uRawRadiance, px, vec4(isFiniteVec3(demodDiff) ? demodDiff : vec3(0.0), outHitT));

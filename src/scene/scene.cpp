@@ -770,4 +770,242 @@ void Scene::buildJungleRuins() {
     }
 }
 
+namespace {
+glm::quat rotationFromYToDir(glm::vec3 dir) {
+    glm::vec3 d = glm::normalize(dir);
+    glm::vec3 yAxis(0.0f, 1.0f, 0.0f);
+    f32 c = glm::dot(yAxis, d);
+    if (c > 0.9999f) return glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    if (c < -0.9999f) return glm::angleAxis(glm::pi<f32>(), glm::vec3(1.0f, 0.0f, 0.0f));
+    return glm::normalize(glm::quat(yAxis, d));
+}
+} // namespace
+
+void Scene::spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length, f32 radius, glm::vec3 color, f32 emissiveNits) {
+    glm::vec3 dir = glm::normalize(axisDir);
+    glm::quat rot = rotationFromYToDir(dir);
+
+    MaterialEntry metalMat{};
+    metalMat.name = "FixtureAnodizedBlack";
+    metalMat.gpu.baseColor = glm::vec4(0.07f, 0.075f, 0.085f, 1.0f);
+    metalMat.gpu.roughness = 0.32f;
+    metalMat.gpu.metallic = 0.92f;
+    u32 metalId = addMaterial(metalMat);
+
+    MaterialEntry glowMat{};
+    glowMat.name = "NeonTubeGlass";
+    glowMat.gpu.baseColor = glm::vec4(color, 1.0f);
+    glowMat.gpu.emissive = glm::vec4(color, emissiveNits);
+    glowMat.gpu.roughness = 0.12f;
+    glowMat.gpu.metallic = 0.0f;
+    u32 glowId = addMaterial(glowMat);
+
+    // Glowing neon glass tube (castShadows=false so paired analytic light isn't self-blocked)
+    u32 tubeMesh = addMesh(procedural::createFlutedColumn(radius, length, 0, 20, 2));
+    {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = center - dir * (length * 0.5f);
+        tf.rotation = rot;
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{tubeMesh, glowId, true, false});
+    }
+
+    // Two anodized dark-metal end-cap sockets + mounting spine
+    u32 capMesh = addMesh(procedural::createFlutedColumn(radius * 1.45f, 0.09f, 0, 16, 1));
+    for (f32 s : {-0.5f, 0.5f}) {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = center + dir * (s * length - (s > 0.0f ? 0.02f : 0.07f));
+        tf.rotation = rot;
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{capMesh, metalId, true, true});
+    }
+    u32 railMesh = addMesh(procedural::createBeveledBox(glm::vec3(radius * 0.9f, length * 0.52f, radius * 0.85f), 0.008f, 2));
+    {
+        glm::vec3 side = (std::abs(dir.y) < 0.9f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+        glm::vec3 backOff = glm::normalize(glm::cross(dir, side)) * (radius * 1.45f);
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = center + backOff;
+        tf.rotation = rot;
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{railMesh, metalId, true, true});
+    }
+}
+
+Scene::LightFixture Scene::spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir, glm::vec3 color, f32 emissiveNits) {
+    glm::vec3 d = glm::normalize(aimDir);
+    glm::quat rot = rotationFromYToDir(d);
+
+    MaterialEntry metalMat{};
+    metalMat.name = "StageSpotHousing";
+    metalMat.gpu.baseColor = glm::vec4(0.08f, 0.085f, 0.095f, 1.0f);
+    metalMat.gpu.roughness = 0.34f;
+    metalMat.gpu.metallic = 0.90f;
+    u32 metalId = addMaterial(metalMat);
+
+    MaterialEntry lensMat{};
+    lensMat.name = "StageSpotLens";
+    lensMat.gpu.baseColor = glm::vec4(color, 1.0f);
+    lensMat.gpu.emissive = glm::vec4(color, emissiveNits);
+    lensMat.gpu.roughness = 0.08f;
+    u32 lensId = addMaterial(lensMat);
+
+    // Cylindrical stage-spotlight canister extending behind pos along -aimDir so lens sits right at pos
+    u32 bodyMesh = addMesh(procedural::createFlutedColumn(0.125f, 0.34f, 0, 24, 2));
+    u32 lensMesh = addMesh(procedural::createUVSphere(0.11f, 20, 12));
+
+    LightFixture fx{};
+    fx.pivot = pos;
+
+    fx.body = m_registry.create();
+    {
+        Transform tf{};
+        tf.position = pos - d * 0.36f;
+        tf.rotation = rot;
+        m_registry.emplace<Transform>(fx.body, tf);
+        m_registry.emplace<PrevTransform>(fx.body, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(fx.body, MeshRenderer{bodyMesh, metalId, true, true});
+    }
+
+    fx.lens = m_registry.create();
+    {
+        Transform tf{};
+        tf.position = pos - d * 0.02f;
+        tf.rotation = rot;
+        tf.scale = glm::vec3(1.0f, 0.18f, 1.0f);
+        m_registry.emplace<Transform>(fx.lens, tf);
+        m_registry.emplace<PrevTransform>(fx.lens, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(fx.lens, MeshRenderer{lensMesh, lensId, true, false});
+    }
+    return fx;
+}
+
+void Scene::aimSpotlightFixture(const LightFixture& fx, glm::vec3 aimDir) {
+    if (fx.body == INVALID_ENTITY || fx.lens == INVALID_ENTITY) return;
+    glm::vec3 d = glm::normalize(aimDir);
+    glm::quat rot = rotationFromYToDir(d);
+    if (m_registry.has<Transform>(fx.body)) {
+        auto& tf = m_registry.get<Transform>(fx.body);
+        tf.position = fx.pivot - d * 0.36f;
+        tf.rotation = rot;
+    }
+    if (m_registry.has<Transform>(fx.lens)) {
+        auto& tf = m_registry.get<Transform>(fx.lens);
+        tf.position = fx.pivot - d * 0.02f;
+        tf.rotation = rot;
+    }
+}
+
+void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emissiveNits) {
+    MaterialEntry ironMat{};
+    ironMat.name = "WroughtIronBrazier";
+    ironMat.gpu.baseColor = glm::vec4(0.08f, 0.075f, 0.072f, 1.0f);
+    ironMat.gpu.roughness = 0.48f;
+    ironMat.gpu.metallic = 0.88f;
+    u32 ironId = addMaterial(ironMat);
+
+    MaterialEntry coalMat{};
+    coalMat.name = "GlowingEmbers";
+    coalMat.gpu.baseColor = glm::vec4(color, 1.0f);
+    coalMat.gpu.emissive = glm::vec4(color, emissiveNits);
+    coalMat.gpu.roughness = 0.65f;
+    u32 coalId = addMaterial(coalMat);
+
+    // 1. Heavy grounded wrought-iron pedestal base (y = 0.0 .. 0.18 m)
+    u32 baseMesh = addMesh(procedural::createSculptureStand(0.32f, 0.18f));
+    {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos;
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{baseMesh, ironId, true, true});
+    }
+    // 2. Iron pillar stem (y = 0.16 .. 0.94 m)
+    u32 stemMesh = addMesh(procedural::createFlutedColumn(0.065f, 0.78f, 8, 24, 2));
+    {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + glm::vec3(0.0f, 0.16f, 0.0f);
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{stemMesh, ironId, true, true});
+    }
+    // 3. Wide wrought-iron fire bowl (y = 0.92 .. 1.18 m)
+    u32 bowlMesh = addMesh(procedural::createSculptureStand(0.34f, 0.24f));
+    {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + glm::vec3(0.0f, 1.16f, 0.0f);
+        tf.rotation = glm::angleAxis(glm::pi<f32>(), glm::vec3(1.0f, 0.0f, 0.0f));
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{bowlMesh, ironId, true, true});
+    }
+    // 4. Glowing bed of molten coals & flame core sitting cleanly inside the iron bowl (castShadows=false)
+    u32 emberMesh = addMesh(procedural::createUVSphere(0.24f, 24, 14));
+    {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + glm::vec3(0.0f, 1.14f, 0.0f);
+        tf.scale = glm::vec3(1.0f, 0.42f, 1.0f);
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{emberMesh, coalId, true, false});
+    }
+}
+
+Scene::LightFixture Scene::spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f32 emissiveNits) {
+    MaterialEntry ironMat{};
+    ironMat.name = "LanternIronFrame";
+    ironMat.gpu.baseColor = glm::vec4(0.09f, 0.09f, 0.10f, 1.0f);
+    ironMat.gpu.roughness = 0.38f;
+    ironMat.gpu.metallic = 0.90f;
+    u32 ironId = addMaterial(ironMat);
+
+    MaterialEntry glassMat{};
+    glassMat.name = "LanternGlowCore";
+    glassMat.gpu.baseColor = glm::vec4(color, 1.0f);
+    glassMat.gpu.emissive = glm::vec4(color, emissiveNits);
+    glassMat.gpu.roughness = 0.15f;
+    u32 glassId = addMaterial(glassMat);
+
+    u32 capMesh = addMesh(procedural::createSculptureStand(0.14f, 0.08f));
+    u32 coreMesh = addMesh(procedural::createUVSphere(0.10f, 20, 14));
+
+    LightFixture fx{};
+    fx.pivot = pos;
+    fx.body = m_registry.create();
+    {
+        Transform tf{};
+        tf.position = pos + glm::vec3(0.0f, 0.09f, 0.0f);
+        m_registry.emplace<Transform>(fx.body, tf);
+        m_registry.emplace<PrevTransform>(fx.body, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(fx.body, MeshRenderer{capMesh, ironId, true, true});
+    }
+    fx.lens = m_registry.create();
+    {
+        Transform tf{};
+        tf.position = pos;
+        m_registry.emplace<Transform>(fx.lens, tf);
+        m_registry.emplace<PrevTransform>(fx.lens, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(fx.lens, MeshRenderer{coreMesh, glassId, true, false});
+    }
+    return fx;
+}
+
+void Scene::moveLanternFixture(const LightFixture& fx, glm::vec3 newPos) {
+    if (fx.body != INVALID_ENTITY && m_registry.has<Transform>(fx.body)) {
+        m_registry.get<Transform>(fx.body).position = newPos + glm::vec3(0.0f, 0.09f, 0.0f);
+    }
+    if (fx.lens != INVALID_ENTITY && m_registry.has<Transform>(fx.lens)) {
+        m_registry.get<Transform>(fx.lens).position = newPos;
+    }
+}
+
 } // namespace aether

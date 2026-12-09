@@ -308,6 +308,7 @@ int main(int argc, char** argv) {
     std::string recordRawPath;
     std::string camMotionMode = "default";
     std::string qualityPresetArg;
+    std::string dlssArg;
     f32 drsTargetFps = 0.0f;
     f32 fogDensityOverride = -1.0f;
     bool forceFlashlight = false;
@@ -342,6 +343,7 @@ int main(int argc, char** argv) {
         else if (arg == "--record-raw" && i + 1 < argc) recordRawPath = argv[++i];
         else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
         else if (arg == "--preset" && i + 1 < argc) qualityPresetArg = argv[++i];
+        else if (arg == "--dlss" && i + 1 < argc) dlssArg = argv[++i];
         else if (arg == "--target-fps" && i + 1 < argc) drsTargetFps = std::clamp(std::stof(argv[++i]), 15.0f, 240.0f);
         else if (arg == "--fog" && i + 1 < argc) fogDensityOverride = std::clamp(std::stof(argv[++i]), 0.0f, 0.25f);
         else if (arg == "--flashlight") forceFlashlight = true;
@@ -471,6 +473,11 @@ int main(int argc, char** argv) {
         if (drsTargetFps > 0.0f && !forceReference) {
             settings.dynamicResEnabled = true;
             settings.targetFps = drsTargetFps;
+        }
+        if (!dlssArg.empty() && !forceReference) {
+            if (dlssArg == "sr" || dlssArg == "dlss" || dlssArg == "on") settings.upscalerMode = UpscalerMode::DLSS_SR;
+            else if (dlssArg == "rr" || dlssArg == "dlss-rr" || dlssArg == "dlssd") settings.upscalerMode = UpscalerMode::DLSS_RR;
+            else settings.upscalerMode = UpscalerMode::NativeTSR;
         }
         if (forceFlashlight) {
             settings.flashlightEnabled = true;

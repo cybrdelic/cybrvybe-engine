@@ -6,6 +6,7 @@
 #include "gpu/shader_compiler.hpp"
 #include "gpu/vk_accel.hpp"
 #include "gpu/render_graph.hpp"
+#include "gpu/dlss_context.hpp"
 #include "scene/scene.hpp"
 #include "gameplay/camera.hpp"
 
@@ -28,6 +29,7 @@ struct RendererSettings {
     u32 maxBounces = 6;
     u32 atrousPasses = 6;
     QualityPreset qualityPreset = QualityPreset::Ultra;
+    UpscalerMode upscalerMode = UpscalerMode::NativeTSR;
     bool denoiserEnabled = true;
     bool dofEnabled = false;
     bool volumetricEnabled = true;
@@ -185,6 +187,10 @@ public:
     u32 height() const { return m_height; }
     u32 renderWidth() const { return m_renderWidth; }
     u32 renderHeight() const { return m_renderHeight; }
+    bool isDlssSRAvailable() const { return m_dlss.isSRAvailable(); }
+    bool isDlssRRAvailable() const { return m_dlss.isRRAvailable(); }
+    bool isDlssActive() const { return m_dlssActiveThisFrame; }
+    UpscalerMode activeUpscaler() const { return m_dlssActiveThisFrame ? m_dlss.activeMode() : UpscalerMode::NativeTSR; }
 
     static bool runShaderCompileSelfTest();
 
@@ -199,6 +205,7 @@ private:
     void updateSet0Bindings();
     void updateStaticDescriptorBindings();
     void updateDynamicResolution(const RendererSettings& settings, f64 lastGpuMs);
+    void prepareDlssFeature(const RendererSettings& settings);
     void recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings);
 
     VkContext m_ctx;
@@ -206,6 +213,9 @@ private:
     VkAccelManager m_accel;
     RenderGraph m_renderGraph;
     ShaderCompiler m_shaderCompiler;
+    DlssContext m_dlss;
+    bool m_dlssActiveThisFrame = false;
+    bool m_dlssNeedsReset = true;
 
     bool m_headless = false;
     u32 m_width = 1280;
@@ -281,15 +291,27 @@ private:
     GpuImage m_taaHistory{}; // display-res previous frame for Halton-8 TAAU
     std::array<GpuImage, BLOOM_MIPS> m_bloomMips{};
 
+    // NVIDIA DLSS 4.5 (SR + RR) prepared inputs & full-res HDR output
+    GpuImage m_dlssColor{};
+    GpuImage m_dlssMotion{};
+    GpuImage m_dlssDepth{};
+    GpuImage m_dlssDiffAlbedo{};
+    GpuImage m_dlssSpecAlbedo{};
+    GpuImage m_dlssNormalsRough{};
+    GpuImage m_dlssSpecHitDist{};
+    GpuImage m_dlssOutput{};
+
     // Descriptors
     VkDescriptorPool m_descPool = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_set0Layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_set1Layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_set2Layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_dlssPrepSetLayout = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_set0{};
     std::array<VkDescriptorSet, 2> m_set1{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomDownSets{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomUpSets{};
+    VkDescriptorSet m_dlssPrepSet = VK_NULL_HANDLE;
 
     // Compute Pipelines
     VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
@@ -297,6 +319,7 @@ private:
     VkPipelineLayout m_restirPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_atrousPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_bloomPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout m_dlssPrepPipeLayout = VK_NULL_HANDLE;
 
     VkPipeline m_gbufferPipe = VK_NULL_HANDLE;
     VkPipeline m_restirDIPipe = VK_NULL_HANDLE;
@@ -309,6 +332,7 @@ private:
     VkPipeline m_bloomDownPipe = VK_NULL_HANDLE;
     VkPipeline m_bloomUpPipe = VK_NULL_HANDLE;
     VkPipeline m_tonemapPipe = VK_NULL_HANDLE;
+    VkPipeline m_dlssPrepPipe = VK_NULL_HANDLE;
 
     VkCommandBuffer m_cmd = VK_NULL_HANDLE;
     VkSemaphore m_imgAvailSem = VK_NULL_HANDLE;

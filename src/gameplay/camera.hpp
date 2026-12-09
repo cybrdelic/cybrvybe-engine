@@ -73,6 +73,8 @@ public:
     glm::vec3 forward() const { return m_forward; }
     glm::vec3 right() const { return m_right; }
     glm::vec3 up() const { return m_up; }
+    glm::mat4 viewMatrix() const { return m_view; }
+    glm::mat4 projMatrix() const { return m_proj; }
     bool movedSinceLastFrame() const { return m_dirtyMotion; }
     void clearMotionFlag() { m_dirtyMotion = false; }
     void markMoved() { m_dirtyMotion = true; }

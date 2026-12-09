@@ -22,7 +22,7 @@ bool Renderer::runShaderCompileSelfTest() {
     const char* shaders[] = {
         "gbuffer.comp", "restir_di.comp", "pathtrace.comp", "restir_gi.comp", "cache_resolve.comp",
         "temporal.comp", "atrous.comp", "auto_exposure.comp",
-        "bloom_down.comp", "bloom_up.comp", "tonemap.comp"
+        "bloom_down.comp", "bloom_up.comp", "tonemap.comp", "dlss_prep.comp"
     };
     bool allOk = true;
     for (const char* name : shaders) {
@@ -45,6 +45,7 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
     m_height = std::max(64u, height);
 
     if (!m_ctx.init(window, headless)) return false;
+    m_dlss.init(m_ctx);
 
     if (!headless) {
         if (!m_swapchain.init(m_ctx, m_width, m_height)) return false;
@@ -182,6 +183,7 @@ void Renderer::resetCacheAndExposure(f32 initialEV100) {
     m_frameIndex = 0;
     m_accumFrameCount = 1;
     m_stillFrames = 0;
+    m_dlssNeedsReset = true;
 }
 
 ExposureStateGPU Renderer::readExposureState() const {
@@ -254,7 +256,8 @@ bool Renderer::createDescriptorsAndPipelines() {
         {26, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {27, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {29, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {29, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo s1CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s1CI.bindingCount = static_cast<u32>(std::size(s1Bindings));
@@ -270,6 +273,16 @@ bool Renderer::createDescriptorsAndPipelines() {
     s2CI.bindingCount = 2;
     s2CI.pBindings = s2Bindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s2CI, nullptr, &m_set2Layout));
+
+    // Set 2 (DLSS Prep): 7 writeonly storage images (color, motion, depth, diffAlbedo, specAlbedo, normalsRough, specHitDist)
+    VkDescriptorSetLayoutBinding dlssPrepBindings[7]{};
+    for (u32 i = 0; i < 7; ++i) {
+        dlssPrepBindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    }
+    VkDescriptorSetLayoutCreateInfo dlssPrepCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dlssPrepCI.bindingCount = 7;
+    dlssPrepCI.pBindings = dlssPrepBindings;
+    AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &dlssPrepCI, nullptr, &m_dlssPrepSetLayout));
 
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
@@ -302,6 +315,8 @@ bool Renderer::createDescriptorsAndPipelines() {
         AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, &m_bloomDownSets[i]));
         AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, &m_bloomUpSets[i]));
     }
+    dsai.pSetLayouts = &m_dlssPrepSetLayout;
+    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, &m_dlssPrepSet));
 
     VkDescriptorSetLayout layoutsMain[2] = {m_set0Layout, m_set1Layout};
     VkPipelineLayoutCreateInfo plMain{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -333,6 +348,15 @@ bool Renderer::createDescriptorsAndPipelines() {
     plBloom.pushConstantRangeCount = 1;
     plBloom.pPushConstantRanges = &pcBloom;
     AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plBloom, nullptr, &m_bloomPipeLayout));
+
+    VkDescriptorSetLayout layoutsDlssPrep[3] = {m_set0Layout, m_set1Layout, m_dlssPrepSetLayout};
+    VkPushConstantRange pcDlssPrep{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32)};
+    VkPipelineLayoutCreateInfo plDlssPrep{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plDlssPrep.setLayoutCount = 3;
+    plDlssPrep.pSetLayouts = layoutsDlssPrep;
+    plDlssPrep.pushConstantRangeCount = 1;
+    plDlssPrep.pPushConstantRanges = &pcDlssPrep;
+    AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plDlssPrep, nullptr, &m_dlssPrepPipeLayout));
 
     // Load persistent Vulkan driver pipeline cache from disk
     {
@@ -395,6 +419,7 @@ bool Renderer::reloadShaders() {
     ok &= buildCompute("bloom_down.comp", m_bloomPipeLayout, m_bloomDownPipe);
     ok &= buildCompute("bloom_up.comp", m_bloomPipeLayout, m_bloomUpPipe);
     ok &= buildCompute("tonemap.comp", m_mainPipeLayout, m_tonemapPipe);
+    ok &= buildCompute("dlss_prep.comp", m_dlssPrepPipeLayout, m_dlssPrepPipe);
 
     if (ok) {
         // Persist updated driver pipeline cache back to disk
@@ -439,6 +464,7 @@ void Renderer::destroyPipelines() {
     killPipe(m_bloomDownPipe);
     killPipe(m_bloomUpPipe);
     killPipe(m_tonemapPipe);
+    killPipe(m_dlssPrepPipe);
 }
 
 void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
@@ -477,6 +503,17 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_taaCurr         = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_taaHistory      = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
 
+    // DLSS 4.5 (SR + RR) prepared inputs & full-res HDR output
+    m_dlssColor        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dlssMotion       = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16_SFLOAT, rwStorage);
+    m_dlssDepth        = createImage2D(m_ctx, rw, rh, VK_FORMAT_R32_SFLOAT, rwStorage);
+    m_dlssDiffAlbedo   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dlssSpecAlbedo   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dlssNormalsRough = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dlssSpecHitDist  = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16_SFLOAT, rwStorage);
+    m_dlssOutput       = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dlssNeedsReset   = true;
+
     VkDeviceSize resBufSz = static_cast<VkDeviceSize>(rw) * rh * sizeof(DIReservoirGPU);
     m_diReservoirCurr = createBuffer(m_ctx, resBufSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
@@ -496,6 +533,10 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
             VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
         m_taaHistory.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        transitionImageLayout(cmd, m_dlssOutput.image, m_dlssOutput.currentLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        m_dlssOutput.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     });
 
     u32 bw = std::max(2u, rw / 2);
@@ -541,6 +582,14 @@ void Renderer::destroyResolutionImages() {
     destroyImage(m_ctx, m_outputLDR);
     destroyImage(m_ctx, m_taaCurr);
     destroyImage(m_ctx, m_taaHistory);
+    destroyImage(m_ctx, m_dlssColor);
+    destroyImage(m_ctx, m_dlssMotion);
+    destroyImage(m_ctx, m_dlssDepth);
+    destroyImage(m_ctx, m_dlssDiffAlbedo);
+    destroyImage(m_ctx, m_dlssSpecAlbedo);
+    destroyImage(m_ctx, m_dlssNormalsRough);
+    destroyImage(m_ctx, m_dlssSpecHitDist);
+    destroyImage(m_ctx, m_dlssOutput);
     for (auto& b : m_bloomMips) destroyImage(m_ctx, b);
 }
 
@@ -597,8 +646,29 @@ void Renderer::updateStaticDescriptorBindings() {
         addSampler(16, m_albedo.view);
         addSampler(21, m_specPong.view);
         addSampler(24, m_taaHistory.view);
+        addSampler(30, m_dlssOutput.view);
 
         vkUpdateDescriptorSets(m_ctx.device(), wc, writes, 0, nullptr);
+    }
+
+    // Bind DLSS Prep output images (set 2, bindings 0..6)
+    {
+        VkImageView prepViews[7] = {
+            m_dlssColor.view, m_dlssMotion.view, m_dlssDepth.view,
+            m_dlssDiffAlbedo.view, m_dlssSpecAlbedo.view, m_dlssNormalsRough.view, m_dlssSpecHitDist.view
+        };
+        VkDescriptorImageInfo pInfos[7]{};
+        VkWriteDescriptorSet pWrites[7]{};
+        for (u32 i = 0; i < 7; ++i) {
+            pInfos[i] = {VK_NULL_HANDLE, prepViews[i], VK_IMAGE_LAYOUT_GENERAL};
+            pWrites[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            pWrites[i].dstSet = m_dlssPrepSet;
+            pWrites[i].dstBinding = i;
+            pWrites[i].descriptorCount = 1;
+            pWrites[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            pWrites[i].pImageInfo = &pInfos[i];
+        }
+        vkUpdateDescriptorSets(m_ctx.device(), 7, pWrites, 0, nullptr);
     }
 
     for (u32 i = 0; i < BLOOM_MIPS; ++i) {
@@ -888,14 +958,16 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     const bool hdrPqActive = !m_headless && settings.hdrOutputEnabled && (m_swapchain.hdrMode() == HdrDisplayMode::HDR10_PQ);
     const bool hdrScrgbActive = !m_headless && settings.hdrOutputEnabled && (m_swapchain.hdrMode() == HdrDisplayMode::SCRGB_Linear);
 
+    const bool dlssRRMode = m_dlssActiveThisFrame && (m_dlss.activeMode() == UpscalerMode::DLSS_RR);
+
     sUbo.flags = (settings.denoiserEnabled ? RF_DENOISER : 0u)
-               | (settings.dofEnabled ? RF_DOF : 0u)
+               | ((settings.dofEnabled && !m_dlssActiveThisFrame) ? RF_DOF : 0u)
                | (settings.volumetricEnabled ? RF_VOLUMETRIC : 0u)
                | (settings.bloomEnabled ? RF_BLOOM : 0u)
                | (settings.vignetteEnabled ? RF_VIGNETTE : 0u)
                | (settings.dispersionEnabled ? RF_DISPERSION : 0u)
                | (settings.restirDIEnabled ? RF_RESTIR_DI : 0u)
-               | ((settings.restirDIEnabled && settings.restirGIEnabled) ? RF_RESTIR_GI : 0u)
+               | ((settings.restirDIEnabled && settings.restirGIEnabled && !dlssRRMode) ? RF_RESTIR_GI : 0u)
                | (settings.radianceCacheEnabled ? RF_RADIANCE_CACHE : 0u)
                | (camera.autoExposure ? RF_AUTO_EXPOSURE : 0u)
                | (settings.chromaticAberrationEnabled ? RF_CHROMATIC_ABERRATION : 0u)
@@ -905,7 +977,9 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
                | (settings.colorGradingEnabled ? RF_COLOR_GRADING : 0u)
                | (hdrPqActive ? RF_HDR_PQ : 0u)
                | (hdrScrgbActive ? RF_HDR_SCRGB : 0u)
-               | (settings.offlineReference && !settings.restirDIEnabled ? RF_OFFLINE_REFERENCE : 0u);
+               | (settings.offlineReference && !settings.restirDIEnabled ? RF_OFFLINE_REFERENCE : 0u)
+               | (m_dlssActiveThisFrame ? RF_DLSS_ACTIVE : 0u)
+               | (dlssRRMode ? RF_DLSS_RR : 0u);
     sUbo.time = totalTime;
     sUbo.exposureEV100 = manualEV100;
     sUbo.bloomStrength = settings.bloomStrength;
@@ -1031,6 +1105,28 @@ void Renderer::updateSet0Bindings() {
     }
 }
 
+void Renderer::prepareDlssFeature(const RendererSettings& settings) {
+    bool wantDlss = (settings.upscalerMode != UpscalerMode::NativeTSR)
+                 && !settings.offlineReference
+                 && settings.restirDIEnabled
+                 && (m_accumFrameCount <= 1u)
+                 && (settings.debugView == DebugViewMode::Beauty);
+    if (!wantDlss) {
+        m_dlssActiveThisFrame = false;
+        return;
+    }
+    UpscalerMode prevMode = m_dlss.activeMode();
+    bool wasReady = m_dlss.isFeatureReady(settings.upscalerMode);
+    if (m_dlss.ensureFeature(m_ctx, settings.upscalerMode, m_renderWidth, m_renderHeight, m_width, m_height)) {
+        m_dlssActiveThisFrame = true;
+        if (!wasReady || prevMode != settings.upscalerMode) {
+            m_dlssNeedsReset = true;
+        }
+    } else {
+        m_dlssActiveThisFrame = false;
+    }
+}
+
 void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings) {
     u32 gx = (m_renderWidth + 7) / 8;
     u32 gy = (m_renderHeight + 7) / 8;
@@ -1112,7 +1208,11 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
-    m_renderGraph.addPass("PathTrace_GI", {
+    const bool dlssSR = m_dlssActiveThisFrame && (m_dlss.activeMode() == UpscalerMode::DLSS_SR);
+    const bool dlssRR = m_dlssActiveThisFrame && (m_dlss.activeMode() == UpscalerMode::DLSS_RR);
+    const bool dlssActive = dlssSR || dlssRR;
+
+    std::vector<PassResourceAccess> ptAccess = {
         {&m_rawRadiance,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
         {&m_specRaw,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
         {&m_albedo,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
@@ -1120,7 +1220,11 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_motionId,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
         {&m_directRadiance, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
         {&m_directSpec,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
-    }, [&](VkCommandBuffer c) {
+    };
+    if (dlssRR) {
+        ptAccess.push_back({&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+    }
+    m_renderGraph.addPass("PathTrace_GI", ptAccess, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtracePipe);
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
@@ -1146,7 +1250,8 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
-    if (settings.restirDIEnabled && settings.restirGIEnabled) {
+    // DLSS-RR requires spatially & temporally independent 1-SPP samples (Section 3.5); skip ReSTIR GI passes under DLSS-RR
+    if (settings.restirDIEnabled && settings.restirGIEnabled && !dlssRR) {
         m_renderGraph.addPass("ReSTIR_GI_Temp", {
             {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
             {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
@@ -1196,83 +1301,189 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
-    m_renderGraph.addPass("TemporalSVGF", {
-        {&m_rawRadiance,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_specRaw,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_albedo,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_albedoHistory, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_gPosDepth,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_gGeomNormal,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_normalDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_motionId,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {histRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {specRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {momRead,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {ndRead,           VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {histWrite,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {specWrite,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {momWrite,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {ndWrite,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_denoisePong,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_specPong,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_currMoments,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-    }, [&](VkCommandBuffer c) {
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_temporalPipe);
-        VkDescriptorSet sets[2] = {s0, s1};
-        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-        vkCmdDispatch(c, gx, gy, 1);
-    });
-
-    m_renderGraph.addPass("AtrousDenoise", {
-        {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_currMoments, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_denoisePing, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_specPing,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-        {&m_specPong,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-    }, [&](VkCommandBuffer c) {
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipe);
-        VkDescriptorSet sets[2] = {s0, s1};
-        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeLayout, 0, 2, sets, 0, nullptr);
-        const int steps6[6] = {1, 2, 4, 8, 12, 3};
-        const int steps4[4] = {1, 2, 4, 8};
-        const int passCount = (settings.atrousPasses <= 4u) ? 4 : 6;
-        const int* steps = (passCount == 4) ? steps4 : steps6;
-        for (int p = 0; p < passCount; ++p) {
-            i32 pc[2] = {steps[p], p};
-            vkCmdPushConstants(c, m_atrousPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+    if (!dlssRR) {
+        m_renderGraph.addPass("TemporalSVGF", {
+            {&m_rawRadiance,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_specRaw,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_albedo,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_albedoHistory, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_gPosDepth,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_motionId,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {histRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {specRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {momRead,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {ndRead,           VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {histWrite,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {specWrite,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {momWrite,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {ndWrite,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_denoisePong,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_specPong,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_currMoments,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_temporalPipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
             vkCmdDispatch(c, gx, gy, 1);
-            if (p < passCount - 1) {
-                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-                mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
-                mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-                mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
-                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-                dep.memoryBarrierCount = 1;
-                dep.pMemoryBarriers = &mb;
-                vkCmdPipelineBarrier2(c, &dep);
-            }
-        }
-    });
+        });
 
-    m_renderGraph.addPass("AutoExposure", {
-        {&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_specPong,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
-    }, [&](VkCommandBuffer c) {
-        vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_autoExposurePipe);
-        VkDescriptorSet sets[2] = {s0, s1};
-        vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-        vkCmdDispatch(c, 1, 1, 1);
-    });
+        m_renderGraph.addPass("AtrousDenoise", {
+            {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_currMoments, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_denoisePing, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_specPing,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_specPong,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_atrousPipeLayout, 0, 2, sets, 0, nullptr);
+            const int steps6[6] = {1, 2, 4, 8, 12, 3};
+            const int steps4[4] = {1, 2, 4, 8};
+            const int passCount = (settings.atrousPasses <= 4u) ? 4 : 6;
+            const int* steps = (passCount == 4) ? steps4 : steps6;
+            for (int p = 0; p < passCount; ++p) {
+                i32 pc[2] = {steps[p], p};
+                vkCmdPushConstants(c, m_atrousPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), pc);
+                vkCmdDispatch(c, gx, gy, 1);
+                if (p < passCount - 1) {
+                    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                    mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                    mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                    dep.memoryBarrierCount = 1;
+                    dep.pMemoryBarriers = &mb;
+                    vkCmdPipelineBarrier2(c, &dep);
+                }
+            }
+        });
+    }
+
+    if (dlssActive) {
+        std::vector<PassResourceAccess> prepAccess = {
+            {&m_rawRadiance,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_specRaw,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_albedo,           VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_motionId,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gPosDepth,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_dlssColor,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_dlssMotion,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_dlssDepth,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        };
+        if (dlssSR) {
+            prepAccess.push_back({&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+            prepAccess.push_back({&m_specPong,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+        } else {
+            prepAccess.push_back({&m_denoisePong,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+            prepAccess.push_back({ndRead,             VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+            prepAccess.push_back({ndWrite,            VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            prepAccess.push_back({specRead,           VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+            prepAccess.push_back({specWrite,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            prepAccess.push_back({&m_specPong,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            prepAccess.push_back({&m_dlssDiffAlbedo,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            prepAccess.push_back({&m_dlssSpecAlbedo,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            prepAccess.push_back({&m_dlssNormalsRough,VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+            prepAccess.push_back({&m_dlssSpecHitDist, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
+        }
+        m_renderGraph.addPass("DlssPrep", prepAccess, [&, dlssRR, s0, s1, gx, gy](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_dlssPrepPipe);
+            VkDescriptorSet sets[3] = {s0, s1, m_dlssPrepSet};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_dlssPrepPipeLayout, 0, 3, sets, 0, nullptr);
+            i32 mode = dlssRR ? 1 : 0;
+            vkCmdPushConstants(c, m_dlssPrepPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &mode);
+            vkCmdDispatch(c, gx, gy, 1);
+        });
+
+        // Match GPU halton23_32(m_frameIndex) jitter to the exact bit
+        auto halton32 = [](u32 i) -> glm::vec2 {
+            u32 idx = (i & 31u) + 1u;
+            f32 x = 0.0f, f = 0.5f; u32 n = idx;
+            while (n > 0u) { x += f * static_cast<f32>(n & 1u); n >>= 1u; f *= 0.5f; }
+            f32 y = 0.0f, g = 1.0f / 3.0f; n = idx;
+            while (n > 0u) { y += g * static_cast<f32>(n % 3u); n /= 3u; g /= 3.0f; }
+            return {x, y};
+        };
+        glm::vec2 jit = halton32(m_frameIndex);
+        f32 jitterX = 0.5f - jit.x;
+        f32 jitterY = 0.5f - jit.y;
+        bool doReset = (m_frameIndex == 0u) || m_dlssNeedsReset;
+        m_dlssNeedsReset = false;
+
+        std::vector<PassResourceAccess> dlssAccess = {
+            {&m_dlssColor,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
+            {&m_dlssMotion, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
+            {&m_dlssDepth,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
+            {&m_dlssOutput, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT}
+        };
+        if (dlssRR) {
+            dlssAccess.push_back({&m_dlssDiffAlbedo,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
+            dlssAccess.push_back({&m_dlssSpecAlbedo,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
+            dlssAccess.push_back({&m_dlssNormalsRough, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
+            dlssAccess.push_back({&m_dlssSpecHitDist,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT});
+        }
+        m_renderGraph.addPass(dlssRR ? "NVIDIA_DLSS_RR" : "NVIDIA_DLSS_SR", dlssAccess,
+            [&, dlssRR, jitterX, jitterY, doReset](VkCommandBuffer c) {
+                if (dlssRR) {
+                    DlssRRInputs rr{};
+                    rr.color = &m_dlssColor;
+                    rr.output = &m_dlssOutput;
+                    rr.depth = &m_dlssDepth;
+                    rr.motionVectors = &m_dlssMotion;
+                    rr.diffuseAlbedo = &m_dlssDiffAlbedo;
+                    rr.specularAlbedo = &m_dlssSpecAlbedo;
+                    rr.normalsRough = &m_dlssNormalsRough;
+                    rr.specHitDist = &m_dlssSpecHitDist;
+                    rr.worldToView = camera.viewMatrix();
+                    rr.viewToClip = camera.projMatrix();
+                    rr.renderWidth = m_renderWidth;
+                    rr.renderHeight = m_renderHeight;
+                    rr.jitterOffsetX = jitterX;
+                    rr.jitterOffsetY = jitterY;
+                    rr.frameTimeMs = 16.6f;
+                    rr.reset = doReset;
+                    m_dlss.evaluateRR(c, rr);
+                } else {
+                    DlssSRInputs sr{};
+                    sr.color = &m_dlssColor;
+                    sr.output = &m_dlssOutput;
+                    sr.depth = &m_dlssDepth;
+                    sr.motionVectors = &m_dlssMotion;
+                    sr.renderWidth = m_renderWidth;
+                    sr.renderHeight = m_renderHeight;
+                    sr.jitterOffsetX = jitterX;
+                    sr.jitterOffsetY = jitterY;
+                    sr.frameTimeMs = 16.6f;
+                    sr.reset = doReset;
+                    m_dlss.evaluateSR(c, sr);
+                }
+            });
+    }
+
+    if (!dlssRR) {
+        m_renderGraph.addPass("AutoExposure", {
+            {&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_specPong,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
+        }, [&](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_autoExposurePipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+            vkCmdDispatch(c, 1, 1, 1);
+        });
+    }
 
     if (settings.bloomEnabled) {
         for (u32 i = 0; i < BLOOM_MIPS; ++i) {
-            GpuImage* srcImg = (i == 0) ? &m_denoisePong : &m_bloomMips[i - 1];
+            GpuImage* srcImg = (i == 0) ? (dlssActive ? &m_dlssOutput : &m_denoisePong) : &m_bloomMips[i - 1];
             GpuImage* dstImg = &m_bloomMips[i];
             i32 srcW = static_cast<i32>(srcImg->width);
             i32 srcH = static_cast<i32>(srcImg->height);
@@ -1281,8 +1492,10 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 {srcImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
                 {dstImg, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
             };
-            if (i == 0) {
+            if (i == 0 && !dlssActive) {
                 bAccess.push_back({&m_albedo, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+                bAccess.push_back({&m_specPong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+            } else if (i == 0 && dlssRR) {
                 bAccess.push_back({&m_specPong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
             }
             m_renderGraph.addPass("BloomDown", bAccess, [&, i, srcW, srcH, dstImg, bloomThresholdNits, s0, s1](VkCommandBuffer c) {
@@ -1315,9 +1528,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         }
     }
 
-    m_renderGraph.addPass("ToneMap", {
-        {&m_denoisePong,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_specPong,     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+    std::vector<PassResourceAccess> tmAccess = {
         {&m_albedo,       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
         {&m_normalDepth,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
         {&m_motionId,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
@@ -1328,30 +1539,42 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_taaHistory,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
         {&m_taaCurr,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
         {&m_outputLDR,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-    }, [&](VkCommandBuffer c) {
+    };
+    if (dlssActive) {
+        tmAccess.push_back({&m_dlssOutput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        if (dlssRR) {
+            tmAccess.push_back({&m_specPong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        }
+    } else {
+        tmAccess.push_back({&m_denoisePong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        tmAccess.push_back({&m_specPong,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+    }
+    m_renderGraph.addPass("ToneMap", tmAccess, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_tonemapPipe);
         VkDescriptorSet sets[2] = {s0, s1};
         vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
         vkCmdDispatch(c, outGx, outGy, 1);
     });
 
-    m_renderGraph.addPass("TaaHistoryCopy", {
-        {&m_taaCurr,    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT},
-        {&m_taaHistory, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT}
-    }, [&](VkCommandBuffer c) {
-        VkImageCopy2 region{VK_STRUCTURE_TYPE_IMAGE_COPY_2};
-        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.extent = {m_width, m_height, 1};
-        VkCopyImageInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
-        ci.srcImage = m_taaCurr.image;
-        ci.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        ci.dstImage = m_taaHistory.image;
-        ci.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-        ci.regionCount = 1;
-        ci.pRegions = &region;
-        vkCmdCopyImage2(c, &ci);
-    });
+    if (!dlssActive) {
+        m_renderGraph.addPass("TaaHistoryCopy", {
+            {&m_taaCurr,    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT},
+            {&m_taaHistory, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT}
+        }, [&](VkCommandBuffer c) {
+            VkImageCopy2 region{VK_STRUCTURE_TYPE_IMAGE_COPY_2};
+            region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.extent = {m_width, m_height, 1};
+            VkCopyImageInfo2 ci{VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2};
+            ci.srcImage = m_taaCurr.image;
+            ci.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            ci.dstImage = m_taaHistory.image;
+            ci.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ci.regionCount = 1;
+            ci.pRegions = &region;
+            vkCmdCopyImage2(c, &ci);
+        });
+    }
 
     m_renderGraph.execute(m_ctx, cmd);
 }
@@ -1507,6 +1730,7 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
         else m_accumFrameCount = 1;
     }
     camera.clearMotionFlag();
+    prepareDlssFeature(settings);
 
     AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -1630,6 +1854,7 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
 
     RendererSettings passSettings = settings;
     passSettings.spp = samplesPerPass;
+    m_dlssActiveThisFrame = false;
 
     for (u32 pass = 0; pass < passes; ++pass) {
         m_accumFrameCount = pass + 1;
@@ -1705,6 +1930,7 @@ bool Renderer::runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const 
         camera.updateBasis(m_renderWidth, m_renderHeight);
 
         m_accumFrameCount = 1; // moving camera real-time 1 SPP!
+        prepareDlssFeature(settings);
 
         AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
         AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
@@ -1776,6 +2002,32 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     if (camMotionMode == "glass-throw") {
         scene.ensureProjectileAssets();
     }
+    Scene::LightFixture neonSpotA{}, neonSpotB{};
+    Scene::LightFixture flashLanternA{}, flashLanternB{}, flashLanternC{};
+    if (camMotionMode == "neon") {
+        // Real 3D physical stage spotlights, anodized neon light bars & floor uplight trough (rich saturated AgX emissive cores)
+        neonSpotA = scene.spawnSpotlightFixture(glm::vec3(2.2f, 5.4f, -3.4f), glm::normalize(glm::vec3(-2.8f, 0.6f, 2.2f) - glm::vec3(2.2f, 5.4f, -3.4f)), glm::vec3(0.06f, 0.92f, 1.0f), 14000.0f);
+        neonSpotB = scene.spawnSpotlightFixture(glm::vec3(-1.6f, 5.4f, 3.4f), glm::normalize(glm::vec3(2.0f, 0.6f, -2.2f) - glm::vec3(-1.6f, 5.4f, 3.4f)), glm::vec3(1.0f, 0.10f, 0.68f), 14000.0f);
+        scene.spawnNeonTubeFixture(glm::vec3(2.8f, 2.2f, 2.85f),  glm::vec3(0.0f, 1.0f, 0.0f), 2.1f, 0.045f, glm::vec3(1.0f, 0.12f, 0.58f), 9500.0f);
+        scene.spawnNeonTubeFixture(glm::vec3(-1.4f, 2.2f, -2.85f),glm::vec3(0.0f, 1.0f, 0.0f), 2.1f, 0.045f, glm::vec3(0.05f, 0.88f, 1.0f), 9500.0f);
+        // Horizontal amber architectural floor uplight bar tucked cleanly at the base of the far lion-head relief
+        scene.spawnNeonTubeFixture(glm::vec3(-9.35f, 0.14f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f), 1.8f, 0.048f, glm::vec3(1.0f, 0.55f, 0.06f), 8500.0f);
+        // Horizontal UV neon bar mounted cleanly along the upper balcony arch lintel behind the ivy
+        scene.spawnNeonTubeFixture(glm::vec3(-4.2f, 5.55f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f), 2.4f, 0.042f, glm::vec3(0.55f, 0.18f, 1.0f), 8000.0f);
+    } else if (camMotionMode == "sunset-fire") {
+        // 4 grounded medieval wrought-iron standing fire braziers resting solidly on the stone tiles along both colonnades
+        scene.spawnFireBrazierFixture(glm::vec3(3.4f, 0.0f, 2.35f),  glm::vec3(1.0f, 0.34f, 0.05f), 6500.0f);
+        scene.spawnFireBrazierFixture(glm::vec3(-2.6f, 0.0f, 2.35f), glm::vec3(1.0f, 0.36f, 0.06f), 6500.0f);
+        scene.spawnFireBrazierFixture(glm::vec3(3.4f, 0.0f, -2.35f), glm::vec3(1.0f, 0.34f, 0.05f), 6500.0f);
+        scene.spawnFireBrazierFixture(glm::vec3(-2.6f, 0.0f, -2.35f),glm::vec3(1.0f, 0.32f, 0.04f), 6500.0f);
+    } else if (camMotionMode == "flash-wide") {
+        // Grounded wrought-iron ember brazier inside the far dark apse
+        scene.spawnFireBrazierFixture(glm::vec3(-9.5f, 0.0f, 0.0f), glm::vec3(1.0f, 0.32f, 0.05f), 5500.0f);
+    } else if (camMotionMode == "flashlight") {
+        flashLanternA = scene.spawnLanternFixture(glm::vec3(4.5f, 2.35f, 2.15f), glm::vec3(1.0f, 0.44f, 0.10f), 7500.0f);
+        flashLanternB = scene.spawnLanternFixture(glm::vec3(-4.0f, 2.55f, -2.05f), glm::vec3(1.0f, 0.56f, 0.18f), 7500.0f);
+        flashLanternC = scene.spawnLanternFixture(glm::vec3(-1.2f, 4.65f, 0.2f), glm::vec3(0.24f, 0.78f, 1.0f), 7500.0f);
+    }
     syncSceneResources(scene);
     resetCacheAndExposure(camera.computeManualEV100());
 
@@ -1825,6 +2077,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
 
     auto stepFrame = [&](u32 simFrame, bool capture) -> f64 {
         m_accumFrameCount = 1; // strictly 1-SPP real-time moving frame
+        prepareDlssFeature(runSettings);
         AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
         AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
 
@@ -1927,6 +2180,27 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().sunIntensity = 4200.0f;
         scene.environment().skyExposure = 0.045f;
         runSettings.flashlightEnabled = true;
+    } else if (camMotionMode == "neon") {
+        // Cyberpunk Neon Midnight Sponza: pitch-dark indigo night + crossing volumetric cyan/magenta spotlights & neon colonnade tubes
+        scene.environment().sunDir = glm::normalize(glm::vec3(-0.25f, 0.78f, -0.57f));
+        scene.environment().sunColor = glm::vec3(0.32f, 0.45f, 0.95f);
+        scene.environment().sunIntensity = 1200.0f;
+        scene.environment().skyExposure = 0.008f;
+        scene.environment().fogDensity = std::max(savedFogDensity, 0.036f);
+        scene.environment().godRayStrength = std::max(savedGodRay, 1.0f);
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "sunset-fire") {
+        // Low 14-deg molten golden-hour sunset cutting through arches + flickering warm courtyard fire braziers
+        f32 azR = glm::radians(-24.0f), elR = glm::radians(16.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.52f, 0.20f);
+        scene.environment().sunIntensity = 135000.0f;
+        scene.environment().skyExposure = 0.35f;
+        scene.environment().fogDensity = std::max(savedFogDensity, 0.032f);
+        scene.environment().godRayStrength = std::max(savedGodRay, 1.0f);
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
     } else if (isNightFlash) {
         // Cinematic midnight Sponza: cool oblique silver-blue moonlight rimming upper arches + dark colonnade
         // so the off-axis handheld flashlight carves bold cast shadows, raking relief & warm/cool depth separation.
@@ -2091,20 +2365,68 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             f32 flicker1 = 1.0f + 0.10f * std::sin(t * 17.3f) + 0.06f * std::cos(t * 29.1f);
             f32 flicker2 = 1.0f + 0.09f * std::cos(t * 19.7f) + 0.05f * std::sin(t * 31.4f);
             // Moving warm fire torch gliding along left colonnade (casts warm amber GI & shadows through red/blue drapes)
-            scene.addPointLight(
-                glm::vec3(4.5f - 9.5f * s, 2.35f + 0.35f * std::sin(t * 2.8f), 2.15f + 0.45f * std::cos(t * 2.1f)),
-                glm::vec3(1.0f, 0.48f, 0.14f), 24000.0f * flicker1, 0.14f, 20.0f
-            );
+            glm::vec3 lPosA(4.5f - 9.5f * s, 2.35f + 0.35f * std::sin(t * 2.8f), 2.15f + 0.45f * std::cos(t * 2.1f));
+            scene.moveLanternFixture(flashLanternA, lPosA);
+            scene.addPointLight(lPosA, glm::vec3(1.0f, 0.48f, 0.14f), 24000.0f * flicker1, 0.14f, 20.0f);
             // Moving warm golden brazier/orb orbiting right colonnade & curtains
-            scene.addPointLight(
-                glm::vec3(-4.0f + 8.5f * s, 2.55f + 0.40f * std::cos(t * 2.5f), -2.05f + 0.45f * std::sin(t * 1.9f)),
-                glm::vec3(1.0f, 0.62f, 0.22f), 22000.0f * flicker2, 0.14f, 20.0f
-            );
+            glm::vec3 lPosB(-4.0f + 8.5f * s, 2.55f + 0.40f * std::cos(t * 2.5f), -2.05f + 0.45f * std::sin(t * 1.9f));
+            scene.moveLanternFixture(flashLanternB, lPosB);
+            scene.addPointLight(lPosB, glm::vec3(1.0f, 0.62f, 0.22f), 22000.0f * flicker2, 0.14f, 20.0f);
             // Cool cyan arcane lantern floating high near the center arches & ivy
-            scene.addPointLight(
-                glm::vec3(-1.2f + 2.8f * std::sin(t * 1.4f), 4.65f + 0.55f * std::sin(t * 2.2f), 0.2f + 1.1f * std::cos(t * 1.7f)),
-                glm::vec3(0.28f, 0.78f, 1.0f), 19000.0f, 0.18f, 24.0f
-            );
+            glm::vec3 lPosC(-1.2f + 2.8f * std::sin(t * 1.4f), 4.65f + 0.55f * std::sin(t * 2.2f), 0.2f + 1.1f * std::cos(t * 1.7f));
+            scene.moveLanternFixture(flashLanternC, lPosC);
+            scene.addPointLight(lPosC, glm::vec3(0.28f, 0.78f, 1.0f), 19000.0f, 0.18f, 24.0f);
+        } else if (camMotionMode == "neon") {
+            // Cyberpunk Neon Sponza: smooth courtyard dolly through crossing cyan/magenta volumetric spotlight shafts + physical housings
+            f32 s = smooth01(u);
+            f32 t = static_cast<f32>(f) / 30.0f;
+            camera.position = basePos + glm::vec3(-5.2f * s, 0.25f * std::sin(u * 3.14159265f), 0.75f * std::sin(u * 6.2831853f));
+            camera.orbitTarget = baseTarget + glm::vec3(-1.2f * s, 0.45f * std::sin(u * 3.14159265f), -0.65f * std::sin(u * 6.2831853f));
+
+            scene.clearDynamicLights();
+            f32 pulseA = 0.88f + 0.12f * std::sin(t * 4.2f);
+            f32 pulseB = 0.88f + 0.12f * std::cos(t * 3.7f);
+            // 1. Overhead sweeping Electric Cyan stage spotlight (physical canister aims live with beam!)
+            glm::vec3 cyanPos(2.2f, 5.4f, -3.4f);
+            glm::vec3 cyanTgt(-2.8f + 2.4f * std::sin(t * 1.1f), 0.6f, 2.2f);
+            glm::vec3 cyanDir = glm::normalize(cyanTgt - cyanPos);
+            scene.aimSpotlightFixture(neonSpotA, cyanDir);
+            scene.addSpotLight(cyanPos + cyanDir * 0.10f, cyanDir,
+                               glm::vec3(0.06f, 0.92f, 1.0f), 155000.0f * pulseA, 10.0f, 20.0f, 0.08f, 28.0f);
+            // 2. Crossing Hot Magenta stage spotlight from opposite upper arch
+            glm::vec3 magPos(-1.6f, 5.4f, 3.4f);
+            glm::vec3 magTgt(2.0f + 2.2f * std::cos(t * 1.3f), 0.6f, -2.2f);
+            glm::vec3 magDir = glm::normalize(magTgt - magPos);
+            scene.aimSpotlightFixture(neonSpotB, magDir);
+            scene.addSpotLight(magPos + magDir * 0.10f, magDir,
+                               glm::vec3(1.0f, 0.10f, 0.68f), 155000.0f * pulseB, 10.0f, 20.0f, 0.08f, 28.0f);
+            // 3. Hot Pink vertical neon light bar in left colonnade
+            scene.addPointLight(glm::vec3(2.8f, 2.2f, 2.65f), glm::vec3(1.0f, 0.12f, 0.58f), 15000.0f * pulseA, 0.16f, 16.0f);
+            // 4. Electric Cyan vertical neon light bar in right colonnade
+            scene.addPointLight(glm::vec3(-1.4f, 2.2f, -2.65f), glm::vec3(0.05f, 0.88f, 1.0f), 15000.0f * pulseB, 0.16f, 16.0f);
+            // 5. Molten Gold/Amber architectural floor uplight trough right at the base of the far lion-head relief
+            scene.addPointLight(glm::vec3(-9.15f, 0.42f, 0.0f), glm::vec3(1.0f, 0.56f, 0.06f), 16000.0f * (0.90f + 0.10f * std::sin(t * 6.5f)), 0.15f, 15.0f);
+            // 6. Ultraviolet horizontal neon bar mounted on upper balcony lintel behind ivy
+            scene.addPointLight(glm::vec3(-4.2f, 5.35f, 0.0f), glm::vec3(0.55f, 0.18f, 1.0f), 13000.0f, 0.20f, 16.0f);
+        } else if (camMotionMode == "sunset-fire") {
+            // Golden-hour low sunset shafts + 4 grounded wrought-iron courtyard fire braziers
+            f32 s = smooth01(u);
+            f32 t = static_cast<f32>(f) / 30.0f;
+            f32 azR = glm::radians(-24.0f + 22.0f * s);
+            f32 elR = glm::radians(16.0f + 6.0f * std::sin(u * 3.14159265f));
+            scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+            camera.position = basePos + glm::vec3(-4.2f * s, 0.20f * std::sin(u * 3.14159265f), -0.55f * std::sin(u * 3.14159265f));
+            camera.orbitTarget = baseTarget + glm::vec3(-1.2f * s, 0.35f * std::sin(u * 3.14159265f), 0.35f * std::sin(u * 3.14159265f));
+
+            scene.clearDynamicLights();
+            auto fFlick = [&](f32 phase) {
+                return 1.0f + 0.14f * std::sin(t * 16.5f + phase) + 0.08f * std::cos(t * 27.3f + phase * 1.7f);
+            };
+            // Analytic firelight origins sit cleanly 0.26 m above the glowing coal bed (y = 1.40 m) inside each iron brazier
+            scene.addPointLight(glm::vec3(3.4f, 1.40f, 2.35f),  glm::vec3(1.0f, 0.36f, 0.06f), 13500.0f * fFlick(0.0f), 0.12f, 13.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.40f, 2.35f), glm::vec3(1.0f, 0.40f, 0.08f), 13500.0f * fFlick(1.9f), 0.12f, 13.0f);
+            scene.addPointLight(glm::vec3(3.4f, 1.40f, -2.35f), glm::vec3(1.0f, 0.38f, 0.07f), 13500.0f * fFlick(3.4f), 0.12f, 13.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.40f, -2.35f),glm::vec3(1.0f, 0.34f, 0.05f), 13500.0f * fFlick(5.1f), 0.12f, 13.0f);
         } else if (isNightFlash) {
             // Pitch-dark midnight horror/survival walk sweeping flashlight across dark curtains, pillars, vines & lion relief
             f32 s = smooth01(u);
@@ -2287,16 +2609,20 @@ void Renderer::shutdown() {
     if (m_imgAvailSem) vkDestroySemaphore(m_ctx.device(), m_imgAvailSem, nullptr);
     if (m_renderDoneSem) vkDestroySemaphore(m_ctx.device(), m_renderDoneSem, nullptr);
 
+    m_dlss.shutdown(m_ctx);
+
     destroyPipelines();
     if (m_pipelineCache) { vkDestroyPipelineCache(m_ctx.device(), m_pipelineCache, nullptr); m_pipelineCache = VK_NULL_HANDLE; }
     if (m_mainPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_mainPipeLayout, nullptr);
     if (m_restirPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_restirPipeLayout, nullptr);
     if (m_atrousPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_atrousPipeLayout, nullptr);
     if (m_bloomPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_bloomPipeLayout, nullptr);
+    if (m_dlssPrepPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_dlssPrepPipeLayout, nullptr);
     if (m_descPool) vkDestroyDescriptorPool(m_ctx.device(), m_descPool, nullptr);
     if (m_set0Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set0Layout, nullptr);
     if (m_set1Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set1Layout, nullptr);
     if (m_set2Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set2Layout, nullptr);
+    if (m_dlssPrepSetLayout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_dlssPrepSetLayout, nullptr);
 
     destroyResolutionImages();
     destroyImage(m_ctx, m_envMap);

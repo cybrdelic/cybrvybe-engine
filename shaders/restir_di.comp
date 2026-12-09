@@ -195,8 +195,8 @@ void main() {
 
             // Temporal Reservoir Reuse (validated against geometric normal & prev-camera distance)
             if (uSettings.frameIndex > 0u) {
-                vec2 jitDiff = ((uSettings.accumFrameCount <= 1u) && ((uSettings.flags & RF_DENOISER) != 0u))
-                    ? (halton23(uSettings.frameIndex) - halton23(uSettings.frameIndex - 1u))
+                vec2 jitDiff = ((uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u))
+                    ? (cameraJitter(uSettings.frameIndex) - cameraJitter(uSettings.frameIndex - 1u))
                     : vec2(0.0);
                 vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
                 ivec2 prevPx = ivec2(round(prevBase));
@@ -284,10 +284,11 @@ void main() {
             diResPrev[idx] = emptyReservoir();
         }
 
-        // Dedicated Analytical Sun NEE + Thin-Walled Foliage/Fabric Backlit Translucency (Spatiotemporal Blue Noise)
+        // Dedicated Analytical Sun NEE + Thin-Walled Foliage/Fabric Backlit Translucency
         vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
         if (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02) {
-            vec3 jitterSun = sampleSunDiskDir(sunDir, blueNoise2D(px, uSettings.frameIndex, 0u));
+            vec2 xiSun = ((uSettings.flags & RF_DLSS_RR) != 0u) ? rand02(seed) : blueNoise2D(px, uSettings.frameIndex, 0u);
+            vec3 jitterSun = sampleSunDiskDir(sunDir, xiSun);
             vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45;
             if (dot(surfN, jitterSun) > 0.0 && dot(geomN, jitterSun) > 0.0 && traceShadow(offsetPos, jitterSun, 400.0)) {
                 vec3 dS, sS; float bsdfPdf;
@@ -352,7 +353,7 @@ void main() {
             float dynCap = min(uSettings.fireflyClamp, 14.0 * lMax);
             if (nDyn <= 6u) {
                 for (uint li = 0u; li < nDyn; ++li) {
-                    vec2 xiDyn = blueNoise2D(px, uSettings.frameIndex + li * 17u, 2u);
+                    vec2 xiDyn = ((uSettings.flags & RF_DLSS_RR) != 0u) ? rand02(seed) : blueNoise2D(px, uSettings.frameIndex + li * 17u, 2u);
                     vec3 L; float lDist; vec3 irr;
                     if (!evalDynamicLightSample(dynamicLights[li], posDepth.xyz, xiDyn, L, lDist, irr)) continue;
                     float ng = dot(geomN, L);

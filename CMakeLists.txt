@@ -175,6 +175,7 @@ set(AETHER_CORE_SOURCES
     src/gpu/shader_compiler.cpp
     src/gpu/vk_accel.cpp
     src/gpu/render_graph.cpp
+    src/gpu/dlss_context.cpp
     src/renderer/renderer.cpp
     src/gameplay/camera.cpp
     src/gameplay/controller.cpp
@@ -203,6 +204,38 @@ target_compile_definitions(aether_core PUBLIC
     AETHER_SHADER_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders"
 )
 
+# Optional NVIDIA DLSS 4.5 SDK (Super Resolution + Ray Reconstruction, Windows x64)
+option(AETHER_ENABLE_DLSS "Enable NVIDIA DLSS 4.5 SR/RR via official NGX Vulkan SDK" ON)
+set(AETHER_DLSS_SDK_DIR "")
+if (AETHER_ENABLE_DLSS AND WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    if (EXISTS "${CMAKE_BINARY_DIR}/_deps/dlss_sdk/include/nvsdk_ngx_vk.h")
+        set(AETHER_DLSS_SDK_DIR "${CMAKE_BINARY_DIR}/_deps/dlss_sdk")
+    else()
+        FetchContent_Declare(
+            dlss_sdk
+            GIT_REPOSITORY https://github.com/NVIDIA/DLSS.git
+            GIT_TAG v310.9.16
+            GIT_SHALLOW TRUE
+        )
+        FetchContent_MakeAvailable(dlss_sdk)
+        if (EXISTS "${dlss_sdk_SOURCE_DIR}/include/nvsdk_ngx_vk.h")
+            set(AETHER_DLSS_SDK_DIR "${dlss_sdk_SOURCE_DIR}")
+        endif()
+    endif()
+endif()
+
+if (AETHER_DLSS_SDK_DIR)
+    message(STATUS "Aether: NVIDIA DLSS 4.5 SDK enabled from ${AETHER_DLSS_SDK_DIR}")
+    target_include_directories(aether_core PRIVATE "${AETHER_DLSS_SDK_DIR}/include")
+    target_compile_definitions(aether_core PUBLIC AETHER_HAS_DLSS=1)
+    target_link_libraries(aether_core PUBLIC
+        $<$<CONFIG:Debug>:${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_d_dbg.lib>
+        $<$<NOT:$<CONFIG:Debug>>:${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib>
+    )
+else()
+    target_compile_definitions(aether_core PUBLIC AETHER_HAS_DLSS=0)
+endif()
+
 if (MSVC)
     target_compile_options(aether_core PRIVATE /W3 /O2 /MP /EHsc /bigobj)
 else()
@@ -225,7 +258,7 @@ if (MSVC)
     set_target_properties(aether_studio PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
 endif()
 
-# Copy shaders next to executables after build
+# Copy shaders (and optional DLSS runtime DLLs) next to executables after build
 add_custom_command(TARGET aether_engine POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
@@ -236,3 +269,13 @@ add_custom_command(TARGET aether_studio POST_BUILD
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
         "$<TARGET_FILE_DIR:aether_studio>/shaders"
 )
+if (AETHER_DLSS_SDK_DIR)
+    add_custom_command(TARGET aether_engine POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+            "$<TARGET_FILE_DIR:aether_engine>/nvngx_dlss.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll"
+            "$<TARGET_FILE_DIR:aether_engine>/nvngx_dlssd.dll"
+    )
+endif()

@@ -1,0 +1,223 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform DlssPrepPC {
+    int mode; // 0 = DLSS-SR (denoised input), 1 = DLSS-RR (raw 1-SPP input + full G-buffer guides)
+} pc;
+
+// Set 1: Existing engine render targets
+layout(set = 1, binding = 0,  rgba32f) uniform readonly image2D uRawRadiance;
+layout(set = 1, binding = 1,  rgba16f) uniform readonly image2D uAlbedo;
+layout(set = 1, binding = 2,  rgba32f) uniform readonly image2D uNormalDepth;
+layout(set = 1, binding = 3,  rgba32f) uniform readonly image2D uMotionId;
+layout(set = 1, binding = 7,  rgba16f) uniform readonly image2D uDenoisePong;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
+layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth;
+layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
+layout(set = 1, binding = 18, rgba16f) uniform writeonly image2D uVolHistoryWrite;
+layout(set = 1, binding = 20, rgba16f) uniform image2D uSpecPong;
+layout(set = 1, binding = 27, rgba16f) uniform readonly image2D uVolHistoryRead;
+layout(set = 1, binding = 29, rgba32f) uniform writeonly image2D uCurrNormalDepthOut;
+
+// Set 2: Packed DLSS inputs
+layout(set = 2, binding = 0, rgba16f) uniform writeonly image2D uDlssColor;
+layout(set = 2, binding = 1, rg16f)   uniform writeonly image2D uDlssMotion;
+layout(set = 2, binding = 2, r32f)    uniform writeonly image2D uDlssDepth;
+layout(set = 2, binding = 3, rgba16f) uniform writeonly image2D uDlssDiffAlbedo;
+layout(set = 2, binding = 4, rgba16f) uniform writeonly image2D uDlssSpecAlbedo;
+layout(set = 2, binding = 5, rgba16f) uniform writeonly image2D uDlssNormalsRough;
+layout(set = 2, binding = 6, r16f)    uniform writeonly image2D uDlssSpecHitDist;
+
+// Official NVIDIA DLSS-RR Appendix Specular Albedo (Ray Tracing Gems Ch. 32)
+vec3 envBRDFApprox2(vec3 specularColor, float alpha, float NoV) {
+    NoV = abs(NoV);
+    vec4 X = vec4(1.0, NoV, NoV * NoV, NoV * NoV * NoV);
+    vec4 Y = vec4(1.0, alpha, alpha * alpha, alpha * alpha * alpha);
+
+    // GLSL mat is column-major, matching HLSL mul(M, v) with rows transposed carefully
+    mat2 M1 = mat2(0.99044, 1.29678,
+                  -1.28514, -0.755907);
+    mat3 M2 = mat3(1.0,     20.3225, 121.563,
+                   2.92338, -27.0302, 626.13,
+                   59.4188, 222.592,  316.627);
+    mat2 M3 = mat2(0.0365463, 9.0632,
+                   3.32707,  -9.04756);
+    mat3 M4 = mat3(1.0,     9.04401,  5.56589,
+                   3.59685, -16.3174, 19.7886,
+                  -1.36772, 9.22949, -20.2123);
+
+    float biasDen = dot(M2 * X.xyw, Y.xyw);
+    float scaleDen = dot(M4 * X.xzw, Y.xyw);
+    float bias = (abs(biasDen) > 1e-6) ? (dot(M1 * X.xy, Y.xy) / biasDen) : 0.0;
+    float scale = (abs(scaleDen) > 1e-6) ? (dot(M3 * X.xy, Y.xy) / scaleDen) : 0.0;
+    bias *= clamp(specularColor.g * 50.0, 0.0, 1.0);
+    return specularColor * max(0.0, scale) + vec3(max(0.0, bias));
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+
+    vec4 gpos = imageLoad(uGPosDepth, px);
+    vec4 nd   = imageLoad(uNormalDepth, px);
+    vec4 gnd  = imageLoad(uGGeomNormal, px);
+    vec4 alb4 = imageLoad(uAlbedo, px);
+    vec4 mot  = imageLoad(uMotionId, px);
+    bool isSky = (gpos.w <= 0.0) || (nd.w > 900.0);
+
+    float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+    float invLMax = 1.0 / lMax;
+
+    vec3 colorHDR;
+    if (pc.mode == 1) {
+        // DLSS Ray Reconstruction: feed raw noisy 1-SPP pre-exposed linear HDR with 3x3 2nd-order firefly suppression
+        // (prevents isolated 1-px path-tracing spikes from blooming into multi-pixel Transformer blotches)
+        vec4 rawD = imageLoad(uRawRadiance, px);
+        vec4 rawS = imageLoad(uSpecRaw, px);
+        if (isSky) {
+            colorHDR = rawD.rgb * invLMax;
+        } else {
+            colorHDR = (rawD.rgb * alb4.rgb + rawS.rgb) * invLMax;
+            float nbSum = 0.0, nbMax1 = 0.0, nbMax2 = 0.0, nbW = 0.0;
+            for (int dy = -1; dy <= 1; ++dy) {
+                for (int dx = -1; dx <= 1; ++dx) {
+                    if (dx == 0 && dy == 0) continue;
+                    ivec2 q = px + ivec2(dx, dy);
+                    if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+                    vec4 qPos = imageLoad(uGPosDepth, q);
+                    vec4 qGnd = imageLoad(uGGeomNormal, q);
+                    if (qPos.w <= 0.0 || dot(gnd.xyz, qGnd.xyz) < 0.60) continue;
+                    if (abs(qPos.w - gpos.w) > max(0.15, gpos.w * 0.06)) continue;
+                    vec3 qAlb = imageLoad(uAlbedo, q).rgb;
+                    vec3 qCol = (imageLoad(uRawRadiance, q).rgb * qAlb + imageLoad(uSpecRaw, q).rgb) * invLMax;
+                    if (!isFiniteVec3(qCol)) continue;
+                    float ql = fireflyMetric(qCol);
+                    nbSum += ql;
+                    if (ql > nbMax1) { nbMax2 = nbMax1; nbMax1 = ql; }
+                    else if (ql > nbMax2) { nbMax2 = ql; }
+                    nbW += 1.0;
+                }
+            }
+            if (nbW >= 3.0) {
+                float nbMean = nbSum / nbW;
+                float cLum = fireflyMetric(colorHDR);
+                float cap = max(nbMean * 2.2 + 0.025, nbMax2 * 1.25 + 0.018);
+                if (cLum > cap) {
+                    colorHDR *= (cap / cLum);
+                }
+            }
+        }
+    } else {
+        // DLSS Super Resolution: feed denoised pre-exposed linear HDR from SVGF/A-Trous
+        vec3 denD = imageLoad(uDenoisePong, px).rgb;
+        vec3 denS = imageLoad(uSpecPong, px).rgb;
+        if (isSky) {
+            colorHDR = denD;
+        } else {
+            colorHDR = denD * alb4.rgb + denS;
+        }
+    }
+    if (!isFiniteVec3(colorHDR)) colorHDR = vec3(0.0);
+    colorHDR = clamp(colorHDR, vec3(0.0), vec3(65000.0));
+
+    // Pixel-space motion vectors pointing current -> previous (exact inverse of gbuffer uv - prevUV)
+    vec2 mvPx = -mot.xy * vec2(float(uSettings.width), float(uSettings.height));
+    if (any(isnan(mvPx)) || any(isinf(mvPx))) mvPx = vec2(0.0);
+
+    // Hardware clip-space depth [0, 1] (0 = near, 1 = far/sky)
+    float hwDepth = 1.0;
+    if (!isSky) {
+        vec4 clipP = uCam.proj * (uCam.view * vec4(gpos.xyz, 1.0));
+        hwDepth = clamp(clipP.z / max(1e-6, clipP.w), 0.0, 1.0);
+    }
+
+    imageStore(uDlssColor,  px, vec4(colorHDR, 1.0));
+    imageStore(uDlssMotion, px, vec4(mvPx, 0.0, 0.0));
+    imageStore(uDlssDepth,  px, vec4(hwDepth, 0.0, 0.0, 0.0));
+
+    if (pc.mode == 1) {
+        // Keep ReSTIR DI/GI temporal reprojection buffer updated when TemporalSVGF is bypassed by DLSS-RR
+        vec3 matchN = ((uSettings.flags & RF_RESTIR_DI) != 0u) ? gnd.xyz : normalize(nd.xyz);
+        imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
+
+        if (isSky) {
+            // NVIDIA DLSS-RR Integration Guide 3.4.1: default sky diffuse albedo = (0.5, 0.5, 0.5)
+            imageStore(uDlssDiffAlbedo,   px, vec4(0.5, 0.5, 0.5, 1.0));
+            imageStore(uDlssSpecAlbedo,   px, vec4(0.0));
+            imageStore(uDlssNormalsRough, px, vec4(0.0));
+            imageStore(uDlssSpecHitDist,  px, vec4(65504.0, 0.0, 0.0, 0.0));
+        } else {
+            float metallic = clamp(alb4.a, 0.0, 1.0);
+            float rough    = clamp(gnd.w, 0.02, 1.0);
+            vec3 surfN     = normalize(nd.xyz);
+            vec3 V         = normalize(uCam.position.xyz - gpos.xyz);
+            float NoV      = max(0.0, dot(surfN, V));
+
+            uint matId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
+            bool isGlass = (materials[matId].transmission > 0.25);
+            vec3 baseAlb = clamp(alb4.rgb, vec3(0.0), vec3(1.0));
+            vec3 diffAlb = isGlass ? vec3(0.0) : (baseAlb * (1.0 - metallic));
+            vec3 f0      = isGlass ? vec3(0.95) : mix(vec3(0.04), baseAlb, metallic);
+            vec3 specAlb = isGlass ? vec3(0.95) : clamp(envBRDFApprox2(f0, rough * rough, NoV), vec3(0.0), vec3(1.0));
+            float specHitT = clamp(imageLoad(uSpecRaw, px).w, 0.0, 65504.0);
+
+            imageStore(uDlssDiffAlbedo,   px, vec4(diffAlb, 1.0));
+            imageStore(uDlssSpecAlbedo,   px, vec4(specAlb, 1.0));
+            imageStore(uDlssNormalsRough, px, vec4(surfN, rough));
+            imageStore(uDlssSpecHitDist,  px, vec4(specHitT, 0.0, 0.0, 0.0));
+        }
+
+        // Dedicated edge-aware bilateral + temporal volumetric denoiser (composited post-DLSS-RR so surfaces stay 100% razor sharp!)
+        if ((uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
+            float cDepth = isSky ? 500.0 : gpos.w;
+            vec3 volSum = vec3(0.0);
+            float wSum = 0.0;
+            const float gW[3] = float[3](0.40, 0.25, 0.05);
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+                    float qDepth = imageLoad(uGPosDepth, q).w;
+                    if (qDepth <= 0.0) qDepth = 500.0;
+                    float relD = abs(qDepth - cDepth) / max(0.75, min(cDepth, qDepth));
+                    float wd = exp(-relD * relD * 18.0);
+                    float w = gW[abs(dx)] * gW[abs(dy)] * wd;
+                    vec3 qv = imageLoad(uDenoisePong, q).rgb;
+                    if (isFiniteVec3(qv)) {
+                        volSum += qv * w;
+                        wSum += w;
+                    }
+                }
+            }
+            vec3 curVol = (wSum > 1e-5) ? (volSum / wSum) : vec3(0.0);
+            vec3 outVol = curVol;
+            if (uSettings.frameIndex > 0u) {
+                vec2 prevF = vec2(px) + mvPx;
+                ivec2 prevPx = ivec2(round(prevF));
+                if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
+                    float prevD = imageLoad(uPrevNormalDepth, prevPx).w;
+                    float expPrevD = isSky ? 1000.0 : ((abs(mot.z) > 1e-4) ? abs(mot.z) : length(gpos.xyz - uCam.prevPosition.xyz));
+                    float dDiff = abs(prevD - expPrevD) / max(0.75, min(prevD, expPrevD));
+                    if (dDiff < 0.14 || (isSky && prevD > 900.0)) {
+                        vec3 histVol = imageLoad(uVolHistoryRead, prevPx).rgb;
+                        if (isFiniteVec3(histVol)) {
+                            // Soft neighborhood clamp prevents volumetric ghosting during fast flashlight sweeps
+                            vec3 vMax = max(curVol * 2.2 + vec3(0.02), vec3(0.04));
+                            histVol = clamp(histVol, vec3(0.0), vMax);
+                            outVol = mix(histVol, curVol, 0.24);
+                        }
+                    }
+                }
+            }
+            outVol = isFiniteVec3(outVol) ? max(vec3(0.0), outVol) : vec3(0.0);
+            imageStore(uVolHistoryWrite, px, vec4(outVol, 1.0));
+            imageStore(uSpecPong, px, vec4(outVol, 1.0));
+        } else {
+            imageStore(uVolHistoryWrite, px, vec4(0.0));
+            imageStore(uSpecPong, px, vec4(0.0));
+        }
+    }
+}

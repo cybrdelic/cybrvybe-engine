@@ -29,6 +29,8 @@ const uint RF_COLOR_GRADING        = 1u << 14;
 const uint RF_HDR_PQ               = 1u << 15;
 const uint RF_HDR_SCRGB            = 1u << 16;
 const uint RF_OFFLINE_REFERENCE    = 1u << 17;
+const uint RF_DLSS_ACTIVE          = 1u << 18;
+const uint RF_DLSS_RR              = 1u << 19;
 
 const uint RADIANCE_CACHE_SIZE = 262144u;
 
@@ -334,6 +336,22 @@ vec2 halton23(uint i) {
     n = idx;
     while (n > 0u) { y += g * float(n % 3u); n /= 3u; g /= 3.0; }
     return vec2(x, y);
+}
+
+// 32-sample Halton(2,3) camera subpixel jitter (recommended by NVIDIA DLSS-RR spec)
+vec2 halton23_32(uint i) {
+    uint idx = (i & 31u) + 1u;
+    float x = 0.0, f = 0.5;
+    uint n = idx;
+    while (n > 0u) { x += f * float(n & 1u); n >>= 1u; f *= 0.5; }
+    float y = 0.0, g = 1.0 / 3.0;
+    n = idx;
+    while (n > 0u) { y += g * float(n % 3u); n /= 3u; g /= 3.0; }
+    return vec2(x, y);
+}
+
+vec2 cameraJitter(uint frameIdx) {
+    return ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) ? halton23_32(frameIdx) : halton23(frameIdx);
 }
 
 // Spatiotemporal blue noise via Interleaved Gradient Noise + golden-ratio R2 temporal rotation

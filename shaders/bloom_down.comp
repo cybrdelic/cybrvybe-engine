@@ -13,6 +13,7 @@ layout(push_constant) uniform BloomPC {
 
 layout(set = 1, binding = 16) uniform sampler2D uAlbedoSampler;
 layout(set = 1, binding = 21) uniform sampler2D uSpecPongSampler;
+layout(set = 1, binding = 30) uniform sampler2D uDlssOutputSampler;
 layout(set = 2, binding = 0)  uniform sampler2D uBloomSrc;
 layout(set = 2, binding = 1, rgba16f) uniform writeonly image2D uBloomDst;
 
@@ -26,12 +27,19 @@ vec3 karisPrefilter(vec3 c) {
 }
 
 vec3 sampleSrc(vec2 uv) {
-    vec3 col = texture(uBloomSrc, uv).rgb;
     if (pc.mipLevel == 0) {
         float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
-        col = (col * texture(uAlbedoSampler, uv).rgb + texture(uSpecPongSampler, uv).rgb) * preLMax;
+        if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
+            vec3 c = max(vec3(0.0), texture(uDlssOutputSampler, uv).rgb);
+            if ((uSettings.flags & RF_DLSS_RR) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u) {
+                c += max(vec3(0.0), texture(uSpecPongSampler, uv).rgb);
+            }
+            return c * preLMax;
+        }
+        vec3 col = texture(uBloomSrc, uv).rgb;
+        return (col * texture(uAlbedoSampler, uv).rgb + texture(uSpecPongSampler, uv).rgb) * preLMax;
     }
-    return col;
+    return texture(uBloomSrc, uv).rgb;
 }
 
 void main() {

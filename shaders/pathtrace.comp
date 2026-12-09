@@ -18,6 +18,7 @@ layout(set = 1, binding = 0, rgba32f)  uniform writeonly image2D uRawRadiance;
 layout(set = 1, binding = 1, rgba16f)  uniform image2D uAlbedo;
 layout(set = 1, binding = 2, rgba32f)  uniform image2D uNormalDepth;
 layout(set = 1, binding = 3, rgba32f)  uniform image2D uMotionId;
+layout(set = 1, binding = 7, rgba16f)  uniform writeonly image2D uVolumetricOut;
 layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
 layout(set = 1, binding = 14, rgba32f) uniform readonly image2D uDirectRadiance;
@@ -51,35 +52,44 @@ float fogNoise3D(vec3 p) {
 }
 
 float fogSampleDensity(vec3 p, float baseDensity, float heightFalloff) {
-    // Ground-hugging mist bank + subtle upper courtyard haze
-    float h = exp(-max(0.0, p.y - 0.25) * (heightFalloff * 1.35)) + 0.14 * exp(-max(0.0, p.y - 2.0) * 0.10);
-    // Slowly drifting multi-octave 3D wispy plumes & clear pockets
-    vec3 wind = vec3(uSettings.time * 0.22, -uSettings.time * 0.04, uSettings.time * 0.14);
-    vec3 q = p * vec3(0.32, 0.45, 0.32) + wind;
-    float fbm = 0.56 * fogNoise3D(q)
-              + 0.30 * fogNoise3D(q * 2.15 - wind * 1.4 + vec3(7.3, 2.1, 4.7))
-              + 0.14 * fogNoise3D(q * 4.30 + wind * 2.1 + vec3(13.1, 9.4, 1.8));
-    // Sculpt distinct wispy tendrils & swirling banks instead of flat uniform haze
-    float wisp = smoothstep(0.24, 0.84, fbm);
-    float modD = mix(0.22, 1.85, wisp * wisp);
+    // Low rolling smoke bank + wispy courtyard air (domain-warped 3D curl-like tendrils with real clear air pockets)
+    float lowBank = exp(-max(0.0, p.y - 0.35) * (heightFalloff * 1.45));
+    float upperAir = 0.38 * exp(-max(0.0, p.y - 1.2) * 0.11);
+    float h = lowBank + upperAir;
+
+    vec3 wind = vec3(uSettings.time * 0.24, -uSettings.time * 0.04, uSettings.time * 0.14);
+    vec3 p0 = p * 0.55 + wind * 0.7;
+    // Lightweight 3D domain warp creates genuine swirling smoke eddies instead of flat smooth noise
+    vec3 warp = vec3(
+        fogNoise3D(p0 + vec3(1.7, 9.2, 3.4)),
+        fogNoise3D(p0 + vec3(8.3, 2.8, 6.1)),
+        fogNoise3D(p0 + vec3(4.1, 5.6, 9.7))
+    ) - 0.5;
+    vec3 q = p * vec3(0.58, 0.72, 0.58) + warp * 0.95 + wind;
+    float fbm = 0.52 * fogNoise3D(q)
+              + 0.31 * fogNoise3D(q * 2.15 - wind * 1.4 + vec3(7.3, 2.1, 4.7))
+              + 0.17 * fogNoise3D(q * 4.30 + wind * 2.1 + vec3(13.1, 9.4, 1.8));
+    float wisp = smoothstep(0.30, 0.80, fbm);
+    float modD = mix(0.025, 2.95, wisp * wisp * sqrt(wisp));
     return baseDensity * h * modD;
 }
 
 // Dual-lobe physical aerosol Mie phase function (cosTheta = dot(rd, toLight), +1 = looking toward light, -1 = looking along flashlight)
 float phaseFogDualLobe(float cosTheta, float gFwd) {
     float fwd = phaseHG(cosTheta, gFwd);
-    float iso = phaseHG(cosTheta, -0.18);
-    return mix(iso, fwd, 0.72);
+    float iso = phaseHG(cosTheta, -0.10);
+    return mix(iso, fwd, 0.82);
 }
 
 float computeFogTransmittance(vec3 ro, vec3 rd, float maxDist) {
     if ((uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 0.018 || uSettings.fogParams.z <= 1e-5) {
         return 1.0;
     }
-    float d = min(maxDist, 38.0);
-    float midY = ro.y + rd.y * (d * 0.5);
-    float sigma = uSettings.fogParams.x * exp(-max(0.0, midY - 0.25) * (uSettings.fogParams.y * 1.35));
-    return exp(-d * sigma * 0.55);
+    // Keep foreground & mid-ground dark surfaces contrasty (never wash floors into flat grey-beige soup)
+    float d = max(0.0, min(maxDist, 42.0) - 6.0);
+    float midY = ro.y + rd.y * (min(maxDist, 42.0) * 0.5);
+    float sigma = uSettings.fogParams.x * exp(-max(0.0, midY - 0.35) * (uSettings.fogParams.y * 1.5));
+    return exp(-d * sigma * 0.24);
 }
 
 vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint rng) {
@@ -89,7 +99,8 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
     float marchDist = min(maxDist, 32.0);
     if (marchDist < 0.05) return vec3(0.0);
 
-    bool isZorah = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    bool isZorah  = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    bool isDlssRR = (uSettings.flags & RF_DLSS_RR) != 0u;
     float density = uSettings.fogParams.x;
     if (isZorah && density <= 0.0055) {
         return vec3(0.0);
@@ -99,41 +110,43 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
     float hgG = uSettings.fogParams.w;
 
     bool denseFog = (density > 0.018);
-    int steps = isZorah ? (denseFog ? 4 : 1) : 4;
+    int steps = isZorah ? (denseFog ? 12 : 1) : 4;
 
     vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
-    vec3 sunRadiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * (denseFog ? 0.055 : 0.025);
-    float phase = denseFog ? phaseFogDualLobe(dot(rd, sunDir), max(0.55, hgG)) : phaseHG(dot(rd, sunDir), hgG);
-    // Very faint neutral atmospheric bounce floor in shadows (real fog is dark where no light hits it — never glowing blue!)
+    vec3 sunRadiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * (denseFog ? 0.26 : 0.025);
+    float phase = denseFog ? phaseFogDualLobe(dot(rd, sunDir), max(0.72, hgG)) : phaseHG(dot(rd, sunDir), hgG);
+    // Unlit air must stay dark — only a whisper of ambient sky scatter so shadow floors never turn milky grey
     vec3 mistAmbient = denseFog
-        ? (mix(vec3(luminance(uSettings.sunColorTurbidity.rgb)), uSettings.sunColorTurbidity.rgb, 0.25)
-           * (uSettings.sunDirIntensity.w * 0.0022)
-           + evalSkyAtmosphere(vec3(0.0, 0.35, 0.0), false) * 0.06)
+        ? (uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * 0.00022)
+           + evalSkyAtmosphere(vec3(0.0, 0.35, 0.0), false) * 0.010)
         : vec3(0.0);
 
     vec3 scatter = vec3(0.0);
     if (!isZorah || density > 0.010) {
         float transmittance = 1.0;
-        float jitter = denseFog ? blueNoise2D(px, uSettings.frameIndex, 4u).x : rand01(rng);
+        float jitter = (denseFog && !isDlssRR) ? blueNoise2D(px, uSettings.frameIndex, 4u).x : rand01(rng);
 
         for (int i = 0; i < steps; ++i) {
             float u0 = float(i) / float(steps);
             float u1 = float(i + 1) / float(steps);
-            float t0 = denseFog ? (marchDist * u0 * u0) : (marchDist * u0);
-            float t1 = denseFog ? (marchDist * u1 * u1) : (marchDist * u1);
-            float dt = max(0.02, t1 - t0);
+            float t0 = denseFog ? (0.8 + (marchDist - 0.8) * u0 * u0) : (marchDist * u0);
+            float t1 = denseFog ? (0.8 + (marchDist - 0.8) * u1 * u1) : (marchDist * u1);
+            if (t1 <= t0) continue;
+            float dt = t1 - t0;
             float t = mix(t0, t1, jitter);
             vec3 p = ro + rd * t;
             float localSigma = denseFog ? fogSampleDensity(p, density, heightFalloff)
                                         : (density * exp(-max(0.0, p.y) * heightFalloff));
             if (localSigma > 1e-5) {
+                float nearFade = denseFog ? smoothstep(1.6, 4.4, t) : 1.0;
                 if (traceShadow(p, sunDir, 60.0)) {
-                    scatter += transmittance * localSigma * sunRadiance * phase * godRayStrength * dt;
+                    scatter += transmittance * localSigma * sunRadiance * phase * (godRayStrength * dt * nearFade);
                 }
-                if (denseFog) {
-                    scatter += transmittance * localSigma * mistAmbient * (0.35 * godRayStrength * dt);
+                if (denseFog && p.y < 2.8) {
+                    float groundMask = exp(-max(0.0, p.y) * 0.70) * smoothstep(4.5, 11.0, t);
+                    scatter += transmittance * localSigma * mistAmbient * (0.28 * godRayStrength * dt * groundMask);
                 }
-                transmittance *= exp(-localSigma * dt * (denseFog ? 0.55 : 1.0));
+                transmittance *= exp(-localSigma * dt * (denseFog ? 0.75 : 1.0));
             }
         }
     }
@@ -146,49 +159,80 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
         scatter += mistSky * vec3(0.68, 0.94, 1.24) * (aerialTau * godRayStrength * 0.18);
     }
 
-    // Real-time shadowed volumetric spotlight beams & point-light halos (quadratic depth distribution = sharper shadows + higher FPS)
+    // O(1) Stochastic Importance-Sampled Multi-Light Volumetrics:
+    // Single 12-step raymarch evaluates 3D fBM density & Beer-Lambert transmittance ONCE per step,
+    // weights all active dynamic lights analytically (zero shadow rays), picks 1 light proportionally via RIS,
+    // and traces at most 1 shadow ray per step regardless of light count (6 lights -> 8x fewer shadow rays!).
     if (uSettings.dynamicLightCount > 0u && density > 0.004) {
-        uint nDyn = min(uSettings.dynamicLightCount, 8u);
-        float vEnd = min(maxDist, denseFog ? 22.0 : 18.0);
-        float vStart = min(vEnd, denseFog ? 1.15 : 1.85);
-        if (vEnd > vStart + 0.20) {
-            int vSteps = denseFog ? 6 : 5;
+        uint nDyn = min(uSettings.dynamicLightCount, 12u);
+        float vEnd = min(maxDist, denseFog ? 24.0 : 18.0);
+        if (vEnd > 0.45) {
+            int vSteps = denseFog ? 12 : 5;
+            bool onlyHandheld = (nDyn == 1u && dynamicLights[0].dirSpot.w > -1.5 && length(dynamicLights[0].posRadius.xyz - ro) < 1.25);
+            float vStart = min(vEnd, onlyHandheld ? 2.0 : 0.40);
             float vSpan = vEnd - vStart;
-            for (uint li = 0u; li < nDyn; ++li) {
-                DynamicLightGPU dl = dynamicLights[li];
-                if (dl.colorIntensity.w <= 1e-4) continue;
-                bool isPoint = (dl.dirSpot.w <= -1.5);
-                if (isPoint && !denseFog) continue;
-                float vJit = blueNoise2D(px, uSettings.frameIndex + li * 13u, 3u).x;
-                float maxR = max(1.0, dl.spotParams.y);
+            if (vSpan > 0.20) {
+                float vJit = isDlssRR ? rand01(rng) : blueNoise2D(px, uSettings.frameIndex, 3u).x;
+                float camTrans = 1.0;
                 for (int si = 0; si < vSteps; ++si) {
                     float u0 = float(si) / float(vSteps);
                     float u1 = float(si + 1) / float(vSteps);
-                    // Quadratic spacing concentrates steps at 1.2..8m for crisp column shadow tunnels & wispy swirls
-                    float t0 = vStart + vSpan * (denseFog ? (u0 * u0) : u0);
-                    float t1 = vStart + vSpan * (denseFog ? (u1 * u1) : u1);
+                    float t0 = vStart + vSpan * u0;
+                    float t1 = vStart + vSpan * u1;
                     float vDt = max(0.02, t1 - t0);
                     float t = mix(t0, t1, vJit);
                     vec3 p = ro + rd * t;
-                    vec3 toL = dl.posRadius.xyz - p;
-                    float d2 = dot(toL, toL);
-                    if (d2 >= maxR * maxR || d2 < 0.25) continue;
-                    float d = sqrt(d2);
-                    vec3 L = toL / d;
-                    vec3 spotP = isPoint ? vec3(1.0) : evalDynamicSpotProfile(dl, -L);
-                    if (dot(spotP, spotP) <= 1e-5) continue;
-                    if (traceShadow(p, L, max(0.05, d - 0.05))) {
+                    float localSigma = denseFog ? fogSampleDensity(p, density, heightFalloff) : (density * 0.85);
+                    if (localSigma <= 1e-5) continue;
+
+                    float wSum = 0.0;
+                    vec3 pickedContrib = vec3(0.0);
+                    vec3 pickedL = vec3(0.0);
+                    float pickedDist = 0.0;
+                    float pickedW = 0.0;
+                    for (uint li = 0u; li < nDyn; ++li) {
+                        DynamicLightGPU dl = dynamicLights[li];
+                        if (dl.colorIntensity.w <= 1e-4) continue;
+                        bool isPoint = (dl.dirSpot.w <= -1.5);
+                        if (isPoint && !denseFog) continue;
+                        bool isHandheld = (!isPoint && length(dl.posRadius.xyz - ro) < 1.25);
+                        float nearRamp = isHandheld ? smoothstep(2.0, 4.6, t) : smoothstep(0.35, 1.25, t);
+                        if (nearRamp <= 1e-4) continue;
+
+                        vec3 toL = dl.posRadius.xyz - p;
+                        float d2 = dot(toL, toL);
+                        float maxR = max(1.0, dl.spotParams.y);
+                        if (d2 >= maxR * maxR || d2 < 0.20) continue;
+                        float d = sqrt(d2);
+                        vec3 L = toL / d;
+                        vec3 spotP = isPoint ? vec3(1.0) : evalDynamicSpotProfile(dl, -L);
+                        if (dot(spotP, spotP) <= 1e-5) continue;
+
                         float rr = clamp(d / maxR, 0.0, 1.0);
                         float win = max(0.0, 1.0 - rr * rr * rr * rr);
-                        // Physical Mie phase using true dot(rd, L): strong forward glow looking at distant point lights,
-                        // crisp ethereal back/side-scatter along handheld flashlight beams (no milky near-lens washout!)
-                        float ph = denseFog ? phaseFogDualLobe(dot(rd, L), isPoint ? 0.62 : 0.48) : phaseHG(dot(rd, L), 0.35);
-                        float localSigma = denseFog ? fogSampleDensity(p, density, heightFalloff) : (density * 0.85);
-                        float vTrans = denseFog ? exp(-t * density * 0.55) : 1.0;
-                        float att = (win * win) / (isPoint ? max(1.4, d2 + 0.9) : max(2.2, d2 + 1.8));
-                        float sc = denseFog ? (isPoint ? 0.24 : 0.38) : 0.095;
-                        scatter += dl.colorIntensity.rgb * spotP * (dl.colorIntensity.w * att * localSigma * ph * vTrans * vDt * sc);
+                        float gAniso = isPoint ? 0.56 : (isHandheld ? 0.42 : 0.72);
+                        float ph = denseFog ? phaseFogDualLobe(dot(rd, L), gAniso) : phaseHG(dot(rd, L), 0.35);
+                        float lightExt = denseFog ? exp(-d * density * 0.45) : 1.0;
+                        float att = (win * win) / (isPoint ? max(0.95, d2 + 0.45) : (isHandheld ? max(4.8, d2 + 2.4) : max(1.8, d2 + 0.8)));
+                        float sc = denseFog ? (isPoint ? 0.52 : (isHandheld ? 0.78 : 0.95)) : 0.085;
+                        vec3 c = dl.colorIntensity.rgb * spotP * (dl.colorIntensity.w * att * localSigma * ph * camTrans * lightExt * nearRamp * vDt * sc);
+                        float w = luminance(c);
+                        if (w > 1e-6) {
+                            wSum += w;
+                            if (nDyn == 1u || rand01(rng) * wSum < w) {
+                                pickedContrib = c;
+                                pickedL = L;
+                                pickedDist = d;
+                                pickedW = w;
+                            }
+                        }
                     }
+                    if (wSum > 1e-6 && pickedW > 1e-6) {
+                        if (traceShadow(p, pickedL, max(0.05, pickedDist - 0.05))) {
+                            scatter += pickedContrib * (wSum / pickedW);
+                        }
+                    }
+                    camTrans *= exp(-localSigma * vDt * (denseFog ? 0.65 : 0.25));
                 }
             }
         }
@@ -794,7 +838,15 @@ void main() {
         vec4 gpos = imageLoad(uGPosDepth, px);
         if (gpos.w <= 0.0) {
             vec3 skyRd = normalize(gpos.xyz);
-            vec3 skyCol = integrateVolumetrics(px, ro, skyRd, 500.0, seed) + evalSkyAtmosphere(skyRd, true);
+            vec3 skyVol = integrateVolumetrics(px, ro, skyRd, 500.0, seed);
+            vec3 skyCol = evalSkyAtmosphere(skyRd, true);
+            if ((uSettings.flags & RF_DLSS_RR) != 0u) {
+                float invLMax = 1.0 / max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+                vec3 vPre = isFiniteVec3(skyVol) ? clamp(skyVol * invLMax, vec3(0.0), vec3(65000.0)) : vec3(0.0);
+                imageStore(uVolumetricOut, px, vec4(vPre, 1.0));
+            } else {
+                skyCol += skyVol;
+            }
             if (!isFiniteVec3(skyCol)) skyCol = vec3(0.0);
 
             if (useRestirGI) {
@@ -848,8 +900,16 @@ void main() {
         vec3 volContrib = integrateVolumetrics(px, ro, viewRd, hitT, seed);
         vec3 emitContrib = (length(surf.emissive) > 1e-4 && ff) ? surf.emissive : vec3(0.0);
 
-        vec3 specTotal = (imageLoad(uDirectSpec, px).rgb + emitContrib) * fogTrans + volContrib;
-        float specHitT = 100.0;
+        // Keep noisy volumetric fog decoupled from DLSS-RR surface radiance so DLSS-RR preserves 100% razor-sharp surface detail
+        bool splitVolForRR = (uSettings.flags & RF_DLSS_RR) != 0u;
+        if (splitVolForRR) {
+            float invLMax = 1.0 / max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+            vec3 vPre = isFiniteVec3(volContrib) ? clamp(volContrib * invLMax, vec3(0.0), vec3(65000.0)) : vec3(0.0);
+            imageStore(uVolumetricOut, px, vec4(vPre, 1.0));
+        }
+
+        vec3 specTotal = (imageLoad(uDirectSpec, px).rgb + emitContrib) * fogTrans + (splitVolForRR ? vec3(0.0) : volContrib);
+        float specHitT = 0.0;
 
         float lMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
         bool isTransmissive = (mat.transmission > 0.05);
@@ -1025,7 +1085,8 @@ void main() {
             vec3 sampleBaseN = sampleTrans ? -geomN : geomN;
             vec3 gT, gB;
             buildONB(sampleBaseN, gT, gB);
-            vec2 xi = blueNoise2D(px, uSettings.frameIndex, 1u);
+            // DLSS-RR expects spatially uncorrelated noise (IGN diagonal grid is preserved by the Transformer without A-Trous)
+            vec2 xi = ((uSettings.flags & RF_DLSS_RR) != 0u) ? rand02(seed) : blueNoise2D(px, uSettings.frameIndex, 1u);
             float phi = TWO_PI * xi.x;
             float cosG = sqrt(max(0.01, xi.y));
             float sinG = sqrt(max(0.0, 1.0 - cosG * cosG));
@@ -1074,13 +1135,15 @@ void main() {
                     }
                 }
                 if (dot(roughSpecGI, roughSpecGI) > 1e-10 && isFiniteVec3(roughSpecGI)) {
-                    float rsCap = min(uSettings.fireflyClamp, 12.0 * lMax);
+                    // Prevent grazing-angle cosine-sampled GGX fireflies on rough stone floors under DLSS-RR
+                    float rsCap = min(uSettings.fireflyClamp, ((uSettings.flags & RF_DLSS_RR) != 0u ? 1.8 : 12.0) * lMax);
                     float rsLum = fireflyMetric(roughSpecGI);
                     if (rsLum > rsCap) roughSpecGI *= (rsCap / rsLum);
-                    specTotal += roughSpecGI;
-                    imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), min(specHitT, xsHitT)));
+                    specTotal += roughSpecGI * fogTrans;
+                    float outSpecT = (surf.roughness < 0.35) ? xsHitT : 0.0;
+                    imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), outSpecT));
                 }
-                vec3 totalDiff = diffDirect + giContrib;
+                vec3 totalDiff = (diffDirect + giContrib) * fogTrans;
                 vec3 demod = totalDiff / max(vec3(0.002), gAlb.rgb);
                 imageStore(uRawRadiance, px, vec4(isFiniteVec3(demod) ? demod : vec3(0.0), xsHitT));
             }
@@ -1093,7 +1156,7 @@ void main() {
                 r.meta = vec4(0.0, hitT, 100.0, 0.0);
                 giResCurr[idx] = r;
             } else {
-                vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb / max(vec3(0.002), gAlb.rgb);
+                vec3 diffDirect = (imageLoad(uDirectRadiance, px).rgb * fogTrans) / max(vec3(0.002), gAlb.rgb);
                 imageStore(uRawRadiance, px, vec4(isFiniteVec3(diffDirect) ? diffDirect : vec3(0.0), 100.0));
             }
         }

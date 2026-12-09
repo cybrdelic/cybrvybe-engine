@@ -82,6 +82,19 @@ public:
     void clearDynamicProjectiles();
     std::size_t dynamicProjectileCount() const { return m_projectiles.size(); }
 
+    // Physical 3D light fixture housings (metal shrouds, neon tubes, wrought-iron fire braziers, hanging lanterns)
+    struct LightFixture {
+        Entity body = INVALID_ENTITY;
+        Entity lens = INVALID_ENTITY;
+        glm::vec3 pivot{0.0f};
+    };
+    void spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length, f32 radius, glm::vec3 color, f32 emissiveNits = 28000.0f);
+    LightFixture spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir, glm::vec3 color, f32 emissiveNits = 42000.0f);
+    void aimSpotlightFixture(const LightFixture& fx, glm::vec3 aimDir);
+    void spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emissiveNits = 32000.0f);
+    LightFixture spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f32 emissiveNits = 28000.0f);
+    void moveLanternFixture(const LightFixture& fx, glm::vec3 newPos);
+
     Registry& registry() { return m_registry; }
     const Registry& registry() const { return m_registry; }
 
