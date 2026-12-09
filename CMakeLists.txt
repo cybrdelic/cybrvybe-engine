@@ -169,6 +169,7 @@ set(AETHER_CORE_SOURCES
     src/scene/skeleton.cpp
     src/scene/gltf_loader.cpp
     src/scene/scene.cpp
+    src/scene/showcases.cpp
     src/physics/physics.cpp
     src/physics/active_ragdoll_bridge.cpp
     src/gpu/vk_context.cpp
@@ -179,6 +180,8 @@ set(AETHER_CORE_SOURCES
     src/gpu/render_graph.cpp
     src/gpu/dlss_context.cpp
     src/renderer/renderer.cpp
+    src/renderer/renderer_frame.cpp
+    src/renderer/renderer_capture.cpp
     src/gameplay/camera.cpp
     src/gameplay/character_controller.cpp
     src/gameplay/controller.cpp
