@@ -34,6 +34,29 @@ void findKeyframeBracket(const std::vector<f32>& times, f32 t, std::size_t& i0, 
 
 } // namespace
 
+void SkeletonData::updateWorldFromLocalPose(const glm::mat4& invMeshWorld) {
+    const std::size_t n = joints.size();
+    std::vector<u8> visited(n, 0);
+    auto computeWorld = [&](auto& self, std::size_t idx) -> void {
+        if (visited[idx]) return;
+        Joint& j = joints[idx];
+        glm::mat4 local = glm::translate(glm::mat4(1.0f), j.localTranslation)
+                        * glm::mat4_cast(j.localRotation)
+                        * glm::scale(glm::mat4(1.0f), j.localScale);
+        if (j.parentIndex >= 0 && static_cast<std::size_t>(j.parentIndex) < n && static_cast<std::size_t>(j.parentIndex) != idx) {
+            self(self, static_cast<std::size_t>(j.parentIndex));
+            j.worldMatrix = joints[static_cast<std::size_t>(j.parentIndex)].worldMatrix * local;
+        } else {
+            j.worldMatrix = local;
+        }
+        j.skinMatrix = invMeshWorld * j.worldMatrix * j.inverseBindMatrix;
+        visited[idx] = 1;
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        computeWorld(computeWorld, i);
+    }
+}
+
 void SkeletonData::evaluate(u32 clipIdx, f32 timeSec, bool loop, const glm::mat4& invMeshWorld) {
     // 1. Reset all joints to bind pose TRS
     for (auto& j : joints) {
@@ -80,6 +103,94 @@ void SkeletonData::evaluate(u32 clipIdx, f32 timeSec, bool loop, const glm::mat4
 
     // 3. Compute hierarchical world matrices (handles arbitrary parent ordering safely via visited flags)
     const std::size_t n = joints.size();
+    std::vector<u8> visited(n, 0);
+    auto computeWorld = [&](auto& self, std::size_t idx) -> void {
+        if (visited[idx]) return;
+        Joint& j = joints[idx];
+        glm::mat4 local = glm::translate(glm::mat4(1.0f), j.localTranslation)
+                        * glm::mat4_cast(j.localRotation)
+                        * glm::scale(glm::mat4(1.0f), j.localScale);
+        if (j.parentIndex >= 0 && static_cast<std::size_t>(j.parentIndex) < n && static_cast<std::size_t>(j.parentIndex) != idx) {
+            self(self, static_cast<std::size_t>(j.parentIndex));
+            j.worldMatrix = joints[static_cast<std::size_t>(j.parentIndex)].worldMatrix * local;
+        } else {
+            j.worldMatrix = local;
+        }
+        j.skinMatrix = invMeshWorld * j.worldMatrix * j.inverseBindMatrix;
+        visited[idx] = 1;
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        computeWorld(computeWorld, i);
+    }
+}
+
+void SkeletonData::evaluateBlended(u32 clipA, f32 timeA, bool loopA,
+                                   u32 clipB, f32 timeB, bool loopB,
+                                   f32 blendWeight, const glm::mat4& invMeshWorld) {
+    f32 w = std::clamp(blendWeight, 0.0f, 1.0f);
+    if (w <= 1e-4f || clipA == clipB) {
+        evaluate(clipA, timeA, loopA, invMeshWorld);
+        return;
+    }
+    if (w >= 1.0f - 1e-4f) {
+        evaluate(clipB, timeB, loopB, invMeshWorld);
+        return;
+    }
+
+    const std::size_t n = joints.size();
+    std::vector<glm::vec3> tA(n), sA(n), tB(n), sB(n);
+    std::vector<glm::quat> rA(n), rB(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        tA[i] = tB[i] = joints[i].bindTranslation;
+        rA[i] = rB[i] = joints[i].bindRotation;
+        sA[i] = sB[i] = joints[i].bindScale;
+    }
+
+    auto sampleClip = [&](u32 clipIdx, f32 timeSec, bool loop,
+                          std::vector<glm::vec3>& outT, std::vector<glm::quat>& outR, std::vector<glm::vec3>& outS) {
+        if (clipIdx >= clips.size()) return;
+        const auto& clip = clips[clipIdx];
+        f32 t = timeSec;
+        if (clip.duration > 1e-5f) {
+            if (loop) {
+                t = std::fmod(t, clip.duration);
+                if (t < 0.0f) t += clip.duration;
+            } else {
+                t = std::clamp(t, 0.0f, clip.duration);
+            }
+        } else {
+            t = 0.0f;
+        }
+        for (const auto& ch : clip.channels) {
+            if (ch.targetJoint >= n || ch.times.empty()) continue;
+            std::size_t i0 = 0, i1 = 0;
+            f32 a = 0.0f;
+            findKeyframeBracket(ch.times, t, i0, i1, a);
+            if (ch.interp == AnimationInterp::Step) a = 0.0f;
+            if (ch.path == AnimationPath::Translation && i1 < ch.vec3Values.size()) {
+                outT[ch.targetJoint] = glm::mix(ch.vec3Values[i0], ch.vec3Values[i1], a);
+            } else if (ch.path == AnimationPath::Scale && i1 < ch.vec3Values.size()) {
+                outS[ch.targetJoint] = glm::mix(ch.vec3Values[i0], ch.vec3Values[i1], a);
+            } else if (ch.path == AnimationPath::Rotation && i1 < ch.quatValues.size()) {
+                glm::quat q0 = ch.quatValues[i0];
+                glm::quat q1 = ch.quatValues[i1];
+                if (glm::dot(q0, q1) < 0.0f) q1 = -q1;
+                outR[ch.targetJoint] = glm::normalize(glm::slerp(q0, q1, a));
+            }
+        }
+    };
+
+    sampleClip(clipA, timeA, loopA, tA, rA, sA);
+    sampleClip(clipB, timeB, loopB, tB, rB, sB);
+
+    for (std::size_t i = 0; i < n; ++i) {
+        joints[i].localTranslation = glm::mix(tA[i], tB[i], w);
+        joints[i].localScale = glm::mix(sA[i], sB[i], w);
+        glm::quat qa = rA[i], qb = rB[i];
+        if (glm::dot(qa, qb) < 0.0f) qb = -qb;
+        joints[i].localRotation = glm::normalize(glm::slerp(qa, qb, w));
+    }
+
     std::vector<u8> visited(n, 0);
     auto computeWorld = [&](auto& self, std::size_t idx) -> void {
         if (visited[idx]) return;

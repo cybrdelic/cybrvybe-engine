@@ -16,6 +16,7 @@ struct HitSurface {
     vec2 uv;
     vec4 color;
     bool frontFace;
+    bool isDynamic;
     uint materialId;
     uint entityId;
 };
@@ -148,6 +149,7 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         res.color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
         res.materialId = inst.materialId;
         res.entityId = inst.entityId;
+        res.isDynamic = (inst.flags & 2u) != 0u;
 
         res.frontFace = (dot(res.geomN, dir) < 0.0);
         if (!res.frontFace) {

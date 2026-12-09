@@ -46,6 +46,10 @@ public:
     PhysicsRayHit raycast(const Scene& scene, glm::vec3 origin, glm::vec3 dir, f32 maxDist = 100.0f,
                           bool includeStaticMeshes = false) const;
 
+    // Capsule-vs-Static-BVH character locomotion solver (grounding, step-up, wall slide & gravity)
+    void moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm::vec3& vel,
+                              f32 radius, f32 height, f32 dt, bool& outGrounded) const;
+
     // Interactive spring grab state
     Entity grabbedEntity = INVALID_ENTITY;
     f32 grabDistance = 4.0f;

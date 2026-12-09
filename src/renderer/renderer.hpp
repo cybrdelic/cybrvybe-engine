@@ -50,6 +50,8 @@ struct RendererSettings {
     f32 flashlightSpillDeg = 28.0f;      // outer spill half-angle (14..54 deg)
     f32 flashlightIntensity = 85000.0f;  // luminous intensity (cd-scale)
     glm::vec3 flashlightColor{0.96f, 0.97f, 1.0f};
+    bool useFlashlightOriginOverride = false;
+    glm::vec3 flashlightOriginOverride{0.0f};
     f32 targetFps = 60.0f;
     f32 minRenderScale = 0.50f;
     f32 maxRenderScale = 0.85f;

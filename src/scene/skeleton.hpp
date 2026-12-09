@@ -54,9 +54,18 @@ struct SkeletonData {
     std::string name;
     std::vector<Joint> joints;
     std::vector<AnimationClip> clips;
+    bool externalPoseMode = false; // When true, joints[].local* are driven by Active Ragdoll physics
+
+    // Recompute hierarchical worldMatrix & skinMatrix directly from current Joint::local* TRS
+    void updateWorldFromLocalPose(const glm::mat4& invMeshWorld = glm::mat4(1.0f));
 
     // Evaluate clip at timeSec and compute skinMatrix = invMeshWorld * jointWorld * inverseBindMatrix
     void evaluate(u32 clipIdx, f32 timeSec, bool loop = true, const glm::mat4& invMeshWorld = glm::mat4(1.0f));
+
+    // Smooth cross-fade evaluation between two animation clips (blendWeight: 0 = clipA, 1 = clipB)
+    void evaluateBlended(u32 clipA, f32 timeA, bool loopA,
+                         u32 clipB, f32 timeB, bool loopB,
+                         f32 blendWeight, const glm::mat4& invMeshWorld = glm::mat4(1.0f));
 };
 
 // Multi-threaded 4-bone Linear Blend Skinning (positions, normals, tangents + AABB update)

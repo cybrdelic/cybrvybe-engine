@@ -4,6 +4,7 @@
 #include <GLFW/glfw3.h>
 
 #include "gameplay/camera.hpp"
+#include "gameplay/character_controller.hpp"
 #include "physics/physics.hpp"
 #include "scene/scene.hpp"
 
@@ -16,6 +17,9 @@ struct EngineActions {
     bool captureScreenshot = false;
     bool resetScene = false;
     bool sceneMutated = false;
+    bool sceneGeometryAdded = false;
+    bool toggleFlashlight = false;
+    bool togglePlayCharacter = false;
     bool autofocus = false;
 };
 
@@ -23,6 +27,7 @@ class GameplayController {
 public:
     bool playMode = false;
     bool droneCursorLocked = false;
+    PlayableCharacterController character;
     int projectileType = 0; // 0 = Glass, 1 = Gold, 2 = Emissive
     f32 projectileSpeed = 16.0f;
     f32 projectileRadius = 0.26f;
@@ -30,6 +35,8 @@ public:
     bool burstRequested = false;
     bool clearProjectilesRequested = false;
 
+    void enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, EngineActions& actions);
+    void exitPlayMode(GLFWwindow* window, PhysicalCamera& cam);
     void launchProjectile(const PhysicalCamera& cam, Scene& scene, EngineActions& actions, f32 spreadX = 0.0f, f32 spreadY = 0.0f);
 
     void update(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, PhysicsWorld& physics,
@@ -47,6 +54,11 @@ private:
     bool m_cDown = false;
     bool m_fDown = false;
     bool m_gDown = false;
+    bool m_eDown = false;
+    bool m_vDown = false;
+    bool m_jDown = false;
+    bool m_kDown = false;
+    bool m_tDown = false;
     bool m_pDown = false;
     bool m_rDown = false;
     bool m_f5Down = false;

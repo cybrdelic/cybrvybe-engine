@@ -150,15 +150,32 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
 
     const auto& reg = scene.registry();
     const auto& mats = scene.materials();
+    auto isPassThroughName = [](const std::string& raw) -> bool {
+        if (raw.empty()) return false;
+        std::string s = raw;
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        static const char* kTokens[] = {
+            "leaf", "leaves", "foliage", "bush", "shrub", "fern", "plant", "grass",
+            "ivy", "vine", "palm", "frond", "branch", "twig", "canopy", "weed", "flower",
+            "seedling", "twosided", "translucent", "mosscluster", "mi_moss", "berries",
+            "curtain", "drape", "fabric", "cloth", "hair", "eyelash"
+        };
+        for (const char* tok : kTokens) {
+            if (s.find(tok) != std::string::npos) return true;
+        }
+        return false;
+    };
     for (Entity e : reg.view<MeshRenderer>()) {
-        if (reg.has<RigidBody>(e) || reg.has<ClothBody>(e)) continue;
+        if (reg.has<RigidBody>(e) || reg.has<ClothBody>(e) || reg.has<SkinnedMesh>(e) || reg.has<AnimatedNode>(e)) continue;
         const auto& mr = reg.get<MeshRenderer>(e);
         if (!mr.visible || mr.meshId >= meshes.size()) continue;
         const MeshData& mesh = meshes[mr.meshId];
-        if (mesh.indices.size() < 3 || mesh.alphaTested) continue;
+        if (mesh.indices.size() < 3 || mesh.alphaTested || mesh.dynamic) continue;
+        if (isPassThroughName(mesh.name)) continue;
         if (mr.materialId < mats.size()) {
             const auto& g = mats[mr.materialId].gpu;
-            if (g.flags > 0.10f || g.transmission > 0.10f || g.baseColor.a < -0.001f || (g.baseColor.a > 0.01f && g.baseColor.a < 0.99f)) continue;
+            if (g.flags > 0.10f || g.transmission > 0.10f || g.gltfAlphaMode >= 2u || g.subsurfaceColor.a > 0.05f || g.baseColor.a < -0.001f || (g.baseColor.a > 0.01f && g.baseColor.a < 0.99f)) continue;
+            if (isPassThroughName(mats[mr.materialId].name)) continue;
         }
         glm::mat4 world = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
         f32 sx = glm::length(glm::vec3(world[0]));
@@ -772,6 +789,112 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
         }
     }
     return best;
+}
+
+void PhysicsWorld::moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm::vec3& vel,
+                                        f32 radius, f32 height, f32 dt, bool& outGrounded) const {
+    if (dt <= 0.0f) return;
+    const f32 stepDt = std::min(dt, 0.05f);
+    syncStaticColliders(scene);
+
+    // 1. Apply gravity and integrate candidate position
+    vel.y -= 18.5f * stepDt;
+    pos += vel * stepDt;
+
+    // 2. Resolve horizontal capsule collisions (dual spheres at shin & chest height) against static triangle BVH
+    const auto& meshes = scene.meshes();
+    const f32 probeHeights[2] = { std::max(radius + 0.14f, 0.48f), std::min(height - radius, 1.24f) };
+    if (!m_staticInstances.empty()) {
+        for (int iter = 0; iter < 2; ++iter) {
+            for (int pi = 0; pi < 2; ++pi) {
+                glm::vec3 sp = pos + glm::vec3(0.0f, probeHeights[pi], 0.0f);
+                for (const auto& inst : m_staticInstances) {
+                    if (!sphereOverlapAABB(sp, radius, inst.worldMin, inst.worldMax)) continue;
+                    ensureMeshBVH(scene, inst.meshId);
+                    const StaticMeshBVH& bvh = m_meshBvhs[inst.meshId];
+                    if (bvh.nodes.empty()) continue;
+
+                    const MeshData& mesh = meshes[inst.meshId];
+                    glm::vec3 localP = glm::vec3(inst.invWorld * glm::vec4(sp, 1.0f));
+                    f32 localR = radius * inst.maxInvScale;
+
+                    u32 stack[64];
+                    u32 spIdx = 0;
+                    stack[spIdx++] = 0u;
+                    while (spIdx > 0u) {
+                        const TriBVHNode& node = bvh.nodes[stack[--spIdx]];
+                        if (!sphereOverlapAABB(localP, localR, node.bmin, node.bmax)) continue;
+                        if (node.triCount > 0u) {
+                            for (u32 k = 0; k < node.triCount; ++k) {
+                                u32 ti = bvh.triIndices[node.leftFirst + k];
+                                const glm::vec3& a = mesh.vertices[mesh.indices[ti * 3 + 0]].position;
+                                const glm::vec3& b = mesh.vertices[mesh.indices[ti * 3 + 1]].position;
+                                const glm::vec3& c = mesh.vertices[mesh.indices[ti * 3 + 2]].position;
+                                glm::vec3 qLocal = closestPointOnTriangle(localP, a, b, c);
+                                glm::vec3 qWorld = glm::vec3(inst.world * glm::vec4(qLocal, 1.0f));
+                                glm::vec3 diff = sp - qWorld;
+                                f32 d2 = glm::dot(diff, diff);
+                                if (d2 < radius * radius) {
+                                    f32 dist = std::sqrt(std::max(1e-10f, d2));
+                                    glm::vec3 wn = (dist > 1e-4f) ? (diff / dist) : glm::vec3(0.0f, 1.0f, 0.0f);
+                                    // Skip near-flat floor triangles here (handled by dedicated ground probe below)
+                                    if (wn.y > 0.68f) continue;
+                                    glm::vec3 horizN = glm::vec3(wn.x, 0.0f, wn.z);
+                                    f32 hLen = glm::length(horizN);
+                                    if (hLen < 1e-4f) continue;
+                                    horizN /= hLen;
+                                    f32 push = (radius - dist) * 0.85f;
+                                    pos += horizN * push;
+                                    sp = pos + glm::vec3(0.0f, probeHeights[pi], 0.0f);
+                                    localP = glm::vec3(inst.invWorld * glm::vec4(sp, 1.0f));
+                                    f32 vn = glm::dot(vel, horizN);
+                                    if (vn < 0.0f) vel -= horizN * vn;
+                                }
+                            }
+                        } else if (spIdx + 2u < 64u) {
+                            stack[spIdx++] = node.leftFirst;
+                            stack[spIdx++] = node.leftFirst + 1u;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Grounding & step-up raycast (checks both static triangle BVHs and scene floor plane collider)
+    f32 probeOriginY = pos.y + 0.78f;
+    f32 maxProbeDist = (vel.y <= 0.1f && outGrounded) ? 1.35f : 0.88f;
+    PhysicsRayHit gHit = raycast(scene, {pos.x, probeOriginY, pos.z}, {0.0f, -1.0f, 0.0f}, maxProbeDist, true);
+
+    bool landed = false;
+    f32 groundY = -1e9f;
+    if (gHit.hit && gHit.normal.y > 0.42f) {
+        groundY = gHit.point.y;
+        landed = true;
+    }
+    // Also check analytical Plane colliders (e.g., Sponza y=0 courtyard floor)
+    const auto& reg = scene.registry();
+    for (Entity e : reg.view<Collider>()) {
+        const auto& col = reg.get<Collider>(e);
+        if (col.shape == ColliderShape::Plane && col.planeNormal.y > 0.9f) {
+            f32 py = col.planeOffset;
+            if (py <= probeOriginY && (probeOriginY - py) <= maxProbeDist && (!landed || py > groundY)) {
+                // In Jungle Ruins terrain dips to y = -3.4m, so only clamp analytical y=0 floor if no static terrain hit below
+                if (!landed && scene.activeShowcase() != ShowcaseSceneId::JungleRuins) {
+                    groundY = py;
+                    landed = true;
+                }
+            }
+        }
+    }
+
+    if (landed && vel.y <= 0.05f && (pos.y <= groundY + 0.18f || (outGrounded && pos.y <= groundY + 0.38f))) {
+        pos.y = groundY;
+        vel.y = 0.0f;
+        outGrounded = true;
+    } else {
+        outGrounded = false;
+    }
 }
 
 } // namespace aether

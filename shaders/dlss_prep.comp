@@ -117,16 +117,18 @@ void main() {
                 }
             }
             if (nbW >= 3.0) {
-                // Trimmed mean (excluding highest outlier nbMax1) prevents 1-2 hot specular pixels from lifting the clamp ceiling
+                // Trimmed mean + luminance-proportional floor kills isolated 1-px diffuse & specular fireflies even in deep dark corners
                 float dTrim = (dSum - dMax1) / max(1.0, nbW - 1.0);
-                float dCap = max(dTrim * 2.1 + 0.020, dMax2 * 1.15 + 0.015);
+                float dFloor = 0.0025 + 0.15 * dTrim;
+                float dCap = max(dTrim * 1.85 + dFloor, min(dMax2 * 1.12 + dFloor, dTrim * 2.6 + dFloor * 1.5));
                 float cdL = fireflyMetric(cDiff);
                 if (cdL > dCap) cDiff *= (dCap / cdL);
 
                 if (!preserveSharpSpec) {
                     float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
-                    // Tight specular firefly clamp kills 1-px GGX/floor glitter blotches before DLSS-RR blurs them
-                    float sCap = max(sTrim * 2.0 + 0.014, min(sMax2 * 1.12 + 0.012, sTrim * 3.2 + 0.025));
+                    // Luminance-proportional specular firefly clamp kills 1-px GGX/skin/cloth blotches even in dark shadows
+                    float sFloor = 0.002 + 0.14 * dTrim;
+                    float sCap = max(sTrim * 1.8 + sFloor, min(sMax2 * 1.10 + sFloor, sTrim * 2.8 + sFloor * 1.5));
                     float csL = fireflyMetric(cSpec);
                     if (csL > sCap) cSpec *= (sCap / csL);
                 }

@@ -190,7 +190,49 @@ bool runSelfTest() {
                 m.vertices[0].normal.x, m.vertices[0].normal.y, m.vertices[0].normal.z);
             return false;
         }
-        AETHER_INFO("SelfTest", "Skeletal Animation & 4-Bone LBS Skinning passed");
+
+        // Verify cross-fade animation blending (evaluateBlended midpoint between 0 deg and +90 deg = +45 deg)
+        AnimationClip clipIdle{};
+        clipIdle.name = "IdleZero";
+        clipIdle.duration = 1.0f;
+        AnimationChannel chIdle{};
+        chIdle.targetJoint = 1;
+        chIdle.path = AnimationPath::Rotation;
+        chIdle.interp = AnimationInterp::Linear;
+        chIdle.times = {0.0f, 1.0f};
+        chIdle.quatValues = {glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f)};
+        clipIdle.channels.push_back(std::move(chIdle));
+        skel.clips.push_back(std::move(clipIdle));
+
+        skel.evaluateBlended(1u, 0.0f, true, 0u, 1.0f, false, 0.5f);
+        applyLinearBlendSkinning(skel, bindP, bindN, bindT, jts, wts, m);
+        const f32 c45 = std::sqrt(0.5f);
+        glm::vec3 expectedBlendPos(-c45, 1.0f + c45, 0.0f);
+        if (glm::length(m.vertices[0].position - expectedBlendPos) > 1e-3f) {
+            AETHER_ERROR("SelfTest", "Skeletal cross-fade blend mismatch: pos=(%.3f,%.3f,%.3f)",
+                m.vertices[0].position.x, m.vertices[0].position.y, m.vertices[0].position.z);
+            return false;
+        }
+
+        // Verify Character Capsule-vs-Static-BVH grounding & gravity settling
+        {
+            Scene capScene;
+            capScene.loadShowcase(ShowcaseSceneId::Cornell);
+            PhysicsWorld capPhys;
+            // Open front floor in Cornell box (away from center wax sphere at z=0.55)
+            glm::vec3 capPos(0.0f, 0.85f, 1.65f);
+            glm::vec3 capVel(0.0f, 0.0f, 0.0f);
+            bool capGrounded = false;
+            for (int step = 0; step < 60; ++step) {
+                capPhys.moveCharacterCapsule(capScene, capPos, capVel, 0.34f, 1.72f, 1.0f / 60.0f, capGrounded);
+            }
+            if (!capGrounded || std::abs(capPos.y) > 0.02f || std::abs(capVel.y) > 0.02f) {
+                AETHER_ERROR("SelfTest", "Character capsule grounding failed: y=%.3f vy=%.3f grounded=%d",
+                    capPos.y, capVel.y, capGrounded ? 1 : 0);
+                return false;
+            }
+        }
+        AETHER_INFO("SelfTest", "Skeletal Animation, 4-Bone LBS Cross-Fade Blending & Character Capsule BVH passed");
     }
 
     // 5. GLSL 4.60 -> SPIR-V 1.6 compilation test (all Zorah + Post-FX + DLSS Prep shaders)
@@ -754,6 +796,28 @@ int main(int argc, char** argv) {
 
         controller.update(window, camera, scene, physics, dt, actions);
 
+        if (actions.togglePlayCharacter) {
+            if (controller.playMode) {
+                if (controller.character.active) scene.setCharacterVisible(controller.character.skeletonId, true);
+                controller.exitPlayMode(window, camera);
+            } else {
+                controller.enterPlayMode(window, camera, scene, actions);
+            }
+        }
+        if (controller.playMode && controller.character.active && !controller.character.firstPerson) {
+            settings.useFlashlightOriginOverride = true;
+            settings.flashlightOriginOverride = controller.character.position + glm::vec3(0.0f, 1.32f, 0.0f)
+                + camera.forward() * 0.48f + camera.right() * 0.24f;
+        } else {
+            settings.useFlashlightOriginOverride = false;
+        }
+        if (actions.toggleFlashlight) {
+            settings.flashlightEnabled = !settings.flashlightEnabled;
+            renderer.resetAccumulation();
+        }
+        if (actions.sceneGeometryAdded) {
+            renderer.syncSceneResources(scene);
+        }
         if (actions.autofocus) {
             PhysicsRayHit hit = physics.raycast(scene, camera.position, camera.forward(), 120.0f, true);
             if (hit.hit) {
@@ -765,6 +829,8 @@ int main(int argc, char** argv) {
             renderer.resetAccumulation();
         }
         if (actions.switchScene) {
+            if (controller.playMode) controller.exitPlayMode(window, camera);
+            controller.character.reset();
             ShowcaseSceneId target = actions.targetScene;
             loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(target), [&]() {
                 scene.loadShowcase(target);
@@ -782,6 +848,8 @@ int main(int argc, char** argv) {
             continue;
         }
         if (actions.resetScene) {
+            if (controller.playMode) controller.exitPlayMode(window, camera);
+            controller.character.reset();
             ShowcaseSceneId current = scene.activeShowcase();
             loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(current), [&]() {
                 scene.loadShowcase(current);
@@ -799,6 +867,10 @@ int main(int argc, char** argv) {
         }
 
         bool anyDynamicMotion = physics.step(scene, dt, totalTime);
+        if (controller.character.active && controller.character.isRagdollRunning()) {
+            controller.character.postPhysicsUpdate(scene, physics, camera, dt);
+            anyDynamicMotion = true;
+        }
         if (scene.stepAnimations(dt)) {
             anyDynamicMotion = true;
         }

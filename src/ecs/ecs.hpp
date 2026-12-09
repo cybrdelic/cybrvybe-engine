@@ -91,6 +91,10 @@ struct SkinnedMesh {
     u32 skeletonId = 0;
     u32 activeClip = 0;
     f32 animTime = 0.0f;
+    u32 prevClip = 0;
+    f32 prevAnimTime = 0.0f;
+    f32 blendAlpha = 1.0f;
+    f32 blendDuration = 0.18f;
     f32 playbackSpeed = 1.0f;
     bool playing = true;
     bool loop = true;
@@ -110,6 +114,10 @@ struct AnimatedNode {
     u32 nodeIndex = 0;
     u32 activeClip = 0;
     f32 animTime = 0.0f;
+    u32 prevClip = 0;
+    f32 prevAnimTime = 0.0f;
+    f32 blendAlpha = 1.0f;
+    f32 blendDuration = 0.18f;
     f32 playbackSpeed = 1.0f;
     bool playing = true;
     bool loop = true;

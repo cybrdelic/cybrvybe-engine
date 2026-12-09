@@ -264,7 +264,8 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         instGpu.indexAddress = gm.indexBuffer.address;
         instGpu.materialId = mr.materialId;
         instGpu.entityId = e + 1; // 0 reserved for sky miss
-        instGpu.flags = mr.castShadows ? 1u : 0u;
+        bool isDynEnt = gm.dynamic || reg.has<SkinnedMesh>(e) || reg.has<AnimatedNode>(e);
+        instGpu.flags = (mr.castShadows ? 1u : 0u) | (isDynEnt ? 2u : 0u);
         instGpu.prevVertexAddress = (gm.dynamic && gm.hasPrevVb && gm.refitThisFrame) ? gm.prevVB().address : 0ull;
         outInstances.push_back(instGpu);
 

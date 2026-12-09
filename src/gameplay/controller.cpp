@@ -7,6 +7,50 @@
 
 namespace aether {
 
+void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, EngineActions& actions) {
+    cam.setMode(CameraMode::Play);
+    playMode = true;
+    droneCursorLocked = false;
+    if (!character.active) {
+        std::size_t prevMeshes = scene.meshes().size();
+        glm::vec3 spawnPos(3.6f, 0.0f, 0.0f);
+        f32 spawnYaw = -glm::half_pi<f32>();
+        if (scene.activeShowcase() == ShowcaseSceneId::JungleRuins) {
+            spawnPos = glm::vec3(-11.8f, -2.2f, -12.4f);
+            spawnYaw = glm::radians(-135.0f); // face the towering sunlit Mayan pyramid
+        } else if (scene.activeShowcase() == ShowcaseSceneId::AutomotiveShowroom) {
+            spawnPos = glm::vec3(0.0f, 0.0f, 5.2f);
+            spawnYaw = glm::pi<f32>();
+        } else if (scene.activeShowcase() != ShowcaseSceneId::Sponza &&
+                   scene.activeShowcase() != ShowcaseSceneId::SponzaBase &&
+                   scene.activeShowcase() != ShowcaseSceneId::SponzaIvy) {
+            spawnPos = glm::vec3(0.0f, 0.0f, 2.0f);
+            spawnYaw = glm::pi<f32>();
+        }
+        character.spawnOrAttach(scene, spawnPos, spawnYaw);
+        if (scene.meshes().size() != prevMeshes) {
+            actions.sceneGeometryAdded = true;
+        }
+        actions.sceneMutated = true;
+    }
+    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+    m_firstMouse = true;
+}
+
+void GameplayController::exitPlayMode(GLFWwindow* window, PhysicalCamera& cam) {
+    playMode = false;
+    droneCursorLocked = false;
+    cam.setMode(CameraMode::Orbit);
+    if (character.active) {
+        cam.targetOrbitPoint = character.position + glm::vec3(0.0f, 1.15f, 0.0f);
+        cam.orbitTarget = cam.targetOrbitPoint;
+        cam.targetOrbitDist = std::clamp(glm::length(cam.position - cam.orbitTarget), 1.5f, 8.0f);
+        cam.orbitDistance = cam.targetOrbitDist;
+    }
+    glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+    m_firstMouse = true;
+}
+
 void GameplayController::launchProjectile(const PhysicalCamera& cam, Scene& scene, EngineActions& actions, f32 spreadX, f32 spreadY) {
     u32 mat = scene.glassBallMaterialId();
     if (projectileType == 1) mat = scene.goldBallMaterialId();
@@ -46,11 +90,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
     }
 
     if (keyPressedOnce(GLFW_KEY_F1, m_f1Down)) {
-        cam.setMode(CameraMode::Orbit);
-        playMode = false;
-        droneCursorLocked = false;
-        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-        m_firstMouse = true;
+        exitPlayMode(window, cam);
     }
     if (keyPressedOnce(GLFW_KEY_F2, m_f2Down)) {
         cam.setMode(CameraMode::Drone);
@@ -60,28 +100,25 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         m_firstMouse = true;
     }
     if (keyPressedOnce(GLFW_KEY_F3, m_f3Down)) {
-        cam.setMode(CameraMode::Play);
-        playMode = true;
-        droneCursorLocked = false;
-        glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-        m_firstMouse = true;
+        if (playMode) exitPlayMode(window, cam);
+        else enterPlayMode(window, cam, scene, actions);
     }
 
     if (keyPressedOnce(GLFW_KEY_TAB, m_tabDown)) {
         if (cam.mode == CameraMode::Drone) {
             droneCursorLocked = !droneCursorLocked;
             glfwSetInputMode(window, GLFW_CURSOR, droneCursorLocked ? GLFW_CURSOR_DISABLED : GLFW_CURSOR_NORMAL);
+        } else if (playMode) {
+            exitPlayMode(window, cam);
         } else {
-            playMode = !playMode;
-            if (playMode) {
-                cam.setMode(CameraMode::Play);
-                glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-            } else {
-                cam.setMode(CameraMode::Orbit);
-                glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-            }
+            enterPlayMode(window, cam, scene, actions);
         }
         m_firstMouse = true;
+    }
+
+    if (!playMode && character.active && character.firstPerson) {
+        character.firstPerson = false;
+        scene.setCharacterVisible(character.skeletonId, true);
     }
 
     if (fireRequested) {
@@ -107,10 +144,14 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         if (keyPressedOnce(GLFW_KEY_F12, m_f12Down)) actions.captureScreenshot = true;
         if (keyPressedOnce(GLFW_KEY_C, m_cDown)) actions.autofocus = true;
         if (keyPressedOnce(GLFW_KEY_G, m_gDown)) launchProjectile(cam, scene, actions);
-        if (keyPressedOnce(GLFW_KEY_F, m_fDown) && cam.mode == CameraMode::Orbit) {
-            cam.targetOrbitPoint = scene.environment().defaultOrbitTarget;
-            cam.targetOrbitDist = glm::length(scene.environment().defaultCamPos - cam.targetOrbitPoint);
-            cam.markMoved();
+        if (keyPressedOnce(GLFW_KEY_F, m_fDown)) {
+            if (playMode) {
+                actions.toggleFlashlight = true;
+            } else if (cam.mode == CameraMode::Orbit) {
+                cam.targetOrbitPoint = scene.environment().defaultOrbitTarget;
+                cam.targetOrbitDist = glm::length(scene.environment().defaultCamPos - cam.targetOrbitPoint);
+                cam.markMoved();
+            }
         }
     }
 
@@ -232,31 +273,48 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         cam.dronePitchTiltDeg += (targetPitchTilt - cam.dronePitchTiltDeg) * tiltAlpha;
         if (std::abs(cam.droneRollDeg - prevRoll) > 1e-3f || std::abs(cam.dronePitchTiltDeg - prevPitchTilt) > 1e-3f) cam.markMoved();
     }
-    // 3. PLAY / PHYSICS MODE (LMB fires sphere, RMB grabs physics objects, WASD/Arrows move)
+    // 3. PLAYABLE CHARACTER MODE (3rd/1st-Person WASD + Sprint + Jump + Wave + Flashlight + Physics Orb Throw)
     else {
         if (playMode) {
-            if (dx != 0.0f || dy != 0.0f) {
-                cam.yawDeg += dx * cam.mouseSensitivity;
-                cam.pitchDeg = std::clamp(cam.pitchDeg - dy * cam.mouseSensitivity, -89.0f, 89.0f);
-                cam.markMoved();
+            if (character.active) {
+                CharacterInput ci{};
+                ci.lookDeltaYawDeg   = dx * cam.mouseSensitivity;
+                ci.lookDeltaPitchDeg = dy * cam.mouseSensitivity;
+                if (!uiKbd) {
+                    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS)    ci.moveForward += 1.0f;
+                    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS)  ci.moveForward -= 1.0f;
+                    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) ci.moveRight   += 1.0f;
+                    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS)  ci.moveRight   -= 1.0f;
+                    ci.sprint            = shift;
+                    ci.jumpPressed       = keyPressedOnce(GLFW_KEY_SPACE, m_spaceDown);
+                    ci.wavePressed       = keyPressedOnce(GLFW_KEY_E, m_eDown);
+                    ci.toggleFirstPerson = keyPressedOnce(GLFW_KEY_V, m_vDown);
+                    ci.shovePressed      = keyPressedOnce(GLFW_KEY_J, m_jDown);
+                    ci.knockdownPressed  = keyPressedOnce(GLFW_KEY_K, m_kDown);
+                    ci.toggleRagdoll     = keyPressedOnce(GLFW_KEY_T, m_tDown);
+                }
+                character.step(scene, physics, cam, ci, dt);
+            } else {
+                if (dx != 0.0f || dy != 0.0f) {
+                    cam.yawDeg += dx * cam.mouseSensitivity;
+                    cam.pitchDeg = std::clamp(cam.pitchDeg - dy * cam.mouseSensitivity, -89.0f, 89.0f);
+                    cam.markMoved();
+                }
+                f32 speed = cam.moveSpeed * (shift ? 2.4f : 1.0f);
+                glm::vec3 move(0.0f);
+                if (!uiKbd) {
+                    if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) move += cam.forward();
+                    if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) move -= cam.forward();
+                    if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) move += cam.right();
+                    if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) move -= cam.right();
+                }
+                if (glm::dot(move, move) > 1e-6f) {
+                    cam.position += glm::normalize(move) * speed * dt;
+                    cam.markMoved();
+                }
             }
 
-            f32 speed = cam.moveSpeed * (shift ? 2.4f : 1.0f);
-            glm::vec3 move(0.0f);
-            if (!uiKbd) {
-                if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) move += cam.forward();
-                if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) move -= cam.forward();
-                if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) move += cam.right();
-                if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) move -= cam.right();
-                if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS) move += glm::vec3(0.0f, 1.0f, 0.0f);
-                if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS) move -= glm::vec3(0.0f, 1.0f, 0.0f);
-            }
-            if (glm::dot(move, move) > 1e-6f) {
-                cam.position += glm::normalize(move) * speed * dt;
-                cam.markMoved();
-            }
-
-            // LMB: Launch physical sphere projectile
+            // LMB: Launch physical crystal/gold orb projectile
             if (lmb && !m_lmbDown) {
                 launchProjectile(cam, scene, actions);
             }

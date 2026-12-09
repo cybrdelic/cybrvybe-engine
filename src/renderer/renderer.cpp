@@ -1,4 +1,5 @@
 #include "renderer/renderer.hpp"
+#include "gameplay/character_controller.hpp"
 #include "physics/physics.hpp"
 #include "core/log.hpp"
 
@@ -927,6 +928,9 @@ void Renderer::resetAccumulation() {
 void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt) {
     CameraUBO camUbo{};
     camera.fillUBO(camUbo);
+    if (m_frameIndex > 0u && glm::distance(glm::vec3(camUbo.position), glm::vec3(camUbo.prevPosition)) > 1.35f) {
+        m_dlssNeedsReset = true;
+    }
     std::memcpy(m_cameraUBO.mapped, &camUbo, sizeof(CameraUBO));
     vmaFlushAllocation(m_ctx.allocator(), m_cameraUBO.allocation, 0, sizeof(CameraUBO));
 
@@ -1007,9 +1011,11 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     }
     if (settings.flashlightEnabled && dynLights.size() < MAX_DYNAMIC_LIGHTS) {
         DynamicLightGPU fl{};
-        // Realistic off-axis handheld hold (within player shoulder width so it won't clip walls) converging ~8.5 m ahead
-        glm::vec3 flPos = camera.position + camera.right() * 0.52f - camera.up() * 0.38f + camera.forward() * 0.30f;
-        glm::vec3 aimTarget = camera.position + camera.forward() * 8.5f;
+        // Realistic off-axis handheld hold (or forward character shoulder mount in 3rd-person Play Mode) converging ~10 m ahead
+        glm::vec3 flPos = settings.useFlashlightOriginOverride
+            ? settings.flashlightOriginOverride
+            : (camera.position + camera.right() * 0.52f - camera.up() * 0.38f + camera.forward() * 0.30f);
+        glm::vec3 aimTarget = camera.position + camera.forward() * 10.5f;
         glm::vec3 flDir = glm::normalize(aimTarget - flPos);
         f32 innerDeg = std::clamp(settings.flashlightBeamDeg, 5.0f, 40.0f);
         f32 outerDeg = std::clamp(std::max(innerDeg + 6.0f, settings.flashlightSpillDeg), 12.0f, 62.0f);
@@ -1251,9 +1257,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
-    // Run ReSTIR GI: full temporal+spatial for SVGF/DLSS-SR; 2-pass temporally-independent wide-disk spatial RIS
-    // (giResCurr -> giResPrev -> uRawRadiance, M_eff=25) for DLSS-RR so shadows & curved limbs stay noise-free with zero temporal lag
-    if (settings.restirDIEnabled && settings.restirGIEnabled) {
+    // Run ReSTIR GI (temporal + spatial) for SVGF / DLSS-SR; bypass under DLSS-RR where pathtrace.comp feeds
+    // 2-SPP stratified uncorrelated GI + World-Space Radiance Cache directly (eliminates spatial correlation blotching).
+    if (settings.restirDIEnabled && settings.restirGIEnabled && !dlssRR) {
         m_renderGraph.addPass(dlssRR ? "ReSTIR_GI_Spat0" : "ReSTIR_GI_Temp", {
             {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
             {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
@@ -2011,12 +2017,15 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         destroyResolutionImages();
         createResolutionImages(m_width, m_height, settings.renderScale);
     }
-    if (camMotionMode == "glass-throw") {
+    const bool isGameplayDemo = (camMotionMode == "gameplay-sponza" || camMotionMode == "gameplay-night"
+                               || camMotionMode == "gameplay-jungle" || camMotionMode == "ragdoll-sponza");
+    if (camMotionMode == "glass-throw" || isGameplayDemo) {
         scene.ensureProjectileAssets();
     }
     Scene::LightFixture neonSpotA{}, neonSpotB{};
     Scene::LightFixture flashLanternA{}, flashLanternB{}, flashLanternC{};
     Scene::SkinnedCharacterHandle sentinel{};
+    PlayableCharacterController charCtrl{};
     const bool isSkinnedWalk = (camMotionMode == "skinned-walk" || camMotionMode == "skinned-neon"
                              || camMotionMode == "character-walk" || camMotionMode == "character-neon"
                              || camMotionMode == "character-orbit" || camMotionMode == "character-sunset"
@@ -2025,6 +2034,41 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     glm::mat4 extCharRotScale(1.0f);
     glm::vec3 extCharStartPos(4.2f, 0.0f, 0.0f);
     glm::vec3 extCharWalkDir(-1.0f, 0.0f, 0.0f);
+    if (isGameplayDemo) {
+        glm::vec3 gpStart(6.0f, 0.0f, 0.0f);
+        f32 gpYaw = -glm::half_pi<f32>();
+        if (camMotionMode == "ragdoll-sponza") {
+            gpStart = glm::vec3(5.2f, 0.0f, 0.0f);
+            gpYaw = -glm::half_pi<f32>();
+        } else if (camMotionMode == "gameplay-night") {
+            gpStart = glm::vec3(5.4f, 0.0f, 0.0f);
+            gpYaw = -glm::half_pi<f32>();
+        } else if (camMotionMode == "gameplay-jungle") {
+            gpStart = glm::vec3(-11.8f, -2.2f, -12.4f);
+            gpYaw = glm::radians(-135.0f);
+        }
+        charCtrl.useActiveRagdoll = (camMotionMode == "ragdoll-sponza");
+        charCtrl.spawnOrAttach(scene, gpStart, gpYaw);
+        if (camMotionMode == "gameplay-sponza") {
+            charCtrl.camYawRad = glm::radians(60.0f); // start front-3/4 to frame wave emote, then swing behind shoulder
+            charCtrl.camPitchRad = -0.10f;
+            charCtrl.springArmDist = 2.85f;
+        } else if (camMotionMode == "ragdoll-sponza") {
+            // Stay squarely inside Sponza's open sunlit central aisle (z in [-1.5, +1.5]) -> zero curtain/pillar occlusion!
+            charCtrl.camYawRad = glm::radians(-74.0f);
+            charCtrl.camPitchRad = -0.15f;
+            charCtrl.springArmDist = 2.90f;
+        } else if (camMotionMode == "gameplay-night") {
+            charCtrl.camYawRad = gpYaw;
+            charCtrl.camPitchRad = -0.06f;
+            charCtrl.springArmDist = 2.65f;
+        } else if (camMotionMode == "gameplay-jungle") {
+            charCtrl.camYawRad = gpYaw + glm::radians(16.0f);
+            charCtrl.camPitchRad = 0.03f;
+            charCtrl.springArmDist = 3.10f;
+        }
+        charCtrl.currArmDist = charCtrl.springArmDist;
+    }
     if (isSkinnedWalk) {
         if (!isExternalChar) {
             sentinel = scene.spawnSkinnedSentinel(glm::vec3(4.2f, 0.0f, 0.0f), -glm::half_pi<f32>());
@@ -2077,6 +2121,10 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     } else if (camMotionMode == "flash-wide") {
         // Grounded wrought-iron ember brazier inside the far dark apse
         scene.spawnFireBrazierFixture(glm::vec3(-9.5f, 0.0f, 0.0f), glm::vec3(1.0f, 0.32f, 0.05f), 5500.0f);
+    } else if (camMotionMode == "gameplay-night") {
+        // Grounded medieval wrought-iron ember braziers for atmospheric midnight contrast
+        scene.spawnFireBrazierFixture(glm::vec3(-8.8f, 0.0f, 0.0f), glm::vec3(1.0f, 0.34f, 0.06f), 6200.0f);
+        scene.spawnFireBrazierFixture(glm::vec3(-1.8f, 0.0f, 2.35f), glm::vec3(1.0f, 0.38f, 0.08f), 5800.0f);
     } else if (camMotionMode == "flashlight") {
         flashLanternA = scene.spawnLanternFixture(glm::vec3(4.5f, 2.35f, 2.15f), glm::vec3(1.0f, 0.44f, 0.10f), 7500.0f);
         flashLanternB = scene.spawnLanternFixture(glm::vec3(-4.0f, 2.55f, -2.05f), glm::vec3(1.0f, 0.56f, 0.18f), 7500.0f);
@@ -2303,6 +2351,38 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().godRayStrength = std::max(savedGodRay, 1.0f);
         runSettings.volumetricEnabled = true;
         runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "gameplay-sponza" || camMotionMode == "ragdoll-sponza") {
+        // High cross-lit afternoon sun calibrated cleanly to Sponza EV100=8.0
+        f32 azR = glm::radians(36.0f), elR = glm::radians(62.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.93f, 0.82f);
+        scene.environment().sunIntensity = 54000.0f;
+        scene.environment().skyExposure = 2.80f;
+        scene.environment().fogDensity = 0.0f;
+        runSettings.volumetricEnabled = false;
+        runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "gameplay-night") {
+        // Moonlit midnight Sponza with live over-the-shoulder volumetric tactical flashlight + ember braziers
+        f32 azR = glm::radians(-28.0f), elR = glm::radians(54.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(0.52f, 0.68f, 1.0f);
+        scene.environment().sunIntensity = 2200.0f;
+        scene.environment().skyExposure = 0.008f;
+        scene.environment().fogDensity = 0.015f;
+        scene.environment().godRayStrength = 0.90f;
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = true;
+        runSettings.flashlightBeamDeg = 12.5f;
+        runSettings.flashlightSpillDeg = 30.0f;
+        runSettings.flashlightIntensity = 185000.0f;
+        runSettings.flashlightColor = glm::vec3(0.98f, 0.94f, 0.86f);
+    } else if (camMotionMode == "gameplay-jungle") {
+        // Tropical golden sunlight illuminating playable character & towering mossy Mayan pyramid
+        scene.environment().sunDir = glm::normalize(glm::vec3(0.76f, 0.46f, 0.34f));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.89f, 0.70f);
+        scene.environment().fogDensity = 0.0040f;
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
     } else if (isNightFlash) {
         // Cinematic midnight Sponza: cool oblique silver-blue moonlight rimming upper arches + dark colonnade
         // so the off-axis handheld flashlight carves bold cast shadows, raking relief & warm/cool depth separation.
@@ -2381,6 +2461,29 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
     }
 
+    PhysicsWorld simPhysics;
+
+    if (isGameplayDemo) {
+        // Settle capsule cleanly onto static BVH floor/terrain (especially Jungle Ruins uneven mossy ground) before frame 0
+        CharacterInput settleInp{};
+        for (u32 s = 0; s < 24; ++s) {
+            charCtrl.step(scene, simPhysics, camera, settleInp, 1.0f / 30.0f);
+            if (charCtrl.isRagdollRunning()) {
+                charCtrl.postPhysicsUpdate(scene, simPhysics, camera, 1.0f / 30.0f);
+            }
+        }
+        scene.stepAnimations(0.0f);
+        if (camMotionMode == "gameplay-night") {
+            scene.clearDynamicLights();
+            scene.addPointLight(glm::vec3(-8.8f, 1.40f, 0.0f), glm::vec3(1.0f, 0.36f, 0.07f), 17000.0f, 0.12f, 15.0f);
+            scene.addPointLight(glm::vec3(-1.8f, 1.40f, 2.35f), glm::vec3(1.0f, 0.40f, 0.09f), 15000.0f, 0.12f, 13.0f);
+            glm::vec3 aimFwd = glm::normalize(camera.orbitTarget - camera.position);
+            glm::vec3 aimRight = glm::normalize(glm::cross(aimFwd, glm::vec3(0.0f, 1.0f, 0.0f)));
+            runSettings.useFlashlightOriginOverride = !charCtrl.firstPerson;
+            runSettings.flashlightOriginOverride = charCtrl.position + glm::vec3(0.0f, 1.32f, 0.0f) + aimFwd * 0.48f + aimRight * 0.24f;
+        }
+    }
+
     // Warm up 16 real-time frames at stationary hero pose so NRC & temporal reservoirs initialize cleanly
     camera.updateBasis(m_renderWidth, m_renderHeight);
     for (u32 w = 0; w < 16; ++w) {
@@ -2396,8 +2499,6 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         x = std::clamp(x, 0.0f, 1.0f);
         return x * x * (3.0f - 2.0f * x);
     };
-
-    PhysicsWorld simPhysics;
 
     f64 sumGpuMs = 0.0;
     for (u32 f = 0; f < frames; ++f) {
@@ -2762,6 +2863,161 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             glm::vec3 lookDir(std::cos(pr) * std::cos(yr), std::sin(pr), std::cos(pr) * std::sin(yr));
             camera.orbitTarget = camera.position + lookDir * 5.0f;
             explicitAngles = true;
+        } else if (isGameplayDemo) {
+            // Milestone 3A Real-Time Playable Character Gameplay Loop:
+            // Identical PlayableCharacterController + capsule BVH collision + smooth animation cross-fades + physics orbs + 3rd/1st person toggle
+            const f32 dt = 1.0f / 30.0f;
+            const f32 t = static_cast<f32>(f) * dt;
+            CharacterInput inp{};
+            auto throwOrb = [&](u32 idx) {
+                glm::vec3 aimFwd = glm::normalize(camera.orbitTarget - camera.position);
+                glm::vec3 aimRight = glm::normalize(glm::cross(aimFwd, glm::vec3(0.0f, 1.0f, 0.0f)));
+                glm::vec3 origin = charCtrl.firstPerson
+                    ? (camera.position + aimFwd * 0.95f + aimRight * 0.16f - glm::vec3(0.0f, 0.16f, 0.0f))
+                    : (charCtrl.position + glm::vec3(0.0f, 1.38f, 0.0f) + aimFwd * 0.65f + aimRight * 0.28f);
+                f32 spread = (static_cast<f32>(idx % 3) - 1.0f) * 0.45f;
+                glm::vec3 throwVel = aimFwd * 9.5f + aimRight * spread + glm::vec3(0.0f, 2.8f, 0.0f);
+                u32 matIds[5] = {
+                    scene.glassBallMaterialId(),
+                    scene.emeraldGlassMaterialId(),
+                    scene.sapphireGlassMaterialId(),
+                    scene.amberGlassMaterialId(),
+                    scene.goldBallMaterialId()
+                };
+                Entity ball = scene.spawnPhysicsSphere(origin, throwVel, 0.21f, matIds[idx % 5], 2.0f);
+                if (scene.registry().has<RigidBody>(ball)) {
+                    auto& rb = scene.registry().get<RigidBody>(ball);
+                    rb.restitution = 0.68f;
+                    rb.friction = 0.35f;
+                    rb.angularVelocity = glm::vec3(3.5f, 2.0f, -4.5f);
+                }
+            };
+
+            if (camMotionMode == "ragdoll-sponza") {
+                // Full 76-Muscle Full-Gravity Active Ragdoll showcase inside sunlit Sponza:
+                // Idle -> natural walk -> athletic jog -> 620N shove stagger -> 940N knockdown -> floor get-up -> natural walk-out!
+                // Camera stays cleanly inside Sponza's open central nave so full body, foot grip & reflections stay 100% unobstructed.
+                glm::vec3 worldWalkDir(-1.0f, 0.0f, 0.0f); // down Sponza central nave (-X)
+                glm::vec3 camFlatFwd(std::sin(charCtrl.camYawRad), 0.0f, std::cos(charCtrl.camYawRad));
+                glm::vec3 camFlatRight(-camFlatFwd.z, 0.0f, camFlatFwd.x);
+                f32 fwdComp = glm::dot(worldWalkDir, camFlatFwd);
+                f32 rgtComp = glm::dot(worldWalkDir, camFlatRight);
+                if (t < 0.40f) {
+                    // Calm breathing idle
+                } else if (t < 2.30f) {
+                    inp.moveForward = fwdComp;
+                    inp.moveRight = rgtComp;
+                } else if (t < 3.40f) {
+                    inp.moveForward = fwdComp;
+                    inp.moveRight = rgtComp;
+                    inp.sprint = true;
+                } else if (t < 4.70f) {
+                    inp.moveForward = fwdComp;
+                    inp.moveRight = rgtComp;
+                    if (f == 102) inp.shovePressed = true;     // 620N lateral stagger at t=3.40s!
+                    if (f == 140) inp.knockdownPressed = true; // 940N knockdown tackle at t=4.67s!
+                } else if (t < 8.60f) {
+                    // Pure 0%-balance active ragdoll fall -> settle -> foot-tuck floor get-up -> standing recovery
+                    inp.lookDeltaYawDeg = 0.22f; // gentle slow orbit across central aisle during floor get-up
+                } else {
+                    // Natural hip-twisting full-gravity walk-out down sunlit Sponza!
+                    inp.moveForward = fwdComp;
+                    inp.moveRight = rgtComp;
+                }
+            } else if (camMotionMode == "gameplay-sponza") {
+                if (f == 2) inp.wavePressed = true;
+                if (t < 1.30f) {
+                    // Swing smoothly from front-3/4 (+60 deg) around behind right shoulder (-90 deg) during Wave emote
+                    inp.lookDeltaYawDeg = 150.0f / 39.0f;
+                } else if (t < 3.20f) {
+                    // Smooth walk weaving gently down sunlit Sponza courtyard
+                    inp.moveForward = 1.0f;
+                    inp.moveRight = 0.26f * std::sin((t - 1.30f) * 3.2f);
+                    inp.lookDeltaYawDeg = 0.18f * std::cos((t - 1.30f) * 2.5f);
+                } else if (t < 5.33f) {
+                    // Sprint + mid-air Jump + throw crystal/gold physics orbs
+                    inp.moveForward = 1.0f;
+                    inp.sprint = true;
+                    inp.moveRight = -0.18f * std::sin((t - 3.20f) * 2.8f);
+                    if (f == 110) inp.jumpPressed = true;
+                    if (f == 130 || f == 140 || f == 150) throwOrb((f - 130) / 10);
+                } else if (t < 6.73f) {
+                    // Live First-Person toggle: walk & look across sunlit curtains/arches while tossing crystal orbs
+                    if (f == 160) inp.toggleFirstPerson = true;
+                    inp.moveForward = 0.85f;
+                    inp.lookDeltaYawDeg = 1.45f * std::sin((t - 5.33f) * 4.2f);
+                    inp.lookDeltaPitchDeg = -0.25f * std::cos((t - 5.33f) * 3.5f);
+                    if (f == 176 || f == 190) throwOrb(3 + (f - 176) / 14);
+                } else {
+                    // Return to 3rd-Person, slow to Idle & subtle heroic camera glide
+                    if (f == 202) inp.toggleFirstPerson = true;
+                    inp.moveForward = (t < 7.20f) ? 0.45f : 0.0f;
+                    inp.lookDeltaYawDeg = -0.95f;
+                }
+            } else if (camMotionMode == "gameplay-night") {
+                if (t < 1.00f) {
+                    // Sweep shoulder flashlight beam left & right across dark curtains & pillars
+                    inp.lookDeltaYawDeg = 1.55f * std::cos(t * 6.2831853f);
+                } else if (t < 3.00f) {
+                    inp.moveForward = 1.0f;
+                    inp.moveRight = 0.22f * std::sin((t - 1.00f) * 3.0f);
+                    inp.lookDeltaYawDeg = 1.15f * std::sin((t - 1.00f) * 3.8f);
+                    inp.lookDeltaPitchDeg = 0.22f * std::cos((t - 1.00f) * 3.1f);
+                } else if (t < 5.00f) {
+                    inp.moveForward = 1.0f;
+                    inp.sprint = true;
+                    if (f == 104) inp.jumpPressed = true;
+                    inp.lookDeltaYawDeg = 0.55f * std::cos((t - 3.00f) * 3.4f);
+                    if (f == 120 || f == 130 || f == 140) throwOrb((f - 120) / 10);
+                } else if (t < 6.10f) {
+                    if (f == 150) inp.toggleFirstPerson = true;
+                    inp.moveForward = 0.70f;
+                    inp.lookDeltaYawDeg = -1.25f * std::sin((t - 5.00f) * 4.5f);
+                    if (f == 168) throwOrb(4);
+                } else {
+                    if (f == 183) inp.toggleFirstPerson = true;
+                    inp.moveForward = 0.35f;
+                    inp.lookDeltaYawDeg = -0.65f;
+                }
+                scene.clearDynamicLights();
+                f32 f1 = 1.0f + 0.14f * std::sin(t * 17.5f) + 0.08f * std::cos(t * 28.3f);
+                f32 f2 = 1.0f + 0.12f * std::cos(t * 19.1f) + 0.07f * std::sin(t * 31.2f);
+                scene.addPointLight(glm::vec3(-8.8f, 1.40f, 0.0f), glm::vec3(1.0f, 0.36f, 0.07f), 17000.0f * f1, 0.12f, 15.0f);
+                scene.addPointLight(glm::vec3(-1.8f, 1.40f, 2.35f), glm::vec3(1.0f, 0.40f, 0.09f), 15000.0f * f2, 0.12f, 13.0f);
+            } else if (camMotionMode == "gameplay-jungle") {
+                if (f == 2) inp.wavePressed = true;
+                if (t < 1.15f) {
+                    // Gently pan camera behind right shoulder framing character + towering sunlit Mayan pyramid ahead
+                    inp.lookDeltaYawDeg = 18.0f / 34.0f;
+                } else if (t < 3.15f) {
+                    inp.moveForward = 1.0f;
+                    inp.moveRight = 0.24f * std::sin((t - 1.15f) * 2.8f);
+                    inp.lookDeltaYawDeg = 0.22f * std::sin((t - 1.15f) * 2.4f);
+                } else if (t < 5.35f) {
+                    inp.moveForward = 1.0f;
+                    inp.sprint = true;
+                    if (f == 106 || f == 142) inp.jumpPressed = true;
+                    if (f == 124 || f == 134 || f == 152) throwOrb((f - 124) / 10);
+                } else {
+                    inp.moveForward = (t < 5.90f) ? 0.45f : 0.0f;
+                    inp.lookDeltaYawDeg = -0.85f;
+                    inp.lookDeltaPitchDeg = -0.22f; // tilt slightly upward toward towering Mayan pyramid & canopy
+                }
+            }
+
+            charCtrl.step(scene, simPhysics, camera, inp, dt);
+            if (camMotionMode == "gameplay-night") {
+                glm::vec3 aimFwd = glm::normalize(camera.orbitTarget - camera.position);
+                glm::vec3 aimRight = glm::normalize(glm::cross(aimFwd, glm::vec3(0.0f, 1.0f, 0.0f)));
+                runSettings.useFlashlightOriginOverride = !charCtrl.firstPerson;
+                runSettings.flashlightOriginOverride = charCtrl.position + glm::vec3(0.0f, 1.32f, 0.0f) + aimFwd * 0.48f + aimRight * 0.24f;
+            }
+            simPhysics.step(scene, dt, t);
+            if (charCtrl.isRagdollRunning()) {
+                charCtrl.postPhysicsUpdate(scene, simPhysics, camera, dt);
+            }
+            scene.stepAnimations(dt);
+            explicitAngles = true;
         } else if (camMotionMode == "static") {
             camera.position = basePos;
             camera.orbitTarget = baseTarget;
@@ -2787,7 +3043,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             camera.orbitTarget = baseTarget;
         }
 
-        if (!isSkinnedWalk && !scene.skeletons().empty()) {
+        if (!isSkinnedWalk && !isGameplayDemo && !scene.skeletons().empty()) {
             scene.stepAnimations(1.0f / 30.0f);
         }
 
@@ -2810,7 +3066,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
     }
 
-    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw" || camMotionMode == "flashlight" || isNightFlash || isSkinnedWalk || camMotionMode == "neon" || camMotionMode == "sunset-fire") {
+    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw" || camMotionMode == "flashlight" || isNightFlash || isSkinnedWalk || isGameplayDemo || camMotionMode == "neon" || camMotionMode == "sunset-fire") {
         scene.environment().sunDir = savedSunDir;
         scene.environment().sunColor = savedSunColor;
         scene.environment().sunIntensity = savedSunIntensity;
@@ -2818,10 +3074,10 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().fogDensity = savedFogDensity;
         scene.environment().godRayStrength = savedGodRay;
     }
-    if (camMotionMode == "flashlight" || isNightFlash || camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "sunset-fire") {
+    if (camMotionMode == "flashlight" || isNightFlash || camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "sunset-fire" || camMotionMode == "gameplay-night") {
         scene.clearDynamicLights();
     }
-    if (camMotionMode == "glass-throw") {
+    if (camMotionMode == "glass-throw" || isGameplayDemo) {
         scene.clearDynamicProjectiles();
     }
 

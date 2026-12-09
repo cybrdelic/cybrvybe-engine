@@ -100,6 +100,125 @@ void Scene::setCharacterRootTransform(u32 skeletonId, const glm::mat4& rootTrans
     }
 }
 
+void Scene::setCharacterVisible(u32 skeletonId, bool visible) {
+    for (Entity e : m_registry.view<SkinnedMesh>()) {
+        if (m_registry.get<SkinnedMesh>(e).skeletonId != skeletonId) continue;
+        if (m_registry.has<MeshRenderer>(e)) {
+            m_registry.get<MeshRenderer>(e).visible = visible;
+        }
+    }
+    for (Entity e : m_registry.view<AnimatedNode>()) {
+        if (m_registry.get<AnimatedNode>(e).skeletonId != skeletonId) continue;
+        if (m_registry.has<MeshRenderer>(e)) {
+            m_registry.get<MeshRenderer>(e).visible = visible;
+        }
+    }
+}
+
+void Scene::markCharacterSkeletonDirty(u32 skeletonId) {
+    for (Entity e : m_registry.view<SkinnedMesh>()) {
+        auto& sk = m_registry.get<SkinnedMesh>(e);
+        if (sk.skeletonId == skeletonId) sk.dirty = true;
+    }
+    for (Entity e : m_registry.view<AnimatedNode>()) {
+        auto& an = m_registry.get<AnimatedNode>(e);
+        if (an.skeletonId == skeletonId) an.dirty = true;
+    }
+}
+
+u32 Scene::findAnimationClip(u32 skeletonId, const std::string& nameSubstr) const {
+    if (skeletonId >= m_skeletons.size()) return 0u;
+    const auto& clips = m_skeletons[skeletonId].clips;
+    if (clips.empty()) return 0u;
+    std::string target = nameSubstr;
+    for (char& c : target) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // Exact case-insensitive match first, then substring match
+    for (std::size_t i = 0; i < clips.size(); ++i) {
+        std::string nm = clips[i].name;
+        for (char& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (nm == target) return static_cast<u32>(i);
+    }
+    for (std::size_t i = 0; i < clips.size(); ++i) {
+        std::string nm = clips[i].name;
+        for (char& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (nm.find(target) != std::string::npos) return static_cast<u32>(i);
+    }
+    return 0u;
+}
+
+void Scene::setCharacterAnimationState(u32 skeletonId, u32 clipIdx, f32 playbackSpeed, f32 blendSec, bool loop) {
+    if (skeletonId >= m_skeletons.size() || m_skeletons[skeletonId].clips.empty()) return;
+    u32 safeClip = std::min(clipIdx, static_cast<u32>(m_skeletons[skeletonId].clips.size() - 1u));
+    for (Entity e : m_registry.view<SkinnedMesh>()) {
+        auto& sk = m_registry.get<SkinnedMesh>(e);
+        if (sk.skeletonId != skeletonId) continue;
+        if (sk.activeClip != safeClip) {
+            sk.prevClip = sk.activeClip;
+            sk.prevAnimTime = sk.animTime;
+            sk.activeClip = safeClip;
+            sk.animTime = 0.0f;
+            sk.blendAlpha = (blendSec > 0.005f) ? 0.0f : 1.0f;
+            sk.blendDuration = std::max(0.01f, blendSec);
+        }
+        sk.playbackSpeed = playbackSpeed;
+        sk.loop = loop;
+        sk.playing = true;
+        sk.dirty = true;
+    }
+    for (Entity e : m_registry.view<AnimatedNode>()) {
+        auto& an = m_registry.get<AnimatedNode>(e);
+        if (an.skeletonId != skeletonId) continue;
+        if (an.activeClip != safeClip) {
+            an.prevClip = an.activeClip;
+            an.prevAnimTime = an.animTime;
+            an.activeClip = safeClip;
+            an.animTime = 0.0f;
+            an.blendAlpha = (blendSec > 0.005f) ? 0.0f : 1.0f;
+            an.blendDuration = std::max(0.01f, blendSec);
+        }
+        an.playbackSpeed = playbackSpeed;
+        an.loop = loop;
+        an.playing = true;
+        an.dirty = true;
+    }
+}
+
+u32 Scene::spawnPlayableCharacter(glm::vec3 startPos, f32 yawRad) {
+    if (!m_skeletons.empty()) {
+        glm::mat4 rootM = glm::translate(glm::mat4(1.0f), startPos)
+                        * glm::rotate(glm::mat4(1.0f), yawRad, glm::vec3(0.0f, 1.0f, 0.0f));
+        setCharacterRootTransform(0u, rootM, false);
+        stepAnimations(0.0f);
+        return 0u;
+    }
+    namespace fs = std::filesystem;
+    std::vector<fs::path> charCands;
+    if (const char* envChar = std::getenv("AETHER_CHARACTER_GLTF"); envChar && envChar[0] != '\0') {
+        charCands.emplace_back(envChar);
+    }
+    charCands.emplace_back("assets/characters/vitruvian_complete_pbr.gltf");
+    charCands.push_back(fs::path(AETHER_SHADER_DIR).parent_path() / "assets/characters/vitruvian_complete_pbr.gltf");
+    if (const char* userProf = std::getenv("USERPROFILE"); userProf && userProf[0] != '\0') {
+        charCands.push_back(fs::path(userProf) / ".gemini/antigravity/brain/a85ae531-3b0d-45ab-8927-9425a309846a/scratch/vitruvian/vitruvian_complete_pbr.gltf");
+    }
+    for (const auto& cp : charCands) {
+        if (fs::exists(cp)) {
+            GltfImportOptions opt{};
+            opt.yawRad = yawRad;
+            opt.initialClipName = "Idle";
+            if (loadGltfScene(cp.string(), *this, startPos, 1.0f, opt) && !m_skeletons.empty()) {
+                stepAnimations(0.0f);
+                AETHER_INFO("Scene", "Spawned playable glTF character (%zu clips) from %s",
+                    m_skeletons[0].clips.size(), cp.string().c_str());
+                return 0u;
+            }
+        }
+    }
+    auto handle = spawnSkinnedSentinel(startPos, yawRad);
+    stepAnimations(0.0f);
+    return handle.skeletonId;
+}
+
 bool Scene::stepAnimations(f32 dt) {
     auto skinnedEntities = m_registry.view<SkinnedMesh>();
     auto animNodeEntities = m_registry.view<AnimatedNode>();
@@ -116,10 +235,22 @@ bool Scene::stepAnimations(f32 dt) {
 
         if (advancing) {
             sk.animTime += dt * sk.playbackSpeed;
+            if (sk.blendAlpha < 1.0f) {
+                sk.prevAnimTime += dt * sk.playbackSpeed;
+                sk.blendAlpha = std::min(1.0f, sk.blendAlpha + dt / std::max(0.01f, sk.blendDuration));
+            }
         }
         sk.dirty = false;
         SkeletonData& skeleton = m_skeletons[sk.skeletonId];
-        skeleton.evaluate(sk.activeClip, sk.animTime, sk.loop, sk.invMeshWorldBind);
+        if (skeleton.externalPoseMode) {
+            skeleton.updateWorldFromLocalPose(sk.invMeshWorldBind);
+        } else if (sk.blendAlpha < 0.999f && sk.prevClip != sk.activeClip) {
+            skeleton.evaluateBlended(sk.prevClip, sk.prevAnimTime, true,
+                                     sk.activeClip, sk.animTime, sk.loop,
+                                     sk.blendAlpha, sk.invMeshWorldBind);
+        } else {
+            skeleton.evaluate(sk.activeClip, sk.animTime, sk.loop, sk.invMeshWorldBind);
+        }
 
         const std::vector<glm::mat4>* palettePtr = nullptr;
         if (!sk.jointNodeMap.empty() && sk.jointNodeMap.size() == sk.inverseBindMats.size()) {
@@ -152,10 +283,22 @@ bool Scene::stepAnimations(f32 dt) {
 
         if (advancing) {
             an.animTime += dt * an.playbackSpeed;
+            if (an.blendAlpha < 1.0f) {
+                an.prevAnimTime += dt * an.playbackSpeed;
+                an.blendAlpha = std::min(1.0f, an.blendAlpha + dt / std::max(0.01f, an.blendDuration));
+            }
         }
         an.dirty = false;
         SkeletonData& skeleton = m_skeletons[an.skeletonId];
-        skeleton.evaluate(an.activeClip, an.animTime, an.loop);
+        if (skeleton.externalPoseMode) {
+            skeleton.updateWorldFromLocalPose();
+        } else if (an.blendAlpha < 0.999f && an.prevClip != an.activeClip) {
+            skeleton.evaluateBlended(an.prevClip, an.prevAnimTime, true,
+                                     an.activeClip, an.animTime, an.loop,
+                                     an.blendAlpha);
+        } else {
+            skeleton.evaluate(an.activeClip, an.animTime, an.loop);
+        }
         if (an.nodeIndex < skeleton.joints.size()) {
             auto& tf = m_registry.get<Transform>(e);
             if (m_registry.has<PrevTransform>(e)) {

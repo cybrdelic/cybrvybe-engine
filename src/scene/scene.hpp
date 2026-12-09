@@ -91,6 +91,12 @@ public:
     void rebuildEmissiveLights();
     bool stepAnimations(f32 dt);
     void setCharacterRootTransform(u32 skeletonId, const glm::mat4& rootTransform, bool updatePrevTransform = true);
+    void setCharacterVisible(u32 skeletonId, bool visible);
+    void markCharacterSkeletonDirty(u32 skeletonId);
+    u32 findAnimationClip(u32 skeletonId, const std::string& nameSubstr) const;
+    void setCharacterAnimationState(u32 skeletonId, u32 clipIdx, f32 playbackSpeed = 1.0f, f32 blendSec = 0.18f, bool loop = true);
+    // Spawns playable skinned character (loads Vitruvian PBR if locally available, else procedural 15-bone Sentinel); returns skeletonId
+    u32 spawnPlayableCharacter(glm::vec3 startPos, f32 yawRad = 0.0f);
 
     // Spawn articulated 15-bone skinned Cyber-Knight Sentinel (continuous 4-bone LBS + real-time BLAS refit)
     struct SkinnedCharacterHandle {

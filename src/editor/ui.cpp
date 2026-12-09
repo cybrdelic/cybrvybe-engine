@@ -116,7 +116,40 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         }
     }
 
-    // 4. Debug Mode Toggle
+    // 4. Playable Character Mode Toggle + 76-Muscle Active Ragdoll Controls + Debug Mode Toggle
+    if (controller.playMode) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.62f, 0.36f, 1.0f));
+    if (ImGui::Button(controller.playMode ? "Exit Play [Tab]" : "Play Character [F3]", ImVec2(fullW, 26.0f))) {
+        actions.togglePlayCharacter = true;
+    }
+    if (controller.playMode) ImGui::PopStyleColor();
+
+    if (controller.character.active) {
+        bool ragOn = controller.character.useActiveRagdoll;
+        if (ImGui::Checkbox("76-Muscle Active Ragdoll [T]", &ragOn)) {
+            CharacterInput ci{};
+            ci.toggleRagdoll = true;
+            controller.character.step(scene, physics, camera, ci, 1.0f / 60.0f);
+        }
+        if (controller.character.isRagdollRunning()) {
+            const auto tel = controller.character.ragdollTelemetry();
+            ImGui::TextColored(ImVec4(0.45f, 0.96f, 0.72f, 1.0f), "State: %s", tel.phaseLabel.c_str());
+            ImGui::Text("Bal: %3.0f%% | GRF: %3.0fN | Str: %.2f | Frac: %d",
+                        tel.balanceIntegrity * 100.0f, tel.totalGrfN, tel.peakStress, tel.fractureCount);
+            const f32 thirdW = (fullW - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
+            if (ImGui::Button("Shove [J]", ImVec2(thirdW, 24.0f))) {
+                controller.character.triggerShove(620.0f);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("KO [K]", ImVec2(thirdW, 24.0f))) {
+                controller.character.triggerKnockdown(940.0f);
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Stand", ImVec2(thirdW, 24.0f))) {
+                controller.character.resetRagdollPose(scene);
+            }
+        }
+    }
+
     if (ImGui::Checkbox("Debug Mode", &debugMode)) {
         if (!debugMode && settings.debugView != DebugViewMode::Beauty) {
             settings.debugView = DebugViewMode::Beauty;
@@ -175,8 +208,25 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
     if (controller.playMode) {
         ImVec2 c = vp->GetCenter();
         ImDrawList* dl = ImGui::GetForegroundDrawList();
-        dl->AddCircle(c, 8.0f, IM_COL32(255, 255, 255, 190), 20, 1.5f);
-        dl->AddCircleFilled(c, 2.0f, IM_COL32(255, 210, 90, 230));
+        dl->AddCircle(c, 7.0f, IM_COL32(255, 255, 255, 175), 20, 1.5f);
+        dl->AddCircleFilled(c, 2.0f, IM_COL32(255, 215, 95, 220));
+
+        // Compact bottom gameplay bar
+        ImGui::SetNextWindowPos(ImVec2(vp->GetCenter().x, vp->Size.y - 18.0f), ImGuiCond_Always, ImVec2(0.5f, 1.0f));
+        ImGui::SetNextWindowBgAlpha(0.72f);
+        ImGui::Begin("##PlayHint", nullptr,
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+            ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+        const char* viewStr = controller.character.firstPerson ? "1st-Person" : "3rd-Person";
+        if (controller.character.isRagdollRunning()) {
+            const auto tel = controller.character.ragdollTelemetry();
+            ImGui::Text("[%s | %s | Bal %.0f%% | GRF %.0fN | Str %.2f]  WASD Move | Shift Sprint | Space Jump | J Shove | K Knockdown | T Ragdoll | V View | LMB Orb | Tab Exit",
+                controller.character.stateLabel(), viewStr, tel.balanceIntegrity * 100.0f, tel.totalGrfN, tel.peakStress);
+        } else {
+            ImGui::Text("[%s | %s]  WASD Move | Shift Sprint | Space Jump | E Wave | T Ragdoll | F Flashlight | V View | LMB Throw | Tab Exit",
+                controller.character.stateLabel(), viewStr);
+        }
+        ImGui::End();
     }
 }
 
