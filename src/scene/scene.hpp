@@ -4,6 +4,7 @@
 #include "ecs/ecs.hpp"
 #include "scene/material.hpp"
 #include "scene/mesh.hpp"
+#include "scene/skeleton.hpp"
 
 #include <string>
 #include <vector>
@@ -73,8 +74,22 @@ public:
     u32 addMesh(MeshData mesh);
     u32 addMaterial(MaterialEntry mat);
     i32 addTexture(TextureData tex);
+    u32 addSkeleton(SkeletonData skeleton);
 
     void rebuildEmissiveLights();
+    bool stepAnimations(f32 dt);
+    void setCharacterRootTransform(u32 skeletonId, const glm::mat4& rootTransform, bool updatePrevTransform = true);
+
+    // Spawn articulated 15-bone skinned Cyber-Knight Sentinel (continuous 4-bone LBS + real-time BLAS refit)
+    struct SkinnedCharacterHandle {
+        Entity armorEntity = INVALID_ENTITY;
+        Entity visorEntity = INVALID_ENTITY;
+        u32 skeletonId = 0;
+    };
+    SkinnedCharacterHandle spawnSkinnedSentinel(glm::vec3 startPos, f32 yawRad = 0.0f);
+
+    std::vector<SkeletonData>& skeletons() { return m_skeletons; }
+    const std::vector<SkeletonData>& skeletons() const { return m_skeletons; }
 
     void ensureProjectileAssets();
     Entity spawnPhysicsSphere(glm::vec3 pos, glm::vec3 vel, f32 radius, u32 materialId, f32 mass = 2.5f);
@@ -165,6 +180,7 @@ private:
     std::vector<TextureData> m_textures;
     std::vector<EmissiveTriGPU> m_emissiveTris;
     std::vector<DynamicLightGPU> m_dynamicLights;
+    std::vector<SkeletonData> m_skeletons;
     f32 m_totalEmissivePower = 0.0f;
     SceneEnvironment m_env{};
     ShowcaseSceneId m_activeShowcase = ShowcaseSceneId::Courtyard;

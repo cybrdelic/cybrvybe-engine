@@ -6,11 +6,12 @@
 namespace aether {
 
 void VkAccelManager::shutdown(const VkContext& ctx) {
-    if (m_tlasRebuildTotal + m_tlasRefitTotal + m_tlasSkipTotal > 0) {
-        AETHER_INFO("Accel", "TLAS summary: builds=%llu, in-place refits=%llu, static skips=%llu",
+    if (m_tlasRebuildTotal + m_tlasRefitTotal + m_tlasSkipTotal > 0 || m_blasRefitTotal > 0) {
+        AETHER_INFO("Accel", "TLAS summary: builds=%llu, in-place refits=%llu, static skips=%llu | BLAS in-place refits=%llu",
             static_cast<unsigned long long>(m_tlasRebuildTotal),
             static_cast<unsigned long long>(m_tlasRefitTotal),
-            static_cast<unsigned long long>(m_tlasSkipTotal));
+            static_cast<unsigned long long>(m_tlasSkipTotal),
+            static_cast<unsigned long long>(m_blasRefitTotal));
     }
     if (m_tlas) {
         vkDestroyAccelerationStructureKHR(ctx.device(), m_tlas, nullptr);
@@ -23,11 +24,14 @@ void VkAccelManager::shutdown(const VkContext& ctx) {
     m_tlasBuiltCount = 0;
     m_tlasRefitsSinceBuild = 0;
     m_tlasAllowsUpdate = false;
+    m_tlasHasDynamic = true;
+    m_lastMeshRendererCount = 0;
     m_lastTlasHash = 0;
 
     for (auto& m : m_meshes) {
         if (m.blas) vkDestroyAccelerationStructureKHR(ctx.device(), m.blas, nullptr);
         destroyBuffer(ctx, m.vertexBuffer);
+        destroyBuffer(ctx, m.prevVertexBuffer);
         destroyBuffer(ctx, m.indexBuffer);
         destroyBuffer(ctx, m.blasBuffer);
         destroyBuffer(ctx, m.scratchBuffer);
@@ -50,11 +54,18 @@ void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshD
 
     gpuMesh.vertexBuffer = createBuffer(ctx, vbSize, rtInputUsage,
         meshData.dynamic ? VMA_MEMORY_USAGE_AUTO : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, meshData.dynamic);
+    if (meshData.dynamic) {
+        gpuMesh.prevVertexBuffer = createBuffer(ctx, vbSize, rtInputUsage, VMA_MEMORY_USAGE_AUTO, true);
+    }
     gpuMesh.indexBuffer = createBuffer(ctx, ibSize, rtInputUsage, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
 
     if (meshData.dynamic) {
         std::memcpy(gpuMesh.vertexBuffer.mapped, meshData.vertices.data(), static_cast<std::size_t>(vbSize));
         vmaFlushAllocation(ctx.allocator(), gpuMesh.vertexBuffer.allocation, 0, vbSize);
+        std::memcpy(gpuMesh.prevVertexBuffer.mapped, meshData.vertices.data(), static_cast<std::size_t>(vbSize));
+        vmaFlushAllocation(ctx.allocator(), gpuMesh.prevVertexBuffer.allocation, 0, vbSize);
+        gpuMesh.currVbIdx = 0;
+        gpuMesh.hasPrevVb = true;
     } else {
         uploadBufferStaged(ctx, gpuMesh.vertexBuffer, meshData.vertices.data(), vbSize);
     }
@@ -132,6 +143,7 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     for (auto& m : m_meshes) {
         if (m.blas) vkDestroyAccelerationStructureKHR(ctx.device(), m.blas, nullptr);
         destroyBuffer(ctx, m.vertexBuffer);
+        destroyBuffer(ctx, m.prevVertexBuffer);
         destroyBuffer(ctx, m.indexBuffer);
         destroyBuffer(ctx, m.blasBuffer);
         destroyBuffer(ctx, m.scratchBuffer);
@@ -149,6 +161,8 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     m_tlasBuiltCount = 0;
     m_tlasRefitsSinceBuild = 0;
     m_tlasAllowsUpdate = false;
+    m_tlasHasDynamic = true;
+    m_lastMeshRendererCount = 0;
     m_lastTlasHash = 0;
     AETHER_INFO("Accel", "Built %zu BLASes", m_meshes.size());
 }
@@ -157,19 +171,23 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
                                                      std::vector<InstanceGPU>& outInstances) {
     syncSceneMeshes(ctx, scene);
 
-    // 1. Refit any dirty dynamic BLAS (e.g. XPBD cloth)
+    // 1. Refit any dirty dynamic BLAS (skinned characters & XPBD cloth) with double-buffered previous-frame vertices
     auto& sceneMeshes = scene.meshes();
     bool anyRefit = false;
+    for (auto& gm : m_meshes) gm.refitThisFrame = false;
     for (std::size_t i = 0; i < sceneMeshes.size(); ++i) {
         if (!sceneMeshes[i].dynamic || !sceneMeshes[i].gpuDirty) continue;
         auto& gm = m_meshes[i];
+        gm.currVbIdx ^= 1u;
+        gm.refitThisFrame = true;
+        GpuBuffer& dstVB = gm.currVB();
         VkDeviceSize vbSize = gm.vertexCount * sizeof(VertexGPU);
-        std::memcpy(gm.vertexBuffer.mapped, sceneMeshes[i].vertices.data(), static_cast<std::size_t>(vbSize));
-        vmaFlushAllocation(ctx.allocator(), gm.vertexBuffer.allocation, 0, vbSize);
+        std::memcpy(dstVB.mapped, sceneMeshes[i].vertices.data(), static_cast<std::size_t>(vbSize));
+        vmaFlushAllocation(ctx.allocator(), dstVB.allocation, 0, vbSize);
 
         VkAccelerationStructureGeometryTrianglesDataKHR triData{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
         triData.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-        triData.vertexData.deviceAddress = gm.vertexBuffer.address;
+        triData.vertexData.deviceAddress = dstVB.address;
         triData.vertexStride = sizeof(VertexGPU);
         triData.maxVertex = gm.vertexCount - 1;
         triData.indexType = VK_INDEX_TYPE_UINT32;
@@ -197,6 +215,7 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
 
         sceneMeshes[i].gpuDirty = false;
         anyRefit = true;
+        ++m_blasRefitTotal;
     }
 
     if (anyRefit) {
@@ -211,16 +230,24 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         vkCmdPipelineBarrier2(cmd, &dep);
     }
 
-    // 2. Collect TLAS instances & InstanceGPU metadata
+    // 2. Collect TLAS instances & InstanceGPU metadata (0.00 ms fast-path when static scene is already built)
     outInstances.clear();
-    std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
     const auto& reg = scene.registry();
+    const auto mrView = reg.view<MeshRenderer>();
+    if (m_tlas != VK_NULL_HANDLE && !anyRefit && !m_tlasHasDynamic && mrView.size() == m_lastMeshRendererCount) {
+        ++m_tlasSkipTotal;
+        return;
+    }
+
+    std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
+    vkInstances.reserve(mrView.size());
+    outInstances.reserve(mrView.size());
     bool hasDynamicObjects = anyRefit;
 
-    for (Entity e : reg.view<MeshRenderer>()) {
+    for (Entity e : mrView) {
         const auto& mr = reg.get<MeshRenderer>(e);
         if (!mr.visible || mr.meshId >= m_meshes.size()) continue;
-        if (!hasDynamicObjects && (reg.has<RigidBody>(e) || reg.has<ClothBody>(e))) {
+        if (!hasDynamicObjects && (reg.has<RigidBody>(e) || reg.has<ClothBody>(e) || reg.has<SkinnedMesh>(e) || reg.has<AnimatedNode>(e))) {
             hasDynamicObjects = true;
         }
 
@@ -229,14 +256,16 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
 
         u32 idx = static_cast<u32>(outInstances.size());
 
+        const auto& gm = m_meshes[mr.meshId];
         InstanceGPU instGpu{};
         instGpu.model = model;
         instGpu.prevModel = prevModel;
-        instGpu.vertexAddress = m_meshes[mr.meshId].vertexBuffer.address;
-        instGpu.indexAddress = m_meshes[mr.meshId].indexBuffer.address;
+        instGpu.vertexAddress = gm.currVB().address;
+        instGpu.indexAddress = gm.indexBuffer.address;
         instGpu.materialId = mr.materialId;
         instGpu.entityId = e + 1; // 0 reserved for sky miss
         instGpu.flags = mr.castShadows ? 1u : 0u;
+        instGpu.prevVertexAddress = (gm.dynamic && gm.hasPrevVb && gm.refitThisFrame) ? gm.prevVB().address : 0ull;
         outInstances.push_back(instGpu);
 
         VkAccelerationStructureInstanceKHR vkInst{};
@@ -271,6 +300,8 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     }
 
     if (m_tlas != VK_NULL_HANDLE && !anyRefit && count == m_tlasBuiltCount && instHash == m_lastTlasHash) {
+        m_tlasHasDynamic = hasDynamicObjects;
+        m_lastMeshRendererCount = mrView.size();
         ++m_tlasSkipTotal;
         return;
     }
@@ -356,6 +387,8 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         m_tlasAllowsUpdate = wantUpdatable;
         ++m_tlasRebuildTotal;
     }
+    m_tlasHasDynamic = hasDynamicObjects;
+    m_lastMeshRendererCount = mrView.size();
     m_lastTlasHash = instHash;
 
     VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};

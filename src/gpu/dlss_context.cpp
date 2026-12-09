@@ -278,12 +278,12 @@ bool DlssContext::ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 ren
             createRes = NGX_VULKAN_CREATE_DLSS_EXT1(ctx.device(), cmd, 1, 1, &m_featureHandle, m_evalParams, &cp);
         });
     } else if (mode == UpscalerMode::DLSS_RR) {
-        // Select DLSS 4.5 Ray Reconstruction Transformer RR2 model (Preset F = Default RR2, E = Transformer)
-        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
-        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
-        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
-        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
-        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
+        // Select DLSS 4.5 Ray Reconstruction Transformer Preset E (rock-solid 1-SPP high-contrast GI stability; avoids Preset F RR2 white-speck passthrough)
+        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E);
+        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E);
+        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E);
+        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E);
+        NVSDK_NGX_Parameter_SetUI(m_evalParams, NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E);
 
         NVSDK_NGX_DLSSD_Create_Params cp{};
         cp.InWidth = renderW;
@@ -318,7 +318,7 @@ bool DlssContext::ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 ren
     AETHER_INFO("DLSS", "Created %s feature (%ux%u -> %ux%u, %s, Transformer %s)",
         (mode == UpscalerMode::DLSS_RR) ? "DLSS 4.5 Ray Reconstruction" : "DLSS 4.5 Super Resolution",
         renderW, renderH, outputW, outputH, perfQualityName(pq),
-        (mode == UpscalerMode::DLSS_RR) ? "Preset F/RR2" : ((pq == NVSDK_NGX_PerfQuality_Value_MaxPerf) ? "Preset M" : "Preset K"));
+        (mode == UpscalerMode::DLSS_RR) ? "Preset E" : ((pq == NVSDK_NGX_PerfQuality_Value_MaxPerf) ? "Preset M" : "Preset K"));
     return true;
 }
 

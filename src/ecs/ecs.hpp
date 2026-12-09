@@ -86,6 +86,37 @@ struct ClothBody {
     f32 damping = 0.992f;
 };
 
+struct SkinnedMesh {
+    u32 meshId = 0;
+    u32 skeletonId = 0;
+    u32 activeClip = 0;
+    f32 animTime = 0.0f;
+    f32 playbackSpeed = 1.0f;
+    bool playing = true;
+    bool loop = true;
+    bool dirty = true;
+    glm::mat4 invMeshWorldBind{1.0f};
+    std::vector<u32> jointNodeMap;          // optional skin-joint -> SkeletonData node index (glTF 2.0 unified node graph)
+    std::vector<glm::mat4> inverseBindMats; // optional per-skin inverse bind matrices matching jointNodeMap
+    std::vector<glm::vec3> bindPositions;
+    std::vector<glm::vec3> bindNormals;
+    std::vector<glm::vec4> bindTangents;
+    std::vector<glm::uvec4> joints;
+    std::vector<glm::vec4> weights;
+};
+
+struct AnimatedNode {
+    u32 skeletonId = 0;
+    u32 nodeIndex = 0;
+    u32 activeClip = 0;
+    f32 animTime = 0.0f;
+    f32 playbackSpeed = 1.0f;
+    bool playing = true;
+    bool loop = true;
+    bool dirty = true;
+    glm::mat4 rootTransform{1.0f};
+};
+
 struct Tag {
     std::string name;
 };

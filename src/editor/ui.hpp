@@ -11,7 +11,7 @@ namespace aether {
 class StudioUI {
 public:
     bool visible = true;
-    int selectedMaterialIdx = 0;
+    bool debugMode = false;
 
     void draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
               Renderer& renderer, RendererSettings& settings,

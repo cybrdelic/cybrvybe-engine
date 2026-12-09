@@ -124,7 +124,8 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
     vec3 scatter = vec3(0.0);
     if (!isZorah || density > 0.010) {
         float transmittance = 1.0;
-        float jitter = (denseFog && !isDlssRR) ? blueNoise2D(px, uSettings.frameIndex, 4u).x : rand01(rng);
+        // Uncorrelated per-pixel jitter eliminates IGN diagonal lattice patterns under post-DLSS bilateral filtering
+        float jitter = rand01(rng);
 
         for (int i = 0; i < steps; ++i) {
             float u0 = float(i) / float(steps);
@@ -159,20 +160,19 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
         scatter += mistSky * vec3(0.68, 0.94, 1.24) * (aerialTau * godRayStrength * 0.18);
     }
 
-    // O(1) Stochastic Importance-Sampled Multi-Light Volumetrics:
-    // Single 12-step raymarch evaluates 3D fBM density & Beer-Lambert transmittance ONCE per step,
-    // weights all active dynamic lights analytically (zero shadow rays), picks 1 light proportionally via RIS,
-    // and traces at most 1 shadow ray per step regardless of light count (6 lights -> 8x fewer shadow rays!).
+    // Multi-Light Volumetrics:
+    // Evaluates all contributing dynamic lights per jittered step (skipping out-of-cone/out-of-range lights early),
+    // eliminating both stochastic 1-of-N light-pick leopard spots and IGN diagonal lattice patterns!
     if (uSettings.dynamicLightCount > 0u && density > 0.004) {
         uint nDyn = min(uSettings.dynamicLightCount, 12u);
         float vEnd = min(maxDist, denseFog ? 24.0 : 18.0);
         if (vEnd > 0.45) {
-            int vSteps = denseFog ? 12 : 5;
+            int vSteps = denseFog ? 8 : 5;
             bool onlyHandheld = (nDyn == 1u && dynamicLights[0].dirSpot.w > -1.5 && length(dynamicLights[0].posRadius.xyz - ro) < 1.25);
             float vStart = min(vEnd, onlyHandheld ? 2.0 : 0.40);
             float vSpan = vEnd - vStart;
             if (vSpan > 0.20) {
-                float vJit = isDlssRR ? rand01(rng) : blueNoise2D(px, uSettings.frameIndex, 3u).x;
+                float vJit = rand01(rng);
                 float camTrans = 1.0;
                 for (int si = 0; si < vSteps; ++si) {
                     float u0 = float(si) / float(vSteps);
@@ -185,11 +185,6 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
                     float localSigma = denseFog ? fogSampleDensity(p, density, heightFalloff) : (density * 0.85);
                     if (localSigma <= 1e-5) continue;
 
-                    float wSum = 0.0;
-                    vec3 pickedContrib = vec3(0.0);
-                    vec3 pickedL = vec3(0.0);
-                    float pickedDist = 0.0;
-                    float pickedW = 0.0;
                     for (uint li = 0u; li < nDyn; ++li) {
                         DynamicLightGPU dl = dynamicLights[li];
                         if (dl.colorIntensity.w <= 1e-4) continue;
@@ -216,20 +211,8 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
                         float att = (win * win) / (isPoint ? max(0.95, d2 + 0.45) : (isHandheld ? max(4.8, d2 + 2.4) : max(1.8, d2 + 0.8)));
                         float sc = denseFog ? (isPoint ? 0.52 : (isHandheld ? 0.78 : 0.95)) : 0.085;
                         vec3 c = dl.colorIntensity.rgb * spotP * (dl.colorIntensity.w * att * localSigma * ph * camTrans * lightExt * nearRamp * vDt * sc);
-                        float w = luminance(c);
-                        if (w > 1e-6) {
-                            wSum += w;
-                            if (nDyn == 1u || rand01(rng) * wSum < w) {
-                                pickedContrib = c;
-                                pickedL = L;
-                                pickedDist = d;
-                                pickedW = w;
-                            }
-                        }
-                    }
-                    if (wSum > 1e-6 && pickedW > 1e-6) {
-                        if (traceShadow(p, pickedL, max(0.05, pickedDist - 0.05))) {
-                            scatter += pickedContrib * (wSum / pickedW);
+                        if (luminance(c) > 1e-5 && traceShadow(p, L, max(0.05, d - 0.05))) {
+                            scatter += c;
                         }
                     }
                     camTrans *= exp(-localSigma * vDt * (denseFog ? 0.65 : 0.25));
@@ -342,7 +325,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 vec3 sunDiskOnly = evalSkyAtmosphere(rd, true) - skyRad;
                 if (lastWasDelta && pureSpecularChain) {
                     skyRad += sunDiskOnly;
-                } else {
+                } else if ((uSettings.flags & RF_DLSS_RR) == 0u) {
                     float sunPdf = 1.0 / SUN_SOLID_ANGLE;
                     float misW = powerHeuristic(lastBsdfPdf, sunPdf);
                     skyRad += sunDiskOnly * misW;
@@ -367,13 +350,11 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
 
         bool isOpaqueCacheable = (mat.transmission < 0.1 && mat.subsurfaceColor.w < 0.1 && surf.roughness > 0.12);
         if (useRadCache && isOpaqueCacheable) {
-            bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 1.5);
+            bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 2.8);
             bool queryDeltaFirst = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && startWasDelta && !coldCache);
             bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 4u) : (diffuseCount >= 1u);
             if (queryPrimary || queryDeltaFirst || queryDeep) {
-                float qDist = max(1.0, length(hit.pos - uCam.position.xyz));
-                float qLod = clamp(floor(log2(qDist * 0.25 + 1.0)), 0.0, 3.0);
-                float qCellSize = clamp(0.10 * exp2(qLod), 0.10, 0.90);
+                const float qCellSize = 0.25;
                 // Deterministic (unjittered) lookup for smooth glass/mirror paths eliminates RGB dispersion confetti
                 vec3 queryPos = hit.pos;
                 vec3 queryN = surf.normal;
@@ -460,6 +441,12 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     float sunPdf = 1.0 / SUN_SOLID_ANGLE;
                     float misW = powerHeuristic(sunPdf, bsdfPdf);
                     vec3 sunC = f * sunIrradiance * (misW * lightScale);
+                    if (uSettings.accumFrameCount <= 1u && !pureSpecularChain) {
+                        float indLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
+                        float indCap = min(uSettings.fireflyClamp, 8.0 * indLMax);
+                        float scLum = fireflyMetric(sunC);
+                        if (scLum > indCap) sunC *= (indCap / scLum);
+                    }
                     outLo += throughput * sunC;
                     if (recordCacheSample) suffixRadiance += suffixThroughput * sunC;
                 } else if (mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, 400.0)) {
@@ -1068,9 +1055,11 @@ void main() {
             }
         }
 
-        float specCap = (isTransOrDelta || surf.roughness < 0.08) ? min(uSettings.fireflyClamp, 18.0 * lMax)
-                      : (isCloth ? min(uSettings.fireflyClamp, 4.5 * lMax)
-                                 : min(uSettings.fireflyClamp, 10.0 * lMax));
+        float specCap = (isTransOrDelta || (surf.metallic > 0.5 && surf.roughness < 0.08)) ? min(uSettings.fireflyClamp, 18.0 * lMax)
+                      : (isCloth ? min(uSettings.fireflyClamp, 4.0 * lMax)
+                      : (((uSettings.flags & RF_DLSS_RR) != 0u && surf.metallic < 0.5)
+                          ? min(uSettings.fireflyClamp, 2.8 * lMax)
+                          : min(uSettings.fireflyClamp, 10.0 * lMax)));
         float sLum = fireflyMetric(specTotal);
         if (sLum > specCap) specTotal *= (specCap / sLum);
         imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), specHitT));
@@ -1135,12 +1124,15 @@ void main() {
                     }
                 }
                 if (dot(roughSpecGI, roughSpecGI) > 1e-10 && isFiniteVec3(roughSpecGI)) {
-                    // Prevent grazing-angle cosine-sampled GGX fireflies on rough stone floors under DLSS-RR
-                    float rsCap = min(uSettings.fireflyClamp, ((uSettings.flags & RF_DLSS_RR) != 0u ? 1.8 : 12.0) * lMax);
+                    // Prevent cosine-sampled GGX fireflies & glittering blotches on rough stone/fabric under DLSS-RR
+                    float localDiffE = max(0.0, luminance(diffDirect + giContrib));
+                    float dlssCap = min(0.45 * lMax, max(0.025 * lMax, localDiffE * 0.85));
+                    float rsCap = min(uSettings.fireflyClamp, ((uSettings.flags & RF_DLSS_RR) != 0u) ? dlssCap : (12.0 * lMax));
                     float rsLum = fireflyMetric(roughSpecGI);
                     if (rsLum > rsCap) roughSpecGI *= (rsCap / rsLum);
                     specTotal += roughSpecGI * fogTrans;
-                    float outSpecT = (surf.roughness < 0.35) ? xsHitT : 0.0;
+                    // Never feed random cosine-diffuse hit distance into DLSS-RR specular hit distance guide
+                    float outSpecT = ((uSettings.flags & RF_DLSS_RR) != 0u) ? 0.0 : ((surf.roughness < 0.35) ? xsHitT : 0.0);
                     imageStore(uSpecRaw, px, vec4(isFiniteVec3(specTotal) ? specTotal : vec3(0.0), outSpecT));
                 }
                 vec3 totalDiff = (diffDirect + giContrib) * fogTrans;

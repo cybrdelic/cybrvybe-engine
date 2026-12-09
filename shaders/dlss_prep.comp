@@ -81,8 +81,17 @@ void main() {
         if (isSky) {
             colorHDR = rawD.rgb * invLMax;
         } else {
-            colorHDR = (rawD.rgb * alb4.rgb + rawS.rgb) * invLMax;
-            float nbSum = 0.0, nbMax1 = 0.0, nbMax2 = 0.0, nbW = 0.0;
+            vec3 cDiff = rawD.rgb * alb4.rgb * invLMax;
+            vec3 cSpec = rawS.rgb * invLMax;
+            float cRough = clamp(gnd.w, 0.02, 1.0);
+            uint cMatId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
+            bool preserveSharpSpec = (materials[cMatId].transmission > 0.25)
+                                  || (length(materials[cMatId].emissive.rgb) * materials[cMatId].emissive.w > 1.0)
+                                  || (alb4.a > 0.75 && cRough < 0.12);
+
+            float dSum = 0.0, dMax1 = 0.0, dMax2 = 0.0;
+            float sSum = 0.0, sMax1 = 0.0, sMax2 = 0.0;
+            float nbW = 0.0;
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
@@ -90,26 +99,39 @@ void main() {
                     if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
                     vec4 qPos = imageLoad(uGPosDepth, q);
                     vec4 qGnd = imageLoad(uGGeomNormal, q);
-                    if (qPos.w <= 0.0 || dot(gnd.xyz, qGnd.xyz) < 0.60) continue;
+                    if (qPos.w <= 0.0 || dot(gnd.xyz, qGnd.xyz) < 0.65) continue;
                     if (abs(qPos.w - gpos.w) > max(0.15, gpos.w * 0.06)) continue;
                     vec3 qAlb = imageLoad(uAlbedo, q).rgb;
-                    vec3 qCol = (imageLoad(uRawRadiance, q).rgb * qAlb + imageLoad(uSpecRaw, q).rgb) * invLMax;
-                    if (!isFiniteVec3(qCol)) continue;
-                    float ql = fireflyMetric(qCol);
-                    nbSum += ql;
-                    if (ql > nbMax1) { nbMax2 = nbMax1; nbMax1 = ql; }
-                    else if (ql > nbMax2) { nbMax2 = ql; }
+                    vec3 qDiff = imageLoad(uRawRadiance, q).rgb * qAlb * invLMax;
+                    vec3 qSpec = imageLoad(uSpecRaw, q).rgb * invLMax;
+                    if (!isFiniteVec3(qDiff) || !isFiniteVec3(qSpec)) continue;
+                    float dl = fireflyMetric(qDiff);
+                    float sl = fireflyMetric(qSpec);
+                    dSum += dl;
+                    if (dl > dMax1) { dMax2 = dMax1; dMax1 = dl; }
+                    else if (dl > dMax2) { dMax2 = dl; }
+                    sSum += sl;
+                    if (sl > sMax1) { sMax2 = sMax1; sMax1 = sl; }
+                    else if (sl > sMax2) { sMax2 = sl; }
                     nbW += 1.0;
                 }
             }
             if (nbW >= 3.0) {
-                float nbMean = nbSum / nbW;
-                float cLum = fireflyMetric(colorHDR);
-                float cap = max(nbMean * 2.2 + 0.025, nbMax2 * 1.25 + 0.018);
-                if (cLum > cap) {
-                    colorHDR *= (cap / cLum);
+                // Trimmed mean (excluding highest outlier nbMax1) prevents 1-2 hot specular pixels from lifting the clamp ceiling
+                float dTrim = (dSum - dMax1) / max(1.0, nbW - 1.0);
+                float dCap = max(dTrim * 2.1 + 0.020, dMax2 * 1.15 + 0.015);
+                float cdL = fireflyMetric(cDiff);
+                if (cdL > dCap) cDiff *= (dCap / cdL);
+
+                if (!preserveSharpSpec) {
+                    float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
+                    // Tight specular firefly clamp kills 1-px GGX/floor glitter blotches before DLSS-RR blurs them
+                    float sCap = max(sTrim * 2.0 + 0.014, min(sMax2 * 1.12 + 0.012, sTrim * 3.2 + 0.025));
+                    float csL = fireflyMetric(cSpec);
+                    if (csL > sCap) cSpec *= (sCap / csL);
                 }
             }
+            colorHDR = cDiff + cSpec;
         }
     } else {
         // DLSS Super Resolution: feed denoised pre-exposed linear HDR from SVGF/A-Trous
@@ -158,10 +180,13 @@ void main() {
             float NoV      = max(0.0, dot(surfN, V));
 
             uint matId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
-            bool isGlass = (materials[matId].transmission > 0.25);
-            vec3 baseAlb = clamp(alb4.rgb, vec3(0.0), vec3(1.0));
+            MaterialGPU mat = materials[matId];
+            bool isGlass = (mat.transmission > 0.25);
+            bool isUntexturedMetal = (mat.albedoTex < 0 && metallic > 0.7 && rough < 0.22);
+            vec3 baseAlb = clamp(isUntexturedMetal ? mat.baseColor.rgb : alb4.rgb, vec3(0.0), vec3(1.0));
             vec3 diffAlb = isGlass ? vec3(0.0) : (baseAlb * (1.0 - metallic));
-            vec3 f0      = isGlass ? vec3(0.95) : mix(vec3(0.04), baseAlb, metallic);
+            float f0Diel = pow((mat.ior - 1.0) / max(1.01, mat.ior + 1.0), 2.0);
+            vec3 f0      = isGlass ? vec3(0.95) : mix(vec3(f0Diel), baseAlb, metallic);
             vec3 specAlb = isGlass ? vec3(0.95) : clamp(envBRDFApprox2(f0, rough * rough, NoV), vec3(0.0), vec3(1.0));
             float specHitT = clamp(imageLoad(uSpecRaw, px).w, 0.0, 65504.0);
 
@@ -171,20 +196,20 @@ void main() {
             imageStore(uDlssSpecHitDist,  px, vec4(specHitT, 0.0, 0.0, 0.0));
         }
 
-        // Dedicated edge-aware bilateral + temporal volumetric denoiser (composited post-DLSS-RR so surfaces stay 100% razor sharp!)
+        // Dedicated gap-free isotropic 7x7 Gaussian bilateral + 2x2 bilinear temporal volumetric denoiser (zero lattice & zero silhouette dots)
         if ((uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
             float cDepth = isSky ? 500.0 : gpos.w;
             vec3 volSum = vec3(0.0);
             float wSum = 0.0;
-            const float gW[3] = float[3](0.40, 0.25, 0.05);
-            for (int dy = -2; dy <= 2; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
+            for (int dy = -3; dy <= 3; ++dy) {
+                for (int dx = -3; dx <= 3; ++dx) {
                     ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
                     float qDepth = imageLoad(uGPosDepth, q).w;
                     if (qDepth <= 0.0) qDepth = 500.0;
                     float relD = abs(qDepth - cDepth) / max(0.75, min(cDepth, qDepth));
-                    float wd = exp(-relD * relD * 18.0);
-                    float w = gW[abs(dx)] * gW[abs(dy)] * wd;
+                    float wg = exp(-float(dx * dx + dy * dy) * 0.16);
+                    float wd = exp(-relD * relD * 40.0);
+                    float w = wg * wd;
                     vec3 qv = imageLoad(uDenoisePong, q).rgb;
                     if (isFiniteVec3(qv)) {
                         volSum += qv * w;
@@ -196,20 +221,32 @@ void main() {
             vec3 outVol = curVol;
             if (uSettings.frameIndex > 0u) {
                 vec2 prevF = vec2(px) + mvPx;
-                ivec2 prevPx = ivec2(round(prevF));
-                if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
-                    float prevD = imageLoad(uPrevNormalDepth, prevPx).w;
-                    float expPrevD = isSky ? 1000.0 : ((abs(mot.z) > 1e-4) ? abs(mot.z) : length(gpos.xyz - uCam.prevPosition.xyz));
-                    float dDiff = abs(prevD - expPrevD) / max(0.75, min(prevD, expPrevD));
-                    if (dDiff < 0.14 || (isSky && prevD > 900.0)) {
-                        vec3 histVol = imageLoad(uVolHistoryRead, prevPx).rgb;
-                        if (isFiniteVec3(histVol)) {
-                            // Soft neighborhood clamp prevents volumetric ghosting during fast flashlight sweeps
-                            vec3 vMax = max(curVol * 2.2 + vec3(0.02), vec3(0.04));
-                            histVol = clamp(histVol, vec3(0.0), vMax);
-                            outVol = mix(histVol, curVol, 0.24);
+                ivec2 p0 = ivec2(floor(prevF));
+                vec2 fr = prevF - vec2(p0);
+                float expPrevD = isSky ? 1000.0 : ((abs(mot.z) > 1e-4) ? abs(mot.z) : length(gpos.xyz - uCam.prevPosition.xyz));
+                vec3 hSum = vec3(0.0);
+                float hW = 0.0;
+                for (int by = 0; by <= 1; ++by) {
+                    for (int bx = 0; bx <= 1; ++bx) {
+                        ivec2 hp = p0 + ivec2(bx, by);
+                        if (hp.x < 0 || hp.y < 0 || hp.x >= int(uSettings.width) || hp.y >= int(uSettings.height)) continue;
+                        float prevD = imageLoad(uPrevNormalDepth, hp).w;
+                        float dDiff = abs(prevD - expPrevD) / max(0.75, min(prevD, expPrevD));
+                        if (dDiff < 0.14 || (isSky && prevD > 900.0)) {
+                            vec3 hv = imageLoad(uVolHistoryRead, hp).rgb;
+                            if (isFiniteVec3(hv)) {
+                                float bw = (bx == 0 ? (1.0 - fr.x) : fr.x) * (by == 0 ? (1.0 - fr.y) : fr.y);
+                                hSum += hv * bw;
+                                hW += bw;
+                            }
                         }
                     }
+                }
+                if (hW > 1e-4) {
+                    vec3 histVol = hSum / hW;
+                    vec3 vMax = max(curVol * 1.65 + vec3(0.012), vec3(0.025));
+                    histVol = clamp(histVol, vec3(0.0), vMax);
+                    outVol = mix(histVol, curVol, 0.12);
                 }
             }
             outVol = isFiniteVec3(outVol) ? max(vec3(0.0), outVol) : vec3(0.0);

@@ -28,7 +28,7 @@ void RenderGraph::execute(const VkContext& ctx, VkCommandBuffer cmd) {
         for (const auto& acc : pass.accesses) {
             if (!acc.image || acc.image->image == VK_NULL_HANDLE) continue;
             VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-            b.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+            b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
             b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
             b.dstStageMask = acc.stage;
             b.dstAccessMask = acc.access;

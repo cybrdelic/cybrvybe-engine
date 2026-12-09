@@ -10,6 +10,7 @@ namespace aether {
 
 struct GpuMeshBLAS {
     GpuBuffer vertexBuffer{};
+    GpuBuffer prevVertexBuffer{}; // double-buffered previous-frame vertex buffer for exact per-vertex MVs on dynamic/skinned meshes
     GpuBuffer indexBuffer{};
     GpuBuffer blasBuffer{};
     GpuBuffer scratchBuffer{};
@@ -17,7 +18,14 @@ struct GpuMeshBLAS {
     VkDeviceAddress blasAddress = 0;
     u32 vertexCount = 0;
     u32 indexCount = 0;
+    u32 currVbIdx = 0;
     bool dynamic = false;
+    bool hasPrevVb = false;
+    bool refitThisFrame = false;
+
+    const GpuBuffer& currVB() const { return (dynamic && currVbIdx == 1u) ? prevVertexBuffer : vertexBuffer; }
+    GpuBuffer& currVB() { return (dynamic && currVbIdx == 1u) ? prevVertexBuffer : vertexBuffer; }
+    const GpuBuffer& prevVB() const { return (dynamic && currVbIdx == 1u) ? vertexBuffer : prevVertexBuffer; }
 };
 
 class VkAccelManager {
@@ -44,10 +52,13 @@ private:
     u32 m_tlasBuiltCount = 0;
     u32 m_tlasRefitsSinceBuild = 0;
     bool m_tlasAllowsUpdate = false;
+    bool m_tlasHasDynamic = true;
+    std::size_t m_lastMeshRendererCount = 0;
     u64 m_lastTlasHash = 0;
     u64 m_tlasRefitTotal = 0;
     u64 m_tlasRebuildTotal = 0;
     u64 m_tlasSkipTotal = 0;
+    u64 m_blasRefitTotal = 0;
 };
 
 } // namespace aether

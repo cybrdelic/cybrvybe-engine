@@ -695,7 +695,146 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
     }
 
     u32 fallbackMat = scene.addMaterial(materials::makeMatte("glTF_Default", {0.72f, 0.72f, 0.72f}, 0.55f));
-    glm::mat4 rootAdjust = glm::translate(glm::mat4(1.0f), offset) * glm::scale(glm::mat4(1.0f), glm::vec3(uniformScale));
+    glm::mat4 rootAdjust = glm::translate(glm::mat4(1.0f), offset)
+                         * glm::mat4_cast(glm::angleAxis(importOptions.yawRad, glm::vec3(0.0f, 1.0f, 0.0f)))
+                         * glm::scale(glm::mat4(1.0f), glm::vec3(uniformScale));
+
+    // Import unified glTF 2.0 node hierarchy, skins & skeletal/node animations (Milestone 2B)
+    // Storing all glTF nodes in one SkeletonData preserves non-joint armature ancestors (e.g., Blender 100x scale / -90 deg
+    // root rotations in RobotExpressive.glb) and supports hybrid rigs (skinned hands + bone-parented rigid limbs).
+    const bool hasSkeletalData = (data->skins_count > 0 || data->animations_count > 0);
+    struct SkinBinding {
+        std::vector<u32> jointNodeMap;
+        std::vector<glm::mat4> inverseBindMats;
+    };
+    u32 unifiedSkelId = UINT32_MAX;
+    u32 initialClipIdx = 0u;
+    std::unordered_map<const cgltf_node*, u32> nodeToIdx;
+    std::unordered_map<const cgltf_skin*, SkinBinding> skinBindings;
+    if (hasSkeletalData && data->nodes_count > 0) {
+        SkeletonData skel{};
+        skel.name = std::filesystem::path(path).stem().string();
+        skel.joints.resize(data->nodes_count);
+        for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
+            nodeToIdx[&data->nodes[ni]] = static_cast<u32>(ni);
+        }
+        for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
+            const cgltf_node* jn = &data->nodes[ni];
+            Joint& j = skel.joints[ni];
+            j.name = jn->name ? jn->name : ("Node_" + std::to_string(ni));
+            auto pit = (jn->parent != nullptr) ? nodeToIdx.find(jn->parent) : nodeToIdx.end();
+            j.parentIndex = (pit != nodeToIdx.end()) ? static_cast<i32>(pit->second) : -1;
+
+            if (jn->has_translation) {
+                j.bindTranslation = glm::vec3(jn->translation[0], jn->translation[1], jn->translation[2]);
+            }
+            if (jn->has_rotation) {
+                // glTF quaternion order is (x, y, z, w); glm::quat constructor is (w, x, y, z)
+                j.bindRotation = glm::normalize(glm::quat(jn->rotation[3], jn->rotation[0], jn->rotation[1], jn->rotation[2]));
+            }
+            if (jn->has_scale) {
+                j.bindScale = glm::vec3(jn->scale[0], jn->scale[1], jn->scale[2]);
+            }
+            if (jn->has_matrix) {
+                glm::mat4 m = glm::make_mat4(jn->matrix);
+                j.bindTranslation = glm::vec3(m[3]);
+                glm::vec3 sc(glm::length(glm::vec3(m[0])), glm::length(glm::vec3(m[1])), glm::length(glm::vec3(m[2])));
+                j.bindScale = sc;
+                glm::mat3 rm(glm::vec3(m[0]) / std::max(1e-6f, sc.x),
+                             glm::vec3(m[1]) / std::max(1e-6f, sc.y),
+                             glm::vec3(m[2]) / std::max(1e-6f, sc.z));
+                j.bindRotation = glm::normalize(glm::quat_cast(rm));
+            }
+            j.inverseBindMatrix = glm::mat4(1.0f);
+        }
+
+        // Build per-skin joint-to-node maps and inverseBindMatrices
+        for (cgltf_size si = 0; si < data->skins_count; ++si) {
+            const cgltf_skin& cs = data->skins[si];
+            SkinBinding sb{};
+            sb.jointNodeMap.resize(cs.joints_count, 0u);
+            sb.inverseBindMats.resize(cs.joints_count, glm::mat4(1.0f));
+            for (cgltf_size ji = 0; ji < cs.joints_count; ++ji) {
+                const cgltf_node* jn = cs.joints[ji];
+                auto it = nodeToIdx.find(jn);
+                if (it != nodeToIdx.end()) sb.jointNodeMap[ji] = it->second;
+                if (cs.inverse_bind_matrices && ji < cs.inverse_bind_matrices->count) {
+                    f32 ibm[16]{};
+                    cgltf_accessor_read_float(cs.inverse_bind_matrices, ji, ibm, 16);
+                    sb.inverseBindMats[ji] = glm::make_mat4(ibm);
+                } else if (jn) {
+                    sb.inverseBindMats[ji] = glm::inverse(nodeWorldMatrix(jn));
+                }
+            }
+            skinBindings[&cs] = std::move(sb);
+        }
+
+        // Bind all glTF animation clips targeting any node in the hierarchy
+        const std::string wantClip = toLowerCopy(importOptions.initialClipName);
+        for (cgltf_size ai = 0; ai < data->animations_count; ++ai) {
+            const cgltf_animation& ca = data->animations[ai];
+            AnimationClip clip{};
+            clip.name = ca.name ? ca.name : ("Anim_" + std::to_string(ai));
+            clip.duration = 0.0f;
+
+            for (cgltf_size ci = 0; ci < ca.channels_count; ++ci) {
+                const cgltf_animation_channel& cc = ca.channels[ci];
+                if (!cc.target_node || !cc.sampler || !cc.sampler->input || !cc.sampler->output) continue;
+                auto nit = nodeToIdx.find(cc.target_node);
+                if (nit == nodeToIdx.end()) continue;
+
+                AnimationChannel ch{};
+                ch.targetJoint = nit->second;
+                if (cc.target_path == cgltf_animation_path_type_translation) ch.path = AnimationPath::Translation;
+                else if (cc.target_path == cgltf_animation_path_type_rotation) ch.path = AnimationPath::Rotation;
+                else if (cc.target_path == cgltf_animation_path_type_scale) ch.path = AnimationPath::Scale;
+                else continue;
+
+                ch.interp = (cc.sampler->interpolation == cgltf_interpolation_type_step)
+                          ? AnimationInterp::Step : AnimationInterp::Linear;
+
+                const cgltf_accessor* inAcc = cc.sampler->input;
+                const cgltf_accessor* outAcc = cc.sampler->output;
+                const bool isCubic = (cc.sampler->interpolation == cgltf_interpolation_type_cubic_spline);
+                const cgltf_size stride = isCubic ? 3u : 1u;
+                const cgltf_size valOffset = isCubic ? 1u : 0u;
+
+                ch.times.resize(inAcc->count);
+                for (cgltf_size k = 0; k < inAcc->count; ++k) {
+                    f32 t = 0.0f;
+                    cgltf_accessor_read_float(inAcc, k, &t, 1);
+                    ch.times[k] = t;
+                    clip.duration = std::max(clip.duration, t);
+                }
+                if (ch.path == AnimationPath::Rotation) {
+                    ch.quatValues.resize(inAcc->count);
+                    for (cgltf_size k = 0; k < inAcc->count; ++k) {
+                        f32 q[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+                        cgltf_accessor_read_float(outAcc, k * stride + valOffset, q, 4);
+                        ch.quatValues[k] = glm::normalize(glm::quat(q[3], q[0], q[1], q[2]));
+                    }
+                } else {
+                    ch.vec3Values.resize(inAcc->count);
+                    for (cgltf_size k = 0; k < inAcc->count; ++k) {
+                        f32 v[3] = {0.0f, 0.0f, 0.0f};
+                        cgltf_accessor_read_float(outAcc, k * stride + valOffset, v, 3);
+                        ch.vec3Values[k] = glm::vec3(v[0], v[1], v[2]);
+                    }
+                }
+                if (!ch.times.empty()) clip.channels.push_back(std::move(ch));
+            }
+            if (!clip.channels.empty()) {
+                if (!wantClip.empty() && toLowerCopy(clip.name).find(wantClip) != std::string::npos) {
+                    initialClipIdx = static_cast<u32>(skel.clips.size());
+                }
+                skel.clips.push_back(std::move(clip));
+            }
+        }
+        AETHER_INFO("glTF", "Imported animated rig '%s' (%zu nodes, %zu skins, %zu clips, activeClip=%u '%s')",
+            skel.name.c_str(), skel.joints.size(), skinBindings.size(), skel.clips.size(),
+            initialClipIdx, (initialClipIdx < skel.clips.size() ? skel.clips[initialClipIdx].name.c_str() : "none"));
+        unifiedSkelId = scene.addSkeleton(std::move(skel));
+    }
 
     std::unordered_map<const cgltf_primitive*, u32> primMeshCache;
     glm::vec3 sceneMin( std::numeric_limits<f32>::max());
@@ -709,13 +848,17 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
         const cgltf_node* node = &data->nodes[ni];
         if (!node->mesh) continue;
 
-        glm::mat4 world = rootAdjust * nodeWorldMatrix(node);
+        const bool isSkinnedNode = (node->skin != nullptr) && (skinBindings.find(node->skin) != skinBindings.end());
+        // glTF 2.0 Spec §3.7.3.1: only joint transforms apply to a skinned mesh (ignore mesh node's own transform)
+        glm::mat4 world = isSkinnedNode ? rootAdjust : (rootAdjust * nodeWorldMatrix(node));
         for (cgltf_size pi = 0; pi < node->mesh->primitives_count; ++pi) {
             const cgltf_primitive& prim = node->mesh->primitives[pi];
             if (prim.type != cgltf_primitive_type_triangles) continue;
 
             u32 meshId = UINT32_MAX;
-            auto cacheIt = primMeshCache.find(&prim);
+            std::vector<glm::uvec4> primJoints;
+            std::vector<glm::vec4> primWeights;
+            auto cacheIt = isSkinnedNode ? primMeshCache.end() : primMeshCache.find(&prim);
             if (cacheIt != primMeshCache.end()) {
                 meshId = cacheIt->second;
             } else {
@@ -724,6 +867,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 const cgltf_accessor* uvAcc = nullptr;
                 const cgltf_accessor* tanAcc = nullptr;
                 const cgltf_accessor* colAcc = nullptr;
+                const cgltf_accessor* jointsAcc = nullptr;
+                const cgltf_accessor* weightsAcc = nullptr;
 
                 for (cgltf_size ai = 0; ai < prim.attributes_count; ++ai) {
                     const auto& attr = prim.attributes[ai];
@@ -732,11 +877,14 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                     else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) uvAcc = attr.data;
                     else if (attr.type == cgltf_attribute_type_tangent) tanAcc = attr.data;
                     else if (attr.type == cgltf_attribute_type_color && attr.index == 0) colAcc = attr.data;
+                    else if (attr.type == cgltf_attribute_type_joints && attr.index == 0) jointsAcc = attr.data;
+                    else if (attr.type == cgltf_attribute_type_weights && attr.index == 0) weightsAcc = attr.data;
                 }
                 if (!posAcc) continue;
 
                 MeshData mesh;
                 mesh.name = node->mesh->name ? node->mesh->name : "glTF_Mesh";
+                mesh.dynamic = isSkinnedNode && jointsAcc && weightsAcc;
                 bool isTrans = false;
                 if (prim.material) {
                     auto mit = matMap.find(prim.material);
@@ -750,6 +898,10 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                     isTrans
                 );
                 mesh.vertices.resize(posAcc->count);
+                if (mesh.dynamic) {
+                    primJoints.resize(posAcc->count, glm::uvec4(0u));
+                    primWeights.resize(posAcc->count, glm::vec4(1.0f, 0.0f, 0.0f, 0.0f));
+                }
 
                 for (cgltf_size vi = 0; vi < posAcc->count; ++vi) {
                     VertexGPU& v = mesh.vertices[vi];
@@ -768,6 +920,20 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                     }
                     if (tanAcc) {
                         cgltf_accessor_read_float(tanAcc, vi, &v.tangent.x, 4);
+                    }
+                    if (mesh.dynamic) {
+                        cgltf_uint jIdx[4] = {0, 0, 0, 0};
+                        f32 wVal[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                        cgltf_accessor_read_uint(jointsAcc, vi, jIdx, 4);
+                        cgltf_accessor_read_float(weightsAcc, vi, wVal, 4);
+                        f32 wSum = wVal[0] + wVal[1] + wVal[2] + wVal[3];
+                        if (wSum > 1e-5f) {
+                            wVal[0] /= wSum; wVal[1] /= wSum; wVal[2] /= wSum; wVal[3] /= wSum;
+                        } else {
+                            wVal[0] = 1.0f; wVal[1] = wVal[2] = wVal[3] = 0.0f;
+                        }
+                        primJoints[vi] = glm::uvec4(jIdx[0], jIdx[1], jIdx[2], jIdx[3]);
+                        primWeights[vi] = glm::vec4(wVal[0], wVal[1], wVal[2], wVal[3]);
                     }
                 }
 
@@ -792,7 +958,9 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 }
 
                 meshId = scene.addMesh(std::move(mesh));
-                primMeshCache[&prim] = meshId;
+                if (!isSkinnedNode) {
+                    primMeshCache[&prim] = meshId;
+                }
             }
 
             const MeshData& mRef = scene.meshes()[meshId];
@@ -829,6 +997,35 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             scene.registry().emplace<Transform>(e, tf);
             scene.registry().emplace<PrevTransform>(e, PrevTransform{world});
             scene.registry().emplace<MeshRenderer>(e, MeshRenderer{meshId, matId, true, true});
+            if (isSkinnedNode && !primJoints.empty() && unifiedSkelId != UINT32_MAX) {
+                const auto& sb = skinBindings[node->skin];
+                SkinnedMesh sk{};
+                sk.meshId = meshId;
+                sk.skeletonId = unifiedSkelId;
+                sk.activeClip = initialClipIdx;
+                sk.invMeshWorldBind = glm::mat4(1.0f);
+                sk.jointNodeMap = sb.jointNodeMap;
+                sk.inverseBindMats = sb.inverseBindMats;
+                const auto& mv = scene.meshes()[meshId].vertices;
+                sk.bindPositions.resize(mv.size());
+                sk.bindNormals.resize(mv.size());
+                sk.bindTangents.resize(mv.size());
+                for (std::size_t vi = 0; vi < mv.size(); ++vi) {
+                    sk.bindPositions[vi] = mv[vi].position;
+                    sk.bindNormals[vi] = mv[vi].normal;
+                    sk.bindTangents[vi] = mv[vi].tangent;
+                }
+                sk.joints = std::move(primJoints);
+                sk.weights = std::move(primWeights);
+                scene.registry().emplace<SkinnedMesh>(e, std::move(sk));
+            } else if (!isSkinnedNode && unifiedSkelId != UINT32_MAX && !scene.skeletons()[unifiedSkelId].clips.empty()) {
+                AnimatedNode an{};
+                an.skeletonId = unifiedSkelId;
+                an.nodeIndex = static_cast<u32>(ni);
+                an.activeClip = initialClipIdx;
+                an.rootTransform = rootAdjust;
+                scene.registry().emplace<AnimatedNode>(e, std::move(an));
+            }
             packEntities.push_back(AetherPackEntity{tf, world, meshId - packMeshBase, matId - packMatBase, 1u, 1u});
             ++importedPrims;
         }
@@ -840,7 +1037,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
     AETHER_INFO("glTF", "Loaded %u primitives (%llu tris, %zu unique BLASes, %zu textures) in %.2f s from %s | bounds [%.2f, %.2f, %.2f] -> [%.2f, %.2f, %.2f]",
                 importedPrims, static_cast<unsigned long long>(totalTris), primMeshCache.size(), texIndexMap[0].size() + texIndexMap[1].size(), loadSec, path.c_str(),
                 sceneMin.x, sceneMin.y, sceneMin.z, sceneMax.x, sceneMax.y, sceneMax.z);
-    if (importedPrims > 0) {
+    if (importedPrims > 0 && !hasSkeletalData) {
         saveCookedPack(path, scene, packTexBase, packMatBase, packMeshBase, packEntities,
                        offset, uniformScale, authored, sceneMin, sceneMax);
     }

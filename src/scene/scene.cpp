@@ -16,6 +16,7 @@ void Scene::clear() {
     m_textures.clear();
     m_emissiveTris.clear();
     m_dynamicLights.clear();
+    m_skeletons.clear();
     m_projectiles.clear();
     m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;
@@ -55,6 +56,119 @@ i32 Scene::addTexture(TextureData tex) {
     m_textures.push_back(std::move(tex));
     ++m_textureVersion;
     return id;
+}
+
+u32 Scene::addSkeleton(SkeletonData skeleton) {
+    u32 id = static_cast<u32>(m_skeletons.size());
+    m_skeletons.push_back(std::move(skeleton));
+    return id;
+}
+
+namespace {
+void decomposeMatrixToTransform(const glm::mat4& m, Transform& tf) {
+    tf.position = glm::vec3(m[3]);
+    glm::vec3 sx(glm::length(glm::vec3(m[0])), glm::length(glm::vec3(m[1])), glm::length(glm::vec3(m[2])));
+    if (glm::determinant(glm::mat3(m)) < 0.0f) sx.x = -sx.x;
+    tf.scale = sx;
+    glm::mat3 rm(
+        glm::vec3(m[0]) / (std::abs(sx.x) > 1e-6f ? sx.x : 1.0f),
+        glm::vec3(m[1]) / (std::abs(sx.y) > 1e-6f ? sx.y : 1.0f),
+        glm::vec3(m[2]) / (std::abs(sx.z) > 1e-6f ? sx.z : 1.0f));
+    tf.rotation = glm::normalize(glm::quat_cast(rm));
+}
+} // namespace
+
+void Scene::setCharacterRootTransform(u32 skeletonId, const glm::mat4& rootTransform, bool updatePrevTransform) {
+    for (Entity e : m_registry.view<SkinnedMesh>()) {
+        const auto& sk = m_registry.get<SkinnedMesh>(e);
+        if (sk.skeletonId != skeletonId || !m_registry.has<Transform>(e)) continue;
+        auto& tf = m_registry.get<Transform>(e);
+        if (updatePrevTransform && m_registry.has<PrevTransform>(e)) {
+            m_registry.get<PrevTransform>(e).matrix = tf.matrix();
+        }
+        decomposeMatrixToTransform(rootTransform, tf);
+        if (!updatePrevTransform && m_registry.has<PrevTransform>(e)) {
+            m_registry.get<PrevTransform>(e).matrix = tf.matrix();
+        }
+    }
+    for (Entity e : m_registry.view<AnimatedNode>()) {
+        auto& an = m_registry.get<AnimatedNode>(e);
+        if (an.skeletonId != skeletonId) continue;
+        an.rootTransform = rootTransform;
+        an.dirty = true;
+    }
+}
+
+bool Scene::stepAnimations(f32 dt) {
+    auto skinnedEntities = m_registry.view<SkinnedMesh>();
+    auto animNodeEntities = m_registry.view<AnimatedNode>();
+    if (skinnedEntities.empty() && animNodeEntities.empty()) return false;
+
+    bool anyUpdated = false;
+    std::vector<glm::mat4> skinPalette;
+
+    for (Entity e : skinnedEntities) {
+        auto& sk = m_registry.get<SkinnedMesh>(e);
+        if (sk.skeletonId >= m_skeletons.size() || sk.meshId >= m_meshes.size()) continue;
+        const bool advancing = sk.playing && (dt > 0.0f);
+        if (!advancing && !sk.dirty) continue;
+
+        if (advancing) {
+            sk.animTime += dt * sk.playbackSpeed;
+        }
+        sk.dirty = false;
+        SkeletonData& skeleton = m_skeletons[sk.skeletonId];
+        skeleton.evaluate(sk.activeClip, sk.animTime, sk.loop, sk.invMeshWorldBind);
+
+        const std::vector<glm::mat4>* palettePtr = nullptr;
+        if (!sk.jointNodeMap.empty() && sk.jointNodeMap.size() == sk.inverseBindMats.size()) {
+            skinPalette.resize(sk.jointNodeMap.size());
+            const std::size_t nNodes = skeleton.joints.size();
+            for (std::size_t ji = 0; ji < sk.jointNodeMap.size(); ++ji) {
+                u32 nodeIdx = std::min(sk.jointNodeMap[ji], static_cast<u32>(nNodes - 1));
+                skinPalette[ji] = sk.invMeshWorldBind * skeleton.joints[nodeIdx].worldMatrix * sk.inverseBindMats[ji];
+            }
+            palettePtr = &skinPalette;
+        }
+
+        applyLinearBlendSkinning(
+            skeleton,
+            sk.bindPositions,
+            sk.bindNormals,
+            sk.bindTangents,
+            sk.joints,
+            sk.weights,
+            m_meshes[sk.meshId],
+            palettePtr);
+        anyUpdated = true;
+    }
+
+    for (Entity e : animNodeEntities) {
+        auto& an = m_registry.get<AnimatedNode>(e);
+        if (an.skeletonId >= m_skeletons.size() || !m_registry.has<Transform>(e)) continue;
+        const bool advancing = an.playing && (dt > 0.0f);
+        if (!advancing && !an.dirty) continue;
+
+        if (advancing) {
+            an.animTime += dt * an.playbackSpeed;
+        }
+        an.dirty = false;
+        SkeletonData& skeleton = m_skeletons[an.skeletonId];
+        skeleton.evaluate(an.activeClip, an.animTime, an.loop);
+        if (an.nodeIndex < skeleton.joints.size()) {
+            auto& tf = m_registry.get<Transform>(e);
+            if (m_registry.has<PrevTransform>(e)) {
+                m_registry.get<PrevTransform>(e).matrix = tf.matrix();
+            }
+            glm::mat4 world = an.rootTransform * skeleton.joints[an.nodeIndex].worldMatrix;
+            decomposeMatrixToTransform(world, tf);
+            if (dt <= 0.0f && m_registry.has<PrevTransform>(e)) {
+                m_registry.get<PrevTransform>(e).matrix = tf.matrix();
+            }
+            anyUpdated = true;
+        }
+    }
+    return anyUpdated;
 }
 
 void Scene::rebuildEmissiveLights() {
@@ -249,7 +363,7 @@ void Scene::loadShowcase(ShowcaseSceneId id) {
     else if (id == ShowcaseSceneId::SponzaBase) buildSponza(false, false, false);
     else if (id == ShowcaseSceneId::SponzaIvy) buildSponza(false, true, true);
     else if (id == ShowcaseSceneId::JungleRuins) buildJungleRuins();
-    else buildSponza(true, false, false);
+    else buildSponza(true, true, false);
 
     rebuildEmissiveLights();
     AETHER_INFO("Scene", "Loaded showcase %u (%zu entities, %zu meshes, %zu materials, %zu emissive tris)",
@@ -673,16 +787,16 @@ void Scene::buildSponza(bool withCurtains, bool withIvy, bool ivyCamera) {
         }
     }
 
-    // Dark matte exterior backstop behind the far-east wooden doorway (seals 1-px sky gap cleanly)
+    // Dark matte exterior backstop behind the far-east wooden doorway (seals 1-px sky gap cleanly for both camera & sun shadow rays)
     {
-        u32 blockerMesh = addMesh(procedural::createBox({0.15f, 2.25f, 2.25f}));
-        u32 blockerMat = addMaterial(materials::makeMatte("SponzaDoorBlocker", {0.16f, 0.15f, 0.14f}, 0.95f));
+        u32 blockerMesh = addMesh(procedural::createBox({0.20f, 2.80f, 2.80f}));
+        u32 blockerMat = addMaterial(materials::makeMatte("SponzaDoorBlocker", {0.10f, 0.09f, 0.085f}, 0.96f));
         Entity blocker = m_registry.create();
         Transform btf{};
-        btf.position = glm::vec3(19.95f, 1.5f, 0.0f);
+        btf.position = glm::vec3(19.85f, 1.80f, 0.03f);
         m_registry.emplace<Transform>(blocker, btf);
         m_registry.emplace<PrevTransform>(blocker, PrevTransform{btf.matrix()});
-        m_registry.emplace<MeshRenderer>(blocker, MeshRenderer{blockerMesh, blockerMat, true, false});
+        m_registry.emplace<MeshRenderer>(blocker, MeshRenderer{blockerMesh, blockerMat, true, true});
     }
 
     // Physics floor plane collider at y = 0 so Play projectiles bounce across Sponza's marble courtyard
@@ -1006,6 +1120,307 @@ void Scene::moveLanternFixture(const LightFixture& fx, glm::vec3 newPos) {
     if (fx.lens != INVALID_ENTITY && m_registry.has<Transform>(fx.lens)) {
         m_registry.get<Transform>(fx.lens).position = newPos;
     }
+}
+
+Scene::SkinnedCharacterHandle Scene::spawnSkinnedSentinel(glm::vec3 startPos, f32 yawRad) {
+    // 15-bone humanoid Cyber-Knight Sentinel (1.84 m tall, facing +Z in local space)
+    // Evaluated through the exact same SkeletonData + multi-threaded 4-bone LBS pipeline as external glTF characters.
+    SkeletonData skel{};
+    skel.name = "CyberKnight_Sentinel_Rig";
+    enum BoneId : u32 {
+        Hips = 0, Spine = 1, Chest = 2, Neck = 3, Head = 4,
+        L_UpperArm = 5, L_Forearm = 6, L_Hand = 7,
+        R_UpperArm = 8, R_Forearm = 9, R_Hand = 10,
+        L_Thigh = 11, L_Shin = 12,
+        R_Thigh = 13, R_Shin = 14,
+        BoneCount = 15
+    };
+    skel.joints.resize(BoneCount);
+
+    auto initJoint = [&](u32 idx, const char* name, i32 parent, glm::vec3 localPos) {
+        Joint& j = skel.joints[idx];
+        j.name = name;
+        j.parentIndex = parent;
+        j.bindTranslation = localPos;
+        j.bindRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+        j.bindScale = glm::vec3(1.0f);
+    };
+
+    initJoint(Hips,       "Hips",       -1,        { 0.00f,  0.96f,  0.00f});
+    initJoint(Spine,      "Spine",      Hips,      { 0.00f,  0.16f,  0.00f}); // y=1.12
+    initJoint(Chest,      "Chest",      Spine,     { 0.00f,  0.24f,  0.00f}); // y=1.36
+    initJoint(Neck,       "Neck",       Chest,     { 0.00f,  0.19f,  0.00f}); // y=1.55
+    initJoint(Head,       "Head",       Neck,      { 0.00f,  0.13f,  0.01f}); // y=1.68 (crown y=1.83)
+    initJoint(L_UpperArm, "L_UpperArm", Chest,     {-0.22f,  0.13f,  0.00f}); // y=1.49
+    initJoint(L_Forearm,  "L_Forearm",  L_UpperArm,{-0.03f, -0.30f,  0.00f}); // y=1.19
+    initJoint(L_Hand,     "L_Hand",     L_Forearm, {-0.01f, -0.27f,  0.00f}); // y=0.92
+    initJoint(R_UpperArm, "R_UpperArm", Chest,     { 0.22f,  0.13f,  0.00f});
+    initJoint(R_Forearm,  "R_Forearm",  R_UpperArm,{ 0.03f, -0.30f,  0.00f});
+    initJoint(R_Hand,     "R_Hand",     R_Forearm, { 0.01f, -0.27f,  0.00f});
+    initJoint(L_Thigh,    "L_Thigh",    Hips,      {-0.105f,-0.04f,  0.00f}); // y=0.92
+    initJoint(L_Shin,     "L_Shin",     L_Thigh,   { 0.00f, -0.45f,  0.00f}); // y=0.47 (boot sole y=0.0)
+    initJoint(R_Thigh,    "R_Thigh",    Hips,      { 0.105f,-0.04f,  0.00f});
+    initJoint(R_Shin,     "R_Shin",     R_Thigh,   { 0.00f, -0.45f,  0.00f});
+
+    // Compute exact bind-pose world matrices & inverseBindMatrices
+    skel.evaluate(UINT32_MAX, 0.0f, true);
+    for (auto& j : skel.joints) {
+        j.inverseBindMatrix = glm::inverse(j.worldMatrix);
+    }
+
+    // Author smooth 1.28-second looping Walk + Patrol Head-Scan AnimationClip (9 keyframes)
+    AnimationClip walkClip{};
+    walkClip.name = "Sentinel_PatrolWalk";
+    walkClip.duration = 1.28f;
+    const u32 K = 9;
+    std::vector<f32> kTimes(K);
+    for (u32 k = 0; k < K; ++k) kTimes[k] = walkClip.duration * (static_cast<f32>(k) / static_cast<f32>(K - 1));
+
+    auto addRotChannel = [&](u32 jointIdx, auto eulerFn) {
+        AnimationChannel ch{};
+        ch.targetJoint = jointIdx;
+        ch.path = AnimationPath::Rotation;
+        ch.interp = AnimationInterp::Linear;
+        ch.times = kTimes;
+        ch.quatValues.resize(K);
+        for (u32 k = 0; k < K; ++k) {
+            f32 phase = (static_cast<f32>(k) / static_cast<f32>(K - 1)) * glm::two_pi<f32>();
+            glm::vec3 eDeg = eulerFn(phase);
+            ch.quatValues[k] = glm::quat(glm::radians(eDeg));
+        }
+        walkClip.channels.push_back(std::move(ch));
+    };
+
+    // Vertical hip bounce + gentle lateral weight shift
+    {
+        AnimationChannel ch{};
+        ch.targetJoint = Hips;
+        ch.path = AnimationPath::Translation;
+        ch.interp = AnimationInterp::Linear;
+        ch.times = kTimes;
+        ch.vec3Values.resize(K);
+        for (u32 k = 0; k < K; ++k) {
+            f32 p = (static_cast<f32>(k) / static_cast<f32>(K - 1)) * glm::two_pi<f32>();
+            ch.vec3Values[k] = glm::vec3(0.022f * std::sin(p), 0.96f + 0.040f * std::abs(std::sin(p)), 0.0f);
+        }
+        walkClip.channels.push_back(std::move(ch));
+    }
+
+    addRotChannel(Hips,       [](f32 p) { return glm::vec3(3.0f,  6.5f * std::sin(p),  3.0f * std::cos(p)); });
+    addRotChannel(Spine,      [](f32 p) { return glm::vec3(2.5f, -4.5f * std::sin(p), -2.0f * std::cos(p)); });
+    addRotChannel(Chest,      [](f32 p) { return glm::vec3(2.0f, -6.0f * std::sin(p),  0.0f); });
+    addRotChannel(Head,       [](f32 p) { return glm::vec3(-2.5f + 3.0f * std::sin(p), 12.0f * std::sin(p * 0.5f), 0.0f); });
+    // Legs: natural gait swing + knee bend on recovery
+    addRotChannel(L_Thigh,    [](f32 p) { return glm::vec3(-28.0f * std::sin(p), 0.0f,  1.5f); });
+    addRotChannel(L_Shin,     [](f32 p) { f32 lift = std::max(0.0f, std::cos(p - 0.35f)); return glm::vec3(4.0f + 46.0f * lift, 0.0f, 0.0f); });
+    addRotChannel(R_Thigh,    [](f32 p) { return glm::vec3( 28.0f * std::sin(p), 0.0f, -1.5f); });
+    addRotChannel(R_Shin,     [](f32 p) { f32 lift = std::max(0.0f, -std::cos(p - 0.35f)); return glm::vec3(4.0f + 46.0f * lift, 0.0f, 0.0f); });
+    // Arms: opposite-phase counter-swing with athletic elbow bend
+    addRotChannel(L_UpperArm, [](f32 p) { return glm::vec3( 24.0f * std::sin(p), 0.0f, -7.0f); });
+    addRotChannel(L_Forearm,  [](f32 p) { return glm::vec3(-18.0f - 16.0f * std::max(0.0f, -std::sin(p)), 0.0f, 0.0f); });
+    addRotChannel(R_UpperArm, [](f32 p) { return glm::vec3(-24.0f * std::sin(p), 0.0f,  7.0f); });
+    addRotChannel(R_Forearm,  [](f32 p) { return glm::vec3(-18.0f - 16.0f * std::max(0.0f,  std::sin(p)), 0.0f, 0.0f); });
+
+    skel.clips.push_back(std::move(walkClip));
+    u32 skelId = addSkeleton(std::move(skel));
+
+    // Build sculpted continuous armor + emissive visor/chest skinned meshes with smooth multi-bone joint weights
+    struct SkinnedBuilder {
+        MeshData mesh{};
+        std::vector<glm::uvec4> joints;
+        std::vector<glm::vec4> weights;
+
+        void appendLoftCapsule(glm::vec3 a, glm::vec3 b, f32 rxA, f32 rzA, f32 rxB, f32 rzB,
+                               u32 boneA, u32 boneB, f32 blendLo, f32 blendHi, u32 rings = 10, u32 segs = 20) {
+            glm::vec3 axis = b - a;
+            f32 len = glm::length(axis);
+            if (len < 1e-4f) return;
+            glm::vec3 up = axis / len;
+            glm::vec3 tmp = (std::abs(up.y) < 0.9f) ? glm::vec3(0.0f, 1.0f, 0.0f) : glm::vec3(1.0f, 0.0f, 0.0f);
+            glm::vec3 right = glm::normalize(glm::cross(tmp, up));
+            glm::vec3 fwd = glm::normalize(glm::cross(up, right));
+
+            u32 baseV = static_cast<u32>(mesh.vertices.size());
+            for (u32 r = 0; r <= rings; ++r) {
+                f32 v = static_cast<f32>(r) / static_cast<f32>(rings);
+                f32 cap = std::sin(v * glm::pi<f32>());
+                f32 taper = (r == 0 || r == rings) ? 0.0f : (0.28f + 0.72f * std::pow(cap, 0.28f));
+                f32 rx = glm::mix(rxA, rxB, v) * taper;
+                f32 rz = glm::mix(rzA, rzB, v) * taper;
+                glm::vec3 center = glm::mix(a, b, v);
+
+                f32 wB = (boneA == boneB) ? 0.0f : std::clamp((v - blendLo) / std::max(1e-4f, blendHi - blendLo), 0.0f, 1.0f);
+                wB = wB * wB * (3.0f - 2.0f * wB);
+                f32 wA = 1.0f - wB;
+
+                for (u32 s = 0; s <= segs; ++s) {
+                    f32 u = static_cast<f32>(s) / static_cast<f32>(segs);
+                    f32 phi = u * glm::two_pi<f32>();
+                    glm::vec3 radial = right * (std::cos(phi) * rx) + fwd * (std::sin(phi) * rz);
+                    glm::vec3 nrm = (r == 0) ? -up : ((r == rings) ? up : glm::normalize(radial + up * ((v < 0.12f) ? -0.35f : (v > 0.88f ? 0.35f : 0.0f))));
+                    VertexGPU vg{};
+                    vg.position = center + radial;
+                    vg.normal = nrm;
+                    vg.u = u;
+                    vg.v = v;
+                    vg.color = glm::vec4(1.0f);
+                    mesh.vertices.push_back(vg);
+                    joints.push_back(glm::uvec4(boneA, boneB, 0u, 0u));
+                    weights.push_back(glm::vec4(wA, wB, 0.0f, 0.0f));
+                }
+            }
+            u32 stride = segs + 1;
+            for (u32 r = 0; r < rings; ++r) {
+                for (u32 s = 0; s < segs; ++s) {
+                    u32 i0 = baseV + r * stride + s;
+                    u32 i1 = i0 + 1;
+                    u32 i2 = i0 + stride;
+                    u32 i3 = i2 + 1;
+                    mesh.indices.push_back(i0); mesh.indices.push_back(i2); mesh.indices.push_back(i1);
+                    mesh.indices.push_back(i1); mesh.indices.push_back(i2); mesh.indices.push_back(i3);
+                }
+            }
+        }
+
+        void appendEllipsoid(glm::vec3 c, glm::vec3 radii, u32 boneA, u32 boneB = 0u, f32 wB = 0.0f, u32 rings = 12, u32 segs = 20) {
+            u32 baseV = static_cast<u32>(mesh.vertices.size());
+            for (u32 r = 0; r <= rings; ++r) {
+                f32 v = static_cast<f32>(r) / static_cast<f32>(rings);
+                f32 theta = v * glm::pi<f32>();
+                f32 sinT = std::sin(theta), cosT = std::cos(theta);
+                for (u32 s = 0; s <= segs; ++s) {
+                    f32 u = static_cast<f32>(s) / static_cast<f32>(segs);
+                    f32 phi = u * glm::two_pi<f32>();
+                    glm::vec3 d(sinT * std::cos(phi), cosT, sinT * std::sin(phi));
+                    VertexGPU vg{};
+                    vg.position = c + d * radii;
+                    vg.normal = glm::normalize(d / glm::max(radii, glm::vec3(1e-4f)));
+                    vg.u = u;
+                    vg.v = v;
+                    vg.color = glm::vec4(1.0f);
+                    mesh.vertices.push_back(vg);
+                    joints.push_back(glm::uvec4(boneA, boneB, 0u, 0u));
+                    weights.push_back(glm::vec4(1.0f - wB, wB, 0.0f, 0.0f));
+                }
+            }
+            u32 stride = segs + 1;
+            for (u32 r = 0; r < rings; ++r) {
+                for (u32 s = 0; s < segs; ++s) {
+                    u32 i0 = baseV + r * stride + s;
+                    u32 i1 = i0 + 1;
+                    u32 i2 = i0 + stride;
+                    u32 i3 = i2 + 1;
+                    mesh.indices.push_back(i0); mesh.indices.push_back(i1); mesh.indices.push_back(i2);
+                    mesh.indices.push_back(i1); mesh.indices.push_back(i3); mesh.indices.push_back(i2);
+                }
+            }
+        }
+    };
+
+    SkinnedBuilder armor{};
+    armor.mesh.name = "Sentinel_TitaniumArmor";
+    armor.mesh.dynamic = true;
+
+    // Continuous sculpted pelvis -> waist -> broad armored chest -> collar -> neck -> sculpted knight helmet
+    armor.appendLoftCapsule({0.0f, 0.86f, 0.0f}, {0.0f, 1.18f, 0.0f}, 0.172f, 0.130f, 0.152f, 0.122f, Hips, Spine, 0.25f, 0.85f, 12, 24);
+    armor.appendLoftCapsule({0.0f, 1.10f, 0.0f}, {0.0f, 1.56f, 0.0f}, 0.155f, 0.126f, 0.232f, 0.162f, Spine, Chest, 0.15f, 0.70f, 14, 24);
+    armor.appendEllipsoid({0.0f, 1.52f, 0.0f}, {0.205f, 0.068f, 0.145f}, Chest, Neck, 0.12f, 10, 22); // Sculpted clavicle/collar cowl
+    armor.appendLoftCapsule({0.0f, 1.51f, 0.0f}, {0.0f, 1.67f, 0.01f}, 0.072f, 0.072f, 0.062f, 0.064f, Chest, Neck, 0.20f, 0.80f, 8, 16);
+    armor.appendEllipsoid({0.0f, 1.72f, 0.01f}, {0.104f, 0.130f, 0.120f}, Head, Neck, 0.08f, 14, 24); // Helmet
+    armor.appendEllipsoid({0.0f, 1.81f, -0.01f}, {0.022f, 0.048f, 0.118f}, Head);                     // Helmet crest
+    // Sculpted armored pauldrons (shoulders) + elbow & hip joint spheres for seamless silhouette
+    armor.appendEllipsoid({-0.23f, 1.50f, 0.0f}, {0.102f, 0.092f, 0.104f}, Chest, L_UpperArm, 0.55f, 10, 18);
+    armor.appendEllipsoid({ 0.23f, 1.50f, 0.0f}, {0.102f, 0.092f, 0.104f}, Chest, R_UpperArm, 0.55f, 10, 18);
+    armor.appendEllipsoid({-0.105f, 0.91f, 0.0f}, {0.092f, 0.088f, 0.094f}, Hips, L_Thigh, 0.50f, 8, 16);
+    armor.appendEllipsoid({ 0.105f, 0.91f, 0.0f}, {0.092f, 0.088f, 0.094f}, Hips, R_Thigh, 0.50f, 8, 16);
+    // Arms (smooth shoulder->upperArm->elbow->forearm->gauntlet hand)
+    armor.appendLoftCapsule({-0.22f, 1.50f, 0.0f}, {-0.25f, 1.17f, 0.0f}, 0.072f, 0.072f, 0.058f, 0.058f, L_UpperArm, L_Forearm, 0.72f, 1.0f, 10, 18);
+    armor.appendEllipsoid({-0.25f, 1.19f, 0.0f}, {0.058f, 0.058f, 0.060f}, L_UpperArm, L_Forearm, 0.50f, 8, 14);
+    armor.appendLoftCapsule({-0.25f, 1.21f, 0.0f}, {-0.26f, 0.90f, 0.0f}, 0.060f, 0.060f, 0.048f, 0.050f, L_Forearm, L_Hand, 0.78f, 1.0f, 10, 18);
+    armor.appendEllipsoid({-0.26f, 0.88f, 0.01f}, {0.046f, 0.070f, 0.054f}, L_Hand, L_Forearm, 0.15f, 8, 14);
+    armor.appendLoftCapsule({ 0.22f, 1.50f, 0.0f}, { 0.25f, 1.17f, 0.0f}, 0.072f, 0.072f, 0.058f, 0.058f, R_UpperArm, R_Forearm, 0.72f, 1.0f, 10, 18);
+    armor.appendEllipsoid({ 0.25f, 1.19f, 0.0f}, {0.058f, 0.058f, 0.060f}, R_UpperArm, R_Forearm, 0.50f, 8, 14);
+    armor.appendLoftCapsule({ 0.25f, 1.21f, 0.0f}, { 0.26f, 0.90f, 0.0f}, 0.060f, 0.060f, 0.048f, 0.050f, R_Forearm, R_Hand, 0.78f, 1.0f, 10, 18);
+    armor.appendEllipsoid({ 0.26f, 0.88f, 0.01f}, {0.046f, 0.070f, 0.054f}, R_Hand, R_Forearm, 0.15f, 8, 14);
+    // Legs (thighs, armored knee guards, greaves, boots resting cleanly at y = 0.0)
+    armor.appendLoftCapsule({-0.105f, 0.94f, 0.0f}, {-0.105f, 0.45f, 0.0f}, 0.098f, 0.102f, 0.074f, 0.078f, L_Thigh, L_Shin, 0.74f, 1.0f, 12, 20);
+    armor.appendEllipsoid({-0.105f, 0.47f, 0.052f}, {0.064f, 0.072f, 0.056f}, L_Thigh, L_Shin, 0.50f, 8, 14);
+    armor.appendLoftCapsule({-0.105f, 0.49f, 0.0f}, {-0.105f, 0.04f, 0.0f}, 0.076f, 0.080f, 0.058f, 0.064f, L_Shin, L_Shin, 0.0f, 1.0f, 12, 20);
+    armor.appendEllipsoid({-0.105f, 0.052f, 0.048f}, {0.064f, 0.052f, 0.128f}, L_Shin);
+    armor.appendLoftCapsule({ 0.105f, 0.94f, 0.0f}, { 0.105f, 0.45f, 0.0f}, 0.098f, 0.102f, 0.074f, 0.078f, R_Thigh, R_Shin, 0.74f, 1.0f, 12, 20);
+    armor.appendEllipsoid({ 0.105f, 0.47f, 0.052f}, {0.064f, 0.072f, 0.056f}, R_Thigh, R_Shin, 0.50f, 8, 14);
+    armor.appendLoftCapsule({ 0.105f, 0.49f, 0.0f}, { 0.105f, 0.04f, 0.0f}, 0.076f, 0.080f, 0.058f, 0.064f, R_Shin, R_Shin, 0.0f, 1.0f, 12, 20);
+    armor.appendEllipsoid({ 0.105f, 0.052f, 0.048f}, {0.064f, 0.052f, 0.128f}, R_Shin);
+
+    recomputeNormalsAndTangents(armor.mesh);
+
+    // Emissive visor + chest arc-reactor core + subtle shoulder/forearm energy strips sharing the same 15-bone skeleton
+    SkinnedBuilder visor{};
+    visor.mesh.name = "Sentinel_EmissiveCore";
+    visor.mesh.dynamic = true;
+    visor.appendEllipsoid({0.0f, 1.725f, 0.105f}, {0.084f, 0.022f, 0.036f}, Head);
+    visor.appendEllipsoid({0.0f, 1.38f,  0.156f}, {0.054f, 0.054f, 0.024f}, Chest);
+    visor.appendEllipsoid({-0.258f, 1.04f, 0.050f}, {0.016f, 0.055f, 0.016f}, L_Forearm);
+    visor.appendEllipsoid({ 0.258f, 1.04f, 0.050f}, {0.016f, 0.055f, 0.016f}, R_Forearm);
+    recomputeNormalsAndTangents(visor.mesh);
+
+    // Polished Brushed Titanium Cyber-Knight material (catches crisp Sponza reflections!)
+    MaterialEntry armorMat{};
+    armorMat.name = "Sentinel_Titanium";
+    armorMat.gpu.baseColor = glm::vec4(0.74f, 0.78f, 0.84f, 1.0f);
+    armorMat.gpu.metallic = 0.92f;
+    armorMat.gpu.roughness = 0.22f;
+    armorMat.gpu.clearcoat = 0.35f;
+    armorMat.gpu.clearcoatRoughness = 0.08f;
+    u32 armorMatId = addMaterial(armorMat);
+
+    MaterialEntry visorMat{};
+    visorMat.name = "Sentinel_CyanCore";
+    visorMat.gpu.baseColor = glm::vec4(0.10f, 0.92f, 1.0f, 1.0f);
+    visorMat.gpu.emissive = glm::vec4(0.08f, 0.88f, 1.0f, 9000.0f);
+    visorMat.gpu.roughness = 0.10f;
+    u32 visorMatId = addMaterial(visorMat);
+
+    auto attachSkinned = [&](SkinnedBuilder& b, u32 matId, bool castShadow) -> Entity {
+        SkinnedMesh sk{};
+        sk.skeletonId = skelId;
+        sk.activeClip = 0;
+        sk.animTime = 0.0f;
+        sk.playbackSpeed = 1.0f;
+        sk.playing = true;
+        sk.loop = true;
+        sk.bindPositions.resize(b.mesh.vertices.size());
+        sk.bindNormals.resize(b.mesh.vertices.size());
+        sk.bindTangents.resize(b.mesh.vertices.size());
+        for (std::size_t i = 0; i < b.mesh.vertices.size(); ++i) {
+            sk.bindPositions[i] = b.mesh.vertices[i].position;
+            sk.bindNormals[i] = b.mesh.vertices[i].normal;
+            sk.bindTangents[i] = b.mesh.vertices[i].tangent;
+        }
+        sk.joints = std::move(b.joints);
+        sk.weights = std::move(b.weights);
+
+        u32 meshId = addMesh(std::move(b.mesh));
+        sk.meshId = meshId;
+
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = startPos;
+        tf.rotation = glm::angleAxis(yawRad, glm::vec3(0.0f, 1.0f, 0.0f));
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{meshId, matId, true, castShadow});
+        m_registry.emplace<SkinnedMesh>(e, std::move(sk));
+        return e;
+    };
+
+    SkinnedCharacterHandle handle{};
+    handle.skeletonId = skelId;
+    handle.armorEntity = attachSkinned(armor, armorMatId, true);
+    handle.visorEntity = attachSkinned(visor, visorMatId, false);
+    AETHER_INFO("Scene", "Spawned 15-bone Skinned Cyber-Knight Sentinel (%zu armor tris, 1 clip: Sentinel_PatrolWalk)",
+        m_meshes[m_registry.get<SkinnedMesh>(handle.armorEntity).meshId].indices.size() / 3u);
+    return handle;
 }
 
 } // namespace aether

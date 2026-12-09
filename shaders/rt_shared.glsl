@@ -136,7 +136,12 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         mat3 m3 = mat3(inst.model);
         mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
-        res.prevWorldPos = (inst.prevModel * vec4(localPos, 1.0)).xyz;
+        vec3 prevLocalPos = localPos;
+        if (inst.prevVertexAddress != uint64_t(0)) {
+            VertexBuffer pvb = VertexBuffer(inst.prevVertexAddress);
+            prevLocalPos = pvb.v[i0].position * b.x + pvb.v[i1].position * b.y + pvb.v[i2].position * b.z;
+        }
+        res.prevWorldPos = (inst.prevModel * vec4(prevLocalPos, 1.0)).xyz;
         res.geomN = normalize(normMat * localGeomN);
         res.normal = normalize(normMat * localN);
         res.uv = uv;
@@ -208,8 +213,9 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
     float incidence = max(0.25, abs(dot(h.geomN, V)));
     float baseLod = log2(max(1.0, (h.t * 52.0) / (max(240.0, float(uSettings.height)) * incidence)));
     bool staticAccum = (uSettings.accumFrameCount > 1u);
-    float mipLod     = staticAccum ? clamp(baseLod - 0.90, 0.0, 0.65) : clamp(baseLod - 0.25, 0.0, 2.2);
-    float normMipLod = staticAccum ? clamp(baseLod - 0.70, 0.0, 0.85) : clamp(baseLod - 0.50, 0.0, 1.8);
+    float mipLod     = staticAccum ? clamp(baseLod - 0.90, 0.0, 0.65) : clamp(baseLod - 0.20, 0.0, 2.2);
+    float normBias   = (uSettings.renderScale < 0.75) ? 0.15 : -0.15;
+    float normMipLod = staticAccum ? clamp(baseLod - 0.70, 0.0, 0.85) : clamp(baseLod + normBias, 0.0, 2.4);
     if (mat.albedoTex >= 0) {
         surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
     }
@@ -225,7 +231,7 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
         // Geometric specular anti-aliasing: widen roughness where high-freq normal map deviates from vertex normal
         float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
         if (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u) {
-            surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.18, normDev * 0.28)));
+            surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.24, normDev * 0.38)));
         }
     }
     if (mat.emissiveTex >= 0) {

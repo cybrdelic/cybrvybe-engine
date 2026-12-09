@@ -139,12 +139,36 @@ struct RendererSettings {
         renderScale = 1.0f;
     }
 
+    void applyInteractiveRealtimePreset(bool dlssRRAvailable, bool dlssSRAvailable) {
+        applyQualityPreset(QualityPreset::Medium);
+        offlineReference = false;
+        progressiveAccum = false; // never flip DLSS off/on when stopping or starting camera motion
+        dynamicResEnabled = false;
+        volumetricEnabled = true;
+        bloomEnabled = true;
+        applyCleanPostFxPreset();
+        if (dlssRRAvailable) {
+            upscalerMode = UpscalerMode::DLSS_RR;
+            renderScale = 0.60f;
+        } else if (dlssSRAvailable) {
+            upscalerMode = UpscalerMode::DLSS_SR;
+            renderScale = 0.60f;
+        } else {
+            upscalerMode = UpscalerMode::NativeTSR;
+            renderScale = 0.58f;
+        }
+    }
+
     void applyUnbiasedReferencePreset() {
         restirDIEnabled = false;
         restirGIEnabled = false;
         radianceCacheEnabled = false;
         denoiserEnabled = false;
+        progressiveAccum = true;
+        dynamicResEnabled = false;
+        upscalerMode = UpscalerMode::NativeTSR;
         renderScale = 1.0f;
+        spp = 1;
         maxBounces = 8;
         applyCleanPostFxPreset();
     }
@@ -224,6 +248,7 @@ private:
     u32 m_renderHeight = 720;
     f32 m_activeRenderScale = 1.0f;
     f32 m_drsAvgGpuMs = 16.0f;
+    f32 m_lastFrameDtMs = 16.6f;
     u32 m_drsCooldown = 0;
     u32 m_frameIndex = 0;
     u32 m_accumFrameCount = 1;

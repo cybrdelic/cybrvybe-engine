@@ -91,6 +91,8 @@ struct InstanceGPU {
     uint entityId;
     uint flags;
     uint pad;
+    uint64_t prevVertexAddress;
+    uint64_t pad2;
 };
 
 struct EmissiveTriGPU {
@@ -402,12 +404,10 @@ bool isFiniteVec3(vec3 v) {
     return !any(isnan(v)) && !any(isinf(v));
 }
 
-// Distance-adaptive spatial hash + collision checksum tag for World-Space Radiance Cache (NRC / RTXGI-style)
+// Camera-invariant world-space spatial hash + collision checksum tag for Radiance Cache (zero LOD-snap flashing when orbiting)
 uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
-    vec3 camAnchor = floor(camPos / 4.0 + 0.5) * 4.0;
-    float dist = max(1.0, length(worldPos - camAnchor));
-    uint lod = uint(clamp(floor(log2(dist * 0.25 + 1.0)), 0.0, 3.0));
-    float cellSize = clamp(0.10 * exp2(float(lod)), 0.10, 0.90);
+    const float cellSize = 0.25;
+    const uint lod = 0u;
     ivec3 ip = ivec3(floor(worldPos / cellSize));
     ivec3 inorm = ivec3(round(N));
     uint h = uint(ip.x) * 73856093u ^ uint(ip.y) * 19349663u ^ uint(ip.z) * 83492791u

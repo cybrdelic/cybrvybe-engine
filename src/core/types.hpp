@@ -88,7 +88,7 @@ struct alignas(16) MaterialGPU {
 };
 static_assert(sizeof(MaterialGPU) == 144, "MaterialGPU layout mismatch");
 
-// 160 bytes
+// 176 bytes
 struct alignas(16) InstanceGPU {
     glm::mat4 model{1.0f};
     glm::mat4 prevModel{1.0f};
@@ -98,8 +98,10 @@ struct alignas(16) InstanceGPU {
     u32 entityId = 0;
     u32 flags = 0;
     u32 pad = 0;
+    u64 prevVertexAddress = 0; // non-zero for deforming dynamic meshes (skinned characters / XPBD cloth)
+    u64 pad2 = 0;
 };
-static_assert(sizeof(InstanceGPU) == 160, "InstanceGPU must be 160 bytes");
+static_assert(sizeof(InstanceGPU) == 176, "InstanceGPU must be 176 bytes");
 
 // 64 bytes
 struct alignas(16) EmissiveTriGPU {

@@ -166,6 +166,7 @@ set(AETHER_CORE_SOURCES
     src/core/log.cpp
     src/core/job_system.cpp
     src/scene/mesh.cpp
+    src/scene/skeleton.cpp
     src/scene/gltf_loader.cpp
     src/scene/scene.cpp
     src/physics/physics.cpp

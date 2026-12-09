@@ -967,7 +967,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
                | (settings.vignetteEnabled ? RF_VIGNETTE : 0u)
                | (settings.dispersionEnabled ? RF_DISPERSION : 0u)
                | (settings.restirDIEnabled ? RF_RESTIR_DI : 0u)
-               | ((settings.restirDIEnabled && settings.restirGIEnabled && !dlssRRMode) ? RF_RESTIR_GI : 0u)
+               | ((settings.restirDIEnabled && settings.restirGIEnabled) ? RF_RESTIR_GI : 0u)
                | (settings.radianceCacheEnabled ? RF_RADIANCE_CACHE : 0u)
                | (camera.autoExposure ? RF_AUTO_EXPOSURE : 0u)
                | (settings.chromaticAberrationEnabled ? RF_CHROMATIC_ABERRATION : 0u)
@@ -990,6 +990,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     sUbo.totalEmissivePower = scene.totalEmissivePower();
     sUbo.exposureCompensation = camera.exposureCompensation;
     sUbo.deltaTime = dt;
+    m_lastFrameDtMs = std::clamp(dt * 1000.0f, 1.0f, 100.0f);
     sUbo.renderScale = m_activeRenderScale;
     sUbo.postFxA = glm::vec4(settings.chromaticAberration, settings.filmGrainStrength, settings.vignetteStrength, settings.lensFlareStrength);
     sUbo.postFxB = glm::vec4(settings.motionBlurStrength, settings.sharpenStrength, settings.hdrPeakNits, settings.hdrPaperWhiteNits);
@@ -1250,9 +1251,10 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
-    // DLSS-RR requires spatially & temporally independent 1-SPP samples (Section 3.5); skip ReSTIR GI passes under DLSS-RR
-    if (settings.restirDIEnabled && settings.restirGIEnabled && !dlssRR) {
-        m_renderGraph.addPass("ReSTIR_GI_Temp", {
+    // Run ReSTIR GI: full temporal+spatial for SVGF/DLSS-SR; 2-pass temporally-independent wide-disk spatial RIS
+    // (giResCurr -> giResPrev -> uRawRadiance, M_eff=25) for DLSS-RR so shadows & curved limbs stay noise-free with zero temporal lag
+    if (settings.restirDIEnabled && settings.restirGIEnabled) {
+        m_renderGraph.addPass(dlssRR ? "ReSTIR_GI_Spat0" : "ReSTIR_GI_Temp", {
             {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
             {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
             {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
@@ -1448,7 +1450,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                     rr.renderHeight = m_renderHeight;
                     rr.jitterOffsetX = jitterX;
                     rr.jitterOffsetY = jitterY;
-                    rr.frameTimeMs = 16.6f;
+                    rr.frameTimeMs = m_lastFrameDtMs;
                     rr.reset = doReset;
                     m_dlss.evaluateRR(c, rr);
                 } else {
@@ -1461,7 +1463,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                     sr.renderHeight = m_renderHeight;
                     sr.jitterOffsetX = jitterX;
                     sr.jitterOffsetY = jitterY;
-                    sr.frameTimeMs = 16.6f;
+                    sr.frameTimeMs = m_lastFrameDtMs;
                     sr.reset = doReset;
                     m_dlss.evaluateSR(c, sr);
                 }
@@ -1585,12 +1587,13 @@ void Renderer::renderLoadingFrame(const std::function<void(VkCommandBuffer)>& dr
 
     uint32_t imgIndex = 0;
     VkResult acq = vkAcquireNextImageKHR(m_ctx.device(), m_swapchain.handle(), UINT64_MAX, m_imgAvailSem, VK_NULL_HANDLE, &imgIndex);
-    if (acq == VK_ERROR_OUT_OF_DATE_KHR || acq == VK_SUBOPTIMAL_KHR) {
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         int w = 0, h = 0;
         glfwGetFramebufferSize(m_window, &w, &h);
         if (w > 0 && h > 0) resize(static_cast<u32>(w), static_cast<u32>(h));
         return;
     }
+    const bool swapSuboptimal = (acq == VK_SUBOPTIMAL_KHR);
 
     AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
     AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
@@ -1648,7 +1651,7 @@ void Renderer::renderLoadingFrame(const std::function<void(VkCommandBuffer)>& dr
     pi.pSwapchains = &sc;
     pi.pImageIndices = &imgIndex;
     VkResult pres = vkQueuePresentKHR(m_ctx.graphicsQueue(), &pi);
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
+    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || swapSuboptimal) {
         int w = 0, h = 0;
         glfwGetFramebufferSize(m_window, &w, &h);
         if (w > 0 && h > 0) resize(static_cast<u32>(w), static_cast<u32>(h));
@@ -1704,12 +1707,13 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
 
     uint32_t imgIndex = 0;
     VkResult acq = vkAcquireNextImageKHR(m_ctx.device(), m_swapchain.handle(), UINT64_MAX, m_imgAvailSem, VK_NULL_HANDLE, &imgIndex);
-    if (acq == VK_ERROR_OUT_OF_DATE_KHR || acq == VK_SUBOPTIMAL_KHR) {
+    if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
         int w = 0, h = 0;
         glfwGetFramebufferSize(m_window, &w, &h);
         if (w > 0 && h > 0) resize(static_cast<u32>(w), static_cast<u32>(h));
         return;
     }
+    const bool swapSuboptimal = (acq == VK_SUBOPTIMAL_KHR);
 
     AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
     m_renderGraph.resolveTimings(m_ctx);
@@ -1721,13 +1725,21 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
 
     syncSceneResources(scene);
 
-    if (!settings.progressiveAccum || camera.movedSinceLastFrame() || sceneSimulating) {
+    // Real-time DLSS mode stays locked at 1-SPP continuously (zero start/stop mode-flip glitching);
+    // Reference mode accumulates immediately whenever the camera is still.
+    const bool allowAccum = settings.progressiveAccum && (!settings.restirDIEnabled || settings.upscalerMode == UpscalerMode::NativeTSR);
+    if (!allowAccum || camera.movedSinceLastFrame() || sceneSimulating) {
         m_stillFrames = 0;
         m_accumFrameCount = 1;
     } else {
         ++m_stillFrames;
-        if (m_stillFrames > 6u) ++m_accumFrameCount;
-        else m_accumFrameCount = 1;
+        if (!settings.restirDIEnabled) {
+            ++m_accumFrameCount;
+        } else if (m_stillFrames > 6u) {
+            ++m_accumFrameCount;
+        } else {
+            m_accumFrameCount = 1;
+        }
     }
     camera.clearMotionFlag();
     prepareDlssFeature(settings);
@@ -1827,7 +1839,7 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     pi.pSwapchains = &sc;
     pi.pImageIndices = &imgIndex;
     VkResult pres = vkQueuePresentKHR(m_ctx.graphicsQueue(), &pi);
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR) {
+    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || swapSuboptimal) {
         int w = 0, h = 0;
         glfwGetFramebufferSize(m_window, &w, &h);
         if (w > 0 && h > 0) resize(static_cast<u32>(w), static_cast<u32>(h));
@@ -2004,7 +2016,49 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     }
     Scene::LightFixture neonSpotA{}, neonSpotB{};
     Scene::LightFixture flashLanternA{}, flashLanternB{}, flashLanternC{};
-    if (camMotionMode == "neon") {
+    Scene::SkinnedCharacterHandle sentinel{};
+    const bool isSkinnedWalk = (camMotionMode == "skinned-walk" || camMotionMode == "skinned-neon"
+                             || camMotionMode == "character-walk" || camMotionMode == "character-neon"
+                             || camMotionMode == "character-orbit" || camMotionMode == "character-sunset"
+                             || camMotionMode == "character-sweep" || camMotionMode == "character-jungle");
+    const bool isExternalChar = isSkinnedWalk && !scene.skeletons().empty();
+    glm::mat4 extCharRotScale(1.0f);
+    glm::vec3 extCharStartPos(4.2f, 0.0f, 0.0f);
+    glm::vec3 extCharWalkDir(-1.0f, 0.0f, 0.0f);
+    if (isSkinnedWalk) {
+        if (!isExternalChar) {
+            sentinel = scene.spawnSkinnedSentinel(glm::vec3(4.2f, 0.0f, 0.0f), -glm::half_pi<f32>());
+        } else {
+            // Preserve the imported external character's orientation & scale while walking across Sponza or Jungle Ruins
+            auto skViews = scene.registry().view<SkinnedMesh>();
+            auto anViews = scene.registry().view<AnimatedNode>();
+            glm::mat4 baseM(1.0f);
+            if (!anViews.empty()) {
+                baseM = scene.registry().get<AnimatedNode>(anViews[0]).rootTransform;
+            } else if (!skViews.empty() && scene.registry().has<Transform>(skViews[0])) {
+                baseM = scene.registry().get<Transform>(skViews[0]).matrix();
+            }
+            extCharStartPos = glm::vec3(baseM[3]);
+            extCharRotScale = baseM;
+            extCharRotScale[3] = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+            glm::vec3 fwd = glm::vec3(extCharRotScale * glm::vec4(0.0f, 0.0f, 1.0f, 0.0f));
+            fwd.y = 0.0f;
+            if (glm::length(fwd) > 1e-4f) extCharWalkDir = glm::normalize(fwd);
+
+            // Place character at mode-specific starting location before initial BLAS build
+            if (camMotionMode == "character-sunset") {
+                extCharStartPos = glm::vec3(5.2f, 0.0f, 1.15f);
+            } else if (camMotionMode == "character-sweep") {
+                extCharStartPos = glm::vec3(2.8f, 0.0f, -0.75f);
+            } else if (camMotionMode == "character-jungle") {
+                extCharStartPos = glm::vec3(-14.5f, -3.35f, -15.0f);
+            }
+            glm::mat4 initRoot = glm::translate(glm::mat4(1.0f), extCharStartPos) * extCharRotScale;
+            scene.setCharacterRootTransform(0u, initRoot, false);
+        }
+        scene.stepAnimations(0.0f); // apply initial t=0 pose before initial BLAS build
+    }
+    if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon") {
         // Real 3D physical stage spotlights, anodized neon light bars & floor uplight trough (rich saturated AgX emissive cores)
         neonSpotA = scene.spawnSpotlightFixture(glm::vec3(2.2f, 5.4f, -3.4f), glm::normalize(glm::vec3(-2.8f, 0.6f, 2.2f) - glm::vec3(2.2f, 5.4f, -3.4f)), glm::vec3(0.06f, 0.92f, 1.0f), 14000.0f);
         neonSpotB = scene.spawnSpotlightFixture(glm::vec3(-1.6f, 5.4f, 3.4f), glm::normalize(glm::vec3(2.0f, 0.6f, -2.2f) - glm::vec3(-1.6f, 5.4f, 3.4f)), glm::vec3(1.0f, 0.10f, 0.68f), 14000.0f);
@@ -2014,7 +2068,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.spawnNeonTubeFixture(glm::vec3(-9.35f, 0.14f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f), 1.8f, 0.048f, glm::vec3(1.0f, 0.55f, 0.06f), 8500.0f);
         // Horizontal UV neon bar mounted cleanly along the upper balcony arch lintel behind the ivy
         scene.spawnNeonTubeFixture(glm::vec3(-4.2f, 5.55f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f), 2.4f, 0.042f, glm::vec3(0.55f, 0.18f, 1.0f), 8000.0f);
-    } else if (camMotionMode == "sunset-fire") {
+    } else if (camMotionMode == "sunset-fire" || camMotionMode == "character-sunset") {
         // 4 grounded medieval wrought-iron standing fire braziers resting solidly on the stone tiles along both colonnades
         scene.spawnFireBrazierFixture(glm::vec3(3.4f, 0.0f, 2.35f),  glm::vec3(1.0f, 0.34f, 0.05f), 6500.0f);
         scene.spawnFireBrazierFixture(glm::vec3(-2.6f, 0.0f, 2.35f), glm::vec3(1.0f, 0.36f, 0.06f), 6500.0f);
@@ -2180,7 +2234,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().sunIntensity = 4200.0f;
         scene.environment().skyExposure = 0.045f;
         runSettings.flashlightEnabled = true;
-    } else if (camMotionMode == "neon") {
+    } else if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon") {
         // Cyberpunk Neon Midnight Sponza: pitch-dark indigo night + crossing volumetric cyan/magenta spotlights & neon colonnade tubes
         scene.environment().sunDir = glm::normalize(glm::vec3(-0.25f, 0.78f, -0.57f));
         scene.environment().sunColor = glm::vec3(0.32f, 0.45f, 0.95f);
@@ -2188,6 +2242,54 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().skyExposure = 0.008f;
         scene.environment().fogDensity = std::max(savedFogDensity, 0.036f);
         scene.environment().godRayStrength = std::max(savedGodRay, 1.0f);
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "skinned-walk" || camMotionMode == "character-walk") {
+        // High warm golden sun shining directly into Sponza's central courtyard so articulated reflections & live animated floor shadows pop dramatically
+        f32 azR = glm::radians(-26.0f), elR = glm::radians(68.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.93f, 0.82f);
+        scene.environment().sunIntensity = 108000.0f;
+        scene.environment().skyExposure = 1.25f;
+        scene.environment().fogDensity = 0.0f;
+        runSettings.volumetricEnabled = false;
+        runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "character-orbit") {
+        // High cross-lit afternoon sun calibrated cleanly to Sponza EV100=8.0 (crisp sunlit stone & zero highlight clipping)
+        f32 azR = glm::radians(42.0f), elR = glm::radians(66.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.92f, 0.80f);
+        scene.environment().sunIntensity = 52000.0f;
+        scene.environment().skyExposure = 2.85f;
+        scene.environment().fogDensity = 0.0f;
+        runSettings.volumetricEnabled = false;
+        runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "character-sunset") {
+        // Low 22-deg molten golden-hour sunset cutting through north colonnade arches + glowing courtyard fire braziers
+        f32 azR = glm::radians(-20.0f), elR = glm::radians(22.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.56f, 0.24f);
+        scene.environment().sunIntensity = 68000.0f;
+        scene.environment().skyExposure = 0.95f;
+        scene.environment().fogDensity = 0.012f;
+        scene.environment().godRayStrength = 0.95f;
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "character-sweep") {
+        // Live 170-deg sun azimuth sweep (-75 -> +95 deg) calibrated cleanly to Sponza EV100=8.0 (rich marble texture & natural hair/skin highlights)
+        f32 azR = glm::radians(-75.0f), elR = glm::radians(60.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.88f, 0.70f);
+        scene.environment().sunIntensity = 54000.0f;
+        scene.environment().skyExposure = 2.85f;
+        scene.environment().fogDensity = 0.0f;
+        runSettings.volumetricEnabled = false;
+        runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "character-jungle") {
+        // Preserve Intel Jungle Ruins 8K kloppenheim HDRI sky + elevated tropical sun illuminating both character & towering mossy Mayan pyramid
+        scene.environment().sunDir = glm::normalize(glm::vec3(0.76f, 0.46f, 0.34f));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.89f, 0.70f);
+        scene.environment().fogDensity = 0.0040f;
         runSettings.volumetricEnabled = true;
         runSettings.flashlightEnabled = false;
     } else if (camMotionMode == "sunset-fire") {
@@ -2231,6 +2333,51 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             runSettings.flashlightSpillDeg = 42.0f;
             runSettings.flashlightIntensity = 128000.0f;
             runSettings.flashlightColor = glm::vec3(1.0f, 0.80f, 0.52f);
+        }
+    }
+
+    if (isSkinnedWalk) {
+        glm::vec3 startCharPos = isExternalChar ? extCharStartPos : glm::vec3(4.2f, 0.0f, 0.0f);
+        if (camMotionMode == "character-orbit") {
+            camera.position = startCharPos + glm::vec3(-1.45f, 1.54f, 0.65f);
+            camera.orbitTarget = startCharPos + glm::vec3(0.0f, 1.48f, 0.0f);
+        } else if (camMotionMode == "character-sunset") {
+            camera.position = startCharPos + glm::vec3(1.95f, 1.12f, -2.05f);
+            camera.orbitTarget = startCharPos + glm::vec3(0.0f, 1.15f, 0.0f);
+        } else if (camMotionMode == "character-sweep") {
+            camera.position = startCharPos + glm::vec3(-2.15f, 2.75f, 2.45f);
+            camera.orbitTarget = startCharPos + glm::vec3(0.0f, 1.05f, 0.0f);
+        } else if (camMotionMode == "character-jungle") {
+            // Keep camera on the SE side looking NW so the towering sunlit Mayan pyramid & lush palm canopy frame her all 150 frames!
+            camera.position = startCharPos + glm::vec3(1.85f, 1.56f, 1.45f);
+            camera.orbitTarget = startCharPos + glm::vec3(-0.35f, 1.48f, -0.45f);
+        } else {
+            camera.position = startCharPos + glm::vec3(-2.65f, 1.48f, 2.25f);
+            camera.orbitTarget = startCharPos + glm::vec3(0.05f, 1.04f, 0.0f);
+        }
+        glm::vec3 fwd = glm::normalize(camera.orbitTarget - camera.position);
+        camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
+        camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.99f, 0.99f)));
+        if (camMotionMode == "character-sunset") {
+            scene.clearDynamicLights();
+            scene.addPointLight(glm::vec3(3.4f, 1.40f, 2.35f),  glm::vec3(1.0f, 0.36f, 0.06f), 16000.0f, 0.12f, 13.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.40f, 2.35f), glm::vec3(1.0f, 0.40f, 0.08f), 16000.0f, 0.12f, 13.0f);
+            scene.addPointLight(glm::vec3(3.4f, 1.40f, -2.35f), glm::vec3(1.0f, 0.38f, 0.07f), 14000.0f, 0.12f, 13.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.40f, -2.35f),glm::vec3(1.0f, 0.34f, 0.05f), 14000.0f, 0.12f, 13.0f);
+        } else if (camMotionMode == "skinned-neon" || camMotionMode == "character-neon") {
+            scene.clearDynamicLights();
+            glm::vec3 cyanPos(2.2f, 5.4f, -3.4f);
+            glm::vec3 cyanDir = glm::normalize((startCharPos + glm::vec3(0.0f, 1.1f, 0.0f)) - cyanPos);
+            scene.aimSpotlightFixture(neonSpotA, cyanDir);
+            scene.addSpotLight(cyanPos + cyanDir * 0.10f, cyanDir, glm::vec3(0.06f, 0.92f, 1.0f), 165000.0f, 12.0f, 24.0f, 0.08f, 28.0f);
+            glm::vec3 magPos(-1.6f, 5.4f, 3.4f);
+            glm::vec3 magDir = glm::normalize((startCharPos + glm::vec3(-0.3f, 1.0f, 0.0f)) - magPos);
+            scene.aimSpotlightFixture(neonSpotB, magDir);
+            scene.addSpotLight(magPos + magDir * 0.10f, magDir, glm::vec3(1.0f, 0.10f, 0.68f), 165000.0f, 12.0f, 24.0f, 0.08f, 28.0f);
+            scene.addPointLight(glm::vec3(2.8f, 2.2f, 2.65f), glm::vec3(1.0f, 0.12f, 0.58f), 15000.0f, 0.16f, 16.0f);
+            scene.addPointLight(glm::vec3(-1.4f, 2.2f, -2.65f), glm::vec3(0.05f, 0.88f, 1.0f), 15000.0f, 0.16f, 16.0f);
+            scene.addPointLight(glm::vec3(-9.15f, 0.42f, 0.0f), glm::vec3(1.0f, 0.56f, 0.06f), 16000.0f, 0.15f, 15.0f);
+            scene.addPointLight(glm::vec3(-4.2f, 5.35f, 0.0f), glm::vec3(0.55f, 0.18f, 1.0f), 13000.0f, 0.20f, 16.0f);
         }
     }
 
@@ -2408,6 +2555,113 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             scene.addPointLight(glm::vec3(-9.15f, 0.42f, 0.0f), glm::vec3(1.0f, 0.56f, 0.06f), 16000.0f * (0.90f + 0.10f * std::sin(t * 6.5f)), 0.15f, 15.0f);
             // 6. Ultraviolet horizontal neon bar mounted on upper balcony lintel behind ivy
             scene.addPointLight(glm::vec3(-4.2f, 5.35f, 0.0f), glm::vec3(0.55f, 0.18f, 1.0f), 13000.0f, 0.20f, 16.0f);
+        } else if (isSkinnedWalk) {
+            // Skinned / bone-attached character striding across Sponza or Jungle Ruins with live 4-bone LBS + hardware BLAS refit
+            f32 t = static_cast<f32>(f) / 30.0f;
+            f32 s = smooth01(u);
+            f32 walkSpeed = (camMotionMode == "character-jungle") ? 1.15f : 1.32f;
+            glm::vec3 charPos = (isExternalChar ? extCharStartPos : glm::vec3(4.2f, 0.0f, 0.0f)) + extCharWalkDir * (walkSpeed * t);
+            if (camMotionMode == "character-jungle") {
+                // Smoothly follow Intel Jungle Ruins clearing terrain elevation (-3.35 m -> -2.92 m walking SE out from pyramid)
+                charPos.y = glm::mix(-3.35f, -2.92f, u);
+            }
+            if (!isExternalChar) {
+                auto updateSentinelTf = [&](Entity ent) {
+                    if (ent == INVALID_ENTITY || !scene.registry().has<Transform>(ent)) return;
+                    auto& tf = scene.registry().get<Transform>(ent);
+                    if (scene.registry().has<PrevTransform>(ent)) {
+                        scene.registry().get<PrevTransform>(ent).matrix = tf.matrix();
+                    }
+                    tf.position = charPos;
+                };
+                updateSentinelTf(sentinel.armorEntity);
+                updateSentinelTf(sentinel.visorEntity);
+            } else {
+                glm::mat4 charRoot = glm::translate(glm::mat4(1.0f), charPos) * extCharRotScale;
+                scene.setCharacterRootTransform(0u, charRoot, true);
+            }
+            scene.stepAnimations(1.0f / 30.0f);
+
+            if (camMotionMode == "character-orbit") {
+                // Full 360-deg azimuth orbit starting at crisp face/eye close-up -> side profile -> rear -> full-body hero
+                f32 startAng = std::atan2(0.65f, -1.45f);
+                f32 orbitAng = startAng + u * 6.2831853f;
+                f32 radius   = glm::mix(1.59f, 2.75f, std::sin(u * 3.14159265f));
+                f32 camH     = glm::mix(1.54f, 1.32f, std::sin(u * 3.14159265f)) + 0.16f * std::sin(u * 6.2831853f);
+                f32 tgtH     = glm::mix(1.48f, 1.08f, std::sin(u * 3.14159265f));
+                camera.position    = charPos + glm::vec3(std::cos(orbitAng) * radius, camH, std::sin(orbitAng) * radius);
+                camera.orbitTarget = charPos + glm::vec3(0.0f, tgtH, 0.0f);
+                f32 azR = glm::radians(42.0f + 68.0f * s), elR = glm::radians(66.0f + 5.0f * std::sin(u * 3.14159265f));
+                scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+            } else if (camMotionMode == "character-sunset") {
+                // Low side-rear -> dramatic front close-up gliding along Sponza's golden-hour colonnade & fire braziers
+                f32 camX = glm::mix(1.95f, -1.85f, s);
+                f32 camZ = glm::mix(-2.05f, -1.35f, s) - 0.55f * std::sin(u * 3.14159265f);
+                f32 camY = glm::mix(1.12f, 1.48f, s);
+                f32 tgtY = glm::mix(1.15f, 1.36f, s);
+                camera.position    = charPos + glm::vec3(camX, camY, camZ);
+                camera.orbitTarget = charPos + glm::vec3(0.0f, tgtY, 0.0f);
+                f32 azR = glm::radians(-20.0f + 34.0f * s), elR = glm::radians(22.0f - 4.0f * s);
+                scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+                scene.clearDynamicLights();
+                auto fFlick = [&](f32 phase) {
+                    return 1.0f + 0.14f * std::sin(t * 16.5f + phase) + 0.08f * std::cos(t * 27.3f + phase * 1.7f);
+                };
+                scene.addPointLight(glm::vec3(3.4f, 1.40f, 2.35f),  glm::vec3(1.0f, 0.36f, 0.06f), 16000.0f * fFlick(0.0f), 0.12f, 13.0f);
+                scene.addPointLight(glm::vec3(-2.6f, 1.40f, 2.35f), glm::vec3(1.0f, 0.40f, 0.08f), 16000.0f * fFlick(1.9f), 0.12f, 13.0f);
+                scene.addPointLight(glm::vec3(3.4f, 1.40f, -2.35f), glm::vec3(1.0f, 0.38f, 0.07f), 14000.0f * fFlick(3.4f), 0.12f, 13.0f);
+                scene.addPointLight(glm::vec3(-2.6f, 1.40f, -2.35f),glm::vec3(1.0f, 0.34f, 0.05f), 14000.0f * fFlick(5.1f), 0.12f, 13.0f);
+            } else if (camMotionMode == "character-sweep") {
+                // High crane -> eye-level front/side tracking while sun sweeps 170 deg in azimuth (-75 -> +95 deg) across sunlit courtyard
+                f32 camX = glm::mix(-2.15f, -1.75f, s) - 0.50f * std::sin(u * 3.14159265f);
+                f32 camY = glm::mix(2.75f, 1.36f, s);
+                f32 camZ = glm::mix(2.45f, -1.25f, s);
+                camera.position    = charPos + glm::vec3(camX, camY, camZ);
+                camera.orbitTarget = charPos + glm::vec3(0.0f, glm::mix(1.05f, 1.28f, s), 0.0f);
+                f32 azDeg = -75.0f + 170.0f * u;
+                f32 elDeg = 60.0f + 14.0f * std::sin(u * 3.14159265f);
+                f32 azR = glm::radians(azDeg), elR = glm::radians(elDeg);
+                scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+                f32 noonT = std::clamp((elDeg - 60.0f) / 14.0f, 0.0f, 1.0f);
+                scene.environment().sunColor = glm::mix(glm::vec3(1.0f, 0.84f, 0.62f), glm::vec3(1.0f, 0.96f, 0.90f), noonT);
+                scene.environment().sunIntensity = glm::mix(48000.0f, 58000.0f, noonT);
+            } else if (camMotionMode == "character-jungle") {
+                // Heroic Jungle Ruins tracking shot: character walks SE out from the Mayan pyramid while camera glides SE-front -> E-side -> S-front
+                // keeping the towering sunlit mossy Mayan pyramid & tropical jungle canopy framed behind her the entire shot!
+                f32 offX = glm::mix(1.85f, 2.95f, s) + 0.45f * std::sin(u * 3.14159265f);
+                f32 offZ = glm::mix(1.45f, 0.55f, s) + 1.65f * std::sin(u * 3.14159265f);
+                f32 camH = glm::mix(1.56f, 1.95f, s);
+                f32 tgtH = glm::mix(1.48f, 1.75f, s);
+                camera.position    = charPos + glm::vec3(offX, camH, offZ);
+                camera.orbitTarget = charPos + glm::vec3(-0.35f - 1.2f * s, tgtH, -0.45f - 1.4f * s);
+            } else {
+                // Smooth cinematic 3/4 hero tracking dolly that glides from right-front to left-front of the striding character
+                f32 camSideZ = glm::mix(2.25f, -1.85f, s);
+                f32 camLeadX = -2.65f - 0.35f * std::sin(u * 3.14159265f);
+                f32 camY     = 1.48f + 0.14f * std::sin(u * 3.14159265f);
+                camera.position = charPos + glm::vec3(camLeadX, camY, camSideZ);
+                camera.orbitTarget = charPos + glm::vec3(0.05f, 1.04f, 0.0f);
+            }
+
+            if (camMotionMode == "skinned-neon" || camMotionMode == "character-neon") {
+                scene.clearDynamicLights();
+                f32 pulseA = 0.88f + 0.12f * std::sin(t * 4.2f);
+                f32 pulseB = 0.88f + 0.12f * std::cos(t * 3.7f);
+                glm::vec3 cyanPos(2.2f, 5.4f, -3.4f);
+                glm::vec3 cyanDir = glm::normalize((charPos + glm::vec3(0.0f, 1.1f, 0.0f)) - cyanPos);
+                scene.aimSpotlightFixture(neonSpotA, cyanDir);
+                scene.addSpotLight(cyanPos + cyanDir * 0.10f, cyanDir,
+                                   glm::vec3(0.06f, 0.92f, 1.0f), 165000.0f * pulseA, 12.0f, 24.0f, 0.08f, 28.0f);
+                glm::vec3 magPos(-1.6f, 5.4f, 3.4f);
+                glm::vec3 magDir = glm::normalize((charPos + glm::vec3(-0.3f, 1.0f, 0.0f)) - magPos);
+                scene.aimSpotlightFixture(neonSpotB, magDir);
+                scene.addSpotLight(magPos + magDir * 0.10f, magDir,
+                                   glm::vec3(1.0f, 0.10f, 0.68f), 165000.0f * pulseB, 12.0f, 24.0f, 0.08f, 28.0f);
+                scene.addPointLight(glm::vec3(2.8f, 2.2f, 2.65f), glm::vec3(1.0f, 0.12f, 0.58f), 15000.0f * pulseA, 0.16f, 16.0f);
+                scene.addPointLight(glm::vec3(-1.4f, 2.2f, -2.65f), glm::vec3(0.05f, 0.88f, 1.0f), 15000.0f * pulseB, 0.16f, 16.0f);
+                scene.addPointLight(glm::vec3(-9.15f, 0.42f, 0.0f), glm::vec3(1.0f, 0.56f, 0.06f), 16000.0f, 0.15f, 15.0f);
+                scene.addPointLight(glm::vec3(-4.2f, 5.35f, 0.0f), glm::vec3(0.55f, 0.18f, 1.0f), 13000.0f, 0.20f, 16.0f);
+            }
         } else if (camMotionMode == "sunset-fire") {
             // Golden-hour low sunset shafts + 4 grounded wrought-iron courtyard fire braziers
             f32 s = smooth01(u);
@@ -2508,6 +2762,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             glm::vec3 lookDir(std::cos(pr) * std::cos(yr), std::sin(pr), std::cos(pr) * std::sin(yr));
             camera.orbitTarget = camera.position + lookDir * 5.0f;
             explicitAngles = true;
+        } else if (camMotionMode == "static") {
+            camera.position = basePos;
+            camera.orbitTarget = baseTarget;
         } else if (activeSc == ShowcaseSceneId::SponzaBase || activeSc == ShowcaseSceneId::Sponza) {
             camera.position = basePos + glm::vec3(5.2f * ease, 0.30f * sway, 0.65f * sway);
             camera.orbitTarget = baseTarget + glm::vec3(1.8f * ease, 0.20f * sway, 0.0f);
@@ -2530,6 +2787,10 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             camera.orbitTarget = baseTarget;
         }
 
+        if (!isSkinnedWalk && !scene.skeletons().empty()) {
+            scene.stepAnimations(1.0f / 30.0f);
+        }
+
         if (!explicitAngles) {
             glm::vec3 fwd = glm::normalize(camera.orbitTarget - camera.position);
             camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
@@ -2549,7 +2810,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
     }
 
-    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw" || camMotionMode == "flashlight" || isNightFlash) {
+    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw" || camMotionMode == "flashlight" || isNightFlash || isSkinnedWalk || camMotionMode == "neon" || camMotionMode == "sunset-fire") {
         scene.environment().sunDir = savedSunDir;
         scene.environment().sunColor = savedSunColor;
         scene.environment().sunIntensity = savedSunIntensity;
@@ -2557,7 +2818,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().fogDensity = savedFogDensity;
         scene.environment().godRayStrength = savedGodRay;
     }
-    if (camMotionMode == "flashlight" || isNightFlash) {
+    if (camMotionMode == "flashlight" || isNightFlash || camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "sunset-fire") {
         scene.clearDynamicLights();
     }
     if (camMotionMode == "glass-throw") {

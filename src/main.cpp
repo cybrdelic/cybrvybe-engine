@@ -8,6 +8,7 @@
 #include "renderer/renderer.hpp"
 #include "scene/gltf_loader.hpp"
 #include "scene/scene.hpp"
+#include "scene/skeleton.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -134,7 +135,65 @@ bool runSelfTest() {
         AETHER_INFO("SelfTest", "ECS + Procedural Meshes + Static BVH / Rigid / XPBD Physics passed");
     }
 
-    // 4. GLSL 4.60 -> SPIR-V 1.6 compilation test (all 10 Zorah + Post-FX shaders)
+    // 4. Skeletal Animation Hierarchy & 4-Bone Linear Blend Skinning (LBS) unit test
+    {
+        SkeletonData skel{};
+        skel.name = "TestRig";
+        skel.joints.resize(2);
+        skel.joints[0].name = "Root";
+        skel.joints[0].parentIndex = -1;
+        skel.joints[0].bindTranslation = glm::vec3(0.0f, 0.0f, 0.0f);
+        skel.joints[1].name = "Tip";
+        skel.joints[1].parentIndex = 0;
+        skel.joints[1].bindTranslation = glm::vec3(0.0f, 1.0f, 0.0f);
+        skel.evaluate(UINT32_MAX, 0.0f, true);
+        for (auto& j : skel.joints) j.inverseBindMatrix = glm::inverse(j.worldMatrix);
+
+        AnimationClip clip{};
+        clip.name = "Bend90";
+        clip.duration = 1.0f;
+        AnimationChannel ch{};
+        ch.targetJoint = 1;
+        ch.path = AnimationPath::Rotation;
+        ch.interp = AnimationInterp::Linear;
+        ch.times = {0.0f, 1.0f};
+        ch.quatValues = {
+            glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
+            glm::angleAxis(glm::half_pi<f32>(), glm::vec3(0.0f, 0.0f, 1.0f)) // +90 deg around Z
+        };
+        clip.channels.push_back(std::move(ch));
+        skel.clips.push_back(std::move(clip));
+
+        // Vertex sitting at (0, 2, 0) bound 100% to bone 1 (pivot at (0, 1, 0)):
+        // Rotating bone 1 by +90 deg around Z moves local offset (0, 1, 0) -> (-1, 0, 0), world pos -> (-1, 1, 0).
+        MeshData m{};
+        m.dynamic = true;
+        VertexGPU v{};
+        v.position = glm::vec3(0.0f, 2.0f, 0.0f);
+        v.normal = glm::vec3(1.0f, 0.0f, 0.0f);
+        v.tangent = glm::vec4(0.0f, 1.0f, 0.0f, 1.0f);
+        m.vertices.push_back(v);
+        std::vector<glm::vec3> bindP = {v.position};
+        std::vector<glm::vec3> bindN = {v.normal};
+        std::vector<glm::vec4> bindT = {v.tangent};
+        std::vector<glm::uvec4> jts = {glm::uvec4(1u, 0u, 0u, 0u)};
+        std::vector<glm::vec4> wts = {glm::vec4(1.0f, 0.0f, 0.0f, 0.0f)};
+
+        skel.evaluate(0u, 1.0f, false);
+        applyLinearBlendSkinning(skel, bindP, bindN, bindT, jts, wts, m);
+        glm::vec3 expectedPos(-1.0f, 1.0f, 0.0f);
+        glm::vec3 expectedNrm(0.0f, 1.0f, 0.0f);
+        if (glm::length(m.vertices[0].position - expectedPos) > 1e-4f ||
+            glm::length(m.vertices[0].normal - expectedNrm) > 1e-4f || !m.gpuDirty) {
+            AETHER_ERROR("SelfTest", "Skeletal 4-bone LBS mismatch: pos=(%.3f,%.3f,%.3f) nrm=(%.3f,%.3f,%.3f)",
+                m.vertices[0].position.x, m.vertices[0].position.y, m.vertices[0].position.z,
+                m.vertices[0].normal.x, m.vertices[0].normal.y, m.vertices[0].normal.z);
+            return false;
+        }
+        AETHER_INFO("SelfTest", "Skeletal Animation & 4-Bone LBS Skinning passed");
+    }
+
+    // 5. GLSL 4.60 -> SPIR-V 1.6 compilation test (all Zorah + Post-FX + DLSS Prep shaders)
     if (!Renderer::runShaderCompileSelfTest()) {
         return false;
     }
@@ -182,7 +241,7 @@ const char* showcaseTitle(ShowcaseSceneId id) {
     case ShowcaseSceneId::Courtyard:   return "Sunlit Courtyard";
     case ShowcaseSceneId::Cornell:     return "Cornell Box";
     case ShowcaseSceneId::Calibration: return "Calibration Studio";
-    case ShowcaseSceneId::Sponza:      return "Intel Sponza + Curtains (5.7M tris)";
+    case ShowcaseSceneId::Sponza:      return "Full-Fledged Sponza (Main + Curtains + Ivy)";
     case ShowcaseSceneId::SponzaBase:  return "Intel Sponza Architecture (3.7M tris)";
     case ShowcaseSceneId::SponzaIvy:   return "Intel Sponza + Ivy Growth";
     case ShowcaseSceneId::JungleRuins: return "Intel Jungle Ruins";
@@ -311,8 +370,13 @@ int main(int argc, char** argv) {
     std::string dlssArg;
     f32 drsTargetFps = 0.0f;
     f32 fogDensityOverride = -1.0f;
+    int debugViewOverride = -1;
     bool forceFlashlight = false;
     std::string gltfPath;
+    std::string characterGltfPath;
+    std::string characterClip;
+    f32 characterScale = 1.0f;
+    f32 characterYawDeg = -90.0f;
     bool neutralGltf = false;
     f32 sceneExposureScale = 0.0f;
     std::string authoredHdrPath;
@@ -346,8 +410,13 @@ int main(int argc, char** argv) {
         else if (arg == "--dlss" && i + 1 < argc) dlssArg = argv[++i];
         else if (arg == "--target-fps" && i + 1 < argc) drsTargetFps = std::clamp(std::stof(argv[++i]), 15.0f, 240.0f);
         else if (arg == "--fog" && i + 1 < argc) fogDensityOverride = std::clamp(std::stof(argv[++i]), 0.0f, 0.25f);
+        else if (arg == "--debug-view" && i + 1 < argc) debugViewOverride = std::clamp(std::stoi(argv[++i]), 0, 6);
         else if (arg == "--flashlight") forceFlashlight = true;
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
+        else if (arg == "--character-gltf" && i + 1 < argc) characterGltfPath = argv[++i];
+        else if (arg == "--character-scale" && i + 1 < argc) characterScale = std::clamp(std::stof(argv[++i]), 0.0005f, 100.0f);
+        else if (arg == "--character-clip" && i + 1 < argc) characterClip = argv[++i];
+        else if (arg == "--character-yaw" && i + 1 < argc) characterYawDeg = std::stof(argv[++i]);
         else if (arg == "--neutral-gltf") neutralGltf = true;
         else if (arg == "--authored-hdr" && i + 1 < argc) authoredHdrPath = argv[++i];
         else if (arg == "--hdr-rotation-deg" && i + 1 < argc) hdrRotate = std::stof(argv[++i]);
@@ -399,7 +468,7 @@ int main(int argc, char** argv) {
     if (forceZorah) {
         settings.applyZorahRealtimePreset();
     }
-    if (forceGameFx || (interactiveMode && !forceReference)) {
+    if (forceGameFx) {
         settings.applyGameEffectsPreset();
         camera.autoExposure = true;
     }
@@ -435,6 +504,13 @@ int main(int argc, char** argv) {
             if (!gltfPath.empty()) {
                 loadGltfScene(gltfPath, scene, {0.0f, 0.5f, 0.0f}, 1.0f);
             }
+        }
+        if (!characterGltfPath.empty()) {
+            GltfImportOptions charOpts{};
+            charOpts.yawRad = glm::radians(characterYawDeg);
+            charOpts.initialClipName = characterClip;
+            loadGltfScene(characterGltfPath, scene, {4.2f, 0.0f, 0.0f}, characterScale, charOpts);
+            scene.stepAnimations(0.0f);
         }
     };
 
@@ -487,6 +563,9 @@ int main(int argc, char** argv) {
             scene.environment().fogHeightFalloff = 0.14f;
             scene.environment().godRayStrength = (fogDensityOverride > 0.001f) ? 1.0f : 0.0f;
             settings.volumetricEnabled = (fogDensityOverride > 0.001f);
+        }
+        if (debugViewOverride >= 0) {
+            settings.debugView = static_cast<DebugViewMode>(debugViewOverride);
         }
     };
 
@@ -625,6 +704,21 @@ int main(int argc, char** argv) {
     }
 
     finalizeSceneCameraAndScale();
+    if (!forceReference) {
+        settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+        if (!dlssArg.empty()) {
+            if (dlssArg == "sr" || dlssArg == "dlss" || dlssArg == "on") settings.upscalerMode = UpscalerMode::DLSS_SR;
+            else if (dlssArg == "rr" || dlssArg == "dlss-rr" || dlssArg == "dlssd") settings.upscalerMode = UpscalerMode::DLSS_RR;
+            else settings.upscalerMode = UpscalerMode::NativeTSR;
+        }
+        if (renderScaleOverride > 0.0f) {
+            settings.renderScale = renderScaleOverride;
+        }
+        if (forceGameFx) {
+            settings.applyGameEffectsPreset();
+        }
+    }
+    camera.autoExposure = forceGameFx;
     renderer.resetCacheAndExposure(camera.computeManualEV100());
 
     GameplayController controller;
@@ -671,8 +765,12 @@ int main(int argc, char** argv) {
             });
             if (glfwWindowShouldClose(window)) break;
             camera.applySceneDefaults(scene.environment());
-            if (!forceReference && renderScaleOverride <= 0.0f) {
-                settings.renderScale = scene.environment().defaultRenderScale;
+            camera.autoExposure = false;
+            if (settings.restirDIEnabled) {
+                settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+                if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
+            } else {
+                settings.applyUnbiasedReferencePreset();
             }
             renderer.resetCacheAndExposure(camera.computeManualEV100());
             continue;
@@ -695,6 +793,9 @@ int main(int argc, char** argv) {
         }
 
         bool anyDynamicMotion = physics.step(scene, dt, totalTime);
+        if (scene.stepAnimations(dt)) {
+            anyDynamicMotion = true;
+        }
         camera.updateBasis(renderer.renderWidth(), renderer.renderHeight());
 
         renderer.renderInteractiveFrame(scene, camera, settings, totalTime, dt, anyDynamicMotion, [](VkCommandBuffer cmd) {
