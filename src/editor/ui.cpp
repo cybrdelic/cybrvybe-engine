@@ -171,6 +171,15 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             if (ImGui::Combo("##UpscalerMode", &upIdx, upOpts, 3)) {
                 actions.setUpscalerMode = upIdx;
             }
+            const char* scaleOpts[] = {"Performance (0.50x)", "Balanced (0.60x)", "Quality (0.67x)", "DLAA / Native (1.0x)"};
+            const f32 scaleVals[] = {0.50f, 0.60f, 0.67f, 1.00f};
+            int scIdx = (settings.renderScale >= 0.90f) ? 3
+                      : (settings.renderScale >= 0.64f) ? 2
+                      : (settings.renderScale >= 0.55f) ? 1 : 0;
+            ImGui::SetNextItemWidth(fullW);
+            if (ImGui::Combo("##DlssScale", &scIdx, scaleOpts, 4)) {
+                actions.setRenderScale = scaleVals[scIdx];
+            }
         }
 
         // Camera Rig quick switch (properly spawns character & updates cursor lock via EngineActions)

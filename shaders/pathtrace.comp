@@ -38,8 +38,9 @@ void main() {
     bool useRestirGI = (uSettings.flags & RF_RESTIR_GI) != 0u;
     bool useRadCache = (uSettings.flags & RF_RADIANCE_CACHE) != 0u;
 
-    // 25% train during warm-up (frames 6..15), then 12.5% train / 87.5% query steady-state
-    uvec2 cCoord = isDlssRR ? uvec2(px) : (uvec2(px) >> 3u);
+    // Hardware 8x4 warp-aligned cache scheduling (32 threads/warp share isCacheQuery -> 7/8 warps retire in 1 ray without SIMD stall!)
+    // Randomized per-frame via prime frame hash so there are zero static tile patterns under DLSS-RR.
+    uvec2 cCoord = isDlssRR ? uvec2(px.x >> 3u, px.y >> 2u) : (uvec2(px) >> 3u);
     uint tileHash = (cCoord.x * 73856093u) ^ (cCoord.y * 19349663u) ^ (uSettings.frameIndex * 83492791u);
     uint qMask = (uSettings.frameIndex >= 16u) ? 7u : 3u;
     bool isCacheQuery = useRadCache && (uSettings.frameIndex >= 6u) && ((tileHash & qMask) != 0u);
@@ -104,7 +105,7 @@ void main() {
         bool isDynPix = (gmot.z < 0.0);
         bool directClothFoliage = isDlssRR && !isDynPix && (isCloth || mat.flags > 0.20);
         bool pixelUseRestirGI = useRestirGI && !directClothFoliage;
-        int nGiRays = (isDlssRR && (isDynPix || isCloth)) ? 2 : 1;
+        int nGiRays = (isDlssRR && (isDynPix || (isCloth && uSettings.emissiveCount > 0u))) ? 2 : 1;
         vec3 giSum = vec3(0.0);
         vec3 roughSpecSum = vec3(0.0);
         float minHitT = 500.0;

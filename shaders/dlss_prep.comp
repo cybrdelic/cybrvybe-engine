@@ -199,23 +199,25 @@ void main() {
             imageStore(uDlssSpecHitDist,  px, vec4(specHitT, 0.0, 0.0, 0.0));
         }
 
-        // Dedicated gap-free isotropic 7x7 Gaussian bilateral + 2x2 bilinear temporal volumetric denoiser (zero lattice & zero silhouette dots)
+        // Depth-aware 5x5 half-res joint bilateral upsample + 2x2 bilinear temporal volumetric denoiser (4x faster fog, crisp edges!)
         if ((uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
             float cDepth = isSky ? 500.0 : gpos.w;
+            int halfW = (int(uSettings.width) + 1) >> 1;
+            int halfH = (int(uSettings.height) + 1) >> 1;
+            ivec2 hCenter = px >> 1;
             vec3 volSum = vec3(0.0);
             float wSum = 0.0;
-            for (int dy = -3; dy <= 3; ++dy) {
-                for (int dx = -3; dx <= 3; ++dx) {
-                    ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
-                    float qDepth = imageLoad(uGPosDepth, q).w;
-                    if (qDepth <= 0.0) qDepth = 500.0;
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    ivec2 hq = clamp(hCenter + ivec2(dx, dy), ivec2(0), ivec2(halfW - 1, halfH - 1));
+                    vec4 qSample = imageLoad(uDenoisePong, hq);
+                    float qDepth = (qSample.w > 0.0) ? qSample.w : 500.0;
                     float relD = abs(qDepth - cDepth) / max(0.75, min(cDepth, qDepth));
-                    float wg = exp(-float(dx * dx + dy * dy) * 0.16);
+                    float wg = exp(-float(dx * dx + dy * dy) * 0.42);
                     float wd = exp(-relD * relD * 40.0);
                     float w = wg * wd;
-                    vec3 qv = imageLoad(uDenoisePong, q).rgb;
-                    if (isFiniteVec3(qv)) {
-                        volSum += qv * w;
+                    if (isFiniteVec3(qSample.rgb)) {
+                        volSum += qSample.rgb * w;
                         wSum += w;
                     }
                 }

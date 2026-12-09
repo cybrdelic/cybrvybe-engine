@@ -814,6 +814,11 @@ int main(int argc, char** argv) {
             else settings.upscalerMode = UpscalerMode::NativeTSR;
             renderer.resetCacheAndExposure(camera.computeManualEV100());
         }
+        if (actions.setRenderScale > 0.0f) {
+            renderScaleOverride = actions.setRenderScale;
+            settings.renderScale = actions.setRenderScale;
+            renderer.resetCacheAndExposure(camera.computeManualEV100());
+        }
         if (actions.exitPlayMode && controller.playMode) {
             if (controller.character.active) scene.setCharacterVisible(controller.character.skeletonId, true);
             controller.exitPlayMode(window, camera);

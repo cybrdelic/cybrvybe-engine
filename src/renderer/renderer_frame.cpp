@@ -318,11 +318,17 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 volAccess.push_back({&m_rawRadiance, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
                 volAccess.push_back({&m_specRaw,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
             }
-            m_renderGraph.addPass("Volumetrics", volAccess, [&](VkCommandBuffer c) {
+            m_renderGraph.addPass("Volumetrics", volAccess, [&, dlssRR, s0, s1, gx, gy](VkCommandBuffer c) {
                 vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_volumetricsPipe);
                 VkDescriptorSet sets[2] = {s0, s1};
                 vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-                vkCmdDispatch(c, gx, gy, 1);
+                if (dlssRR) {
+                    u32 hgx = (((m_renderWidth + 1u) >> 1u) + 7u) / 8u;
+                    u32 hgy = (((m_renderHeight + 1u) >> 1u) + 7u) / 8u;
+                    vkCmdDispatch(c, hgx, hgy, 1);
+                } else {
+                    vkCmdDispatch(c, gx, gy, 1);
+                }
             });
         }
     }
