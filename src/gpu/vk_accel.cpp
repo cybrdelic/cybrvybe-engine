@@ -86,7 +86,7 @@ void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshD
 
     VkBuildAccelerationStructureFlagsKHR buildFlags = meshData.dynamic
         ? (VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR)
-        : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        : (VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR);
 
     VkAccelerationStructureBuildGeometryInfoKHR buildInfo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
     buildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
@@ -120,9 +120,61 @@ void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshD
     range.primitiveCount = primitiveCount;
     const VkAccelerationStructureBuildRangeInfoKHR* pRange = &range;
 
-    ctx.immediateSubmit([&](VkCommandBuffer cmd) {
-        vkCmdBuildAccelerationStructuresKHR(cmd, 1, &buildInfo, &pRange);
-    });
+    if (!meshData.dynamic && sizeInfo.accelerationStructureSize >= 65536) {
+        VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qpci.queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR;
+        qpci.queryCount = 1;
+        VkQueryPool qpool = VK_NULL_HANDLE;
+        AETHER_CHECK_VK(vkCreateQueryPool(ctx.device(), &qpci, nullptr, &qpool));
+
+        ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+            vkCmdResetQueryPool(cmd, qpool, 0, 1);
+            vkCmdBuildAccelerationStructuresKHR(cmd, 1, &buildInfo, &pRange);
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            mb.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            mb.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdWriteAccelerationStructuresPropertiesKHR(
+                cmd, 1, &gpuMesh.blas, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, qpool, 0);
+        });
+
+        VkDeviceSize compactedSize = 0;
+        if (vkGetQueryPoolResults(ctx.device(), qpool, 0, 1, sizeof(VkDeviceSize), &compactedSize, sizeof(VkDeviceSize),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS
+            && compactedSize > 0 && compactedSize < sizeInfo.accelerationStructureSize) {
+            GpuBuffer compBuf = createBuffer(ctx, compactedSize,
+                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+            VkAccelerationStructureCreateInfoKHR cci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+            cci.buffer = compBuf.buffer;
+            cci.size = compactedSize;
+            cci.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+            VkAccelerationStructureKHR compBlas = VK_NULL_HANDLE;
+            AETHER_CHECK_VK(vkCreateAccelerationStructureKHR(ctx.device(), &cci, nullptr, &compBlas));
+
+            ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+                VkCopyAccelerationStructureInfoKHR copyInfo{VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR};
+                copyInfo.src = gpuMesh.blas;
+                copyInfo.dst = compBlas;
+                copyInfo.mode = VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR;
+                vkCmdCopyAccelerationStructureKHR(cmd, &copyInfo);
+            });
+
+            vkDestroyAccelerationStructureKHR(ctx.device(), gpuMesh.blas, nullptr);
+            destroyBuffer(ctx, gpuMesh.blasBuffer);
+            gpuMesh.blas = compBlas;
+            gpuMesh.blasBuffer = compBuf;
+        }
+        vkDestroyQueryPool(ctx.device(), qpool, nullptr);
+    } else {
+        ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+            vkCmdBuildAccelerationStructuresKHR(cmd, 1, &buildInfo, &pRange);
+        });
+    }
 
     if (meshData.dynamic) {
         gpuMesh.scratchBuffer = scratch;

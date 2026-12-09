@@ -21,7 +21,8 @@ namespace aether {
 bool Renderer::runShaderCompileSelfTest() {
     ShaderCompiler compiler;
     const char* shaders[] = {
-        "gbuffer.comp", "restir_di.comp", "pathtrace.comp", "restir_gi.comp", "cache_resolve.comp",
+        "gbuffer.comp", "restir_di.comp", "pathtrace_spec.comp", "pathtrace.comp", "pathtrace_ref.comp",
+        "volumetrics.comp", "restir_gi.comp", "cache_resolve.comp",
         "temporal.comp", "atrous.comp", "auto_exposure.comp",
         "bloom_down.comp", "bloom_up.comp", "tonemap.comp", "dlss_prep.comp"
     };
@@ -411,7 +412,10 @@ bool Renderer::reloadShaders() {
     bool ok = true;
     ok &= buildCompute("gbuffer.comp", m_mainPipeLayout, m_gbufferPipe);
     ok &= buildCompute("restir_di.comp", m_restirPipeLayout, m_restirDIPipe);
+    ok &= buildCompute("pathtrace_spec.comp", m_mainPipeLayout, m_pathtraceSpecPipe);
     ok &= buildCompute("pathtrace.comp", m_mainPipeLayout, m_pathtracePipe);
+    ok &= buildCompute("pathtrace_ref.comp", m_mainPipeLayout, m_pathtraceRefPipe);
+    ok &= buildCompute("volumetrics.comp", m_mainPipeLayout, m_volumetricsPipe);
     ok &= buildCompute("restir_gi.comp", m_restirPipeLayout, m_restirGIPipe);
     ok &= buildCompute("cache_resolve.comp", m_mainPipeLayout, m_cacheResolvePipe);
     ok &= buildCompute("temporal.comp", m_mainPipeLayout, m_temporalPipe);
@@ -456,7 +460,10 @@ void Renderer::destroyPipelines() {
     auto killPipe = [&](VkPipeline& p) { if (p) { vkDestroyPipeline(m_ctx.device(), p, nullptr); p = VK_NULL_HANDLE; } };
     killPipe(m_gbufferPipe);
     killPipe(m_restirDIPipe);
+    killPipe(m_pathtraceSpecPipe);
     killPipe(m_pathtracePipe);
+    killPipe(m_pathtraceRefPipe);
+    killPipe(m_volumetricsPipe);
     killPipe(m_restirGIPipe);
     killPipe(m_cacheResolvePipe);
     killPipe(m_temporalPipe);

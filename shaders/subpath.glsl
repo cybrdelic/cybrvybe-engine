@@ -55,7 +55,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces));
     uint hardMaxSteps = maxDiffuse + 4u;
     for (uint step = 0u; step <= hardMaxSteps; ++step) {
-        HitSurface hit = traceRayQueryNoBlend(ro, rd, 0.0012, 500.0, 0x01u);
+        HitSurface hit = traceRayQueryIndirect(ro, rd, 0.0012, 500.0, 0x01u, diffuseCount >= 1u);
 
         if (step == 0u && hit.hit) {
             outHitSky = false;

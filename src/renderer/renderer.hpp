@@ -243,6 +243,7 @@ private:
     DlssContext m_dlss;
     bool m_dlssActiveThisFrame = false;
     bool m_dlssNeedsReset = true;
+    f32 m_lastFogDensity = 0.0f;
 
     bool m_headless = false;
     u32 m_width = 1280;
@@ -351,7 +352,10 @@ private:
 
     VkPipeline m_gbufferPipe = VK_NULL_HANDLE;
     VkPipeline m_restirDIPipe = VK_NULL_HANDLE;
+    VkPipeline m_pathtraceSpecPipe = VK_NULL_HANDLE;
     VkPipeline m_pathtracePipe = VK_NULL_HANDLE;
+    VkPipeline m_pathtraceRefPipe = VK_NULL_HANDLE;
+    VkPipeline m_volumetricsPipe = VK_NULL_HANDLE;
     VkPipeline m_restirGIPipe = VK_NULL_HANDLE;
     VkPipeline m_cacheResolvePipe = VK_NULL_HANDLE;
     VkPipeline m_temporalPipe = VK_NULL_HANDLE;

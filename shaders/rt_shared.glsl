@@ -186,6 +186,94 @@ HitSurface traceRayQueryStochastic(vec3 origin, vec3 dir, float tMin, float tMax
     return traceRayQueryEx(origin, dir, tMin, tMax, cullMask, false, rng);
 }
 
+// Lean indirect bounce ray query: skips prevModel/prevVertexAddress motion vectors and tangent vertex fetches (~40% less BW).
+// When forceOpaque is true (bounce >= 1), hardware treats all triangles opaque to avoid software alpha-test stalls.
+HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, uint cullMask, bool forceOpaque) {
+    HitSurface res;
+    res.hit = false;
+    res.t = tMax;
+
+    rayQueryEXT rq;
+    uint rFlags = forceOpaque ? gl_RayFlagsOpaqueEXT : 0u;
+    rayQueryInitializeEXT(rq, uTLAS, rFlags, cullMask, origin, tMin, dir, tMax);
+    if (forceOpaque) {
+        rayQueryProceedEXT(rq);
+    } else {
+        uint zeroRng = 0u;
+        while (rayQueryProceedEXT(rq)) {
+            if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+                uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+                if (passesCandidateHit(ci, pi, cb, false, true, zeroRng)) {
+                    rayQueryConfirmIntersectionEXT(rq);
+                }
+            }
+        }
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        res.hit = true;
+        res.t = rayQueryGetIntersectionTEXT(rq, true);
+
+        uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+
+        InstanceGPU inst = instances[instIdx];
+        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+        IndexBuffer ib = IndexBuffer(inst.indexAddress);
+
+        uint i0 = ib.i[primIdx * 3u + 0u];
+        uint i1 = ib.i[primIdx * 3u + 1u];
+        uint i2 = ib.i[primIdx * 3u + 2u];
+
+        VertexGPU v0 = vb.v[i0];
+        VertexGPU v1 = vb.v[i1];
+        VertexGPU v2 = vb.v[i2];
+
+        vec3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
+        vec3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
+        vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
+
+        vec3 edgeCross = cross(v1.position - v0.position, v2.position - v0.position);
+        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-12) ? normalize(edgeCross) : vec3(0.0, 1.0, 0.0);
+        vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
+
+        mat3 m3 = mat3(inst.model);
+        mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
+        res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+        res.prevWorldPos = res.pos;
+        res.geomN = normalize(normMat * localGeomN);
+        res.normal = normalize(normMat * localN);
+        res.uv = uv;
+        res.color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
+        res.materialId = inst.materialId;
+        res.entityId = inst.entityId;
+        res.isDynamic = (inst.flags & 2u) != 0u;
+
+        res.frontFace = (dot(res.geomN, dir) < 0.0);
+        if (!res.frontFace) {
+            res.geomN = -res.geomN;
+            res.normal = -res.normal;
+        }
+        if (dot(res.normal, res.geomN) < 0.0) {
+            res.normal = -res.normal;
+        }
+        buildONB(res.normal, res.tangent, res.bitangent);
+    }
+    return res;
+}
+
+bool traceShadowOpaque(vec3 origin, vec3 dir, float maxDist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0x02u, origin, 0.0015, dir, maxDist);
+    rayQueryProceedEXT(rq);
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
 bool traceShadow(vec3 origin, vec3 dir, float maxDist) {
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT,

@@ -168,8 +168,8 @@ GIReservoirGPU runSpatialGIReuse(
         bool hasSample = false;
         bool pickedNeighbor = false;
         bool cIsSky = (uint(rCanon.meta.w + 0.5) & 1u) != 0u;
-        // Exact per-neighbor visibility on BOTH Pass 0 and Pass 1 eliminates shadow-boundary blotches & occluded black-hole zeroing
-        bool fastPrePass = false;
+        // Under DLSS-RR, defer visibility to 1 exact shadow ray on the winning candidate (cuts 6 shadow rays -> 1 -> ~3x faster!)
+        bool fastPrePass = isDlssRR;
 
         for (int i = 0; i < qCount; ++i) {
             GIReservoirGPU qr = qResArr[i];
