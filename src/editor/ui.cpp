@@ -35,15 +35,13 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
 
     ImGui::Separator();
 
-    // 1. Real-Time / Reference Mode Toggle
+    // 1. Real-Time / Reference Mode Toggle (routed via EngineActions)
     const f32 btnW = 132.0f;
     if (isRealtime) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.50f, 0.82f, 1.0f));
     if (ImGui::Button("Real-Time", ImVec2(btnW, 28.0f))) {
         if (!isRealtime) {
-            settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+            actions.setRenderMode = 1;
             if (!debugMode) settings.debugView = DebugViewMode::Beauty;
-            camera.autoExposure = false;
-            renderer.resetCacheAndExposure(camera.computeManualEV100());
         }
     }
     if (isRealtime) ImGui::PopStyleColor();
@@ -53,10 +51,8 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
     if (!isRealtime) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.48f, 0.14f, 1.0f));
     if (ImGui::Button("Reference", ImVec2(btnW, 28.0f))) {
         if (isRealtime) {
-            settings.applyUnbiasedReferencePreset();
+            actions.setRenderMode = 0;
             if (!debugMode) settings.debugView = DebugViewMode::Beauty;
-            camera.autoExposure = false;
-            renderer.resetCacheAndExposure(camera.computeManualEV100());
         }
     }
     if (!isRealtime) ImGui::PopStyleColor();
@@ -173,10 +169,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
                       : (settings.upscalerMode == UpscalerMode::DLSS_SR && renderer.isDlssSRAvailable()) ? 1 : 0;
             ImGui::SetNextItemWidth(fullW);
             if (ImGui::Combo("##UpscalerMode", &upIdx, upOpts, 3)) {
-                if (upIdx == 2 && renderer.isDlssRRAvailable()) settings.upscalerMode = UpscalerMode::DLSS_RR;
-                else if (upIdx == 1 && renderer.isDlssSRAvailable()) settings.upscalerMode = UpscalerMode::DLSS_SR;
-                else settings.upscalerMode = UpscalerMode::NativeTSR;
-                renderer.resetCacheAndExposure(camera.computeManualEV100());
+                actions.setUpscalerMode = upIdx;
             }
         }
 

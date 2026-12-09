@@ -190,13 +190,28 @@ bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vec
         std::error_code ec;
         std::filesystem::create_directories(cacheDir, ec);
         std::filesystem::path tmpPath = cachePath;
-        tmpPath += ".tmp";
+        tmpPath += "." + std::to_string(reinterpret_cast<std::uintptr_t>(&outSpirv)) + ".tmp";
         std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
         if (ofs) {
             ofs.write(reinterpret_cast<const char*>(outSpirv.data()),
                       static_cast<std::streamsize>(outSpirv.size() * sizeof(u32)));
             ofs.close();
             std::filesystem::rename(tmpPath, cachePath, ec);
+            if (ec) {
+                std::filesystem::remove(tmpPath, ec);
+            }
+        }
+        // Prune stale older .spv hashes for this shader so .cache/ stays clean
+        const std::string prefix = filename + ".";
+        for (const auto& entry : std::filesystem::directory_iterator(cacheDir, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            std::string ename = entry.path().filename().string();
+            if (ename.size() > prefix.size() + 4 &&
+                ename.compare(0, prefix.size(), prefix) == 0 &&
+                ename.compare(ename.size() - 4, 4, ".spv") == 0 &&
+                entry.path() != cachePath) {
+                std::filesystem::remove(entry.path(), ec);
+            }
         }
     }
     return !outSpirv.empty();

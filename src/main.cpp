@@ -796,6 +796,24 @@ int main(int argc, char** argv) {
 
         controller.update(window, camera, scene, physics, dt, actions);
 
+        if (actions.setRenderMode >= 0) {
+            if (actions.setRenderMode == 1) {
+                UpscalerMode prevUp = settings.upscalerMode;
+                settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+                settings.upscalerMode = prevUp;
+                if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
+            } else {
+                settings.applyUnbiasedReferencePreset();
+            }
+            camera.autoExposure = false;
+            renderer.resetCacheAndExposure(camera.computeManualEV100());
+        }
+        if (actions.setUpscalerMode >= 0) {
+            if (actions.setUpscalerMode == 2 && renderer.isDlssRRAvailable()) settings.upscalerMode = UpscalerMode::DLSS_RR;
+            else if (actions.setUpscalerMode == 1 && renderer.isDlssSRAvailable()) settings.upscalerMode = UpscalerMode::DLSS_SR;
+            else settings.upscalerMode = UpscalerMode::NativeTSR;
+            renderer.resetCacheAndExposure(camera.computeManualEV100());
+        }
         if (actions.exitPlayMode && controller.playMode) {
             if (controller.character.active) scene.setCharacterVisible(controller.character.skeletonId, true);
             controller.exitPlayMode(window, camera);

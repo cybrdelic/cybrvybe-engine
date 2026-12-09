@@ -24,6 +24,8 @@ struct EngineActions {
     bool setCameraMode = false;
     CameraMode targetCameraMode = CameraMode::Orbit;
     int applyPresetIdx = -1;
+    int setRenderMode = -1;   // -1 = unchanged, 0 = Reference, 1 = Real-Time
+    int setUpscalerMode = -1; // -1 = unchanged, 0 = NativeTSR, 1 = DLSS_SR, 2 = DLSS_RR
     bool autofocus = false;
 };
 
