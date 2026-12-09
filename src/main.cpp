@@ -796,6 +796,23 @@ int main(int argc, char** argv) {
 
         controller.update(window, camera, scene, physics, dt, actions);
 
+        if (actions.exitPlayMode && controller.playMode) {
+            if (controller.character.active) scene.setCharacterVisible(controller.character.skeletonId, true);
+            controller.exitPlayMode(window, camera);
+        }
+        if (actions.applyPresetIdx >= 0) {
+            const auto& presets = scene.environment().cameraPresets;
+            if (actions.applyPresetIdx < static_cast<int>(presets.size())) {
+                camera.applyCameraPreset(presets[actions.applyPresetIdx]);
+                renderer.resetAccumulation();
+                renderer.requestDlssReset();
+            }
+        }
+        if (actions.setCameraMode) {
+            camera.setMode(actions.targetCameraMode);
+            controller.droneCursorLocked = false;
+            glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        }
         if (actions.togglePlayCharacter) {
             if (controller.playMode) {
                 if (controller.character.active) scene.setCharacterVisible(controller.character.skeletonId, true);
@@ -839,7 +856,9 @@ int main(int argc, char** argv) {
             camera.applySceneDefaults(scene.environment());
             camera.autoExposure = false;
             if (settings.restirDIEnabled) {
+                UpscalerMode prevUpscaler = settings.upscalerMode;
                 settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+                settings.upscalerMode = prevUpscaler;
                 if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
             } else {
                 settings.applyUnbiasedReferencePreset();
@@ -881,6 +900,8 @@ int main(int argc, char** argv) {
         });
 
         if (actions.captureScreenshot) {
+            std::error_code ec;
+            std::filesystem::create_directories("renders", ec);
             std::string path = "renders/capture_" + std::to_string(screenshotCounter++) + ".png";
             renderer.captureOutputPNG(path);
         }

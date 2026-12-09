@@ -1117,12 +1117,12 @@ void main() {
         if (hasDiffuse) {
             // Under DLSS-RR:
             //   - Opaque static surfaces: 1-SPP into single non-persistent wide-ring RIS (40+ FPS, 0 clouds, 0 dark-alcove white boiling)
-            //   - Dynamic character limbs: 2-SPP into dynamic-only wide-ring RIS (0 limb boiling in bright or dark alcoves)
-            //   - Folded backlit cloth & foliage: 2-SPP stratified direct average (bypassing spatial RIS so curved folds never flicker!)
+            //   - Dynamic character limbs & folded cloth: 2-SPP (0 limb boiling & 0 backlit curtain fold flicker)
+            //   - Thin foliage/canopy (mat.flags > 0.20): 1-SPP direct GI (bypasses spatial RIS cleanly without doubling Jungle Ruins leaf rays!)
             bool isDynPix = (gmot.z < 0.0);
             bool directClothFoliage = isDlssRR && !isDynPix && (isCloth || mat.flags > 0.20);
             bool pixelUseRestirGI = useRestirGI && !directClothFoliage;
-            int nGiRays = (isDlssRR && (isDynPix || directClothFoliage)) ? 2 : 1;
+            int nGiRays = (isDlssRR && (isDynPix || isCloth)) ? 2 : 1;
             vec3 giSum = vec3(0.0);
             vec3 roughSpecSum = vec3(0.0);
             float minHitT = 500.0;

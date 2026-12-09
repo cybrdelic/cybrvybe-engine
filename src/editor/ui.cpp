@@ -106,9 +106,8 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
                 bool sel = (i == activeCameraPreset);
                 if (ImGui::Selectable(presets[i].name.c_str(), sel)) {
                     activeCameraPreset = i;
-                    camera.applyCameraPreset(presets[i]);
-                    controller.playMode = false;
-                    renderer.resetAccumulation();
+                    if (controller.playMode) actions.exitPlayMode = true;
+                    actions.applyPresetIdx = i;
                 }
                 if (sel) ImGui::SetItemDefaultFocus();
             }
@@ -168,22 +167,40 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             renderer.resetAccumulation();
         }
 
-        // Camera Rig quick switch
-        auto rigBtn = [&](const char* label, CameraMode m, bool playVal) {
+        if (isRealtime) {
+            const char* upOpts[] = {"Native TSR", "DLSS-SR", "DLSS-RR"};
+            int upIdx = (settings.upscalerMode == UpscalerMode::DLSS_RR && renderer.isDlssRRAvailable()) ? 2
+                      : (settings.upscalerMode == UpscalerMode::DLSS_SR && renderer.isDlssSRAvailable()) ? 1 : 0;
+            ImGui::SetNextItemWidth(fullW);
+            if (ImGui::Combo("##UpscalerMode", &upIdx, upOpts, 3)) {
+                if (upIdx == 2 && renderer.isDlssRRAvailable()) settings.upscalerMode = UpscalerMode::DLSS_RR;
+                else if (upIdx == 1 && renderer.isDlssSRAvailable()) settings.upscalerMode = UpscalerMode::DLSS_SR;
+                else settings.upscalerMode = UpscalerMode::NativeTSR;
+                renderer.resetCacheAndExposure(camera.computeManualEV100());
+            }
+        }
+
+        // Camera Rig quick switch (properly spawns character & updates cursor lock via EngineActions)
+        auto rigBtn = [&](const char* label, CameraMode m) {
             bool active = (camera.mode == m);
             if (active) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.48f, 0.78f, 1.0f));
             if (ImGui::Button(label)) {
-                camera.setMode(m);
-                controller.playMode = playVal;
+                if (m == CameraMode::Play) {
+                    if (!controller.playMode) actions.togglePlayCharacter = true;
+                } else {
+                    if (controller.playMode) actions.exitPlayMode = true;
+                    actions.setCameraMode = true;
+                    actions.targetCameraMode = m;
+                }
                 renderer.resetAccumulation();
             }
             if (active) ImGui::PopStyleColor();
         };
-        rigBtn("Orbit [F1]", CameraMode::Orbit, false);
+        rigBtn("Orbit [F1]", CameraMode::Orbit);
         ImGui::SameLine();
-        rigBtn("Drone [F2]", CameraMode::Drone, false);
+        rigBtn("Drone [F2]", CameraMode::Drone);
         ImGui::SameLine();
-        rigBtn("Play [F3]",  CameraMode::Play,  true);
+        rigBtn("Play [F3]",  CameraMode::Play);
 
         if (ImGui::Button("Reload Shaders [F5]")) actions.reloadShaders = true;
         ImGui::SameLine();

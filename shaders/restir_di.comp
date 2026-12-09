@@ -213,8 +213,20 @@ void main() {
                             vec3 dummyDir; float dummyDist;
                             float pHatPrev = evalLocalTargetFast(surf, posDepth.xyz, geomN, V,
                                                                  prevR.lightPosType, prevR.radianceW.rgb, dummyDir, dummyDist);
+                            vec3 preMergePos = r.lightPosType.xyz;
                             mergeReservoir(r, prevR, pHatPrev, seed);
                             r.radianceW.w = (r.pHat > 1e-6 && r.M > 0u) ? (r.wSum / (float(r.M) * r.pHat)) : 0.0;
+                            // Validate visibility when temporal sample wins on moving/dynamic geometry (prevents emissive light leaking)
+                            bool pickedPrev = (r.radianceW.w > 0.0) && (distance(r.lightPosType.xyz, preMergePos) > 1e-4);
+                            if (pickedPrev && mot.z < 0.0) {
+                                vec3 tDir; float tDist;
+                                evalLocalTargetFast(surf, posDepth.xyz, geomN, V, r.lightPosType, r.radianceW.rgb, tDir, tDist);
+                                if (!traceShadow(offsetPos, tDir, max(0.02, tDist - 0.02))) {
+                                    r.lightPosType = vec4(0.0);
+                                    r.wSum = 0.0;
+                                    r.radianceW.w = 0.0;
+                                }
+                            }
                         }
                     }
                 }
@@ -233,12 +245,15 @@ void main() {
             uint origType = uint(r.lightPosType.w + 0.5);
             vec3 origPos = r.lightPosType.xyz;
 
+            bool isDynPix = (mot.z < 0.0);
             for (int n = 0; n < 4; ++n) {
                 vec2 offs = (rand02(seed) * 2.0 - 1.0) * 10.0;
                 ivec2 q = px + ivec2(round(offs));
                 if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
                 if (q == px) continue;
 
+                vec4 qMot = imageLoad(uMotionId, q);
+                if ((qMot.z < 0.0) != isDynPix) continue;
                 vec4 qGeom = imageLoad(uGGeomNormal, q);
                 if (dot(geomN, qGeom.xyz) < 0.84) continue;
                 vec4 qPos = imageLoad(uGPosDepth, q);

@@ -7,6 +7,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 layout(set = 1, binding = 1, rgba16f) uniform readonly image2D uAlbedo;
 layout(set = 1, binding = 7, rgba16f) uniform readonly image2D uDenoisePong;
 layout(set = 1, binding = 20, rgba16f) uniform readonly image2D uSpecPong;
+layout(set = 1, binding = 30) uniform sampler2D uDlssOutputSampler;
 
 shared float sWeightedLogLum[256];
 shared float sWeights[256];
@@ -15,17 +16,20 @@ void main() {
     uint lid = gl_LocalInvocationIndex;
     ivec2 coord = ivec2(gl_LocalInvocationID.xy);
 
-    ivec2 px = ivec2(
-        int((float(coord.x) + 0.5) / 16.0 * float(uSettings.width)),
-        int((float(coord.y) + 0.5) / 16.0 * float(uSettings.height))
-    );
-    px = clamp(px, ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
-
+    vec2 sampleUv = (vec2(coord) + 0.5) / 16.0;
     float preLMax = max(1.0, 1.2 * exp2(uSettings.exposureEV100));
-    vec3 rad = imageLoad(uDenoisePong, px).rgb * preLMax;
-    vec3 spec = imageLoad(uSpecPong, px).rgb * preLMax;
-    vec3 alb = imageLoad(uAlbedo, px).rgb;
-    float lum = clamp(luminance(rad * alb + spec), 1e-3, 1e5);
+    float lum;
+    if ((uSettings.flags & RF_DLSS_RR) != 0u) {
+        vec3 dlssHDR = max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb) * preLMax;
+        lum = clamp(luminance(dlssHDR), 1e-3, 1e5);
+    } else {
+        ivec2 px = clamp(ivec2(sampleUv * vec2(uSettings.width, uSettings.height)),
+                         ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+        vec3 rad = imageLoad(uDenoisePong, px).rgb * preLMax;
+        vec3 spec = imageLoad(uSpecPong, px).rgb * preLMax;
+        vec3 alb = imageLoad(uAlbedo, px).rgb;
+        lum = clamp(luminance(rad * alb + spec), 1e-3, 1e5);
+    }
 
     vec2 centered = (vec2(coord) + 0.5) / 16.0 - 0.5;
     float w = exp(-dot(centered, centered) * 3.5);

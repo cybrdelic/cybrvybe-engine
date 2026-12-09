@@ -186,6 +186,7 @@ public:
     bool reloadShaders();
 
     void resetAccumulation();
+    void requestDlssReset() { m_dlssNeedsReset = true; }
     void resetCacheAndExposure(f32 initialEV100);
     u32 accumFrameCount() const { return m_accumFrameCount; }
 

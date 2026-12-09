@@ -32,14 +32,17 @@ void main() {
     HitSurface hit = traceRayQuery(ro, rd, 0.0012, 500.0, 0x01u);
 
     if (!hit.hit) {
-        vec4 prevClip = uCam.prevViewProj * vec4(ro + rd * 200.0, 1.0);
-        vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+        // Infinite-sky rotation-only motion vector (zero fake translation parallax; guard behind-camera w <= 0)
+        vec4 prevClip = uCam.prevViewProj * vec4(uCam.prevPosition.xyz + rd * 1000.0, 1.0);
+        vec2 skyMv = (prevClip.w > 1e-4)
+            ? (uv - ((prevClip.xy / prevClip.w) * 0.5 + 0.5))
+            : vec2(2.0);
 
         imageStore(uGPosDepth, px, vec4(rd, -1.0));
         imageStore(uNormalDepth, px, vec4(-rd, 1000.0));
         imageStore(uGGeomNormal, px, vec4(-rd, 1.0));
         imageStore(uAlbedo, px, vec4(1.0));
-        imageStore(uMotionId, px, vec4(uv - prevUV, 0.0, 0.0));
+        imageStore(uMotionId, px, vec4(skyMv, 0.0, 0.0));
         return;
     }
 
@@ -73,7 +76,10 @@ void main() {
     vec3 primaryAlbedo = isSpecularLike ? vec3(1.0) : max(vec3(0.002), surf.albedo);
 
     vec4 prevClip = uCam.prevViewProj * vec4(hit.prevWorldPos, 1.0);
-    vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+    // Guard behind-camera projection (prevClip.w <= 0) so fast camera turns emit clean off-screen disocclusion instead of sign-flipped MVs
+    vec2 mv = (prevClip.w > 1e-4)
+        ? (uv - ((prevClip.xy / prevClip.w) * 0.5 + 0.5))
+        : vec2(2.0);
     float prevCamDist = max(1e-4, length(hit.prevWorldPos - uCam.prevPosition.xyz));
     bool objMoved = hit.isDynamic || (dot(hit.pos - hit.prevWorldPos, hit.pos - hit.prevWorldPos) > 1e-8);
     float packedPrevDist = objMoved ? -prevCamDist : prevCamDist;
@@ -82,5 +88,5 @@ void main() {
     imageStore(uNormalDepth, px, vec4(surf.normal, hit.t));
     imageStore(uGGeomNormal, px, vec4(hit.geomN, surf.roughness));
     imageStore(uAlbedo, px, vec4(primaryAlbedo, surf.metallic));
-    imageStore(uMotionId, px, vec4(uv - prevUV, packedPrevDist, packPrimaryHitMeta(hit.materialId, hit.frontFace)));
+    imageStore(uMotionId, px, vec4(mv, packedPrevDist, packPrimaryHitMeta(hit.materialId, hit.frontFace)));
 }

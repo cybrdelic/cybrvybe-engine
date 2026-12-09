@@ -20,6 +20,10 @@ struct EngineActions {
     bool sceneGeometryAdded = false;
     bool toggleFlashlight = false;
     bool togglePlayCharacter = false;
+    bool exitPlayMode = false;
+    bool setCameraMode = false;
+    CameraMode targetCameraMode = CameraMode::Orbit;
+    int applyPresetIdx = -1;
     bool autofocus = false;
 };
 
