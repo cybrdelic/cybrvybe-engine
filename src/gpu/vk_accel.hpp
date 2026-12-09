@@ -14,7 +14,9 @@ struct GpuMeshBLAS {
     GpuBuffer indexBuffer{};
     GpuBuffer blasBuffer{};
     GpuBuffer scratchBuffer{};
+    GpuBuffer ommBuffer{};
     VkAccelerationStructureKHR blas = VK_NULL_HANDLE;
+    VkMicromapEXT omm = VK_NULL_HANDLE;
     VkDeviceAddress blasAddress = 0;
     u32 vertexCount = 0;
     u32 indexCount = 0;
@@ -39,7 +41,7 @@ public:
     const std::vector<GpuMeshBLAS>& meshes() const { return m_meshes; }
 
 private:
-    void buildSingleBLAS(const VkContext& ctx, const MeshData& meshData, GpuMeshBLAS& gpuMesh);
+    void buildSingleBLAS(const VkContext& ctx, const Scene& scene, const MeshData& meshData, i32 singleMatId, GpuMeshBLAS& gpuMesh);
 
     std::vector<GpuMeshBLAS> m_meshes;
     u32 m_syncedTopologyVersion = 0;

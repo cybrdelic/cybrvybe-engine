@@ -11,6 +11,7 @@
 #include <nvsdk_ngx_vk.h>
 #include <nvsdk_ngx_helpers_vk.h>
 #include <nvsdk_ngx_helpers_dlssd_vk.h>
+#include <nvsdk_ngx_helpers_dlssg_vk.h>
 #include <glm/gtc/type_ptr.hpp>
 #ifdef _WIN32
 #include <windows.h>
@@ -106,9 +107,10 @@ std::vector<std::string> DlssContext::queryRequiredInstanceExtensions() {
     std::wstring dataDir = getNgxDataDirectoryW();
     const wchar_t* pathArr[1] = { exeDir.c_str() };
 
-    NVSDK_NGX_Feature features[2] = {
+    NVSDK_NGX_Feature features[3] = {
         NVSDK_NGX_Feature_SuperSampling,
-        NVSDK_NGX_Feature_RayReconstruction
+        NVSDK_NGX_Feature_RayReconstruction,
+        NVSDK_NGX_Feature_FrameGeneration
     };
     for (auto feat : features) {
         NVSDK_NGX_FeatureCommonInfo common{};
@@ -131,9 +133,10 @@ std::vector<std::string> DlssContext::queryRequiredDeviceExtensions(VkInstance i
     std::wstring dataDir = getNgxDataDirectoryW();
     const wchar_t* pathArr[1] = { exeDir.c_str() };
 
-    NVSDK_NGX_Feature features[2] = {
+    NVSDK_NGX_Feature features[3] = {
         NVSDK_NGX_Feature_SuperSampling,
-        NVSDK_NGX_Feature_RayReconstruction
+        NVSDK_NGX_Feature_RayReconstruction,
+        NVSDK_NGX_Feature_FrameGeneration
     };
     for (auto feat : features) {
         NVSDK_NGX_FeatureCommonInfo common{};
@@ -189,10 +192,13 @@ bool DlssContext::init(const VkContext& ctx) {
 
     int srAvail = 0;
     int rrAvail = 0;
+    int fgAvail = 0;
     NVSDK_NGX_Parameter_GetI(m_capParams, NVSDK_NGX_Parameter_SuperSampling_Available, &srAvail);
     NVSDK_NGX_Parameter_GetI(m_capParams, NVSDK_NGX_Parameter_SuperSamplingDenoising_Available, &rrAvail);
+    NVSDK_NGX_Parameter_GetI(m_capParams, NVSDK_NGX_Parameter_FrameGeneration_Available, &fgAvail);
     m_srAvailable = (srAvail != 0);
     m_rrAvailable = (rrAvail != 0);
+    m_fgAvailable = (fgAvail != 0);
 
     res = NVSDK_NGX_VULKAN_AllocateParameters(&m_evalParams);
     if (NVSDK_NGX_FAILED(res) || !m_evalParams) {
@@ -202,11 +208,13 @@ bool DlssContext::init(const VkContext& ctx) {
         NVSDK_NGX_VULKAN_Shutdown1(ctx.device());
         return false;
     }
+    NVSDK_NGX_VULKAN_AllocateParameters(&m_fgEvalParams);
 
     m_initialized = true;
-    AETHER_INFO("DLSS", "NVIDIA NGX Vulkan initialized: DLSS 4.5 SR=%s, DLSS 4.5 RR=%s",
+    AETHER_INFO("DLSS", "NVIDIA NGX Vulkan initialized: DLSS 4.5 SR=%s, DLSS 4.5 RR=%s, DLSS 4 FG=%s",
         m_srAvailable ? "AVAILABLE" : "unavailable",
-        m_rrAvailable ? "AVAILABLE" : "unavailable");
+        m_rrAvailable ? "AVAILABLE" : "unavailable",
+        m_fgAvailable ? "AVAILABLE" : "unavailable");
     return true;
 }
 
@@ -220,9 +228,24 @@ void DlssContext::releaseFeature(const VkContext& ctx) {
     m_renderW = m_renderH = m_outputW = m_outputH = 0;
 }
 
+void DlssContext::releaseFrameGen(const VkContext& ctx) {
+    if (m_fgHandle) {
+        vkDeviceWaitIdle(ctx.device());
+        NVSDK_NGX_VULKAN_ReleaseFeature(m_fgHandle);
+        m_fgHandle = nullptr;
+    }
+    m_fgOutputW = m_fgOutputH = 0;
+    m_fgFormat = VK_FORMAT_UNDEFINED;
+}
+
 void DlssContext::shutdown(const VkContext& ctx) {
     if (!m_initialized) return;
+    releaseFrameGen(ctx);
     releaseFeature(ctx);
+    if (m_fgEvalParams) {
+        NVSDK_NGX_VULKAN_DestroyParameters(m_fgEvalParams);
+        m_fgEvalParams = nullptr;
+    }
     if (m_evalParams) {
         NVSDK_NGX_VULKAN_DestroyParameters(m_evalParams);
         m_evalParams = nullptr;
@@ -235,6 +258,7 @@ void DlssContext::shutdown(const VkContext& ctx) {
     m_initialized = false;
     m_srAvailable = false;
     m_rrAvailable = false;
+    m_fgAvailable = false;
 }
 
 bool DlssContext::ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 renderW, u32 renderH, u32 outputW, u32 outputH) {
@@ -409,6 +433,134 @@ bool DlssContext::evaluateRR(VkCommandBuffer cmd, const DlssRRInputs& in) {
     return true;
 }
 
+bool DlssContext::ensureFrameGen(const VkContext& ctx, u32 renderW, u32 renderH, u32 outputW, u32 outputH, VkFormat backbufferFmt) {
+    if (!m_initialized || !m_fgAvailable || !m_fgEvalParams) return false;
+    if (m_fgHandle && m_fgOutputW == outputW && m_fgOutputH == outputH && m_fgFormat == backbufferFmt) {
+        return true;
+    }
+
+    releaseFrameGen(ctx);
+
+    m_fgEvalParams->Reset();
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_Width, outputW);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_Height, outputH);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_InternalWidth, renderW);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_InternalHeight, renderH);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_DynamicResolution, 1u);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_ResourceAlwaysProvided_Flags,
+        NVSDK_NGX_DLSSG_ResourceFlags_Backbuffer |
+        NVSDK_NGX_DLSSG_ResourceFlags_MVecs |
+        NVSDK_NGX_DLSSG_ResourceFlags_Depth |
+        NVSDK_NGX_DLSSG_ResourceFlags_OutputInterpolated);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_ResourceNeverProvided_Flags,
+        NVSDK_NGX_DLSSG_ResourceFlags_HUDLess |
+        NVSDK_NGX_DLSSG_ResourceFlags_UI |
+        NVSDK_NGX_DLSSG_ResourceFlags_UIAlpha |
+        NVSDK_NGX_DLSSG_ResourceFlags_BidirectionalDistortionField |
+        NVSDK_NGX_DLSSG_ResourceFlags_OutputReal |
+        NVSDK_NGX_DLSSG_ResourceFlags_OutputDisableInterpolation);
+
+    NVSDK_NGX_DLSSG_Create_Params cp{};
+    cp.Width = outputW;
+    cp.Height = outputH;
+    cp.NativeBackbufferFormat = static_cast<unsigned int>(backbufferFmt);
+    cp.RenderWidth = renderW;
+    cp.RenderHeight = renderH;
+    cp.DynamicResolutionScaling = true;
+
+    NVSDK_NGX_Result createRes = NVSDK_NGX_Result_Fail;
+    ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+        createRes = NGX_VK_CREATE_DLSSG(cmd, 1, 1, &m_fgHandle, m_fgEvalParams, &cp);
+    });
+
+    if (NVSDK_NGX_FAILED(createRes) || !m_fgHandle) {
+        AETHER_WARN("DLSS", "Failed to create DLSS 4 Frame Generation feature (%ux%u, fmt=%d): 0x%08X",
+            outputW, outputH, static_cast<int>(backbufferFmt), static_cast<u32>(createRes));
+        m_fgHandle = nullptr;
+        return false;
+    }
+
+    m_fgOutputW = outputW;
+    m_fgOutputH = outputH;
+    m_fgFormat = backbufferFmt;
+    AETHER_INFO("DLSS", "Created DLSS 4 Frame Generation feature (%ux%u, 2x AI Optical Flow + Transformer)", outputW, outputH);
+    return true;
+}
+
+bool DlssContext::evaluateFG(VkCommandBuffer cmd, const DlssFGInputs& in) {
+    if (!m_fgHandle || !m_fgEvalParams) return false;
+    if (!in.backbuffer || !in.outputInterp || !in.depth || !in.motionVectors) return false;
+
+    NVSDK_NGX_Resource_VK resBack   = makeNgxImageRes(*in.backbuffer, false);
+    NVSDK_NGX_Resource_VK resDepth  = makeNgxImageRes(*in.depth, false);
+    NVSDK_NGX_Resource_VK resMV     = makeNgxImageRes(*in.motionVectors, false);
+    NVSDK_NGX_Resource_VK resInterp = makeNgxImageRes(*in.outputInterp, true);
+
+    NVSDK_NGX_VK_DLSSG_Eval_Params ep{};
+    ep.pBackbuffer = &resBack;
+    ep.pDepth = &resDepth;
+    ep.pMVecs = &resMV;
+    ep.pOutputInterpFrame = &resInterp;
+
+    NVSDK_NGX_DLSSG_Opt_Eval_Params opt{};
+    opt.multiFrameCount = 1;
+    opt.multiFrameIndex = 1;
+
+    glm::mat4 ident(1.0f);
+    std::memcpy(opt.cameraViewToClip, glm::value_ptr(in.viewToClip), sizeof(opt.cameraViewToClip));
+    std::memcpy(opt.clipToCameraView, glm::value_ptr(in.clipToView), sizeof(opt.clipToCameraView));
+    std::memcpy(opt.clipToLensClip,   glm::value_ptr(ident),         sizeof(opt.clipToLensClip));
+    std::memcpy(opt.clipToPrevClip,   glm::value_ptr(in.clipToPrevClip), sizeof(opt.clipToPrevClip));
+    std::memcpy(opt.prevClipToClip,   glm::value_ptr(in.prevClipToClip), sizeof(opt.prevClipToClip));
+
+    const f32 invRW = 1.0f / static_cast<f32>(std::max(1u, in.renderWidth));
+    const f32 invRH = 1.0f / static_cast<f32>(std::max(1u, in.renderHeight));
+    opt.jitterOffset[0] = in.jitterOffsetX * 2.0f * invRW;
+    opt.jitterOffset[1] = in.jitterOffsetY * 2.0f * invRH;
+    opt.mvecScale[0] = invRW;
+    opt.mvecScale[1] = invRH;
+    opt.cameraPinholeOffset[0] = 0.0f;
+    opt.cameraPinholeOffset[1] = 0.0f;
+    opt.cameraPos[0] = in.camPos.x; opt.cameraPos[1] = in.camPos.y; opt.cameraPos[2] = in.camPos.z;
+    opt.cameraUp[0]  = in.camUp.x;  opt.cameraUp[1]  = in.camUp.y;  opt.cameraUp[2]  = in.camUp.z;
+    opt.cameraRight[0] = in.camRight.x; opt.cameraRight[1] = in.camRight.y; opt.cameraRight[2] = in.camRight.z;
+    opt.cameraFwd[0] = in.camFwd.x; opt.cameraFwd[1] = in.camFwd.y; opt.cameraFwd[2] = in.camFwd.z;
+    opt.cameraNear = in.camNear;
+    opt.cameraFar = in.camFar;
+    opt.cameraFOV = in.camFovRad;
+    opt.cameraAspectRatio = in.camAspect;
+    opt.colorBuffersHDR = false;
+    opt.depthInverted = false;
+    opt.cameraMotionIncluded = true;
+    opt.reset = in.reset;
+    opt.automodeOverrideReset = false;
+    opt.notRenderingGameFrames = false;
+    opt.orthoProjection = false;
+    opt.motionVectorsInvalidValue = 0.0f;
+    opt.motionVectorsDilated = false;
+    opt.menuDetectionEnabled = false;
+
+    opt.mvecsSubrectBase = { 0, 0 };
+    opt.mvecsSubrectSize = { in.renderWidth, in.renderHeight };
+    opt.depthSubrectBase = { 0, 0 };
+    opt.depthSubrectSize = { in.renderWidth, in.renderHeight };
+    opt.backbufferSubrectBase = { 0, 0 };
+    opt.backbufferSubrectSize = { in.outputWidth, in.outputHeight };
+    opt.outputInterpSubrectBase = { 0, 0 };
+    opt.outputInterpSubrectSize = { in.outputWidth, in.outputHeight };
+
+    NVSDK_NGX_Parameter_SetULL(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, in.frameId);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_InternalWidth, in.renderWidth);
+    NVSDK_NGX_Parameter_SetUI(m_fgEvalParams, NVSDK_NGX_DLSSG_Parameter_InternalHeight, in.renderHeight);
+
+    NVSDK_NGX_Result r = NGX_VK_EVALUATE_DLSSG(cmd, m_fgHandle, m_fgEvalParams, &ep, &opt);
+    if (NVSDK_NGX_FAILED(r)) {
+        AETHER_WARN("DLSS", "DLSS-G evaluate failed (0x%08X)", static_cast<u32>(r));
+        return false;
+    }
+    return true;
+}
+
 #else
 
 std::vector<std::string> DlssContext::queryRequiredInstanceExtensions() { return {}; }
@@ -417,8 +569,11 @@ bool DlssContext::init(const VkContext&) { return false; }
 void DlssContext::shutdown(const VkContext&) {}
 bool DlssContext::ensureFeature(const VkContext&, UpscalerMode, u32, u32, u32, u32) { return false; }
 void DlssContext::releaseFeature(const VkContext&) {}
+bool DlssContext::ensureFrameGen(const VkContext&, u32, u32, u32, u32, VkFormat) { return false; }
+void DlssContext::releaseFrameGen(const VkContext&) {}
 bool DlssContext::evaluateSR(VkCommandBuffer, const DlssSRInputs&) { return false; }
 bool DlssContext::evaluateRR(VkCommandBuffer, const DlssRRInputs&) { return false; }
+bool DlssContext::evaluateFG(VkCommandBuffer, const DlssFGInputs&) { return false; }
 
 #endif
 

@@ -26,6 +26,7 @@ struct EngineActions {
     int applyPresetIdx = -1;
     int setRenderMode = -1;   // -1 = unchanged, 0 = Reference, 1 = Real-Time
     int setUpscalerMode = -1; // -1 = unchanged, 0 = NativeTSR, 1 = DLSS_SR, 2 = DLSS_RR
+    int setFrameGen = -1;     // -1 = unchanged, 0 = off, 1 = on
     f32 setRenderScale = -1.0f;
     bool autofocus = false;
 };

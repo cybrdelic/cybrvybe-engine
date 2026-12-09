@@ -204,16 +204,49 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
         return false;
     }
 
-    // Query AS properties for minAccelerationStructureScratchOffsetAlignment
+    // Query available device extensions on chosen GPU
+    uint32_t devExtCount = 0;
+    vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &devExtCount, nullptr);
+    std::vector<VkExtensionProperties> availDevExts(devExtCount);
+    vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &devExtCount, availDevExts.data());
+    auto hasChosenDevExt = [&](const char* name) {
+        for (const auto& ep : availDevExts) {
+            if (std::strcmp(ep.extensionName, name) == 0) return true;
+        }
+        return false;
+    };
+
+    // Query AS + optional Ada Hardware Opacity Micromap properties
+    VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    if (hasChosenDevExt(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME)) {
+        asProps.pNext = &ommProps;
+    }
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
     props2.pNext = &asProps;
     vkGetPhysicalDeviceProperties2(m_physicalDevice, &props2);
     m_minScratchAlignment = std::max(128u, asProps.minAccelerationStructureScratchOffsetAlignment);
 
+    // Check optional Hardware Opacity Micromap feature support (RTX 40-series Ada+ RT Cores)
+    VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
+    if (hasChosenDevExt(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME)) {
+        VkPhysicalDeviceOpacityMicromapFeaturesEXT availOmm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
+        VkPhysicalDeviceFeatures2 checkFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        checkFeat2.pNext = &availOmm;
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &checkFeat2);
+        if (availOmm.micromap == VK_TRUE && ommProps.maxOpacity4StateSubdivisionLevel >= 3u) {
+            m_supportsOpacityMicromap = true;
+            m_maxOmm4StateSubdiv = ommProps.maxOpacity4StateSubdivisionLevel;
+            ommFeat.micromap = VK_TRUE;
+        }
+    }
+
     // Feature chain
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     rayQueryFeat.rayQuery = VK_TRUE;
+    if (m_supportsOpacityMicromap) {
+        rayQueryFeat.pNext = &ommFeat;
+    }
 
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
     asFeat.accelerationStructure = VK_TRUE;
@@ -258,25 +291,21 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     if (!headless) {
         deviceExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     }
+    if (m_supportsOpacityMicromap) {
+        deviceExts.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+    }
 
     // Append optional NVIDIA NGX / DLSS required device extensions if supported by the chosen GPU
     std::vector<std::string> ngxDevExtStorage = DlssContext::queryRequiredDeviceExtensions(m_instance, m_physicalDevice);
     if (!ngxDevExtStorage.empty()) {
-        uint32_t devExtCount = 0;
-        vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &devExtCount, nullptr);
-        std::vector<VkExtensionProperties> availDevExts(devExtCount);
-        vkEnumerateDeviceExtensionProperties(m_physicalDevice, nullptr, &devExtCount, availDevExts.data());
         for (const auto& req : ngxDevExtStorage) {
             bool already = false;
             for (const char* e : deviceExts) {
                 if (std::strcmp(e, req.c_str()) == 0) { already = true; break; }
             }
             if (already) continue;
-            for (const auto& ep : availDevExts) {
-                if (std::strcmp(ep.extensionName, req.c_str()) == 0) {
-                    deviceExts.push_back(req.c_str());
-                    break;
-                }
+            if (hasChosenDevExt(req.c_str())) {
+                deviceExts.push_back(req.c_str());
             }
         }
     }
@@ -290,6 +319,12 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
 
     AETHER_CHECK_VK(vkCreateDevice(m_physicalDevice, &dci, nullptr, &m_device));
     volkLoadDevice(m_device);
+    if (m_supportsOpacityMicromap && (!vkCreateMicromapEXT || !vkDestroyMicromapEXT || !vkCmdBuildMicromapsEXT || !vkGetMicromapBuildSizesEXT)) {
+        m_supportsOpacityMicromap = false;
+    }
+    if (m_supportsOpacityMicromap) {
+        AETHER_INFO("Vulkan", "Ada Hardware Opacity Micromaps (VK_EXT_opacity_micromap) enabled (max 4-state subdiv=%u)", m_maxOmm4StateSubdiv);
+    }
     vkGetDeviceQueue(m_device, m_graphicsFamily, 0, &m_graphicsQueue);
 
     // VMA Allocator with BDA + dynamic volk pointers

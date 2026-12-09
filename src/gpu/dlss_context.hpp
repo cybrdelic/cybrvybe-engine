@@ -51,6 +51,33 @@ struct DlssRRInputs {
     bool reset = false;
 };
 
+struct DlssFGInputs {
+    const GpuImage* backbuffer = nullptr;     // tonemapped HUD-less scene frame (outputW x outputH)
+    const GpuImage* outputInterp = nullptr;   // AI-interpolated output frame (outputW x outputH, storage)
+    const GpuImage* depth = nullptr;          // HW [0,1] depth (renderW x renderH, R32F)
+    const GpuImage* motionVectors = nullptr;  // pixel-space curr->prev MVs (renderW x renderH, RG16F)
+    u32 renderWidth = 0;
+    u32 renderHeight = 0;
+    u32 outputWidth = 0;
+    u32 outputHeight = 0;
+    glm::mat4 viewToClip{1.0f};               // unjittered projection
+    glm::mat4 clipToView{1.0f};
+    glm::mat4 clipToPrevClip{1.0f};
+    glm::mat4 prevClipToClip{1.0f};
+    glm::vec3 camPos{0.0f};
+    glm::vec3 camUp{0.0f, 1.0f, 0.0f};
+    glm::vec3 camRight{1.0f, 0.0f, 0.0f};
+    glm::vec3 camFwd{0.0f, 0.0f, -1.0f};
+    f32 camNear = 0.05f;
+    f32 camFar = 500.0f;
+    f32 camFovRad = 0.8f;
+    f32 camAspect = 16.0f / 9.0f;
+    f32 jitterOffsetX = 0.0f;
+    f32 jitterOffsetY = 0.0f;
+    u64 frameId = 0;
+    bool reset = false;
+};
+
 class DlssContext {
 public:
     static std::vector<std::string> queryRequiredInstanceExtensions();
@@ -62,31 +89,43 @@ public:
     bool ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 renderW, u32 renderH, u32 outputW, u32 outputH);
     void releaseFeature(const VkContext& ctx);
 
+    bool ensureFrameGen(const VkContext& ctx, u32 renderW, u32 renderH, u32 outputW, u32 outputH, VkFormat backbufferFmt);
+    void releaseFrameGen(const VkContext& ctx);
+
     bool evaluateSR(VkCommandBuffer cmd, const DlssSRInputs& in);
     bool evaluateRR(VkCommandBuffer cmd, const DlssRRInputs& in);
+    bool evaluateFG(VkCommandBuffer cmd, const DlssFGInputs& in);
 
     bool isInitialized() const { return m_initialized; }
     bool isSRAvailable() const { return m_srAvailable; }
     bool isRRAvailable() const { return m_rrAvailable; }
+    bool isFGAvailable() const { return m_fgAvailable; }
     bool isFeatureReady(UpscalerMode mode) const {
         return m_featureHandle != nullptr && m_activeMode == mode;
     }
+    bool isFGReady() const { return m_fgHandle != nullptr; }
     UpscalerMode activeMode() const { return m_activeMode; }
 
 private:
     bool m_initialized = false;
     bool m_srAvailable = false;
     bool m_rrAvailable = false;
+    bool m_fgAvailable = false;
 
     NVSDK_NGX_Parameter* m_capParams = nullptr;
     NVSDK_NGX_Parameter* m_evalParams = nullptr;
+    NVSDK_NGX_Parameter* m_fgEvalParams = nullptr;
     NVSDK_NGX_Handle*    m_featureHandle = nullptr;
+    NVSDK_NGX_Handle*    m_fgHandle = nullptr;
 
     UpscalerMode m_activeMode = UpscalerMode::NativeTSR;
     u32 m_renderW = 0;
     u32 m_renderH = 0;
     u32 m_outputW = 0;
     u32 m_outputH = 0;
+    u32 m_fgOutputW = 0;
+    u32 m_fgOutputH = 0;
+    VkFormat m_fgFormat = VK_FORMAT_UNDEFINED;
     std::wstring m_appDataDir;
     std::wstring m_exeDir;
 };

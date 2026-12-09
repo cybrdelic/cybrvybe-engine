@@ -63,6 +63,7 @@ struct RendererSettings {
     bool motionBlurEnabled = false;
     bool colorGradingEnabled = false;
     bool hdrOutputEnabled = true;
+    bool dlssFrameGenEnabled = false;
 
     f32 bloomStrength = 0.014f;
     f32 chromaticAberration = 0.0022f;
@@ -141,7 +142,7 @@ struct RendererSettings {
         renderScale = 1.0f;
     }
 
-    void applyInteractiveRealtimePreset(bool dlssRRAvailable, bool dlssSRAvailable) {
+    void applyInteractiveRealtimePreset(bool dlssRRAvailable, bool dlssSRAvailable, bool dlssFGAvailable = false) {
         applyQualityPreset(QualityPreset::Medium);
         offlineReference = false;
         progressiveAccum = false; // never flip DLSS off/on when stopping or starting camera motion
@@ -159,6 +160,7 @@ struct RendererSettings {
             upscalerMode = UpscalerMode::NativeTSR;
             renderScale = 0.58f;
         }
+        dlssFrameGenEnabled = dlssFGAvailable && (upscalerMode != UpscalerMode::NativeTSR);
     }
 
     void applyUnbiasedReferencePreset() {
@@ -169,6 +171,7 @@ struct RendererSettings {
         progressiveAccum = true;
         dynamicResEnabled = false;
         upscalerMode = UpscalerMode::NativeTSR;
+        dlssFrameGenEnabled = false;
         renderScale = 1.0f;
         spp = 1;
         maxBounces = 8;
@@ -216,7 +219,9 @@ public:
     u32 renderHeight() const { return m_renderHeight; }
     bool isDlssSRAvailable() const { return m_dlss.isSRAvailable(); }
     bool isDlssRRAvailable() const { return m_dlss.isRRAvailable(); }
+    bool isDlssFGAvailable() const { return m_dlss.isFGAvailable(); }
     bool isDlssActive() const { return m_dlssActiveThisFrame; }
+    bool isDlssFGActive() const { return m_dlssFGActiveThisFrame && m_dlssFGHasValidInterp; }
     UpscalerMode activeUpscaler() const { return m_dlssActiveThisFrame ? m_dlss.activeMode() : UpscalerMode::NativeTSR; }
 
     static bool runShaderCompileSelfTest();
@@ -242,7 +247,11 @@ private:
     ShaderCompiler m_shaderCompiler;
     DlssContext m_dlss;
     bool m_dlssActiveThisFrame = false;
+    bool m_dlssFGActiveThisFrame = false;
+    bool m_dlssFGHasValidInterp = false;
     bool m_dlssNeedsReset = true;
+    u64 m_dlssFGFrameId = 0;
+    CameraUBO m_lastCamUbo{};
     f32 m_lastFogDensity = 0.0f;
 
     bool m_headless = false;
@@ -329,6 +338,7 @@ private:
     GpuImage m_dlssNormalsRough{};
     GpuImage m_dlssSpecHitDist{};
     GpuImage m_dlssOutput{};
+    GpuImage m_dlssgInterp{};
 
     // Descriptors
     VkDescriptorPool m_descPool = VK_NULL_HANDLE;

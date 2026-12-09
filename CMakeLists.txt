@@ -283,5 +283,19 @@ if (AETHER_DLSS_SDK_DIR)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll"
             "$<TARGET_FILE_DIR:aether_engine>/nvngx_dlssd.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
+            "$<TARGET_FILE_DIR:aether_engine>/nvngx_dlssg.dll"
+    )
+    add_custom_command(TARGET aether_studio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+            "$<TARGET_FILE_DIR:aether_studio>/nvngx_dlss.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll"
+            "$<TARGET_FILE_DIR:aether_studio>/nvngx_dlssd.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
+            "$<TARGET_FILE_DIR:aether_studio>/nvngx_dlssg.dll"
     )
 endif()

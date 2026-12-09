@@ -24,6 +24,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     if (m_frameIndex > 0u && glm::distance(glm::vec3(camUbo.position), glm::vec3(camUbo.prevPosition)) > 1.35f) {
         m_dlssNeedsReset = true;
     }
+    m_lastCamUbo = camUbo;
     std::memcpy(m_cameraUBO.mapped, &camUbo, sizeof(CameraUBO));
     vmaFlushAllocation(m_ctx.allocator(), m_cameraUBO.allocation, 0, sizeof(CameraUBO));
 
@@ -163,6 +164,8 @@ void Renderer::prepareDlssFeature(const RendererSettings& settings) {
                  && (settings.debugView == DebugViewMode::Beauty);
     if (!wantDlss) {
         m_dlssActiveThisFrame = false;
+        m_dlssFGActiveThisFrame = false;
+        m_dlssFGHasValidInterp = false;
         return;
     }
     UpscalerMode prevMode = m_dlss.activeMode();
@@ -174,6 +177,24 @@ void Renderer::prepareDlssFeature(const RendererSettings& settings) {
         }
     } else {
         m_dlssActiveThisFrame = false;
+    }
+
+    bool wantFG = settings.dlssFrameGenEnabled && m_dlssActiveThisFrame && m_dlss.isFGAvailable();
+    if (wantFG) {
+        bool wasFgReady = m_dlss.isFGReady();
+        if (m_dlss.ensureFrameGen(m_ctx, m_renderWidth, m_renderHeight, m_width, m_height, m_outputLDR.format)) {
+            m_dlssFGActiveThisFrame = true;
+            if (!wasFgReady) {
+                m_dlssFGFrameId = 0;
+                m_dlssFGHasValidInterp = false;
+            }
+        } else {
+            m_dlssFGActiveThisFrame = false;
+            m_dlssFGHasValidInterp = false;
+        }
+    } else {
+        m_dlssFGActiveThisFrame = false;
+        m_dlssFGHasValidInterp = false;
     }
 }
 
@@ -527,6 +548,10 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         f32 jitterY = 0.5f - jit.y;
         bool doReset = (m_frameIndex == 0u) || m_dlssNeedsReset;
         m_dlssNeedsReset = false;
+        if (doReset) {
+            m_dlssFGFrameId = 0;
+            m_dlssFGHasValidInterp = false;
+        }
 
         std::vector<PassResourceAccess> dlssAccess = {
             {&m_dlssColor,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
@@ -688,6 +713,64 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             ci.pRegions = &region;
             vkCmdCopyImage2(c, &ci);
         });
+    }
+
+    if (m_dlssFGActiveThisFrame) {
+        auto halton32Fg = [](u32 i) -> glm::vec2 {
+            u32 idx = (i & 31u) + 1u;
+            f32 x = 0.0f, f = 0.5f; u32 n = idx;
+            while (n > 0u) { x += f * static_cast<f32>(n & 1u); n >>= 1u; f *= 0.5f; }
+            f32 y = 0.0f, g = 1.0f / 3.0f; n = idx;
+            while (n > 0u) { y += g * static_cast<f32>(n % 3u); n /= 3u; g /= 3.0f; }
+            return {x, y};
+        };
+        glm::vec2 fgJit = halton32Fg(m_frameIndex);
+        const f32 fgJitX = 0.5f - fgJit.x;
+        const f32 fgJitY = 0.5f - fgJit.y;
+        const bool fgReset = (m_dlssFGFrameId == 0u);
+        const u64 fgFrameId = m_dlssFGFrameId++;
+
+        const glm::mat4 currVP = m_lastCamUbo.proj * m_lastCamUbo.view;
+        const glm::mat4 clipToPrev = m_lastCamUbo.prevViewProj * glm::inverse(currVP);
+        const glm::mat4 prevToClip = currVP * glm::inverse(m_lastCamUbo.prevViewProj);
+        const f32 fovY = 2.0f * std::atan(camera.sensorHeightMm / (2.0f * std::max(10.0f, camera.focalLengthMm)));
+        const f32 aspect = static_cast<f32>(std::max(1u, m_width)) / static_cast<f32>(std::max(1u, m_height));
+
+        m_renderGraph.addPass("NVIDIA_DLSS_FG", {
+            {&m_outputLDR,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
+            {&m_dlssDepth,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
+            {&m_dlssMotion,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_SHADER_READ_BIT},
+            {&m_dlssgInterp, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT}
+        }, [&, fgJitX, fgJitY, fgReset, fgFrameId, clipToPrev, prevToClip, fovY, aspect](VkCommandBuffer c) {
+            DlssFGInputs fg{};
+            fg.backbuffer = &m_outputLDR;
+            fg.outputInterp = &m_dlssgInterp;
+            fg.depth = &m_dlssDepth;
+            fg.motionVectors = &m_dlssMotion;
+            fg.renderWidth = m_renderWidth;
+            fg.renderHeight = m_renderHeight;
+            fg.outputWidth = m_width;
+            fg.outputHeight = m_height;
+            fg.viewToClip = m_lastCamUbo.proj;
+            fg.clipToView = m_lastCamUbo.invProj;
+            fg.clipToPrevClip = clipToPrev;
+            fg.prevClipToClip = prevToClip;
+            fg.camPos = camera.position;
+            fg.camUp = camera.up();
+            fg.camRight = camera.right();
+            fg.camFwd = camera.forward();
+            fg.camNear = 0.05f;
+            fg.camFar = 1000.0f;
+            fg.camFovRad = fovY;
+            fg.camAspect = aspect;
+            fg.jitterOffsetX = fgJitX;
+            fg.jitterOffsetY = fgJitY;
+            fg.frameId = fgFrameId;
+            fg.reset = fgReset;
+            m_dlssFGHasValidInterp = m_dlss.evaluateFG(c, fg) && !fgReset;
+        });
+    } else {
+        m_dlssFGHasValidInterp = false;
     }
 
     m_renderGraph.execute(m_ctx, cmd);
@@ -879,56 +962,61 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
 
     recordComputeGraph(m_cmd, camera, settings);
 
-    VkImage swapImg = m_swapchain.image(imgIndex);
-    transitionImageLayout(m_cmd, m_outputLDR.image, m_outputLDR.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
-    m_outputLDR.currentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    auto recordBlitAndUi = [&](VkCommandBuffer c, GpuImage& srcImg, uint32_t scIdx) {
+        VkImage swapImg = m_swapchain.image(scIdx);
+        transitionImageLayout(c, srcImg.image, srcImg.currentLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+        srcImg.currentLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
-    transitionImageLayout(m_cmd, swapImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        transitionImageLayout(c, swapImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 
-    VkImageBlit2 blit{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = {static_cast<i32>(m_width), static_cast<i32>(m_height), 1};
-    blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.dstOffsets[1] = {static_cast<i32>(m_swapchain.extent().width), static_cast<i32>(m_swapchain.extent().height), 1};
-    VkBlitImageInfo2 blitInfo{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
-    blitInfo.srcImage = m_outputLDR.image;
-    blitInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    blitInfo.dstImage = swapImg;
-    blitInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    blitInfo.regionCount = 1;
-    blitInfo.pRegions = &blit;
-    blitInfo.filter = VK_FILTER_NEAREST;
-    vkCmdBlitImage2(m_cmd, &blitInfo);
+        VkImageBlit2 blit{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {static_cast<i32>(m_width), static_cast<i32>(m_height), 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.dstOffsets[1] = {static_cast<i32>(m_swapchain.extent().width), static_cast<i32>(m_swapchain.extent().height), 1};
+        VkBlitImageInfo2 blitInfo{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+        blitInfo.srcImage = srcImg.image;
+        blitInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        blitInfo.dstImage = swapImg;
+        blitInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        blitInfo.regionCount = 1;
+        blitInfo.pRegions = &blit;
+        blitInfo.filter = VK_FILTER_NEAREST;
+        vkCmdBlitImage2(c, &blitInfo);
 
-    transitionImageLayout(m_cmd, swapImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+        transitionImageLayout(c, swapImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
 
-    if (m_imguiInitialized && drawImGuiOverlay) {
-        VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-        colorAtt.imageView = m_swapchain.imageView(imgIndex);
-        colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        if (m_imguiInitialized && drawImGuiOverlay) {
+            VkRenderingAttachmentInfo colorAtt{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            colorAtt.imageView = m_swapchain.imageView(scIdx);
+            colorAtt.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            colorAtt.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            colorAtt.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 
-        VkRenderingInfo rendInfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
-        rendInfo.renderArea = {{0, 0}, m_swapchain.extent()};
-        rendInfo.layerCount = 1;
-        rendInfo.colorAttachmentCount = 1;
-        rendInfo.pColorAttachments = &colorAtt;
+            VkRenderingInfo rendInfo{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            rendInfo.renderArea = {{0, 0}, m_swapchain.extent()};
+            rendInfo.layerCount = 1;
+            rendInfo.colorAttachmentCount = 1;
+            rendInfo.pColorAttachments = &colorAtt;
 
-        vkCmdBeginRendering(m_cmd, &rendInfo);
-        drawImGuiOverlay(m_cmd);
-        vkCmdEndRendering(m_cmd);
-    }
+            vkCmdBeginRendering(c, &rendInfo);
+            drawImGuiOverlay(c);
+            vkCmdEndRendering(c);
+        }
 
-    transitionImageLayout(m_cmd, swapImg, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, VK_ACCESS_2_NONE);
+        transitionImageLayout(c, swapImg, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, VK_ACCESS_2_NONE);
+    };
+
+    const bool presentDualFG = m_dlssFGActiveThisFrame && m_dlssFGHasValidInterp;
+    recordBlitAndUi(m_cmd, presentDualFG ? m_dlssgInterp : m_outputLDR, imgIndex);
 
     AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
 
@@ -951,7 +1039,33 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     pi.pSwapchains = &sc;
     pi.pImageIndices = &imgIndex;
     VkResult pres = vkQueuePresentKHR(m_ctx.graphicsQueue(), &pi);
-    if (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || swapSuboptimal) {
+    bool needResize = (pres == VK_ERROR_OUT_OF_DATE_KHR || pres == VK_SUBOPTIMAL_KHR || swapSuboptimal);
+
+    // DLSS 4 Frame Generation (2x): immediately present the real frame N right after AI-interpolated frame N-0.5
+    if (presentDualFG && !needResize) {
+        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+        uint32_t imgIndex2 = 0;
+        VkResult acq2 = vkAcquireNextImageKHR(m_ctx.device(), m_swapchain.handle(), UINT64_MAX, m_imgAvailSem, VK_NULL_HANDLE, &imgIndex2);
+        if (acq2 == VK_SUCCESS || acq2 == VK_SUBOPTIMAL_KHR) {
+            AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
+            AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+            VkCommandBufferBeginInfo bi2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi2));
+            recordBlitAndUi(m_cmd, m_outputLDR, imgIndex2);
+            AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+            AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
+            pi.pImageIndices = &imgIndex2;
+            VkResult pres2 = vkQueuePresentKHR(m_ctx.graphicsQueue(), &pi);
+            if (pres2 == VK_ERROR_OUT_OF_DATE_KHR || pres2 == VK_SUBOPTIMAL_KHR || acq2 == VK_SUBOPTIMAL_KHR) {
+                needResize = true;
+            }
+        } else if (acq2 == VK_ERROR_OUT_OF_DATE_KHR) {
+            needResize = true;
+        }
+    }
+
+    if (needResize) {
         int w = 0, h = 0;
         glfwGetFramebufferSize(m_window, &w, &h);
         if (w > 0 && h > 0) resize(static_cast<u32>(w), static_cast<u32>(h));

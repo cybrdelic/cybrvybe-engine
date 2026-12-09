@@ -392,28 +392,34 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
 
         if (capture) {
-            m_ctx.immediateSubmit([&](VkCommandBuffer cmd) {
-                VkImageLayout prev = m_outputLDR.currentLayout;
-                transitionImageLayout(cmd, m_outputLDR.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            auto writeGpuImageToRaw = [&](GpuImage& img) {
+                m_ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+                    VkImageLayout prev = img.currentLayout;
+                    transitionImageLayout(cmd, img.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 
-                VkBufferImageCopy copy{};
-                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-                copy.imageExtent = {m_outputLDR.width, m_outputLDR.height, 1};
-                vkCmdCopyImageToBuffer(cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
+                    VkBufferImageCopy copy{};
+                    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                    copy.imageExtent = {img.width, img.height, 1};
+                    vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
 
-                transitionImageLayout(cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
-                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
-            });
-            vmaInvalidateAllocation(m_ctx.allocator(), readbackAlloc, 0, byteSize);
-            if (isRgba16f) {
-                convertRgba16fToRgba8(static_cast<const u16*>(allocInfo.pMappedData), rgba8Scratch.data(), pxCount);
-                std::fwrite(rgba8Scratch.data(), 1, rgba8Scratch.size(), rawFile);
-            } else {
-                std::fwrite(allocInfo.pMappedData, 1, static_cast<std::size_t>(byteSize), rawFile);
+                    transitionImageLayout(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
+                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+                });
+                vmaInvalidateAllocation(m_ctx.allocator(), readbackAlloc, 0, byteSize);
+                if (isRgba16f) {
+                    convertRgba16fToRgba8(static_cast<const u16*>(allocInfo.pMappedData), rgba8Scratch.data(), pxCount);
+                    std::fwrite(rgba8Scratch.data(), 1, rgba8Scratch.size(), rawFile);
+                } else {
+                    std::fwrite(allocInfo.pMappedData, 1, static_cast<std::size_t>(byteSize), rawFile);
+                }
+            };
+            if (m_dlssFGActiveThisFrame && m_dlssFGHasValidInterp) {
+                writeGpuImageToRaw(m_dlssgInterp);
             }
+            writeGpuImageToRaw(m_outputLDR);
         }
 
         ++m_frameIndex;
@@ -1259,10 +1265,16 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     f64 p95Ms = sortedMs.empty() ? 0.0 : sortedMs[std::min(sortedMs.size() - 1, static_cast<std::size_t>(sortedMs.size() * 0.95))];
     f64 p99Ms = sortedMs.empty() ? 0.0 : sortedMs[std::min(sortedMs.size() - 1, static_cast<std::size_t>(sortedMs.size() * 0.99))];
 
-    AETHER_INFO("Video", "Recorded %u 1-SPP real-time frames [%s] (%ux%u internal -> %ux%u output, scale=%.2f) -> %s",
-        frames, camMotionMode.c_str(), m_renderWidth, m_renderHeight, m_outputLDR.width, m_outputLDR.height, m_activeRenderScale, outRawPath.c_str());
-    AETHER_INFO("Video", "  GPU Frame: avg=%.3f ms (%.1f FPS) | min=%.3f ms | p95=%.3f ms (%.1f FPS) | p99=%.3f ms | max=%.3f ms",
-        avgMs, avgFps, minMs, p95Ms, (p95Ms > 0.01 ? 1000.0 / p95Ms : 0.0), p99Ms, maxMs);
+    AETHER_INFO("Video", "Recorded %u 1-SPP real-time frames [%s] (%ux%u internal -> %ux%u output, scale=%.2f%s) -> %s",
+        frames, camMotionMode.c_str(), m_renderWidth, m_renderHeight, m_outputLDR.width, m_outputLDR.height, m_activeRenderScale,
+        m_dlssFGActiveThisFrame ? ", DLSS-FG 2x" : "", outRawPath.c_str());
+    if (m_dlssFGActiveThisFrame) {
+        AETHER_INFO("Video", "  GPU Frame: avg=%.3f ms (%.1f real FPS -> %.1f FPS w/ DLSS-G 2x) | min=%.3f ms | p95=%.3f ms (%.1f FPS) | max=%.3f ms",
+            avgMs, avgFps, avgFps * 2.0, minMs, p95Ms, (p95Ms > 0.01 ? 1000.0 / p95Ms : 0.0), maxMs);
+    } else {
+        AETHER_INFO("Video", "  GPU Frame: avg=%.3f ms (%.1f FPS) | min=%.3f ms | p95=%.3f ms (%.1f FPS) | p99=%.3f ms | max=%.3f ms",
+            avgMs, avgFps, minMs, p95Ms, (p95Ms > 0.01 ? 1000.0 / p95Ms : 0.0), p99Ms, maxMs);
+    }
     for (std::size_t pi = 0; pi < sumPassMs.size(); ++pi) {
         AETHER_INFO("Video", "    %-16s : %.3f ms", passNames[pi].c_str(), sumPassMs[pi] / denom);
     }

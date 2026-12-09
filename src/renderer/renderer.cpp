@@ -520,7 +520,10 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_dlssNormalsRough = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssSpecHitDist  = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16_SFLOAT, rwStorage);
     m_dlssOutput       = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dlssgInterp      = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssNeedsReset   = true;
+    m_dlssFGFrameId    = 0;
+    m_dlssFGHasValidInterp = false;
 
     VkDeviceSize resBufSz = static_cast<VkDeviceSize>(rw) * rh * sizeof(DIReservoirGPU);
     m_diReservoirCurr = createBuffer(m_ctx, resBufSz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -598,6 +601,7 @@ void Renderer::destroyResolutionImages() {
     destroyImage(m_ctx, m_dlssNormalsRough);
     destroyImage(m_ctx, m_dlssSpecHitDist);
     destroyImage(m_ctx, m_dlssOutput);
+    destroyImage(m_ctx, m_dlssgInterp);
     for (auto& b : m_bloomMips) destroyImage(m_ctx, b);
 }
 

@@ -1,9 +1,212 @@
 #include "gpu/vk_accel.hpp"
 #include "core/log.hpp"
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstring>
+#include <thread>
 
 namespace aether {
+
+namespace {
+
+// Official Vulkan VK_EXT_opacity_micromap bird-curve space-filling barycentric mapping
+u32 barycentricsToOmmCurveIndex(f32 u, f32 v, u32 level) {
+    u = std::clamp(u, 0.0f, 1.0f);
+    v = std::clamp(v, 0.0f, 1.0f);
+    const u32 N = 1u << level;
+    f32 fu = u * static_cast<f32>(N);
+    f32 fv = v * static_cast<f32>(N);
+    u32 iu = static_cast<u32>(fu);
+    u32 iv = static_cast<u32>(fv);
+    f32 uf = fu - static_cast<f32>(iu);
+    f32 vf = fv - static_cast<f32>(iv);
+    if (iu >= N) iu = N - 1u;
+    if (iv >= N) iv = N - 1u;
+    u32 iuv = iu + iv;
+    if (iuv >= N) iu -= (iuv - N + 1u);
+    u32 iw = ~(iu + iv);
+    if (uf + vf >= 1.0f && iuv < N - 1u) --iw;
+
+    u32 b0 = ~(iu ^ iw);
+    b0 &= (N - 1u);
+    u32 t = (iu ^ iv) & b0;
+    u32 f = t;
+    f ^= f >> 1u;
+    f ^= f >> 2u;
+    f ^= f >> 4u;
+    f ^= f >> 8u;
+    u32 b1 = ((f ^ iu) & ~b0) | t;
+
+    b0 = (b0 | (b0 << 8u)) & 0x00ff00ffu;
+    b0 = (b0 | (b0 << 4u)) & 0x0f0f0f0fu;
+    b0 = (b0 | (b0 << 2u)) & 0x33333333u;
+    b0 = (b0 | (b0 << 1u)) & 0x55555555u;
+
+    b1 = (b1 | (b1 << 8u)) & 0x00ff00ffu;
+    b1 = (b1 | (b1 << 4u)) & 0x0f0f0f0fu;
+    b1 = (b1 | (b1 << 2u)) & 0x33333333u;
+    b1 = (b1 | (b1 << 1u)) & 0x55555555u;
+
+    return b0 | (b1 << 1u);
+}
+
+struct OmmMicroTriBary {
+    u32 curveIdx;
+    f32 u0, v0, u1, v1, u2, v2;
+};
+
+const std::vector<OmmMicroTriBary>& getOmmMicroTriTable(u32 level) {
+    static std::vector<OmmMicroTriBary> tables[6];
+    if (tables[level].empty()) {
+        const u32 N = 1u << level;
+        const f32 invN = 1.0f / static_cast<f32>(N);
+        auto& tbl = tables[level];
+        tbl.reserve(std::size_t(1) << (2u * level));
+        for (u32 iu = 0; iu < N; ++iu) {
+            for (u32 iv = 0; iv < N - iu; ++iv) {
+                f32 u0 = static_cast<f32>(iu) * invN;
+                f32 v0 = static_cast<f32>(iv) * invN;
+                f32 u1 = static_cast<f32>(iu + 1u) * invN;
+                f32 v1 = static_cast<f32>(iv + 1u) * invN;
+                f32 cu = (static_cast<f32>(iu) + 1.0f / 3.0f) * invN;
+                f32 cv = (static_cast<f32>(iv) + 1.0f / 3.0f) * invN;
+                tbl.push_back({barycentricsToOmmCurveIndex(cu, cv, level), u0, v0, u1, v0, u0, v1});
+                if (iu + iv + 1u < N) {
+                    f32 cu2 = (static_cast<f32>(iu) + 2.0f / 3.0f) * invN;
+                    f32 cv2 = (static_cast<f32>(iv) + 2.0f / 3.0f) * invN;
+                    tbl.push_back({barycentricsToOmmCurveIndex(cu2, cv2, level), u1, v1, u1, v0, u0, v1});
+                }
+            }
+        }
+    }
+    return tables[level];
+}
+
+inline f32 sampleTexAlpha01(const TextureData& tex, i32 tx, i32 ty) {
+    const i32 W = static_cast<i32>(tex.width);
+    const i32 H = static_cast<i32>(tex.height);
+    if (W <= 0 || H <= 0 || tex.pixels.empty()) return 1.0f;
+    i32 x = tx % W; if (x < 0) x += W;
+    i32 y = ty % H; if (y < 0) y += H;
+
+    if (tex.format == TextureFormat::RGBA8) {
+        std::size_t idx = (static_cast<std::size_t>(y) * static_cast<std::size_t>(W) + static_cast<std::size_t>(x)) * 4u + 3u;
+        return (idx < tex.pixels.size()) ? (static_cast<f32>(tex.pixels[idx]) * (1.0f / 255.0f)) : 1.0f;
+    }
+    if (tex.format == TextureFormat::BC3) {
+        const u32 blocksX = (tex.width + 3u) >> 2u;
+        const u32 bx = static_cast<u32>(x) >> 2u;
+        const u32 by = static_cast<u32>(y) >> 2u;
+        const u32 lx = static_cast<u32>(x) & 3u;
+        const u32 ly = static_cast<u32>(y) & 3u;
+        const std::size_t off = (static_cast<std::size_t>(by) * blocksX + bx) * 16u;
+        if (off + 8u > tex.pixels.size()) return 1.0f;
+        const u8* blk = tex.pixels.data() + off;
+        const u32 a0 = blk[0];
+        const u32 a1 = blk[1];
+        u64 bits = 0;
+        for (int k = 0; k < 6; ++k) bits |= (static_cast<u64>(blk[2 + k]) << (8 * k));
+        const u32 code = static_cast<u32>((bits >> (3u * (ly * 4u + lx))) & 7u);
+        u32 a = a0;
+        if (code == 0u) a = a0;
+        else if (code == 1u) a = a1;
+        else if (a0 > a1) a = ((8u - code) * a0 + (code - 1u) * a1) / 7u;
+        else if (code == 6u) a = 0u;
+        else if (code == 7u) a = 255u;
+        else a = ((6u - code) * a0 + (code - 1u) * a1) / 5u;
+        return static_cast<f32>(a) * (1.0f / 255.0f);
+    }
+    return 1.0f; // BC1 has no alpha
+}
+
+// O(1) 2D Summed-Area Table (Integral Image) for alpha-pass / alpha-fail queries on RGBA8 or BC3 textures
+struct OmmAlphaSAT {
+    i32 W = 0;
+    i32 H = 0;
+    std::vector<u32> passSat; // (W+1) x (H+1) prefix sum of texels passing cutoff
+    std::vector<u32> failSat; // (W+1) x (H+1) prefix sum of texels failing cutoff
+
+    void build(const TextureData& tex, f32 alphaFactor, f32 cutoff) {
+        W = static_cast<i32>(tex.width);
+        H = static_cast<i32>(tex.height);
+        const std::size_t stride = static_cast<std::size_t>(W) + 1u;
+        passSat.assign(stride * (static_cast<std::size_t>(H) + 1u), 0u);
+        failSat.assign(stride * (static_cast<std::size_t>(H) + 1u), 0u);
+        for (i32 y = 0; y < H; ++y) {
+            u32 rowP = 0, rowF = 0;
+            const std::size_t rowOff = static_cast<std::size_t>(y + 1) * stride;
+            const std::size_t prevOff = static_cast<std::size_t>(y) * stride;
+            for (i32 x = 0; x < W; ++x) {
+                f32 a = sampleTexAlpha01(tex, x, y) * alphaFactor;
+                if (a >= cutoff) ++rowP;
+                else ++rowF;
+                passSat[rowOff + x + 1] = passSat[prevOff + x + 1] + rowP;
+                failSat[rowOff + x + 1] = failSat[prevOff + x + 1] + rowF;
+            }
+        }
+    }
+
+    inline u32 queryRect(const std::vector<u32>& sat, i32 x0, i32 y0, i32 x1, i32 y1) const {
+        const std::size_t stride = static_cast<std::size_t>(W) + 1u;
+        return sat[static_cast<std::size_t>(y1 + 1) * stride + static_cast<std::size_t>(x1 + 1)]
+             - sat[static_cast<std::size_t>(y0)     * stride + static_cast<std::size_t>(x1 + 1)]
+             - sat[static_cast<std::size_t>(y1 + 1) * stride + static_cast<std::size_t>(x0)]
+             + sat[static_cast<std::size_t>(y0)     * stride + static_cast<std::size_t>(x0)];
+    }
+
+    // O(1) exact conservative query over any wrapped integer texel box [minX..maxX] x [minY..maxY]
+    inline void queryWrapped(i32 minX, i32 maxX, i32 minY, i32 maxY, bool& anyPass, bool& anyFail) const {
+        i32 xs0[2], xs1[2], nX = 0;
+        if (maxX - minX + 1 >= W) {
+            xs0[0] = 0; xs1[0] = W - 1; nX = 1;
+        } else {
+            i32 a = minX % W; if (a < 0) a += W;
+            i32 b = maxX % W; if (b < 0) b += W;
+            if (a <= b) { xs0[0] = a; xs1[0] = b; nX = 1; }
+            else        { xs0[0] = a; xs1[0] = W - 1; xs0[1] = 0; xs1[1] = b; nX = 2; }
+        }
+        i32 ys0[2], ys1[2], nY = 0;
+        if (maxY - minY + 1 >= H) {
+            ys0[0] = 0; ys1[0] = H - 1; nY = 1;
+        } else {
+            i32 a = minY % H; if (a < 0) a += H;
+            i32 b = maxY % H; if (b < 0) b += H;
+            if (a <= b) { ys0[0] = a; ys1[0] = b; nY = 1; }
+            else        { ys0[0] = a; ys1[0] = H - 1; ys0[1] = 0; ys1[1] = b; nY = 2; }
+        }
+        u32 pSum = 0, fSum = 0;
+        for (i32 iy = 0; iy < nY; ++iy) {
+            for (i32 ix = 0; ix < nX; ++ix) {
+                pSum += queryRect(passSat, xs0[ix], ys0[iy], xs1[ix], ys1[iy]);
+                fSum += queryRect(failSat, xs0[ix], ys0[iy], xs1[ix], ys1[iy]);
+            }
+        }
+        anyPass = (pSum > 0u);
+        anyFail = (fSum > 0u);
+    }
+};
+
+bool canBuildOmmForMaterial(const MaterialGPU& mat, f32& outCutoff, f32& outFactor, bool& outUseVertAlpha) {
+    if (mat.transmission > 0.5f) return false;
+    if (mat.albedoTex < 0) return false;
+    if (mat.gltfAlphaMode == 2u) {
+        outCutoff = mat.gltfAlphaCutoff;
+        outFactor = mat.gltfAlphaFactor;
+        outUseVertAlpha = true;
+        return true;
+    }
+    if (mat.gltfAlphaMode == 0u && mat.baseColor.a > 0.001f) {
+        outCutoff = mat.baseColor.a;
+        outFactor = 1.0f;
+        outUseVertAlpha = false;
+        return true;
+    }
+    return false;
+}
+
+} // namespace
 
 void VkAccelManager::shutdown(const VkContext& ctx) {
     if (m_tlasRebuildTotal + m_tlasRefitTotal + m_tlasSkipTotal > 0 || m_blasRefitTotal > 0) {
@@ -30,17 +233,19 @@ void VkAccelManager::shutdown(const VkContext& ctx) {
 
     for (auto& m : m_meshes) {
         if (m.blas) vkDestroyAccelerationStructureKHR(ctx.device(), m.blas, nullptr);
+        if (m.omm && vkDestroyMicromapEXT) vkDestroyMicromapEXT(ctx.device(), m.omm, nullptr);
         destroyBuffer(ctx, m.vertexBuffer);
         destroyBuffer(ctx, m.prevVertexBuffer);
         destroyBuffer(ctx, m.indexBuffer);
         destroyBuffer(ctx, m.blasBuffer);
         destroyBuffer(ctx, m.scratchBuffer);
+        destroyBuffer(ctx, m.ommBuffer);
     }
     m_meshes.clear();
     m_syncedTopologyVersion = 0;
 }
 
-void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshData, GpuMeshBLAS& gpuMesh) {
+void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const Scene& scene, const MeshData& meshData, i32 singleMatId, GpuMeshBLAS& gpuMesh) {
     gpuMesh.vertexCount = static_cast<u32>(meshData.vertices.size());
     gpuMesh.indexCount = static_cast<u32>(meshData.indices.size());
     gpuMesh.dynamic = meshData.dynamic;
@@ -71,7 +276,259 @@ void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshD
     }
     uploadBufferStaged(ctx, gpuMesh.indexBuffer, meshData.indices.data(), ibSize);
 
+    u32 primitiveCount = gpuMesh.indexCount / 3;
+
+    // Ada Hardware Opacity Micromap (VK_EXT_opacity_micromap) for static alpha-tested foliage/cutout meshes
+    bool promotedFullyOpaque = false;
+    bool attachOmm = false;
+    GpuBuffer ommIndexBuf{};
+    VkMicromapUsageEXT ommUsage{};
+    VkAccelerationStructureTrianglesOpacityMicromapEXT triOmm{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_EXT};
+
+    if (meshData.alphaTested && !meshData.dynamic && primitiveCount > 0 && ctx.supportsOpacityMicromap()
+        && singleMatId >= 0 && static_cast<std::size_t>(singleMatId) < scene.materials().size()) {
+        const MaterialGPU& mat = scene.materials()[singleMatId].gpu;
+        f32 alphaCutoff = 0.5f, alphaFactor = 1.0f;
+        bool useVertAlpha = false;
+        if (canBuildOmmForMaterial(mat, alphaCutoff, alphaFactor, useVertAlpha)
+            && static_cast<std::size_t>(mat.albedoTex) < scene.textures().size()) {
+            const TextureData& tex = scene.textures()[mat.albedoTex];
+            if ((tex.format == TextureFormat::RGBA8 || tex.format == TextureFormat::BC3)
+                && tex.width > 1 && tex.height > 1 && !tex.pixels.empty()) {
+                // O(1) 2D Summed-Area Table + L2-cache-friendly subdivision (L=3 on >80k-tri trees fits in Ada 32MB L2!)
+                const u32 subdiv = (primitiveCount > 80000u) ? 3u : std::min(4u, ctx.maxOmm4StateSubdiv());
+                const auto& microTable = getOmmMicroTriTable(subdiv);
+                const u32 numMicro = 1u << (2u * subdiv);
+                const u32 bytesPerTri = (numMicro * 2u + 7u) / 8u;
+
+                OmmAlphaSAT sat;
+                sat.build(tex, alphaFactor, alphaCutoff);
+
+                std::vector<i32> triIndices(primitiveCount, VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_EXT);
+                std::vector<u8> perTriPacked(static_cast<std::size_t>(primitiveCount) * bytesPerTri, 0u);
+                std::vector<u8> triKind(primitiveCount, 0u); // 1=allOpaque, 2=allTrans, 3=allUnk, 4=indexed
+
+                const f32 texWf = static_cast<f32>(tex.width);
+                const f32 texHf = static_cast<f32>(tex.height);
+
+                const u32 nThreads = (primitiveCount >= 2048u)
+                    ? std::max(1u, std::min(16u, std::thread::hardware_concurrency()))
+                    : 1u;
+                std::vector<u64> thOpaque(nThreads, 0), thTrans(nThreads, 0), thUnk(nThreads, 0);
+
+                auto bakeRange = [&](u32 tid, u32 tBegin, u32 tEnd) {
+                    u64 cOp = 0, cTr = 0, cUn = 0;
+                    for (u32 t = tBegin; t < tEnd; ++t) {
+                        const VertexGPU& v0 = meshData.vertices[meshData.indices[t * 3u + 0u]];
+                        const VertexGPU& v1 = meshData.vertices[meshData.indices[t * 3u + 1u]];
+                        const VertexGPU& v2 = meshData.vertices[meshData.indices[t * 3u + 2u]];
+                        bool varyingVertAlpha = useVertAlpha && (v0.color.a < 0.999f || v1.color.a < 0.999f || v2.color.a < 0.999f);
+                        f32 minVA = varyingVertAlpha ? std::min({v0.color.a, v1.color.a, v2.color.a}) : 1.0f;
+                        f32 maxVA = varyingVertAlpha ? std::max({v0.color.a, v1.color.a, v2.color.a}) : 1.0f;
+
+                        u8* triBuf = perTriPacked.data() + static_cast<std::size_t>(t) * bytesPerTri;
+                        bool tAllOpaque = true, tAllTrans = true, tAllUnk = true;
+
+                        for (const auto& mt : microTable) {
+                            f32 w0 = 1.0f - mt.u0 - mt.v0;
+                            f32 w1 = 1.0f - mt.u1 - mt.v1;
+                            f32 w2 = 1.0f - mt.u2 - mt.v2;
+                            f32 cu0 = v0.u * w0 + v1.u * mt.u0 + v2.u * mt.v0;
+                            f32 cv0 = v0.v * w0 + v1.v * mt.u0 + v2.v * mt.v0;
+                            f32 cu1 = v0.u * w1 + v1.u * mt.u1 + v2.u * mt.v1;
+                            f32 cv1 = v0.v * w1 + v1.v * mt.u1 + v2.v * mt.v1;
+                            f32 cu2 = v0.u * w2 + v1.u * mt.u2 + v2.u * mt.v2;
+                            f32 cv2 = v0.v * w2 + v1.v * mt.u2 + v2.v * mt.v2;
+
+                            f32 tx0 = cu0 * texWf - 0.5f, ty0 = cv0 * texHf - 0.5f;
+                            f32 tx1 = cu1 * texWf - 0.5f, ty1 = cv1 * texHf - 0.5f;
+                            f32 tx2 = cu2 * texWf - 0.5f, ty2 = cv2 * texHf - 0.5f;
+
+                            i32 minX = static_cast<i32>(std::floor(std::min({tx0, tx1, tx2}))) - 1;
+                            i32 maxX = static_cast<i32>(std::ceil(std::max({tx0, tx1, tx2}))) + 1;
+                            i32 minY = static_cast<i32>(std::floor(std::min({ty0, ty1, ty2}))) - 1;
+                            i32 maxY = static_cast<i32>(std::ceil(std::max({ty0, ty1, ty2}))) + 1;
+
+                            bool anyPass = false, anyFail = false;
+                            if (!varyingVertAlpha) {
+                                sat.queryWrapped(minX, maxX, minY, maxY, anyPass, anyFail);
+                            } else {
+                                // Conservative fallback when vertex alpha < 1 modulates alpha
+                                if (maxVA <= 0.0f) { anyPass = false; anyFail = true; }
+                                else {
+                                    sat.queryWrapped(minX, maxX, minY, maxY, anyPass, anyFail);
+                                    if (minVA < 0.999f) anyFail = true;
+                                }
+                            }
+
+                            // VK_EXT_opacity_micromap 4-state: 0=transparent, 1=opaque, 3=unknown-opaque
+                            u32 state = 3u;
+                            if (anyPass && !anyFail) {
+                                state = 1u;
+                                tAllTrans = false; tAllUnk = false;
+                                ++cOp;
+                            } else if (!anyPass && anyFail) {
+                                state = 0u;
+                                tAllOpaque = false; tAllUnk = false;
+                                ++cTr;
+                            } else {
+                                tAllOpaque = false; tAllTrans = false;
+                                ++cUn;
+                            }
+
+                            const u32 bitOff = mt.curveIdx * 2u;
+                            triBuf[bitOff >> 3u] |= static_cast<u8>(state << (bitOff & 7u));
+                        }
+
+                        if (tAllOpaque)     triKind[t] = 1u;
+                        else if (tAllTrans) triKind[t] = 2u;
+                        else if (tAllUnk)   triKind[t] = 3u;
+                        else                triKind[t] = 4u;
+                    }
+                    thOpaque[tid] = cOp;
+                    thTrans[tid]  = cTr;
+                    thUnk[tid]    = cUn;
+                };
+
+                if (nThreads == 1u) {
+                    bakeRange(0, 0, primitiveCount);
+                } else {
+                    std::vector<std::thread> workers;
+                    workers.reserve(nThreads);
+                    u32 chunk = (primitiveCount + nThreads - 1u) / nThreads;
+                    for (u32 ti = 0; ti < nThreads; ++ti) {
+                        u32 b = ti * chunk;
+                        u32 e = std::min(primitiveCount, b + chunk);
+                        if (b < e) workers.emplace_back(bakeRange, ti, b, e);
+                    }
+                    for (auto& w : workers) w.join();
+                }
+
+                u64 cntOpaque = 0, cntTrans = 0, cntUnk = 0;
+                for (u32 ti = 0; ti < nThreads; ++ti) {
+                    cntOpaque += thOpaque[ti];
+                    cntTrans  += thTrans[ti];
+                    cntUnk    += thUnk[ti];
+                }
+
+                u32 numIndexed = 0;
+                bool allTrisOpaque = true;
+                for (u32 t = 0; t < primitiveCount; ++t) {
+                    if (triKind[t] != 1u) allTrisOpaque = false;
+                    if (triKind[t] == 4u) ++numIndexed;
+                }
+
+                std::vector<u8> ommRawData;
+                std::vector<VkMicromapTriangleEXT> ommTris;
+                if (!allTrisOpaque && numIndexed > 0) {
+                    ommRawData.reserve(static_cast<std::size_t>(numIndexed) * bytesPerTri);
+                    ommTris.reserve(numIndexed);
+                }
+                u32 curIdx = 0;
+                for (u32 t = 0; t < primitiveCount; ++t) {
+                    if (triKind[t] == 1u) {
+                        triIndices[t] = VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_EXT;
+                    } else if (triKind[t] == 2u) {
+                        triIndices[t] = VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_TRANSPARENT_EXT;
+                    } else if (triKind[t] == 3u) {
+                        triIndices[t] = VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_EXT;
+                    } else {
+                        VkMicromapTriangleEXT mmTri{};
+                        mmTri.dataOffset = static_cast<u32>(ommRawData.size());
+                        mmTri.subdivisionLevel = static_cast<u16>(subdiv);
+                        mmTri.format = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;
+                        ommTris.push_back(mmTri);
+                        const u8* src = perTriPacked.data() + static_cast<std::size_t>(t) * bytesPerTri;
+                        ommRawData.insert(ommRawData.end(), src, src + bytesPerTri);
+                        triIndices[t] = static_cast<i32>(curIdx++);
+                    }
+                }
+
+                const u64 totalMicro = cntOpaque + cntTrans + cntUnk;
+                if (allTrisOpaque) {
+                    promotedFullyOpaque = true;
+                } else if (cntOpaque + cntTrans > 0) {
+                    if (numIndexed > 0) {
+                        ommUsage.count = numIndexed;
+                        ommUsage.subdivisionLevel = subdiv;
+                        ommUsage.format = VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT;
+
+                        VkMicromapBuildInfoEXT mmBuild{VK_STRUCTURE_TYPE_MICROMAP_BUILD_INFO_EXT};
+                        mmBuild.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+                        mmBuild.flags = VK_BUILD_MICROMAP_PREFER_FAST_TRACE_BIT_EXT;
+                        mmBuild.mode = VK_BUILD_MICROMAP_MODE_BUILD_EXT;
+                        mmBuild.usageCountsCount = 1;
+                        mmBuild.pUsageCounts = &ommUsage;
+
+                        VkMicromapBuildSizesInfoEXT mmSizes{VK_STRUCTURE_TYPE_MICROMAP_BUILD_SIZES_INFO_EXT};
+                        vkGetMicromapBuildSizesEXT(ctx.device(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &mmBuild, &mmSizes);
+
+                        gpuMesh.ommBuffer = createBuffer(ctx, mmSizes.micromapSize,
+                            VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+
+                        VkMicromapCreateInfoEXT mmCi{VK_STRUCTURE_TYPE_MICROMAP_CREATE_INFO_EXT};
+                        mmCi.buffer = gpuMesh.ommBuffer.buffer;
+                        mmCi.offset = 0;
+                        mmCi.size = mmSizes.micromapSize;
+                        mmCi.type = VK_MICROMAP_TYPE_OPACITY_MICROMAP_EXT;
+                        AETHER_CHECK_VK(vkCreateMicromapEXT(ctx.device(), &mmCi, nullptr, &gpuMesh.omm));
+
+                        GpuBuffer dataBuf = createBuffer(ctx, ommRawData.size(),
+                            VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+                        uploadBufferStaged(ctx, dataBuf, ommRawData.data(), ommRawData.size());
+
+                        GpuBuffer triDescBuf = createBuffer(ctx, ommTris.size() * sizeof(VkMicromapTriangleEXT),
+                            VK_BUFFER_USAGE_MICROMAP_BUILD_INPUT_READ_ONLY_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+                        uploadBufferStaged(ctx, triDescBuf, ommTris.data(), ommTris.size() * sizeof(VkMicromapTriangleEXT));
+
+                        GpuBuffer mmScratch = createBuffer(ctx, std::max<VkDeviceSize>(256, mmSizes.buildScratchSize),
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false,
+                            std::max(256u, ctx.minScratchAlignment()));
+
+                        mmBuild.dstMicromap = gpuMesh.omm;
+                        mmBuild.data.deviceAddress = dataBuf.address;
+                        mmBuild.scratchData.deviceAddress = mmScratch.address;
+                        mmBuild.triangleArray.deviceAddress = triDescBuf.address;
+                        mmBuild.triangleArrayStride = sizeof(VkMicromapTriangleEXT);
+
+                        ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+                            vkCmdBuildMicromapsEXT(cmd, 1, &mmBuild);
+                        });
+
+                        destroyBuffer(ctx, dataBuf);
+                        destroyBuffer(ctx, triDescBuf);
+                        destroyBuffer(ctx, mmScratch);
+                    }
+
+                    ommIndexBuf = createBuffer(ctx, triIndices.size() * sizeof(i32),
+                        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE);
+                    uploadBufferStaged(ctx, ommIndexBuf, triIndices.data(), triIndices.size() * sizeof(i32));
+
+                    triOmm.indexType = VK_INDEX_TYPE_UINT32;
+                    triOmm.indexBuffer.deviceAddress = ommIndexBuf.address;
+                    triOmm.indexStride = sizeof(i32);
+                    triOmm.baseTriangle = 0;
+                    triOmm.usageCountsCount = (numIndexed > 0) ? 1u : 0u;
+                    triOmm.pUsageCounts = (numIndexed > 0) ? &ommUsage : nullptr;
+                    triOmm.micromap = gpuMesh.omm;
+                    attachOmm = true;
+
+                    f32 hwPct = (totalMicro > 0) ? (100.0f * static_cast<f32>(cntOpaque + cntTrans) / static_cast<f32>(totalMicro)) : 0.0f;
+                    AETHER_INFO("OMM", "Built L=%u 4-state OMM for '%s' (%u tris, %u indexed): %.1f%% HW-resolved (%.1f%% opaque, %.1f%% trans, %.1f%% unk)",
+                        subdiv, meshData.name.c_str(), primitiveCount, numIndexed, hwPct,
+                        100.0f * static_cast<f32>(cntOpaque) / std::max<u64>(1, totalMicro),
+                        100.0f * static_cast<f32>(cntTrans)  / std::max<u64>(1, totalMicro),
+                        100.0f * static_cast<f32>(cntUnk)    / std::max<u64>(1, totalMicro));
+                }
+            }
+        }
+    }
+
     VkAccelerationStructureGeometryTrianglesDataKHR triData{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
+    triData.pNext = attachOmm ? &triOmm : nullptr;
     triData.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
     triData.vertexData.deviceAddress = gpuMesh.vertexBuffer.address;
     triData.vertexStride = sizeof(VertexGPU);
@@ -81,7 +538,7 @@ void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshD
 
     VkAccelerationStructureGeometryKHR geom{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     geom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    geom.flags = meshData.alphaTested ? 0u : VK_GEOMETRY_OPAQUE_BIT_KHR;
+    geom.flags = (meshData.alphaTested && !promotedFullyOpaque) ? 0u : VK_GEOMETRY_OPAQUE_BIT_KHR;
     geom.geometry.triangles = triData;
 
     VkBuildAccelerationStructureFlagsKHR buildFlags = meshData.dynamic
@@ -95,7 +552,6 @@ void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshD
     buildInfo.geometryCount = 1;
     buildInfo.pGeometries = &geom;
 
-    u32 primitiveCount = gpuMesh.indexCount / 3;
     VkAccelerationStructureBuildSizesInfoKHR sizeInfo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
     vkGetAccelerationStructureBuildSizesKHR(ctx.device(), VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
                                             &buildInfo, &primitiveCount, &sizeInfo);
@@ -181,6 +637,9 @@ void VkAccelManager::buildSingleBLAS(const VkContext& ctx, const MeshData& meshD
     } else {
         destroyBuffer(ctx, scratch);
     }
+    if (attachOmm) {
+        destroyBuffer(ctx, ommIndexBuf);
+    }
 
     VkAccelerationStructureDeviceAddressInfoKHR addrInfo{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
     addrInfo.accelerationStructure = gpuMesh.blas;
@@ -194,18 +653,31 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     vkDeviceWaitIdle(ctx.device());
     for (auto& m : m_meshes) {
         if (m.blas) vkDestroyAccelerationStructureKHR(ctx.device(), m.blas, nullptr);
+        if (m.omm && vkDestroyMicromapEXT) vkDestroyMicromapEXT(ctx.device(), m.omm, nullptr);
         destroyBuffer(ctx, m.vertexBuffer);
         destroyBuffer(ctx, m.prevVertexBuffer);
         destroyBuffer(ctx, m.indexBuffer);
         destroyBuffer(ctx, m.blasBuffer);
         destroyBuffer(ctx, m.scratchBuffer);
+        destroyBuffer(ctx, m.ommBuffer);
     }
     m_meshes.clear();
 
     auto& sceneMeshes = scene.meshes();
+    std::vector<i32> meshSingleMat(sceneMeshes.size(), -1);
+    const auto mrView = scene.registry().view<MeshRenderer>();
+    for (Entity e : mrView) {
+        const auto& mr = scene.registry().get<MeshRenderer>(e);
+        if (mr.meshId < sceneMeshes.size()) {
+            i32 mid = static_cast<i32>(mr.materialId);
+            if (meshSingleMat[mr.meshId] == -1) meshSingleMat[mr.meshId] = mid;
+            else if (meshSingleMat[mr.meshId] != mid) meshSingleMat[mr.meshId] = -2;
+        }
+    }
+
     m_meshes.resize(sceneMeshes.size());
     for (std::size_t i = 0; i < sceneMeshes.size(); ++i) {
-        buildSingleBLAS(ctx, sceneMeshes[i], m_meshes[i]);
+        buildSingleBLAS(ctx, scene, sceneMeshes[i], meshSingleMat[i], m_meshes[i]);
         sceneMeshes[i].gpuDirty = false;
     }
 

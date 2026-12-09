@@ -30,12 +30,16 @@ public:
     const std::string& deviceName() const { return m_deviceName; }
     bool isHeadless() const { return m_headless; }
     bool supportsBC() const { return m_supportsBC; }
+    bool supportsOpacityMicromap() const { return m_supportsOpacityMicromap; }
+    u32 maxOmm4StateSubdiv() const { return m_maxOmm4StateSubdiv; }
 
     void immediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const;
 
 private:
     bool m_headless = false;
     bool m_supportsBC = false;
+    bool m_supportsOpacityMicromap = false;
+    u32 m_maxOmm4StateSubdiv = 0;
     VkInstance m_instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT m_debugMessenger = VK_NULL_HANDLE;
     VkSurfaceKHR m_surface = VK_NULL_HANDLE;

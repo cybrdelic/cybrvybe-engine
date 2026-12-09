@@ -26,8 +26,13 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         const char* upLabel = (settings.upscalerMode == UpscalerMode::DLSS_RR && renderer.isDlssRRAvailable()) ? "DLSS-RR"
                             : (settings.upscalerMode == UpscalerMode::DLSS_SR && renderer.isDlssSRAvailable()) ? "DLSS-SR"
                                                                                                                : "TSR";
-        ImGui::Text("%.1f FPS (%.1f ms) | %ux%u (%s)",
-            fps, 1000.0f / std::max(1.0f, fps), renderer.width(), renderer.height(), upLabel);
+        if (renderer.isDlssFGActive()) {
+            ImGui::Text("%.1f FPS (2x FG | %.1f real) | %ux%u (%s)",
+                fps * 2.0f, fps, renderer.width(), renderer.height(), upLabel);
+        } else {
+            ImGui::Text("%.1f FPS (%.1f ms) | %ux%u (%s)",
+                fps, 1000.0f / std::max(1.0f, fps), renderer.width(), renderer.height(), upLabel);
+        }
     } else {
         ImGui::Text("%.1f FPS (%.1f ms) | Reference Samples: %u",
             fps, 1000.0f / std::max(1.0f, fps), renderer.accumFrameCount() * settings.spp);
@@ -179,6 +184,12 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             ImGui::SetNextItemWidth(fullW);
             if (ImGui::Combo("##DlssScale", &scIdx, scaleOpts, 4)) {
                 actions.setRenderScale = scaleVals[scIdx];
+            }
+            if (renderer.isDlssFGAvailable()) {
+                bool fgOn = settings.dlssFrameGenEnabled;
+                if (ImGui::Checkbox("DLSS 4 Frame Gen (2x)", &fgOn)) {
+                    actions.setFrameGen = fgOn ? 1 : 0;
+                }
             }
         }
 

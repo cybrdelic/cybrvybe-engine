@@ -416,6 +416,7 @@ int main(int argc, char** argv) {
     std::string camMotionMode = "default";
     std::string qualityPresetArg;
     std::string dlssArg;
+    int dlssFgOverride = -1; // -1 = default (ON in interactive Studio, OFF in headless), 0 = force off, 1 = force on
     f32 drsTargetFps = 0.0f;
     f32 fogDensityOverride = -1.0f;
     int debugViewOverride = -1;
@@ -456,6 +457,8 @@ int main(int argc, char** argv) {
         else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
         else if (arg == "--preset" && i + 1 < argc) qualityPresetArg = argv[++i];
         else if (arg == "--dlss" && i + 1 < argc) dlssArg = argv[++i];
+        else if (arg == "--dlss-fg") dlssFgOverride = 1;
+        else if (arg == "--no-dlss-fg") dlssFgOverride = 0;
         else if (arg == "--target-fps" && i + 1 < argc) drsTargetFps = std::clamp(std::stof(argv[++i]), 15.0f, 240.0f);
         else if (arg == "--fog" && i + 1 < argc) fogDensityOverride = std::clamp(std::stof(argv[++i]), 0.0f, 0.25f);
         else if (arg == "--debug-view" && i + 1 < argc) debugViewOverride = std::clamp(std::stoi(argv[++i]), 0, 6);
@@ -602,6 +605,9 @@ int main(int argc, char** argv) {
             if (dlssArg == "sr" || dlssArg == "dlss" || dlssArg == "on") settings.upscalerMode = UpscalerMode::DLSS_SR;
             else if (dlssArg == "rr" || dlssArg == "dlss-rr" || dlssArg == "dlssd") settings.upscalerMode = UpscalerMode::DLSS_RR;
             else settings.upscalerMode = UpscalerMode::NativeTSR;
+        }
+        if (dlssFgOverride >= 0 && !forceReference) {
+            settings.dlssFrameGenEnabled = (dlssFgOverride == 1);
         }
         if (forceFlashlight) {
             settings.flashlightEnabled = true;
@@ -753,11 +759,14 @@ int main(int argc, char** argv) {
 
     finalizeSceneCameraAndScale();
     if (!forceReference) {
-        settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+        settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable(), renderer.isDlssFGAvailable());
         if (!dlssArg.empty()) {
             if (dlssArg == "sr" || dlssArg == "dlss" || dlssArg == "on") settings.upscalerMode = UpscalerMode::DLSS_SR;
             else if (dlssArg == "rr" || dlssArg == "dlss-rr" || dlssArg == "dlssd") settings.upscalerMode = UpscalerMode::DLSS_RR;
             else settings.upscalerMode = UpscalerMode::NativeTSR;
+        }
+        if (dlssFgOverride >= 0) {
+            settings.dlssFrameGenEnabled = (dlssFgOverride == 1);
         }
         if (renderScaleOverride > 0.0f) {
             settings.renderScale = renderScaleOverride;
@@ -799,8 +808,11 @@ int main(int argc, char** argv) {
         if (actions.setRenderMode >= 0) {
             if (actions.setRenderMode == 1) {
                 UpscalerMode prevUp = settings.upscalerMode;
-                settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+                bool prevFg = settings.dlssFrameGenEnabled;
+                settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable(), renderer.isDlssFGAvailable());
                 settings.upscalerMode = prevUp;
+                settings.dlssFrameGenEnabled = prevFg || (dlssFgOverride == 1);
+                if (dlssFgOverride == 0) settings.dlssFrameGenEnabled = false;
                 if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
             } else {
                 settings.applyUnbiasedReferencePreset();
@@ -813,6 +825,11 @@ int main(int argc, char** argv) {
             else if (actions.setUpscalerMode == 1 && renderer.isDlssSRAvailable()) settings.upscalerMode = UpscalerMode::DLSS_SR;
             else settings.upscalerMode = UpscalerMode::NativeTSR;
             renderer.resetCacheAndExposure(camera.computeManualEV100());
+        }
+        if (actions.setFrameGen >= 0) {
+            dlssFgOverride = actions.setFrameGen;
+            settings.dlssFrameGenEnabled = (actions.setFrameGen == 1) && renderer.isDlssFGAvailable();
+            renderer.requestDlssReset();
         }
         if (actions.setRenderScale > 0.0f) {
             renderScaleOverride = actions.setRenderScale;
@@ -880,8 +897,10 @@ int main(int argc, char** argv) {
             camera.autoExposure = false;
             if (settings.restirDIEnabled) {
                 UpscalerMode prevUpscaler = settings.upscalerMode;
-                settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable());
+                bool prevFg = settings.dlssFrameGenEnabled;
+                settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable(), renderer.isDlssFGAvailable());
                 settings.upscalerMode = prevUpscaler;
+                settings.dlssFrameGenEnabled = prevFg;
                 if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
             } else {
                 settings.applyUnbiasedReferencePreset();
