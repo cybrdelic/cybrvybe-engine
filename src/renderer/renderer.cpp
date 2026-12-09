@@ -37,6 +37,19 @@ bool Renderer::runShaderCompileSelfTest() {
             AETHER_INFO("SelfTest", "Shader %-18s compiled (%zu SPIR-V words)", name, spv.size());
         }
     }
+    const char* rtShaders[] = {
+        "gbuffer.rgen", "pathtrace_spec.rgen", "pathtrace_gi.rgen"
+    };
+    for (const char* name : rtShaders) {
+        std::vector<u32> spv;
+        std::string err;
+        if (!compiler.compileToSpirv(name, VK_SHADER_STAGE_RAYGEN_BIT_KHR, spv, err)) {
+            AETHER_ERROR("SelfTest", "RT Shader %s failed: %s", name, err.c_str());
+            allOk = false;
+        } else {
+            AETHER_INFO("SelfTest", "Shader %-18s compiled (%zu SPIR-V words)", name, spv.size());
+        }
+    }
     return allOk;
 }
 
@@ -47,6 +60,13 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
     m_height = std::max(64u, height);
 
     if (!m_ctx.init(window, headless)) return false;
+    auto envOff = [](const char* k) -> bool {
+        const char* v = std::getenv(k);
+        return v && v[0] == '1';
+    };
+    if (envOff("AETHER_DISABLE_RT_GBUF")) m_useRtGbuf = false;
+    if (envOff("AETHER_DISABLE_RT_SPEC")) m_useRtSpec = false;
+    if (envOff("AETHER_DISABLE_RT_GI"))   m_useRtGi   = false;
     m_dlss.init(m_ctx);
 
     if (!headless) {
@@ -199,22 +219,25 @@ ExposureStateGPU Renderer::readExposureState() const {
 
 bool Renderer::createDescriptorsAndPipelines() {
     // Set 0: Global scene & Zorah persistent buffers
+    const VkShaderStageFlags s0Stage = m_ctx.supportsRayTracingPipeline()
+        ? (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR)
+        : VK_SHADER_STAGE_COMPUTE_BIT;
     VkDescriptorSetLayoutBinding s0Bindings[] = {
-        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {5, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, s0Stage, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, s0Stage, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, s0Stage, nullptr},
+        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512, s0Stage, nullptr},
+        {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s0Stage, nullptr},
+        {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr}
     };
     VkDescriptorBindingFlags s0Flags[15] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0, 0};
     VkDescriptorSetLayoutBindingFlagsCreateInfo s0FlagsCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
@@ -228,38 +251,41 @@ bool Renderer::createDescriptorsAndPipelines() {
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s0CI, nullptr, &m_set0Layout));
 
     // Set 1: Storage & sampled pipeline images (Diffuse + Specular Split NRD)
+    const VkShaderStageFlags s1Stage = m_ctx.supportsRayTracingPipeline()
+        ? (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR)
+        : VK_SHADER_STAGE_COMPUTE_BIT;
     VkDescriptorSetLayoutBinding s1Bindings[] = {
-        {0,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {1,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {2,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {3,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {4,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {5,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {6,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {7,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {8,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {9,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {18, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {19, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {24, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {25, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {26, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {27, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {29, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {0,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {1,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {2,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {3,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {4,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {5,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {6,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {7,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {8,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {9,  VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {11, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {12, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {13, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {14, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {18, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {19, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {22, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {23, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {24, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {25, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {26, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {27, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {29, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo s1CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s1CI.bindingCount = static_cast<u32>(std::size(s1Bindings));
@@ -410,10 +436,76 @@ bool Renderer::reloadShaders() {
     };
 
     bool ok = true;
-    ok &= buildCompute("gbuffer.comp", m_mainPipeLayout, m_gbufferPipe);
+    // Build Hardware RT RayGen pipelines first when supported (skips duplicate Compute compiles for active RT passes!)
+    if (m_ctx.supportsRayTracingPipeline()) {
+        auto buildRayGen = [&](const char* file, VkPipelineLayout layout, RtRayGenPass& target) {
+            VkShaderModule rgenMod = m_shaderCompiler.createShaderModule(m_ctx.device(), file, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            if (!rgenMod) return;
+
+            VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+            stage.stage  = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+            stage.module = rgenMod;
+            stage.pName  = "main";
+
+            VkRayTracingShaderGroupCreateInfoKHR group{VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+            group.type               = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+            group.generalShader      = 0;
+            group.closestHitShader   = VK_SHADER_UNUSED_KHR;
+            group.anyHitShader       = VK_SHADER_UNUSED_KHR;
+            group.intersectionShader = VK_SHADER_UNUSED_KHR;
+
+            VkRayTracingPipelineCreateInfoKHR rtpci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+            rtpci.flags = m_ctx.supportsOpacityMicromap() ? VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT : 0u;
+            rtpci.stageCount = 1;
+            rtpci.pStages = &stage;
+            rtpci.groupCount = 1;
+            rtpci.pGroups = &group;
+            rtpci.maxPipelineRayRecursionDepth = 0;
+            rtpci.layout = layout;
+
+            VkPipeline newPipe = VK_NULL_HANDLE;
+            VkResult rtRes = vkCreateRayTracingPipelinesKHR(
+                m_ctx.device(), VK_NULL_HANDLE, m_pipelineCache, 1, &rtpci, nullptr, &newPipe);
+            vkDestroyShaderModule(m_ctx.device(), rgenMod, nullptr);
+            if (rtRes != VK_SUCCESS || newPipe == VK_NULL_HANDLE) {
+                AETHER_WARN("Renderer", "vkCreateRayTracingPipelinesKHR(%s) failed (%d)", file, static_cast<int>(rtRes));
+                return;
+            }
+
+            if (target.pipe) vkDestroyPipeline(m_ctx.device(), target.pipe, nullptr);
+            target.pipe = newPipe;
+
+            auto alignUp = [](u32 v, u32 a) -> u32 { return (v + a - 1u) & ~(a - 1u); };
+            const u32 hSize  = m_ctx.rtShaderGroupHandleSize();
+            const u32 bAlign = m_ctx.rtShaderGroupBaseAlignment();
+            const u32 sbtSz  = alignUp(hSize, bAlign);
+
+            std::vector<u8> sbtBytes(sbtSz, 0);
+            AETHER_CHECK_VK(vkGetRayTracingShaderGroupHandlesKHR(
+                m_ctx.device(), target.pipe, 0, 1, hSize, sbtBytes.data()));
+
+            destroyBuffer(m_ctx, target.sbt);
+            target.sbt = createBuffer(m_ctx, sbtSz,
+                VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false, bAlign);
+            uploadBufferStaged(m_ctx, target.sbt, sbtBytes.data(), sbtSz);
+            target.rgen = {target.sbt.address, sbtSz, sbtSz};
+        };
+
+        if (m_useRtGbuf) buildRayGen("gbuffer.rgen",        m_mainPipeLayout, m_gbufferRt);
+        if (m_useRtSpec) buildRayGen("pathtrace_spec.rgen", m_mainPipeLayout, m_pathtraceSpecRt);
+        if (m_useRtGi)   buildRayGen("pathtrace_gi.rgen",   m_mainPipeLayout, m_pathtraceGiRt);
+        AETHER_INFO("Renderer", "Built Hardware RT RayGen pipelines (GBuf=%d Spec=%d GI=%d, OMM=%s)",
+            m_gbufferRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+            m_pathtraceSpecRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+            m_pathtraceGiRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+            m_ctx.supportsOpacityMicromap() ? "ON" : "OFF");
+    }
+
+    if (!m_useRtGbuf || m_gbufferRt.pipe == VK_NULL_HANDLE)       ok &= buildCompute("gbuffer.comp", m_mainPipeLayout, m_gbufferPipe);
     ok &= buildCompute("restir_di.comp", m_restirPipeLayout, m_restirDIPipe);
-    ok &= buildCompute("pathtrace_spec.comp", m_mainPipeLayout, m_pathtraceSpecPipe);
-    ok &= buildCompute("pathtrace.comp", m_mainPipeLayout, m_pathtracePipe);
+    if (!m_useRtSpec || m_pathtraceSpecRt.pipe == VK_NULL_HANDLE) ok &= buildCompute("pathtrace_spec.comp", m_mainPipeLayout, m_pathtraceSpecPipe);
+    if (!m_useRtGi   || m_pathtraceGiRt.pipe == VK_NULL_HANDLE)   ok &= buildCompute("pathtrace.comp", m_mainPipeLayout, m_pathtracePipe);
     ok &= buildCompute("pathtrace_ref.comp", m_mainPipeLayout, m_pathtraceRefPipe);
     ok &= buildCompute("volumetrics.comp", m_mainPipeLayout, m_volumetricsPipe);
     ok &= buildCompute("restir_gi.comp", m_restirPipeLayout, m_restirGIPipe);
@@ -463,6 +555,9 @@ void Renderer::destroyPipelines() {
     killPipe(m_pathtraceSpecPipe);
     killPipe(m_pathtracePipe);
     killPipe(m_pathtraceRefPipe);
+    killPipe(m_gbufferRt.pipe);
+    killPipe(m_pathtraceSpecRt.pipe);
+    killPipe(m_pathtraceGiRt.pipe);
     killPipe(m_volumetricsPipe);
     killPipe(m_restirGIPipe);
     killPipe(m_cacheResolvePipe);
@@ -1010,6 +1105,9 @@ void Renderer::shutdown() {
     m_dlss.shutdown(m_ctx);
 
     destroyPipelines();
+    destroyBuffer(m_ctx, m_gbufferRt.sbt);
+    destroyBuffer(m_ctx, m_pathtraceSpecRt.sbt);
+    destroyBuffer(m_ctx, m_pathtraceGiRt.sbt);
     if (m_pipelineCache) { vkDestroyPipelineCache(m_ctx.device(), m_pipelineCache, nullptr); m_pipelineCache = VK_NULL_HANDLE; }
     if (m_mainPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_mainPipeLayout, nullptr);
     if (m_restirPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_restirPipeLayout, nullptr);

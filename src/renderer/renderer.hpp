@@ -360,11 +360,23 @@ private:
     VkPipelineLayout m_bloomPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_dlssPrepPipeLayout = VK_NULL_HANDLE;
 
+    struct RtRayGenPass {
+        VkPipeline pipe = VK_NULL_HANDLE;
+        GpuBuffer sbt{};
+        VkStridedDeviceAddressRegionKHR rgen{};
+    };
+
     VkPipeline m_gbufferPipe = VK_NULL_HANDLE;
     VkPipeline m_restirDIPipe = VK_NULL_HANDLE;
     VkPipeline m_pathtraceSpecPipe = VK_NULL_HANDLE;
     VkPipeline m_pathtracePipe = VK_NULL_HANDLE;
     VkPipeline m_pathtraceRefPipe = VK_NULL_HANDLE;
+    RtRayGenPass m_gbufferRt{};
+    RtRayGenPass m_pathtraceSpecRt{};
+    RtRayGenPass m_pathtraceGiRt{};
+    bool m_useRtGbuf = true;
+    bool m_useRtSpec = true;
+    bool m_useRtGi   = true;
     VkPipeline m_volumetricsPipe = VK_NULL_HANDLE;
     VkPipeline m_restirGIPipe = VK_NULL_HANDLE;
     VkPipeline m_cacheResolvePipe = VK_NULL_HANDLE;

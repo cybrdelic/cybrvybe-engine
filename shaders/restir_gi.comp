@@ -105,7 +105,7 @@ GIReservoirGPU runSpatialGIReuse(
     // Pass 1 runs ONE single temporally-independent wide-ring spatial RIS pass (4 fresh candidates static / 6 dynamic)
     // reading directly from pathtrace.comp's fresh giResCurr -> <0.3% neighbor overlap (0 clouds) & 0 dark-alcove white boiling!
     bool isCheckerUntraced = isDlssRR && (Mc <= 0.0);
-    int maxTries = isDlssRR ? (isDynPix ? 8 : 6) : 3;
+    int maxTries = isDlssRR ? ((isDynPix || isCheckerUntraced) ? 8 : 6) : 3;
     int targetQ  = isDlssRR ? (isDynPix ? 4 : 3) : 3;
 
     vec3 qPosArr[8];
@@ -169,17 +169,20 @@ GIReservoirGPU runSpatialGIReuse(
         qCount++;
     }
 
-    // Fallback ONLY when an untraced pixel on a thin molding/corner found 0 wide-ring neighbors: check 1-px traced cardinals
+    // Fallback ONLY when an untraced pixel on a thin molding/corner found 0 wide-ring neighbors: check 1-2 px traced neighbors
     if (isCheckerUntraced && qCount == 0) {
-        const ivec2 cardOff[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
-        int startC = int(seed & 3u);
-        for (int ci = 0; ci < 4 && qCount < 1; ++ci) {
-            ivec2 q = px + cardOff[(startC + ci) & 3];
+        const ivec2 nearOff[8] = ivec2[8](
+            ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1),
+            ivec2(2, 1), ivec2(-2, 1), ivec2(1, -2), ivec2(-1, -2)
+        );
+        int startC = int(seed & 7u);
+        for (int ci = 0; ci < 8 && qCount < 1; ++ci) {
+            ivec2 q = px + nearOff[(startC + ci) & 7];
             if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
             vec4 qGeom = imageLoad(uGGeomNormal, q);
-            if (dot(geomN, qGeom.xyz) < 0.65) continue;
+            if (dot(geomN, qGeom.xyz) < 0.50) continue;
             vec4 qPos = imageLoad(uGPosDepth, q);
-            if (qPos.w <= 0.0 || abs(posDepth.w - qPos.w) > max(0.12, posDepth.w * 0.04)) continue;
+            if (qPos.w <= 0.0 || abs(posDepth.w - qPos.w) > max(0.16, posDepth.w * 0.05)) continue;
             uint qIdx = uint(q.y) * uSettings.width + uint(q.x);
             GIReservoirGPU qr = readPrev ? giResPrev[qIdx] : giResCurr[qIdx];
             if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 30u) != 0u) continue;
@@ -330,21 +333,29 @@ void main() {
     if ((metaFlags & 8u) != 0u) {
         if (pc.pass >= 1) {
             vec4 posDepth = imageLoad(uGPosDepth, px);
+            vec4 ndC = imageLoad(uNormalDepth, px);
             vec4 gnd = imageLoad(uGGeomNormal, px);
             vec4 gAlb = imageLoad(uAlbedo, px);
+            vec3 surfN = ndC.xyz;
             vec3 geomN = gnd.xyz;
             uint cSeed = uint(px.x) * 4099u + uint(px.y) * 7919u + uSettings.frameIndex * 31337u + 97u;
             pcgHash(cSeed);
+
+            vec3 viewRdSelf = normalize(posDepth.xyz - uCam.position.xyz);
+            float fogTSelf = computeFogTransmittance(uCam.position.xyz, viewRdSelf, posDepth.w);
+            vec3 selfDirDemod = (imageLoad(uDirectRadiance, px).rgb * fogTSelf) / max(vec3(0.002), gAlb.rgb);
+            float selfDirL = luminance(selfDirDemod);
 
             vec3 chosenInd = vec3(0.0);
             vec3 chosenRoughSpec = vec3(0.0);
             float chosenHitT = 100.0;
             bool found = false;
 
-            // Try 10 uncorrelated wide-ring traced neighbors (rad 4.5..14.0 px) matching depth & orientation -> zero curtain boiling!
-            for (int tries = 0; tries < 10; ++tries) {
+            // Try 12 uncorrelated wide-ring same-fold traced neighbors (rad 3.5..12.0 px) matching plane & orientation -> zero curtain boiling!
+            float clothPlaneTol = max(0.05, posDepth.w * 0.022);
+            for (int tries = 0; tries < 12; ++tries) {
                 float ang = rand01(cSeed) * TWO_PI;
-                float rad = 4.5 + sqrt(rand01(cSeed)) * 9.5;
+                float rad = 3.5 + sqrt(rand01(cSeed)) * 8.5;
                 ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
                 if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
                 if (((uint(q.x) + uint(q.y) + uSettings.frameIndex) & 1u) != 0u) {
@@ -356,9 +367,9 @@ void main() {
                 vec4 qPos = imageLoad(uGPosDepth, q);
                 if (qPos.w <= 0.0) continue;
                 float relD = abs(qPos.w - posDepth.w) / max(0.30, min(posDepth.w, qPos.w));
-                if (relD > 0.16) continue;
+                if (relD > 0.10 || abs(dot(qPos.xyz - posDepth.xyz, geomN)) > clothPlaneTol) continue;
                 vec3 qGeom = imageLoad(uGGeomNormal, q).xyz;
-                if (dot(geomN, qGeom) < 0.45) continue;
+                if (dot(geomN, qGeom) < 0.70) continue;
 
                 vec4 qRaw = imageLoad(uRawRadiance, q);
                 vec3 qDir = imageLoad(uDirectRadiance, q).rgb;
@@ -366,6 +377,9 @@ void main() {
                 vec3 qViewRd = normalize(qPos.xyz - uCam.position.xyz);
                 float qFog = computeFogTransmittance(uCam.position.xyz, qViewRd, qPos.w);
                 vec3 qDirDemod = (qDir * qFog) / max(vec3(0.002), qAlb);
+                // Avoid pasting sunlit-fold indirect GI onto a deeply shadowed crease (or vice versa)
+                float qDirL = luminance(qDirDemod);
+                if ((selfDirL > 0.15) != (qDirL > 0.15) && tries < 8) continue;
                 vec3 qIndDemod = max(vec3(0.0), qRaw.rgb - qDirDemod);
                 if (isFiniteVec3(qIndDemod)) {
                     chosenInd = qIndDemod;
@@ -376,7 +390,7 @@ void main() {
                 }
             }
 
-            // Fallback: 1 random cardinal traced neighbor (thin silhouette edges / 1-px leaf tips)
+            // Fallback: 1 random cardinal traced neighbor (thin silhouette edges / sharp folds / 1-px leaf tips)
             if (!found) {
                 const ivec2 cardOff[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1));
                 int s0 = int(cSeed & 3u);
@@ -410,9 +424,6 @@ void main() {
                 vec3 newSpec = curSpec.rgb + chosenRoughSpec;
                 imageStore(uSpecRaw, px, vec4(isFiniteVec3(newSpec) ? newSpec : curSpec.rgb, curSpec.w));
             }
-            vec3 viewRd = normalize(posDepth.xyz - uCam.position.xyz);
-            float fogT = computeFogTransmittance(uCam.position.xyz, viewRd, posDepth.w);
-            vec3 selfDirDemod = (imageLoad(uDirectRadiance, px).rgb * fogT) / max(vec3(0.002), gAlb.rgb);
             vec3 outDiff = selfDirDemod + chosenInd;
             imageStore(uRawRadiance, px, vec4(isFiniteVec3(outDiff) ? outDiff : vec3(0.0), chosenHitT));
         }

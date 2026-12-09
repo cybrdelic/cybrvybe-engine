@@ -222,17 +222,28 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     m_renderGraph.beginFrame(m_ctx, cmd);
 
     if (settings.restirDIEnabled) {
-        m_renderGraph.addPass("GBufferRT", {
-            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-            {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-            {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-        }, [&](VkCommandBuffer c) {
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_gbufferPipe);
+        const bool useRtGbuf = m_useRtGbuf && m_ctx.supportsRayTracingPipeline() && (m_gbufferRt.pipe != VK_NULL_HANDLE);
+        const VkPipelineStageFlags2 gbufStage = useRtGbuf
+            ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        m_renderGraph.addPass(useRtGbuf ? "GBufferRT_Pipe" : "GBufferRT", {
+            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, gbufStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, gbufStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, gbufStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, gbufStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, gbufStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&, useRtGbuf, s0, s1, gx, gy](VkCommandBuffer c) {
             VkDescriptorSet sets[2] = {s0, s1};
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-            vkCmdDispatch(c, gx, gy, 1);
+            if (useRtGbuf) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_gbufferRt.pipe);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+                VkStridedDeviceAddressRegionKHR empty{};
+                vkCmdTraceRaysKHR(c, &m_gbufferRt.rgen, &empty, &empty, &empty, m_renderWidth, m_renderHeight, 1);
+            } else {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_gbufferPipe);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+                vkCmdDispatch(c, gx, gy, 1);
+            }
         });
 
         if (m_emissiveCount > 0u) {
@@ -298,39 +309,62 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             vkCmdDispatch(c, gx, gy, 1);
         });
     } else {
-        m_renderGraph.addPass("PathTrace_Spec", {
-            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_directSpec,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_specRaw,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-        }, [&](VkCommandBuffer c) {
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtraceSpecPipe);
+        const bool useRtSpec = m_useRtSpec && m_ctx.supportsRayTracingPipeline() && (m_pathtraceSpecRt.pipe != VK_NULL_HANDLE);
+        const VkPipelineStageFlags2 specStage = useRtSpec
+            ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        m_renderGraph.addPass(useRtSpec ? "PathTrace_Spec_RT" : "PathTrace_Spec", {
+            {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, specStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, specStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, specStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, specStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_albedo,      VK_IMAGE_LAYOUT_GENERAL, specStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_directSpec,  VK_IMAGE_LAYOUT_GENERAL, specStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_specRaw,     VK_IMAGE_LAYOUT_GENERAL, specStage, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&, useRtSpec, s0, s1, gx, gy](VkCommandBuffer c) {
             VkDescriptorSet sets[2] = {s0, s1};
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-            vkCmdDispatch(c, gx, gy, 1);
+            if (useRtSpec) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_pathtraceSpecRt.pipe);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+                VkStridedDeviceAddressRegionKHR empty{};
+                vkCmdTraceRaysKHR(c, &m_pathtraceSpecRt.rgen, &empty, &empty, &empty, m_renderWidth, m_renderHeight, 1);
+            } else {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtraceSpecPipe);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+                vkCmdDispatch(c, gx, gy, 1);
+            }
         });
 
-        m_renderGraph.addPass("PathTrace_GI", {
-            {&m_gPosDepth,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_gGeomNormal,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_normalDepth,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_motionId,       VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_albedo,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_directRadiance, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-            {&m_rawRadiance,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
-            {&m_specRaw,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
-        }, [&, dlssRR, s0, s1, gx, gy](VkCommandBuffer c) {
-            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtracePipe);
+        const bool useRtGI = m_useRtGi && m_ctx.supportsRayTracingPipeline() && (m_pathtraceGiRt.pipe != VK_NULL_HANDLE);
+        const VkPipelineStageFlags2 giStage = useRtGI
+            ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR
+            : VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        m_renderGraph.addPass(useRtGI ? "PathTrace_GI_RT" : "PathTrace_GI", {
+            {&m_gPosDepth,      VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_gGeomNormal,    VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_normalDepth,    VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_motionId,       VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_albedo,         VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_directRadiance, VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_rawRadiance,    VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
+            {&m_specRaw,        VK_IMAGE_LAYOUT_GENERAL, giStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&, useRtGI, dlssRR, s0, s1, gx, gy](VkCommandBuffer c) {
             VkDescriptorSet sets[2] = {s0, s1};
-            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-            if (dlssRR && settings.restirGIEnabled) {
-                u32 hgx = (((m_renderWidth + 1u) >> 1u) + 7u) / 8u;
-                vkCmdDispatch(c, hgx, gy, 1);
+            if (useRtGI) {
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_pathtraceGiRt.pipe);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+                VkStridedDeviceAddressRegionKHR empty{};
+                u32 dispatchW = (dlssRR && settings.restirGIEnabled) ? ((m_renderWidth + 1u) >> 1u) : m_renderWidth;
+                vkCmdTraceRaysKHR(c, &m_pathtraceGiRt.rgen, &empty, &empty, &empty, dispatchW, m_renderHeight, 1);
             } else {
-                vkCmdDispatch(c, gx, gy, 1);
+                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_pathtracePipe);
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+                if (dlssRR && settings.restirGIEnabled) {
+                    u32 hgx = (((m_renderWidth + 1u) >> 1u) + 7u) / 8u;
+                    vkCmdDispatch(c, hgx, gy, 1);
+                } else {
+                    vkCmdDispatch(c, gx, gy, 1);
+                }
             }
         });
 
@@ -359,10 +393,13 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         }
     }
 
+    const VkPipelineStageFlags2 giProducerStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        | (m_ctx.supportsRayTracingPipeline() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0ull);
+
     if (settings.radianceCacheEnabled) {
-        m_renderGraph.addPass("CacheResolve", {}, [&](VkCommandBuffer c) {
+        m_renderGraph.addPass("CacheResolve", {}, [&, giProducerStage](VkCommandBuffer c) {
             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcStageMask = giProducerStage;
             mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
             mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -389,9 +426,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
                 {&m_motionId,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
                 {ndRead,         VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
-            }, [&](VkCommandBuffer c) {
+            }, [&, giProducerStage](VkCommandBuffer c) {
                 VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-                mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.srcStageMask = giProducerStage;
                 mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
                 mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
                 mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -417,9 +454,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             {&m_rawRadiance,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
             {&m_specRaw,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
             {&m_directRadiance, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
-        }, [&](VkCommandBuffer c) {
+        }, [&, giProducerStage](VkCommandBuffer c) {
             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcStageMask = giProducerStage;
             mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
             mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;

@@ -87,7 +87,9 @@ void main() {
             uint cMatId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
             bool preserveSharpSpec = (materials[cMatId].transmission > 0.25)
                                   || (length(materials[cMatId].emissive.rgb) * materials[cMatId].emissive.w > 1.0)
-                                  || (alb4.a > 0.75 && cRough < 0.12);
+                                  || (alb4.a > 0.75 && cRough < 0.12)
+                                  || (cRough < 0.26)
+                                  || (materials[cMatId].clearcoat > 0.20);
 
             float dSum = 0.0, dMax1 = 0.0, dMax2 = 0.0;
             float sSum = 0.0, sMax1 = 0.0, sMax2 = 0.0;
@@ -191,11 +193,18 @@ void main() {
             float f0Diel = pow((mat.ior - 1.0) / max(1.01, mat.ior + 1.0), 2.0);
             vec3 f0      = isGlass ? vec3(0.95) : mix(vec3(f0Diel), baseAlb, metallic);
             vec3 specAlb = isGlass ? vec3(0.95) : clamp(envBRDFApprox2(f0, rough * rough, NoV), vec3(0.0), vec3(1.0));
+            float guideRough = rough;
+            if (!isGlass && mat.clearcoat > 0.05) {
+                float coatR = clamp(mat.clearcoatRoughness, 0.02, 1.0);
+                vec3 coatAlb = envBRDFApprox2(vec3(0.04), coatR * coatR, NoV) * (0.25 * mat.clearcoat);
+                specAlb = clamp(specAlb + coatAlb, vec3(0.0), vec3(1.0));
+                guideRough = mix(rough, min(rough, coatR), clamp(mat.clearcoat * 0.65, 0.0, 0.75));
+            }
             float specHitT = clamp(imageLoad(uSpecRaw, px).w, 0.0, 65504.0);
 
             imageStore(uDlssDiffAlbedo,   px, vec4(diffAlb, 1.0));
             imageStore(uDlssSpecAlbedo,   px, vec4(specAlb, 1.0));
-            imageStore(uDlssNormalsRough, px, vec4(surfN, rough));
+            imageStore(uDlssNormalsRough, px, vec4(surfN, guideRough));
             imageStore(uDlssSpecHitDist,  px, vec4(specHitT, 0.0, 0.0, 0.0));
         }
 

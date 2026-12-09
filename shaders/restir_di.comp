@@ -190,6 +190,7 @@ void main() {
             }
 
             // Temporal Reservoir Reuse (validated against geometric normal & prev-camera distance)
+            bool isDlssRR = (uSettings.flags & RF_DLSS_RR) != 0u;
             if (uSettings.frameIndex > 0u) {
                 vec2 jitDiff = ((uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u))
                     ? (cameraJitter(uSettings.frameIndex) - cameraJitter(uSettings.frameIndex - 1u))
@@ -205,7 +206,7 @@ void main() {
                         uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
                         DIReservoirGPU prevR = diResPrev[prevIdx];
                         if (prevR.M > 0u && prevR.lightPosType.w > 1.5 && prevR.radianceW.w > 0.0) {
-                            prevR.M = min(prevR.M, 20u);
+                            prevR.M = min(prevR.M, isDlssRR ? 8u : 20u);
                             vec3 dummyDir; float dummyDist;
                             float pHatPrev = evalLocalTargetFast(surf, posDepth.xyz, geomN, V,
                                                                  prevR.lightPosType, prevR.radianceW.rgb, dummyDir, dummyDist);
@@ -237,13 +238,17 @@ void main() {
         float emissiveFireflyCap = min(uSettings.fireflyClamp, 12.0 * lMax);
 
         if (hasEmissive) {
-            DIReservoirGPU r = diResCurr[idx];
+            bool isDlssRR = (uSettings.flags & RF_DLSS_RR) != 0u;
+            DIReservoirGPU rCanon = diResCurr[idx];
+            DIReservoirGPU r = rCanon;
             uint origType = uint(r.lightPosType.w + 0.5);
             vec3 origPos = r.lightPosType.xyz;
 
             bool isDynPix = (mot.z < 0.0);
-            for (int n = 0; n < 4; ++n) {
-                vec2 offs = (rand02(seed) * 2.0 - 1.0) * 10.0;
+            int nSpatial = isDlssRR ? 3 : 4;
+            float spatRad = isDlssRR ? 14.0 : 10.0;
+            for (int n = 0; n < nSpatial; ++n) {
+                vec2 offs = (rand02(seed) * 2.0 - 1.0) * spatRad;
                 ivec2 q = px + ivec2(round(offs));
                 if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
                 if (q == px) continue;
@@ -259,7 +264,7 @@ void main() {
                 DIReservoirGPU qr = diResCurr[qIdx];
                 if (qr.M == 0u || qr.lightPosType.w < 1.5 || qr.radianceW.w <= 0.0) continue;
 
-                qr.M = min(qr.M, 24u);
+                qr.M = min(qr.M, isDlssRR ? 8u : 24u);
                 vec3 dummyDir; float dummyDist;
                 float pHatQ = evalLocalTargetFast(surf, posDepth.xyz, geomN, V,
                                                   qr.lightPosType, qr.radianceW.rgb, dummyDir, dummyDist);
@@ -276,8 +281,39 @@ void main() {
                 if (visible) {
                     vec3 dL, sL; float bsdfPdf;
                     evalOpaqueBSDFSplit(mat, surf, V, lDir, surfN, T, B, dL, sL, bsdfPdf);
-                    vec3 emD = dL * r.radianceW.rgb * r.radianceW.w;
-                    vec3 emS = sL * r.radianceW.rgb * r.radianceW.w;
+                    // Exact MIS weight against BSDF sampling (eliminates double-counting + smoky ReSTIR-DI specular clouds on glossy floors!)
+                    float misWSpec = 1.0;
+                    float misWDiff = 1.0;
+                    if (r.triIdx < uSettings.emissiveCount) {
+                        EmissiveTriGPU et = emissiveTris[r.triIdx];
+                        vec3 triN = normalize(cross(et.v1.xyz - et.v0.xyz, et.v2.xyz - et.v0.xyz));
+                        float cosL = max(1e-4, dot(triN, -lDir));
+                        float area = max(1e-6, et.v0.w);
+                        float pTri = et.emission.w / uSettings.totalEmissivePower;
+                        float lightPdf = (lDist * lDist * pTri) / (cosL * area);
+                        // Separate specular GGX PDF for glossy surfaces that trace dedicated specular rays in pathtrace_spec
+                        bool hasDedSpec = needsDedicatedSpecularRay(mat, surf.metallic, surf.roughness);
+                        if (hasDedSpec) {
+                            float rough = clamp(surf.roughness, 0.035, 1.0);
+                            float alpha = rough * rough;
+                            vec3 H = normalize(V + lDir);
+                            float NdotV = max(1e-4, dot(surfN, V));
+                            float NdotH = max(1e-4, dot(surfN, H));
+                            float specPdf = (D_GGX(NdotH, alpha) * G1_GGX(NdotV, alpha)) / max(1e-5, 4.0 * NdotV);
+                            if (mat.clearcoat > 0.001) {
+                                float coatA = clamp(mat.clearcoatRoughness, 0.02, 1.0);
+                                coatA *= coatA;
+                                float coatP = clamp(mat.clearcoat * 0.45, 0.05, 0.45);
+                                float pdfCoat = (D_GGX(NdotH, coatA) * G1_GGX(NdotV, coatA)) / max(1e-5, 4.0 * NdotV);
+                                specPdf = (1.0 - coatP) * specPdf + coatP * pdfCoat;
+                            }
+                            misWSpec = powerHeuristic(lightPdf, specPdf);
+                        }
+                        float diffPdf = max(1e-4, dot(surfN, lDir) * INV_PI);
+                        misWDiff = powerHeuristic(lightPdf, diffPdf);
+                    }
+                    vec3 emD = dL * r.radianceW.rgb * r.radianceW.w * misWDiff;
+                    vec3 emS = sL * r.radianceW.rgb * r.radianceW.w * misWSpec;
                     float emDLum = fireflyMetric(emD);
                     if (emDLum > emissiveFireflyCap) emD *= (emissiveFireflyCap / emDLum);
                     float emSLum = fireflyMetric(emS);
@@ -290,7 +326,8 @@ void main() {
                     r.radianceW.w = 0.0;
                 }
             }
-            diResPrev[idx] = r;
+            // Under DLSS-RR, never feed spatially-correlated reservoirs back into temporal history (prevents multi-frame blotch growth!)
+            diResPrev[idx] = isDlssRR ? rCanon : r;
         } else {
             diResPrev[idx] = emptyReservoir();
         }

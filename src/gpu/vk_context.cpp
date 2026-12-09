@@ -216,20 +216,26 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
         return false;
     };
 
-    // Query AS + optional Ada Hardware Opacity Micromap properties
+    // Query AS + optional Ada Hardware Opacity Micromap + VK_KHR_ray_tracing_pipeline properties
+    const bool hasOmmExt = hasChosenDevExt(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+    const bool hasRtPipeExt = hasChosenDevExt(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+
     VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT};
+    VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtPipeProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR asProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
-    if (hasChosenDevExt(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME)) {
-        asProps.pNext = &ommProps;
-    }
     VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-    props2.pNext = &asProps;
+    {
+        void** tail = &props2.pNext;
+        *tail = &asProps; tail = &asProps.pNext;
+        if (hasOmmExt) { *tail = &ommProps; tail = &ommProps.pNext; }
+        if (hasRtPipeExt) { *tail = &rtPipeProps; tail = &rtPipeProps.pNext; }
+    }
     vkGetPhysicalDeviceProperties2(m_physicalDevice, &props2);
     m_minScratchAlignment = std::max(128u, asProps.minAccelerationStructureScratchOffsetAlignment);
 
-    // Check optional Hardware Opacity Micromap feature support (RTX 40-series Ada+ RT Cores)
+    // Check optional Hardware Opacity Micromap + RT Pipeline feature support
     VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
-    if (hasChosenDevExt(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME)) {
+    if (hasOmmExt) {
         VkPhysicalDeviceOpacityMicromapFeaturesEXT availOmm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
         VkPhysicalDeviceFeatures2 checkFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         checkFeat2.pNext = &availOmm;
@@ -241,11 +247,28 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
         }
     }
 
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rtPipeFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+    if (hasRtPipeExt) {
+        VkPhysicalDeviceRayTracingPipelineFeaturesKHR availRtPipe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+        VkPhysicalDeviceFeatures2 checkFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        checkFeat2.pNext = &availRtPipe;
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &checkFeat2);
+        if (availRtPipe.rayTracingPipeline == VK_TRUE) {
+            m_supportsRayTracingPipeline = true;
+            m_rtShaderGroupHandleSize = std::max(1u, rtPipeProps.shaderGroupHandleSize);
+            m_rtShaderGroupHandleAlignment = std::max(1u, rtPipeProps.shaderGroupHandleAlignment);
+            m_rtShaderGroupBaseAlignment = std::max(1u, rtPipeProps.shaderGroupBaseAlignment);
+            rtPipeFeat.rayTracingPipeline = VK_TRUE;
+        }
+    }
+
     // Feature chain
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     rayQueryFeat.rayQuery = VK_TRUE;
-    if (m_supportsOpacityMicromap) {
-        rayQueryFeat.pNext = &ommFeat;
+    {
+        void** tail = &rayQueryFeat.pNext;
+        if (m_supportsOpacityMicromap) { *tail = &ommFeat; tail = &ommFeat.pNext; }
+        if (m_supportsRayTracingPipeline) { *tail = &rtPipeFeat; tail = &rtPipeFeat.pNext; }
     }
 
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
@@ -294,6 +317,9 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     if (m_supportsOpacityMicromap) {
         deviceExts.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
     }
+    if (m_supportsRayTracingPipeline) {
+        deviceExts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    }
 
     // Append optional NVIDIA NGX / DLSS required device extensions if supported by the chosen GPU
     std::vector<std::string> ngxDevExtStorage = DlssContext::queryRequiredDeviceExtensions(m_instance, m_physicalDevice);
@@ -324,6 +350,13 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     }
     if (m_supportsOpacityMicromap) {
         AETHER_INFO("Vulkan", "Ada Hardware Opacity Micromaps (VK_EXT_opacity_micromap) enabled (max 4-state subdiv=%u)", m_maxOmm4StateSubdiv);
+    }
+    if (m_supportsRayTracingPipeline && (!vkCreateRayTracingPipelinesKHR || !vkGetRayTracingShaderGroupHandlesKHR || !vkCmdTraceRaysKHR)) {
+        m_supportsRayTracingPipeline = false;
+    }
+    if (m_supportsRayTracingPipeline) {
+        AETHER_INFO("Vulkan", "Hardware RT Pipeline (VK_KHR_ray_tracing_pipeline) enabled (handle=%u align=%u base=%u)",
+            m_rtShaderGroupHandleSize, m_rtShaderGroupHandleAlignment, m_rtShaderGroupBaseAlignment);
     }
     vkGetDeviceQueue(m_device, m_graphicsFamily, 0, &m_graphicsQueue);
 

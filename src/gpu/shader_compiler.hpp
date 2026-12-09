@@ -16,8 +16,15 @@ public:
     void setShaderDir(const std::filesystem::path& dir) { m_shaderDir = dir; }
     const std::filesystem::path& shaderDir() const { return m_shaderDir; }
 
-    bool compileComputeToSpirv(const std::string& filename, std::vector<u32>& outSpirv, std::string& outError) const;
-    VkShaderModule createComputeShaderModule(VkDevice device, const std::string& filename) const;
+    bool compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError) const;
+    VkShaderModule createShaderModule(VkDevice device, const std::string& filename, VkShaderStageFlagBits stage) const;
+
+    bool compileComputeToSpirv(const std::string& filename, std::vector<u32>& outSpirv, std::string& outError) const {
+        return compileToSpirv(filename, VK_SHADER_STAGE_COMPUTE_BIT, outSpirv, outError);
+    }
+    VkShaderModule createComputeShaderModule(VkDevice device, const std::string& filename) const {
+        return createShaderModule(device, filename, VK_SHADER_STAGE_COMPUTE_BIT);
+    }
 
     static std::filesystem::path locateShaderDir();
 

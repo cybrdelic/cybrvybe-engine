@@ -23,7 +23,7 @@ def sync_shaders():
     dst = os.path.join(REPO_ROOT, "build", "Release", "shaders")
     os.makedirs(dst, exist_ok=True)
     for fn in os.listdir(src):
-        if fn.endswith((".comp", ".glsl")):
+        if fn.endswith((".comp", ".glsl", ".rgen", ".rahit", ".rmiss")):
             shutil.copy2(os.path.join(src, fn), os.path.join(dst, fn))
 
 

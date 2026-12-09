@@ -116,7 +116,21 @@ std::filesystem::path ShaderCompiler::locateShaderDir() {
     return cwdShaders;
 }
 
-bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vector<u32>& outSpirv, std::string& outError) const {
+static EShLanguage toGlslangStage(VkShaderStageFlagBits stage) {
+    switch (stage) {
+        case VK_SHADER_STAGE_COMPUTE_BIT:      return EShLangCompute;
+        case VK_SHADER_STAGE_RAYGEN_BIT_KHR:   return EShLangRayGen;
+        case VK_SHADER_STAGE_ANY_HIT_BIT_KHR:  return EShLangAnyHit;
+        case VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR: return EShLangClosestHit;
+        case VK_SHADER_STAGE_MISS_BIT_KHR:     return EShLangMiss;
+        case VK_SHADER_STAGE_VERTEX_BIT:       return EShLangVertex;
+        case VK_SHADER_STAGE_FRAGMENT_BIT:     return EShLangFragment;
+        default:                               return EShLangCompute;
+    }
+}
+
+bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError) const {
+    const EShLanguage lang = toGlslangStage(stage);
     std::filesystem::path fullPath = m_shaderDir / filename;
     std::ifstream ifs(fullPath, std::ios::binary);
     if (!ifs) {
@@ -127,10 +141,12 @@ bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vec
     ss << ifs.rdbuf();
     std::string source = ss.str();
 
-    // Content-addressed disk SPIR-V cache (tracks main shader + all recursive #include headers)
+    // Content-addressed disk SPIR-V cache (tracks main shader + all recursive #include headers + stage)
     u64 contentHash = 14695981039346656037ull;
     const char* versionSalt = "AETHER_SPV_V1_VK13_SPV16";
     contentHash = fnv1a64(contentHash, versionSalt, std::strlen(versionSalt));
+    u32 stageTag = static_cast<u32>(stage);
+    contentHash = fnv1a64(contentHash, &stageTag, sizeof(stageTag));
     {
         std::unordered_set<std::string> visited;
         hashShaderRecursive(fullPath, m_shaderDir, visited, contentHash);
@@ -154,13 +170,13 @@ bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vec
         }
     }
 
-    glslang::TShader shader(EShLangCompute);
+    glslang::TShader shader(lang);
     std::string fullPathStr = fullPath.string();
     const char* srcPtr = source.c_str();
     const char* namePtr = fullPathStr.c_str();
     int len = static_cast<int>(source.size());
     shader.setStringsWithLengthsAndNames(&srcPtr, &len, &namePtr, 1);
-    shader.setEnvInput(glslang::EShSourceGlsl, EShLangCompute, glslang::EShClientVulkan, 130);
+    shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 130);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_3);
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_6);
 
@@ -184,7 +200,7 @@ bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vec
     glslang::SpvOptions spvOpts{};
     spvOpts.generateDebugInfo = false;
     spvOpts.disableOptimizer = false;
-    glslang::GlslangToSpv(*program.getIntermediate(EShLangCompute), outSpirv, &spvOpts);
+    glslang::GlslangToSpv(*program.getIntermediate(lang), outSpirv, &spvOpts);
 
     if (!outSpirv.empty()) {
         std::error_code ec;
@@ -217,10 +233,10 @@ bool ShaderCompiler::compileComputeToSpirv(const std::string& filename, std::vec
     return !outSpirv.empty();
 }
 
-VkShaderModule ShaderCompiler::createComputeShaderModule(VkDevice device, const std::string& filename) const {
+VkShaderModule ShaderCompiler::createShaderModule(VkDevice device, const std::string& filename, VkShaderStageFlagBits stage) const {
     std::vector<u32> spv;
     std::string err;
-    if (!compileComputeToSpirv(filename, spv, err)) {
+    if (!compileToSpirv(filename, stage, spv, err)) {
         AETHER_ERROR("Shader", "%s", err.c_str());
         return VK_NULL_HANDLE;
     }

@@ -2,7 +2,7 @@
 // Uses lightweight Lambertian + rough-dielectric bounce evaluation (no glass/dispersion/SSS/clearcoat register bloat)
 // so PathTrace_GI runs at peak Ada SM occupancy with identical multi-bounce GI energy!
 
-vec3 evalIndirectBounceBRDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, out float outPdf) {
+vec3 evalIndirectBounceBRDF(SurfaceSample surf, vec3 V, vec3 L, out float outPdf) {
     float NdotL = max(0.0, dot(surf.normal, L));
     outPdf = max(1e-4, NdotL * INV_PI);
     // Lambertian diffuse + energy-conserving rough-metal/dielectric specular contribution (matches full BSDF diffuse energy)
@@ -78,15 +78,22 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             break;
         }
 
-        MaterialGPU mat = materials[hit.materialId];
         vec3 V = -rd;
-        SurfaceSample surf = (uSettings.accumFrameCount <= 1u)
-            ? resolveSurfaceIndirect(mat, hit, V, diffuseCount)
-            : resolveSurface(mat, hit, V);
+        float matFlags, matTrans, matSss;
+        SurfaceSample surf;
+        if (uSettings.accumFrameCount <= 1u) {
+            surf = resolveSurfaceIndirectById(hit.materialId, hit, V, diffuseCount, matFlags, matTrans, matSss);
+        } else {
+            MaterialGPU mat = materials[hit.materialId];
+            matFlags = mat.flags;
+            matTrans = mat.transmission;
+            matSss   = mat.subsurfaceColor.w;
+            surf = resolveSurface(mat, hit, V);
+        }
         surf.roughness = max(surf.roughness, (diffuseCount == 0u) ? 0.36 : 0.52);
 
         bool isCacheRoot = false;
-        bool isOpaqueCacheable = (mat.transmission < 0.1 && mat.subsurfaceColor.w < 0.1 && surf.roughness > 0.12);
+        bool isOpaqueCacheable = (matTrans < 0.1 && matSss < 0.1 && surf.roughness > 0.12);
         if (useRadCache && isOpaqueCacheable) {
             bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && isCacheQuery && !coldCache && hit.t >= 0.80);
             bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 4u) : (diffuseCount >= 1u);
@@ -109,11 +116,11 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                     float minWeight = queryPrimary ? ((hit.t >= 1.35) ? 0.24 : 0.34) : 0.18;
                     if (cached.w > minWeight) {
                         vec3 tail = surf.albedo * (cached.rgb * cacheLMax);
-                        if (mat.flags > 0.15) {
+                        if (matFlags > 0.15) {
                             uint backTag;
                             uint backIdx = hashRadianceCellWithTag(queryPos, -queryN, uCam.position.xyz, backTag);
                             if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > 0.24) {
-                                tail += surf.albedo * mat.flags * (radCache[backIdx].resolvedRad.rgb * cacheLMax);
+                                tail += surf.albedo * matFlags * (radCache[backIdx].resolvedRad.rgb * cacheLMax);
                             }
                         }
                         outLo += throughput * tail;
@@ -160,7 +167,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         bool hasSun = (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02);
         bool hasEmissive = (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5);
         bool evalSun = hasSun;
-        bool evalAuthoredCone = !hasSun && authoredHdrConeActive() && mat.transmission < 0.01 && mat.subsurfaceColor.w <= 0.15;
+        bool evalAuthoredCone = !hasSun && authoredHdrConeActive() && matTrans < 0.01 && matSss <= 0.15;
         bool evalEmissive = hasEmissive && (diffuseCount == 0u || (!hasSun && !evalAuthoredCone));
 
         if (evalSun) {
@@ -170,7 +177,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             bool visSun = (cosSun > 0.0) && (forceOpaque ? traceShadowOpaque(offsetPos, jitterSun, 400.0) : traceShadow(offsetPos, jitterSun, 400.0));
             if (visSun) {
                 float bsdfPdf = 0.0;
-                vec3 f = evalIndirectBounceBRDF(mat, surf, V, jitterSun, bsdfPdf);
+                vec3 f = evalIndirectBounceBRDF(surf, V, jitterSun, bsdfPdf);
                 float sunPdf = 1.0 / SUN_SOLID_ANGLE;
                 float misW = powerHeuristic(sunPdf, bsdfPdf);
                 vec3 sunC = f * sunIrradiance * misW;
@@ -186,10 +193,10 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                         : (suffixThroughput * sunC);
                     suffixRadiance += cAdd;
                 }
-            } else if (mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 &&
+            } else if (matFlags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 &&
                        (forceOpaque ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, jitterSun, 400.0)
                                     : traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, 400.0))) {
-                vec3 irrBack = INV_PI * abs(cosSun) * mat.flags * sunIrradiance;
+                vec3 irrBack = INV_PI * abs(cosSun) * matFlags * sunIrradiance;
                 vec3 sunC = surf.albedo * irrBack;
                 outLo += throughput * sunC;
                 if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * sunC);
@@ -202,7 +209,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                 float ns = dot(surf.normal, coneL);
                 if (ng > 0.0 && ns > 0.0 && (forceOpaque ? traceShadowOpaque(offsetPos, coneL, 499.0) : traceShadow(offsetPos, coneL, 499.0))) {
                     float bsdfPdf = 0.0;
-                    vec3 f = evalIndirectBounceBRDF(mat, surf, V, coneL, bsdfPdf);
+                    vec3 f = evalIndirectBounceBRDF(surf, V, coneL, bsdfPdf);
                     vec3 coneC = f * (coneRad * coneW);
                     outLo += throughput * coneC;
                     if (recordCacheSample) {
@@ -210,8 +217,8 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                             ? (vec3((1.0 - surf.metallic) * INV_PI * ns) * (coneRad * coneW))
                             : (suffixThroughput * coneC);
                     }
-                } else if (mat.flags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.0025, coneL, 499.0)) {
-                    vec3 irrBack = INV_PI * abs(ns) * mat.flags * (coneRad * coneW);
+                } else if (matFlags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.0025, coneL, 499.0)) {
+                    vec3 irrBack = INV_PI * abs(ns) * matFlags * (coneRad * coneW);
                     vec3 coneC = surf.albedo * irrBack;
                     outLo += throughput * coneC;
                     if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * coneC);
@@ -238,7 +245,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                 if (cosL > 1e-4 && dist > 0.02 &&
                     (forceOpaque ? traceShadowOpaque(offsetPos, L, dist - 0.02) : traceShadow(offsetPos, L, dist - 0.02))) {
                     float bsdfPdf = 0.0;
-                    vec3 f = evalIndirectBounceBRDF(mat, surf, V, L, bsdfPdf);
+                    vec3 f = evalIndirectBounceBRDF(surf, V, L, bsdfPdf);
                     float area = max(1e-6, et.v0.w);
                     float pTri = et.emission.w / uSettings.totalEmissivePower;
                     float lightPdf = (dist2 * pTri) / (cosL * area);
@@ -269,7 +276,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                 if (ng > 0.0 && ns > 0.0 &&
                     (forceOpaque ? traceShadowOpaque(offsetPos, dL, max(0.02, dDist - 0.02)) : traceShadow(offsetPos, dL, max(0.02, dDist - 0.02)))) {
                     float bp = 0.0;
-                    vec3 f = evalIndirectBounceBRDF(mat, surf, V, dL, bp);
+                    vec3 f = evalIndirectBounceBRDF(surf, V, dL, bp);
                     vec3 dynC = f * dIrr;
                     float dlLum = fireflyMetric(dynC);
                     if (dlLum > dlMax) dynC *= (dlMax / dlLum);
@@ -279,8 +286,8 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                             ? (vec3((1.0 - surf.metallic) * INV_PI * ns) * min(dIrr, vec3(dlMax)))
                             : (suffixThroughput * dynC);
                     }
-                } else if (mat.flags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02))) {
-                    vec3 irrBack = INV_PI * abs(ns) * mat.flags * dIrr;
+                } else if (matFlags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02))) {
+                    vec3 irrBack = INV_PI * abs(ns) * matFlags * dIrr;
                     vec3 dynC = surf.albedo * irrBack;
                     outLo += throughput * dynC;
                     if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * dynC);
@@ -291,7 +298,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         if (diffuseCount >= maxDiffuse) break;
 
         // Ultra-lean cosine-hemisphere + thin-walled foliage/fabric translucency continuation (0 glass/SSS register bloat!)
-        float pThin = (mat.flags > 0.05) ? clamp(mat.flags * 0.75, 0.0, 0.45) : 0.0;
+        float pThin = (matFlags > 0.05) ? clamp(matFlags * 0.75, 0.0, 0.45) : 0.0;
         bool doThin = (pThin > 0.0) && (rand01(seed) < pThin);
         vec3 baseN = doThin ? -hit.geomN : surf.normal;
         vec3 bT, bB;
@@ -304,7 +311,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         vec3 bsdfWeight;
         float nextPdf;
         if (doThin) {
-            bsdfWeight = surf.albedo * (mat.flags / max(0.05, pThin));
+            bsdfWeight = surf.albedo * (matFlags / max(0.05, pThin));
             nextPdf = max(1e-4, cosH * INV_PI) * pThin;
             ro = hit.pos - hit.geomN * 0.002;
         } else {

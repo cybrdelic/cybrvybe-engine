@@ -32,6 +32,10 @@ public:
     bool supportsBC() const { return m_supportsBC; }
     bool supportsOpacityMicromap() const { return m_supportsOpacityMicromap; }
     u32 maxOmm4StateSubdiv() const { return m_maxOmm4StateSubdiv; }
+    bool supportsRayTracingPipeline() const { return m_supportsRayTracingPipeline; }
+    u32 rtShaderGroupHandleSize() const { return m_rtShaderGroupHandleSize; }
+    u32 rtShaderGroupHandleAlignment() const { return m_rtShaderGroupHandleAlignment; }
+    u32 rtShaderGroupBaseAlignment() const { return m_rtShaderGroupBaseAlignment; }
 
     void immediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const;
 
@@ -40,6 +44,10 @@ private:
     bool m_supportsBC = false;
     bool m_supportsOpacityMicromap = false;
     u32 m_maxOmm4StateSubdiv = 0;
+    bool m_supportsRayTracingPipeline = false;
+    u32 m_rtShaderGroupHandleSize = 32;
+    u32 m_rtShaderGroupHandleAlignment = 32;
+    u32 m_rtShaderGroupBaseAlignment = 64;
     VkInstance m_instance = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT m_debugMessenger = VK_NULL_HANDLE;
     VkSurfaceKHR m_surface = VK_NULL_HANDLE;

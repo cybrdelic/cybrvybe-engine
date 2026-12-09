@@ -33,56 +33,67 @@ void unpackPrimaryHitMeta(float packedVal, out uint matId, out bool frontFace) {
 }
 
 bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bool skipBlend, inout uint rng) {
-    InstanceGPU inst = instances[instIdx];
-    MaterialGPU mat = materials[inst.materialId];
-    if (isShadow && mat.transmission > 0.5) return false;
-    if (mat.gltfAlphaMode == 1u) return true;
-    if (mat.gltfAlphaMode > 1u) {
-        if (mat.gltfAlphaMode == 3u && skipBlend) return false;
-        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
-        IndexBuffer ib = IndexBuffer(inst.indexAddress);
-        VertexGPU v0 = vb.v[ib.i[primIdx * 3u + 0u]];
-        VertexGPU v1 = vb.v[ib.i[primIdx * 3u + 1u]];
-        VertexGPU v2 = vb.v[ib.i[primIdx * 3u + 2u]];
+    uint matId = instances[instIdx].materialId;
+    if (isShadow && materials[matId].transmission > 0.5) return false;
+    uint alphaMode = materials[matId].gltfAlphaMode;
+    if (alphaMode == 1u) return true;
+    if (alphaMode > 1u) {
+        if (alphaMode == 3u && skipBlend) return false;
+        VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+        IndexBuffer ib = IndexBuffer(instances[instIdx].indexAddress);
+        uint i0 = ib.i[primIdx * 3u + 0u];
+        uint i1 = ib.i[primIdx * 3u + 1u];
+        uint i2 = ib.i[primIdx * 3u + 2u];
         vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        float alpha = mat.gltfAlphaFactor * dot(vec3(v0.color.a, v1.color.a, v2.color.a), b);
-        if (mat.albedoTex >= 0) {
-            vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
-            alpha *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], uv, 0.0).a;
+        float alpha = materials[matId].gltfAlphaFactor
+            * dot(vec3(vb.v[i0].color.a, vb.v[i1].color.a, vb.v[i2].color.a), b);
+        int aTex = materials[matId].albedoTex;
+        if (aTex >= 0) {
+            vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
+                    + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
+                    + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+            alpha *= textureLod(uTextures[nonuniformEXT(aTex)], uv, 0.0).a;
         }
-        if (mat.gltfAlphaMode == 2u) return alpha >= mat.gltfAlphaCutoff;
+        if (alphaMode == 2u) return alpha >= materials[matId].gltfAlphaCutoff;
         if (isShadow) return false; // authored BLEND stays a non-shadowing decal in this backend
         return rng == 0u ? alpha > 0.0 : rand01(rng) < clamp(alpha, 0.0, 1.0);
     }
-    if (abs(mat.baseColor.a) <= 0.001) return true;
-    if (mat.baseColor.a < -0.001) {
+    float baseA = materials[matId].baseColor.a;
+    if (abs(baseA) <= 0.001) return true;
+    if (baseA < -0.001) {
         if (isShadow || skipBlend) return false;
         float texA = 1.0;
-        if (mat.albedoTex >= 0) {
-            VertexBuffer vb = VertexBuffer(inst.vertexAddress);
-            IndexBuffer ib = IndexBuffer(inst.indexAddress);
-            VertexGPU v0 = vb.v[ib.i[primIdx * 3u + 0u]];
-            VertexGPU v1 = vb.v[ib.i[primIdx * 3u + 1u]];
-            VertexGPU v2 = vb.v[ib.i[primIdx * 3u + 2u]];
+        int aTex = materials[matId].albedoTex;
+        if (aTex >= 0) {
+            VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+            IndexBuffer ib = IndexBuffer(instances[instIdx].indexAddress);
+            uint i0 = ib.i[primIdx * 3u + 0u];
+            uint i1 = ib.i[primIdx * 3u + 1u];
+            uint i2 = ib.i[primIdx * 3u + 2u];
             vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
-            vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
-            texA = textureLod(uTextures[nonuniformEXT(mat.albedoTex)], uv, 0.0).a;
+            vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
+                    + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
+                    + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+            texA = textureLod(uTextures[nonuniformEXT(aTex)], uv, 0.0).a;
         }
-        float effA = clamp(texA * (-mat.baseColor.a), 0.0, 0.99);
+        float effA = clamp(texA * (-baseA), 0.0, 0.99);
         if (rng == 0u) return effA > 0.01;
         return rand01(rng) < effA;
     }
-    if (mat.albedoTex < 0) return true;
+    int aTex = materials[matId].albedoTex;
+    if (aTex < 0) return true;
 
-    VertexBuffer vb = VertexBuffer(inst.vertexAddress);
-    IndexBuffer ib = IndexBuffer(inst.indexAddress);
-    VertexGPU v0 = vb.v[ib.i[primIdx * 3u + 0u]];
-    VertexGPU v1 = vb.v[ib.i[primIdx * 3u + 1u]];
-    VertexGPU v2 = vb.v[ib.i[primIdx * 3u + 2u]];
+    VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+    IndexBuffer ib = IndexBuffer(instances[instIdx].indexAddress);
+    uint i0 = ib.i[primIdx * 3u + 0u];
+    uint i1 = ib.i[primIdx * 3u + 1u];
+    uint i2 = ib.i[primIdx * 3u + 2u];
     vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
-    vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
-    float alpha = textureLod(uTextures[nonuniformEXT(mat.albedoTex)], uv, 0.0).a;
-    return alpha >= mat.baseColor.a;
+    vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
+            + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
+            + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+    float alpha = textureLod(uTextures[nonuniformEXT(aTex)], uv, 0.0).a;
+    return alpha >= baseA;
 }
 
 HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint cullMask, bool skipBlend, inout uint rng) {
@@ -330,6 +341,56 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
 
     evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
 
+    if (dot(surf.normal, h.geomN) < 0.18) {
+        surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));
+    }
+    if (dot(surf.normal, V) < 0.08) {
+        surf.normal = normalize(mix(surf.normal, V, 0.22));
+    }
+    return surf;
+}
+
+// Fast secondary-bounce surface resolve by materialId (avoids passing 192B MaterialGPU by value across calls!)
+SurfaceSample resolveSurfaceIndirectById(uint matId, HitSurface h, vec3 V, uint diffuseCount,
+                                         out float outFlags, out float outTransmission, out float outSssWeight) {
+    SurfaceSample surf;
+    vec4 baseCol = materials[matId].baseColor;
+    surf.albedo = baseCol.rgb * h.color.rgb;
+    surf.roughness = materials[matId].roughness;
+    surf.metallic = materials[matId].metallic;
+    surf.normal = h.normal;
+    vec4 em = materials[matId].emissive;
+    surf.emissive = em.rgb * em.w;
+    outFlags = materials[matId].flags;
+    outTransmission = materials[matId].transmission;
+    outSssWeight = materials[matId].subsurfaceColor.w;
+
+    float baseLod = log2(max(1.0, (h.t * 52.0) / max(240.0, float(uSettings.height))));
+    float mipLod = clamp(baseLod + 1.0, 0.5, 4.0);
+    int aTex = materials[matId].albedoTex;
+    if (aTex >= 0) {
+        surf.albedo *= textureLod(uTextures[nonuniformEXT(aTex)], h.uv, mipLod).rgb;
+    }
+    int mrTex = materials[matId].mrTex;
+    if (mrTex >= 0 && (diffuseCount == 0u || surf.metallic > 0.05)) {
+        vec4 mr = textureLod(uTextures[nonuniformEXT(mrTex)], h.uv, mipLod);
+        surf.roughness *= mr.g;
+        surf.metallic *= mr.b;
+    }
+    int nTexId = materials[matId].normalTex;
+    if (nTexId >= 0 && diffuseCount == 0u) {
+        vec3 nTex = textureLod(uTextures[nonuniformEXT(nTexId)], h.uv, mipLod).xyz * 2.0 - 1.0;
+        nTex.xy *= materials[matId].normalStrength;
+        surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
+    }
+    int eTex = materials[matId].emissiveTex;
+    if (eTex >= 0) {
+        surf.emissive *= textureLod(uTextures[nonuniformEXT(eTex)], h.uv, mipLod).rgb;
+    }
+    if (materials[matId].proceduralType != 0u) {
+        MaterialGPU pMat = materials[matId];
+        evaluateProceduralSurface(pMat, h.pos, h.uv, h.tangent, h.bitangent, surf);
+    }
     if (dot(surf.normal, h.geomN) < 0.18) {
         surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));
     }
