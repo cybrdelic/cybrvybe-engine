@@ -352,7 +352,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         bool isCacheRoot = false;
         bool isOpaqueCacheable = (mat.transmission < 0.1 && mat.subsurfaceColor.w < 0.1 && surf.roughness > 0.12);
         if (useRadCache && isOpaqueCacheable) {
-            bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 2.2);
+            bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !startWasDelta && isCacheQuery && !coldCache && hit.t >= 1.5);
             bool queryDeltaFirst = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && startWasDelta && !coldCache);
             bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 4u) : (diffuseCount >= 1u);
             if (queryPrimary || queryDeltaFirst || queryDeep) {
@@ -370,7 +370,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 uint queryIdx = hashRadianceCellWithTag(queryPos, queryN, uCam.position.xyz, queryTag);
                 if (radCache[queryIdx].keyTag == queryTag) {
                     vec4 cached = radCache[queryIdx].resolvedRad;
-                    float minWeight = queryDeltaFirst ? 0.25 : (queryPrimary ? 0.45 : 0.30);
+                    float minWeight = queryDeltaFirst ? 0.16 : (queryPrimary ? 0.26 : 0.20);
                     if (cached.w > minWeight) {
                         vec3 tail = surf.albedo * (cached.rgb * cacheLMax);
                         if (mat.flags > 0.15) {
@@ -381,7 +381,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                             }
                         }
                         outLo += throughput * tail;
-                        if (!queryPrimary && !queryDeltaFirst && recordCacheSample) suffixRadiance += suffixThroughput * (tail * 0.90);
+                        if (!queryPrimary && !queryDeltaFirst && recordCacheSample) suffixRadiance += suffixThroughput * (tail * 0.96);
                         break;
                     }
                 }
@@ -697,10 +697,10 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         throughput *= bsdfWeight;
         if (recordCacheSample) {
             if (isCacheRoot) {
-                // Only diffuse bounces contribute to diffuse irradiance E/pi; strictly contractive (<=0.90) prevents runaway white feedback
-                suffixThroughput = (!nextIsDelta && !enteredSSS) ? vec3(clamp(1.0 - surf.metallic, 0.0, 0.90)) : vec3(0.0);
+                // Only diffuse bounces contribute to diffuse irradiance E/pi; strictly contractive (<=0.96) prevents runaway white feedback
+                suffixThroughput = (!nextIsDelta && !enteredSSS) ? vec3(clamp(1.0 - surf.metallic, 0.0, 0.96)) : vec3(0.0);
             } else {
-                suffixThroughput = min(vec3(0.90), suffixThroughput * bsdfWeight);
+                suffixThroughput = min(vec3(0.96), suffixThroughput * bsdfWeight);
             }
         }
         lastWasDelta = nextIsDelta;
@@ -722,9 +722,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     }
 
     if (recordCacheSample && isFiniteVec3(suffixRadiance)) {
-        // Store pre-exposed diffuse irradiance E/(pi*Lmax) in [0, 4] quantized by *512 (zero uint32 overflow even at >2M hits/cell/frame)
-        vec3 cachePre = clamp(max(vec3(0.0), suffixRadiance) / cacheLMax, vec3(0.0), vec3(4.0));
-        uvec3 qRad = uvec3(cachePre * 512.0);
+        // Store pre-exposed diffuse irradiance E/(pi*Lmax) in [0, 20] quantized by *4096 (12-bit shadow precision, overflow-proof up to >52K hits/cell/frame)
+        vec3 cachePre = clamp(max(vec3(0.0), suffixRadiance) / cacheLMax, vec3(0.0), vec3(20.0));
+        uvec3 qRad = uvec3(cachePre * 4096.0 + 0.5);
         atomicAdd(radCache[cacheRecordCell].accumR, qRad.r);
         atomicAdd(radCache[cacheRecordCell].accumG, qRad.g);
         atomicAdd(radCache[cacheRecordCell].accumB, qRad.b);

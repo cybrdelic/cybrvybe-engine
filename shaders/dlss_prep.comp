@@ -117,10 +117,11 @@ void main() {
                 }
             }
             if (nbW >= 3.0) {
-                // Energy-preserving diffuse outlier clamp (kills only extreme >4.5x fireflies; preserves full indirect bounce brightness!)
+                // Unbiased extreme-firefly guard: leaves legitimate [0, 0.85*Lmax] indirect shadow bounce 100% untouched
+                // while clipping isolated >10x path-tracing spikes before DLSS-RR
                 float dTrim = (dSum - dMax1) / max(1.0, nbW - 1.0);
-                float dFloor = 0.012 + 0.20 * dTrim;
-                float dCap = max(dTrim * 4.5 + dFloor, dMax2 * 1.35 + dFloor);
+                float dFloor = 0.85 + 0.25 * dTrim;
+                float dCap = max(dTrim * 10.0 + dFloor, dMax2 * 2.5 + dFloor);
                 float cdL = fireflyMetric(cDiff);
                 if (cdL > dCap) cDiff *= (dCap / cdL);
 
