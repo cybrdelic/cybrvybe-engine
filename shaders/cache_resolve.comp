@@ -10,12 +10,13 @@ void main() {
 
     RadianceCacheCellGPU cell = radCache[idx];
     if (cell.sampleCount > 0u) {
-        float invScale = 1.0 / (32.0 * float(cell.sampleCount));
-        vec3 newRad = vec3(float(cell.accumR), float(cell.accumG), float(cell.accumB)) * invScale;
+        // Pre-exposed diffuse irradiance E/(pi*Lmax) quantized at *512 (overflow-proof up to >2M hits/cell/frame)
+        float invScale = 1.0 / (512.0 * float(cell.sampleCount));
+        vec3 newRad = clamp(vec3(float(cell.accumR), float(cell.accumG), float(cell.accumB)) * invScale, vec3(0.0), vec3(4.0));
         if (isFiniteVec3(newRad)) {
-            float alpha = (cell.resolvedRad.w < 0.05) ? 1.0 : max(0.06, 1.0 / (1.0 + cell.resolvedRad.w * 14.0));
+            float alpha = (cell.resolvedRad.w < 0.05) ? 1.0 : max(0.08, 1.0 / (1.0 + cell.resolvedRad.w * 12.0));
             cell.resolvedRad.rgb = mix(cell.resolvedRad.rgb, newRad, alpha);
-            cell.resolvedRad.w = min(1.0, cell.resolvedRad.w + 0.14);
+            cell.resolvedRad.w = min(1.0, cell.resolvedRad.w + 0.12);
         }
         cell.accumR = 0u;
         cell.accumG = 0u;

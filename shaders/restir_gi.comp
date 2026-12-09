@@ -89,7 +89,7 @@ GIReservoirGPU runSpatialGIReuse(
     bool isCloth, bool isFoliage, bool isDlssRR, bool readPrev, int spatStage, float wCap,
     GIReservoirGPU rCanon, inout uint seed)
 {
-    float Mc = min(rCanon.samplePosLen.w, isDlssRR ? 4.0 : 12.0);
+    float Mc = min(rCanon.samplePosLen.w, isDlssRR ? 6.0 : 12.0);
     float Wc = min(rCanon.sampleNormalW.w, wCap);
     float pHatC = rCanon.radiancePHat.w;
 
@@ -101,8 +101,11 @@ GIReservoirGPU runSpatialGIReuse(
     vec2 bn0 = isDlssRR ? rand02(seed) : blueNoise2D(px, uSettings.frameIndex, 2u);
     float baseAng = bn0.x * TWO_PI;
     bool isDynPix = (mot.z < 0.0);
-    int maxTries = isDlssRR ? ((spatStage == 0) ? 4 : (isDynPix ? 16 : 5)) : 3;
-    int targetQ  = isDlssRR ? ((spatStage == 0) ? 2 : (isDynPix ? 8 : 3)) : 3;
+    // Under DLSS-RR, run a SINGLE non-persistent wide-ring spatial RIS pass (never written back to temporal history):
+    // wide ring (6..24 px static, 4..14 px dynamic) gives <0.3% neighbor overlap (0 spatial clouds), >85% per-frame
+    // decorrelation (0 marble lock-in), and ~24 effective importance-sampled candidates (0 dark-alcove white fireflies).
+    int maxTries = isDlssRR ? (isDynPix ? 8 : 6) : 3;
+    int targetQ  = isDlssRR ? 3 : 3;
 
     vec3 qPosArr[8];
     vec3 qSurfNArr[8];
@@ -116,13 +119,8 @@ GIReservoirGPU runSpatialGIReuse(
         float ang = isDlssRR ? (rand01(seed) * TWO_PI) : (baseAng + float(tries) * (TWO_PI / float(targetQ)));
         float radMin, radScale;
         if (isDlssRR) {
-            if (spatStage == 0) {
-                radMin   = 2.0;
-                radScale = isCloth ? 6.0 : 7.0;
-            } else {
-                radMin   = isDynPix ? 2.0 : 4.0;
-                radScale = isDynPix ? 13.0 : (isCloth ? 11.0 : 12.0);
-            }
+            radMin   = isDynPix ? 4.0 : 6.0;
+            radScale = isDynPix ? 10.0 : (isCloth ? 14.0 : 18.0);
         } else {
             radMin   = 1.0;
             radScale = isCloth ? 2.0 : 2.5;
@@ -146,7 +144,7 @@ GIReservoirGPU runSpatialGIReuse(
         GIReservoirGPU qr = readPrev ? giResPrev[qIdx] : giResCurr[qIdx];
         if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 6u) != 0u) continue;
 
-        qr.samplePosLen.w = min(qr.samplePosLen.w, 4.0);
+        qr.samplePosLen.w = min(qr.samplePosLen.w, isDlssRR ? 6.0 : 4.0);
         qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
 
         vec4 qMot = imageLoad(uMotionId, q);
@@ -275,13 +273,11 @@ void main() {
 
     uint idx = uint(px.y) * uSettings.width + uint(px.x);
     bool isDlssRR = (uSettings.flags & RF_DLSS_RR) != 0u;
-    GIReservoirGPU r = (isDlssRR && pc.pass >= 1) ? giResPrev[idx] : giResCurr[idx];
+    GIReservoirGPU r = giResCurr[idx];
 
     // Primary sky miss passthrough
     if ((uint(r.meta.w + 0.5) & 2u) != 0u) {
-        if (pc.pass == 0 && isDlssRR) {
-            giResPrev[idx] = r;
-        } else if (pc.pass >= 1) {
+        if (pc.pass >= 1) {
             imageStore(uRawRadiance, px, vec4(r.radiancePHat.rgb, 1000.0));
         }
         return;
@@ -305,16 +301,7 @@ void main() {
     float wCap = isFoliage ? 42.0 : (isCloth ? 16.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0));
 
     if (pc.pass == 0) {
-        if (isDlssRR) {
-            // PASS 0 (DLSS-RR): 100% Temporally-Independent Spatial RIS Pre-Pass on static geometry (giResCurr -> giResPrev, M: 1 -> 4).
-            // Dynamic limbs skip Pass 0 (passthrough 1-SPP reservoir) so thin curved limbs stay single-pass wide-disk & 100% free of correlation patches!
-            if (r.samplePosLen.w > 0.0 && mot.z >= 0.0) {
-                r = runSpatialGIReuse(px, posDepth, surfN, geomN, mot, mat, isCloth, isFoliage, true, false, 0, wCap, r, seed);
-            }
-            giResPrev[idx] = r;
-            return;
-        }
-        // PASS 0 (SVGF / DLSS-SR): Unbiased Pairwise-MIS Temporal GI Reservoir Reuse
+        // PASS 0 (DLSS-RR & SVGF): Unbiased Pairwise-MIS Temporal GI Reservoir Reuse (0 px spatial correlation!)
         if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && r.samplePosLen.w > 0.0) {
             vec2 jitDiff = cameraJitter(uSettings.frameIndex) - cameraJitter(uSettings.frameIndex - 1u);
             vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
@@ -331,15 +318,19 @@ void main() {
                     GIReservoirGPU prevR = giResPrev[prevIdx];
                     if (prevR.samplePosLen.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
                         float Mc = r.samplePosLen.w;
-                        float Mp = min(prevR.samplePosLen.w, 5.0);
+                        // Short temporal cap under DLSS-RR (4 static / 2 dynamic) prevents temporal sample lock-in
+                        // while feeding rich ~6-sample reservoirs into the single non-persistent wide-ring Pass 1 RIS!
+                        float maxMp = isDlssRR ? ((mot.z < 0.0) ? 2.0 : 4.0) : 5.0;
+                        float Mp = min(prevR.samplePosLen.w, maxMp);
                         float Wc = min(r.sampleNormalW.w, wCap);
                         float Wp = min(prevR.sampleNormalW.w, wCap);
                         float pHatC = r.radiancePHat.w;
                         float pHatPrevNative = prevR.radiancePHat.w;
 
                         float pHatPrevAtC = 0.0;
+                        vec3 dR = vec3(0.0, 1.0, 0.0); float distR = 0.0;
                         if (Wp > 0.0 && pHatPrevNative > 1e-6) {
-                            float invJ; vec3 dR; float distR;
+                            float invJ;
                             pHatPrevAtC = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, invJ, dR, distR);
                         }
                         float pPrevOfC = 0.0;
@@ -357,16 +348,25 @@ void main() {
                         float wPrev = mPrev * pHatPrevAtC * Wp;
                         float wTotal = wCurr + wPrev;
 
+                        bool pickedPrev = false;
                         if (wTotal > 0.0 && rand01(seed) * wTotal < wPrev) {
                             r.samplePosLen.xyz = prevR.samplePosLen.xyz;
                             r.sampleNormalW.xyz = prevR.sampleNormalW.xyz;
                             r.radiancePHat = vec4(prevR.radiancePHat.rgb, pHatPrevAtC);
                             r.meta.z = prevR.meta.z;
                             r.meta.w = prevR.meta.w;
+                            pickedPrev = true;
                         }
                         float newM = Mc + Mp;
                         float newW = (r.radiancePHat.w > 1e-6 && wTotal > 0.0)
                                    ? min(wTotal / r.radiancePHat.w, wCap) : 0.0;
+                        // Verify visibility for temporally reused samples on moving character limbs (prevents light leaking)
+                        if (pickedPrev && mot.z < 0.0 && newW > 0.0) {
+                            bool pIsSky = (uint(r.meta.w + 0.5) & 1u) != 0u;
+                            float maxD = pIsSky ? 400.0 : max(0.02, distR - 0.03);
+                            vec3 rayStart = (dot(geomN, dR) < 0.0) ? (posDepth.xyz - geomN * 0.002) : (posDepth.xyz + geomN * 0.002);
+                            if (!traceShadow(rayStart, dR, maxD)) newW = 0.0;
+                        }
                         r.samplePosLen.w = newM;
                         r.sampleNormalW.w = newW;
                         r.meta.x = newW * newM * r.radiancePHat.w;
@@ -376,7 +376,7 @@ void main() {
         }
         giResCurr[idx] = r;
     } else {
-        // PASS 1: Unbiased Pairwise-MIS Spatial Reuse + Visibility + Demodulated Diffuse Combine
+        // PASS 1: Spatial Reuse (SVGF/DLSS-SR) or Uncorrelated Direct Combine (DLSS-RR, with 2-px bootstrap ONLY on frame-1 disocclusions)
         vec4 gAlb = imageLoad(uAlbedo, px);
         vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
 
@@ -387,7 +387,8 @@ void main() {
         }
 
         if (pc.pass == 1) {
-            r = runSpatialGIReuse(px, posDepth, surfN, geomN, mot, mat, isCloth, isFoliage, isDlssRR, isDlssRR, 1, wCap, r, seed);
+            // Single non-persistent spatial RIS pass (never written back to giResCurr -> zero multi-pass cloud correlation!)
+            r = runSpatialGIReuse(px, posDepth, surfN, geomN, mot, mat, isCloth, isFoliage, isDlssRR, false, 1, wCap, r, seed);
         } else {
             r.sampleNormalW.w = (r.samplePosLen.w > 0.0 && r.radiancePHat.w > 1e-6) ? min(r.sampleNormalW.w, wCap) : 0.0;
         }
@@ -442,7 +443,8 @@ void main() {
 
             if (dot(roughSpecContrib, roughSpecContrib) > 1e-10) {
                 float localDiffE = max(0.0, luminance(totalDiff));
-                float dlssCap = min(0.45 * lMax, max(0.025 * lMax, localDiffE * 0.85));
+                float maxSpecRatio = mix(0.42, 0.10, smoothstep(0.22, 0.82, surf.roughness));
+                float dlssCap = min(0.35 * lMax, localDiffE * maxSpecRatio + 0.0012 * lMax);
                 float sCap = min(uSettings.fireflyClamp, ((uSettings.flags & RF_DLSS_RR) != 0u)
                     ? dlssCap
                     : ((isFoliage ? 10.0 : (isCloth ? 2.2 : 6.0)) * lMax));

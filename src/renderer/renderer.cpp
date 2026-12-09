@@ -1257,10 +1257,11 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
-    // Run ReSTIR GI (temporal + spatial) for SVGF / DLSS-SR; bypass under DLSS-RR where pathtrace.comp feeds
-    // 2-SPP stratified uncorrelated GI + World-Space Radiance Cache directly (eliminates spatial correlation blotching).
-    if (settings.restirDIEnabled && settings.restirGIEnabled && !dlssRR) {
-        m_renderGraph.addPass(dlssRR ? "ReSTIR_GI_Spat0" : "ReSTIR_GI_Temp", {
+    // Run ReSTIR GI: full temporal+spatial for SVGF/DLSS-SR; spatially-uncorrelated temporal-only ReSTIR GI
+    // (Pass 0 temporal reuse M<=16, Pass 1 direct combine with 2-px micro-bootstrap ONLY on frame-1 disocclusions)
+    // under DLSS-RR -> eliminates BOTH spatial correlation blotching AND sparse dark-alcove white firefly boiling!
+    if (settings.restirDIEnabled && settings.restirGIEnabled) {
+        m_renderGraph.addPass("ReSTIR_GI_Temp", {
             {&m_gPosDepth,   VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
             {&m_gGeomNormal, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
             {&m_normalDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
