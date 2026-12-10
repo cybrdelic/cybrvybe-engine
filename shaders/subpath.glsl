@@ -15,7 +15,7 @@ vec3 sampleHGDir(vec3 rd, float g, vec2 xi) {
     return normalize(t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + rd * cosT);
 }
 
-// Trace secondary indirect bounce segment starting from origin+dir (used for both Zorah GI & Specular split)
+// Trace secondary indirect bounce segment starting from origin+dir (used for both Realtime GI & Specular split)
 void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float startPdf, float dispShift, vec3 dispMask,
                           bool startInMedium, vec3 startSigma,
                           bool useRadCache, bool isCacheQuery, inout uint seed,
@@ -53,7 +53,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     uint maxDiffuse = (uSettings.accumFrameCount > 1u)
                     ? 5u
                     : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces));
-    uint hardMaxSteps = maxDiffuse + 4u;
+    uint hardMaxSteps = maxDiffuse + (startWasDelta ? 8u : 4u);
     for (uint step = 0u; step <= hardMaxSteps; ++step) {
         HitSurface hit = traceRayQueryIndirect(ro, rd, 0.0012, 500.0, 0x01u, diffuseCount >= 1u);
 
@@ -102,6 +102,13 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             if (dot(rd, sunDir) >= SUN_COS_RADIUS) {
                 vec3 sunDiskOnly = evalSkyAtmosphere(rd, true) - skyRad;
                 if (lastWasDelta && pureSpecularChain) {
+                    // In real-time DLSS-RR, soft-cap 0.53-deg solar disk hits through curved glass so a single
+                    // dispersion channel grazing the sun creates a crisp sparkling highlight instead of an RGB firefly.
+                    if (uSettings.accumFrameCount <= 1u && (uSettings.flags & RF_DLSS_RR) != 0u) {
+                        float sunCap = min(uSettings.fireflyClamp, 5.5 * cacheLMax);
+                        float sl = fireflyMetric(sunDiskOnly);
+                        if (sl > sunCap) sunDiskOnly *= (sunCap / sl);
+                    }
                     skyRad += sunDiskOnly;
                 } else if ((uSettings.flags & RF_DLSS_RR) == 0u) {
                     float sunPdf = 1.0 / SUN_SOLID_ANGLE;
@@ -124,6 +131,34 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             : resolveSurface(mat, hit, V);
         if (!startWasDelta || diffuseCount > 0u) {
             surf.roughness = max(surf.roughness, (diffuseCount == 0u) ? 0.36 : 0.52);
+        }
+
+        // Evaluate surface self-emission BEFORE radiance-cache early-out so emissive lightbanks/orbs/signs
+        // are NEVER dropped on cache-query rays (87.5% of pixels!). Since recordCacheSample is still false
+        // on bounce 0 before cache-root init, radCache cells still record only reflected irradiance, never self-emission.
+        if (length(surf.emissive) > 1e-4 && hit.frontFace) {
+            if ((lastWasDelta && pureSpecularChain) || uSettings.emissiveCount == 0u || uSettings.totalEmissivePower <= 1e-5) {
+                outLo += throughput * surf.emissive;
+                if (recordCacheSample) suffixRadiance += suffixThroughput * surf.emissive;
+            } else if (lastWasDelta) {
+                float cLumMax = cacheLMax * 3.5;
+                vec3 emCaust = surf.emissive;
+                float emL = fireflyMetric(emCaust);
+                if (emL > cLumMax) emCaust *= (cLumMax / emL);
+                outLo += throughput * emCaust;
+                if (recordCacheSample) suffixRadiance += suffixThroughput * emCaust;
+            } else {
+                float cosL = max(1e-4, dot(hit.geomN, V));
+                float pwr = dot(surf.emissive, vec3(1.0));
+                float lightPdf = (hit.t * hit.t * (pwr / uSettings.totalEmissivePower)) / max(1e-4, cosL);
+                float misW = powerHeuristic(lastBsdfPdf, lightPdf);
+                vec3 emC = surf.emissive * misW;
+                outLo += throughput * emC;
+                if (recordCacheSample) suffixRadiance += suffixThroughput * emC;
+            }
+            // Bright emissive lightpanels (softboxes/bulbs/neon): reflected bounce off the emitter face is negligible;
+            // early-out avoids wasting radCache + NEE shadow + secondary bounce rays on emissive surfaces.
+            if (max(surf.emissive.r, max(surf.emissive.g, surf.emissive.b)) > cacheLMax * 0.5) break;
         }
 
         bool isCacheRoot = false;
@@ -180,28 +215,6 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             }
         }
 
-        if (length(surf.emissive) > 1e-4 && hit.frontFace) {
-            if ((lastWasDelta && pureSpecularChain) || uSettings.emissiveCount == 0u || uSettings.totalEmissivePower <= 1e-5) {
-                outLo += throughput * surf.emissive;
-                if (recordCacheSample && !isCacheRoot) suffixRadiance += suffixThroughput * surf.emissive;
-            } else if (lastWasDelta) {
-                float cLumMax = cacheLMax * 3.5;
-                vec3 emCaust = surf.emissive;
-                float emL = fireflyMetric(emCaust);
-                if (emL > cLumMax) emCaust *= (cLumMax / emL);
-                outLo += throughput * emCaust;
-                if (recordCacheSample && !isCacheRoot) suffixRadiance += suffixThroughput * emCaust;
-            } else {
-                float cosL = max(1e-4, dot(hit.geomN, V));
-                float pwr = dot(surf.emissive, vec3(1.0));
-                float lightPdf = (hit.t * hit.t * (pwr / uSettings.totalEmissivePower)) / max(1e-4, cosL);
-                float misW = powerHeuristic(lastBsdfPdf, lightPdf);
-                vec3 emC = surf.emissive * misW;
-                outLo += throughput * emC;
-                if (recordCacheSample && !isCacheRoot) suffixRadiance += suffixThroughput * emC;
-            }
-        }
-
         vec3 offsetPos = hit.pos + hit.geomN * 0.0018;
         bool isPureDelta = (mat.transmission > 0.5 && surf.roughness < 0.06) || (surf.metallic > 0.9 && surf.roughness < 0.05);
         prevAuthoredConeNee = false;
@@ -219,7 +232,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 vec3 jitterSun = sampleSunDiskDir(sunDir, rand02(seed));
                 vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45;
                 float cosSun = dot(surf.normal, jitterSun);
-                if (cosSun > 0.0 && traceShadow(offsetPos, jitterSun, 400.0)) {
+                if (cosSun > 0.0 && dot(hit.geomN, jitterSun) > 0.0 && traceShadow(offsetPos, jitterSun, 400.0)) {
                     float bsdfPdf = 0.0;
                     vec3 f = evalOpaqueBSDF(mat, surf, V, jitterSun, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
                     float sunPdf = 1.0 / SUN_SOLID_ANGLE;
@@ -285,9 +298,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     float dist = sqrt(max(1e-6, dist2));
                     vec3 L = toLight / dist;
                     if (dot(surf.normal, L) > 0.0) {
-                        vec3 triN = normalize(cross(et.v1.xyz - et.v0.xyz, et.v2.xyz - et.v0.xyz));
+                        vec3 triN = safeNormalize(cross(et.v1.xyz - et.v0.xyz, et.v2.xyz - et.v0.xyz), vec3(0.0, 1.0, 0.0));
                         float cosL = dot(triN, -L);
-                        if (cosL > 1e-4 && dist > 0.02 && traceShadow(offsetPos, L, dist - 0.02)) {
+                        if (cosL > 1e-4 && dist > 0.025 && traceShadow(offsetPos, L, dist - 0.02)) {
                             float bsdfPdf = 0.0;
                             vec3 f = evalOpaqueBSDF(mat, surf, V, L, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
                             float area = max(1e-6, et.v0.w);
@@ -363,7 +376,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 vec3 dVal, sVal; float pDum;
                 evalOpaqueBSDFSplit(mat, surf, V, gDir, surf.normal, hit.tangent, hit.bitangent, dVal, sVal, pDum);
                 vec3 fWeight = (dVal + sVal) / gPdf;
-                if (dot(fWeight, fWeight) < 1e-8) continue;
+                if (!(dot(fWeight, fWeight) >= 1e-8)) continue;
 
                 HitSurface h2 = traceRayQueryNoBlend(gRo, gDir, 0.0012, 500.0, 0x01u);
                 vec3 atten = inMedium ? exp(-mediumSigma * (h2.hit ? h2.t : 0.2)) : vec3(1.0);
@@ -427,8 +440,8 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                             float dd2 = sqrt(max(1e-6, d22));
                             vec3 L2 = tl2 / dd2;
                             if (dot(sf2.normal, L2) > 0.0) {
-                                float cosL2 = dot(normalize(cross(et2.v1.xyz - et2.v0.xyz, et2.v2.xyz - et2.v0.xyz)), -L2);
-                                if (cosL2 > 1e-4 && dd2 > 0.02 && traceShadow(off2, L2, dd2 - 0.02)) {
+                                float cosL2 = dot(safeNormalize(cross(et2.v1.xyz - et2.v0.xyz, et2.v2.xyz - et2.v0.xyz), vec3(0.0, 1.0, 0.0)), -L2);
+                                if (cosL2 > 1e-4 && dd2 > 0.025 && traceShadow(off2, L2, dd2 - 0.02)) {
                                     float bp2 = 0.0;
                                     vec3 f2 = evalOpaqueBSDF(m2, sf2, -rayD2, L2, sf2.normal, h2.tangent, h2.bitangent, bp2);
                                     float lPdf2 = (d22 * (et2.emission.w / uSettings.totalEmissivePower)) / (cosL2 * max(1e-6, et2.v0.w));
@@ -447,10 +460,39 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         vec3 nextDir, bsdfWeight;
         float nextPdf;
         bool nextIsDelta, didRefract, enteredSSS;
-        sampleBSDF(mat, surf, V, hit.geomN, surf.normal, hit.tangent, hit.bitangent,
-                   hit.frontFace, dispShift, seed,
-                   nextDir, bsdfWeight, nextPdf, nextIsDelta, didRefract, enteredSSS);
-        if (dot(bsdfWeight, bsdfWeight) < 1e-8) break;
+        if (uSettings.accumFrameCount <= 1u && mat.transmission > 0.5 && surf.roughness < 0.08) {
+            // Deterministic internal/secondary glass refraction (eliminates stochastic Fresnel coin-flip boiling
+            // inside glass spheres and dense multi-ball crystal piles while preserving TIR + grazing Fresnel sheen!)
+            float iorC = max(1.02, mat.ior + dispShift * mat.absorptionSigma.w);
+            float eta = hit.frontFace ? (1.0 / iorC) : iorC;
+            vec3 H = surf.normal;
+            if (dot(H, V) < 0.0) H = -H;
+            float cosI = clamp(dot(V, H), 0.0, 1.0);
+            float F = fresnelDielectric(cosI, eta);
+            vec3 refl = reflect(-V, H);
+            if (dot(refl, hit.geomN) <= 0.0) refl = reflect(-V, hit.geomN);
+            vec3 refr = refract(-V, H, eta);
+            nextIsDelta = true;
+            nextPdf = 1.0;
+            enteredSSS = false;
+            // Inside glass (!hit.frontFace): ONLY reflect on true Total Internal Reflection (never trap exiting rays!).
+            // On external entry into a secondary glass ball (hit.frontFace): reflect only at steep grazing angles (F >= 0.78).
+            bool doReflect = !(dot(refr, refr) >= 0.001) || (hit.frontFace && F >= 0.78);
+            if (doReflect) {
+                nextDir = safeNormalize(refl, hit.geomN);
+                bsdfWeight = vec3(1.0);
+                didRefract = false;
+            } else {
+                nextDir = safeNormalize(refr, -hit.geomN);
+                bsdfWeight = surf.albedo;
+                didRefract = true;
+            }
+        } else {
+            sampleBSDF(mat, surf, V, hit.geomN, surf.normal, hit.tangent, hit.bitangent,
+                       hit.frontFace, dispShift, seed,
+                       nextDir, bsdfWeight, nextPdf, nextIsDelta, didRefract, enteredSSS);
+        }
+        if (!(dot(bsdfWeight, bsdfWeight) >= 1e-8)) break;
 
         if (!nextIsDelta && !enteredSSS) {
             diffuseCount += 1u;
@@ -490,7 +532,12 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         ro = (dot(nextDir, hit.geomN) < 0.0) ? (hit.pos - hit.geomN * 0.0018) : (hit.pos + hit.geomN * 0.0018);
         rd = nextDir;
 
-        if (step >= 2u) {
+        if (step == hardMaxSteps && pureSpecularChain && mat.transmission > 0.5) {
+            // Soft ambient exit fallback when deep inside a multi-layer glass marble pile (avoids black-mercury cutoff)
+            outLo += throughput * evalSkyAtmosphere(rd, false) * 0.16;
+            break;
+        }
+        if (!pureSpecularChain && step >= 2u) {
             float pRR = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.96);
             if (rand01(seed) > pRR) break;
             throughput /= pRR;

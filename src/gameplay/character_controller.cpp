@@ -553,7 +553,6 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
         f32 idealLen = glm::length(toCam);
         f32 targetDist = idealLen;
         if (idealLen > 0.1f) {
-            const glm::vec3 camDir = toCam / idealLen;
             // 5-ray camera-frustum whisker sweep (center + left/right +/-0.32m + up/down +/-0.22m)
             // eliminates lateral pylon/wall near-plane clipping during banked slalom turns!
             const glm::vec3 camUp(0.0f, 1.0f, 0.0f);
@@ -578,8 +577,12 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
                 }
             }
         }
-        f32 armRate = (targetDist < currArmDist) ? 32.0f : 6.5f;
-        currArmDist += (targetDist - currArmDist) * (1.0f - std::exp(-armRate * safeDt));
+        // Pull-in is instant so fast camera swings never clip inside walls/pillars; pull-out eases smoothly
+        if (targetDist < currArmDist) {
+            currArmDist = targetDist;
+        } else {
+            currArmDist += (targetDist - currArmDist) * (1.0f - std::exp(-7.0f * safeDt));
+        }
         glm::vec3 finalCamPos = headAnchor + (toCam / std::max(0.01f, idealLen)) * currArmDist;
         if (finalCamPos.y > maxSafeCamY) {
             finalCamPos.y = maxSafeCamY;

@@ -2,20 +2,21 @@
 
 #include <imgui.h>
 #include <algorithm>
+#include <cstdio>
 
 namespace aether {
 
 void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
                     Renderer& renderer, RendererSettings& settings,
-                    GameplayController& controller, f32 fps, EngineActions& actions) {
-    (void)physics;
+                    GameplayController& controller, SceneModifiers& modifiers,
+                    f32 fps, EngineActions& actions) {
     if (!visible) return;
 
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.84f);
     ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
-    if (!ImGui::Begin("Aether Studio", &visible, flags)) {
+    if (!ImGui::Begin("CYBRVYBE Studio", &visible, flags)) {
         ImGui::End();
         return;
     }
@@ -156,6 +157,135 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         }
     }
 
+    // 5. Interactive Scene Modifiers (Crystal Glass Balls, Sweeping Lights Study, Atmosphere, Look-Dev & Physics)
+    if (ImGui::CollapsingHeader("Scene Modifiers")) {
+        const f32 halfW = (fullW - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+
+        ImGui::TextColored(ImVec4(0.55f, 0.88f, 1.0f, 1.0f), "Crystal Glass & Physics");
+        if (ImGui::Button("Drop 100 Glass", ImVec2(halfW, 24.0f))) {
+            modifiers.spawnCrystalBalls(scene, camera, 100, false, actions);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Drop 1,000 Glass", ImVec2(halfW, 24.0f))) {
+            modifiers.spawnCrystalBalls(scene, camera, 1000, false, actions);
+        }
+        if (ImGui::Button("Drop 150 Gems", ImVec2(halfW, 24.0f))) {
+            modifiers.spawnCrystalBalls(scene, camera, 150, true, actions);
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Explode Balls", ImVec2(halfW, 24.0f))) {
+            modifiers.triggerExplosion(scene, camera, actions);
+        }
+        ImGui::Checkbox("Zero-G", &modifiers.zeroGravity);
+        ImGui::SameLine();
+        ImGui::Checkbox("Pause Phys", &physics.paused);
+        if (scene.dynamicProjectileCount() > 0) {
+            char clearLbl[64];
+            std::snprintf(clearLbl, sizeof(clearLbl), "Clear %zu Balls", scene.dynamicProjectileCount());
+            if (ImGui::Button(clearLbl, ImVec2(fullW, 22.0f))) {
+                modifiers.clearBalls(scene, actions);
+            }
+        }
+
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(1.0f, 0.82f, 0.45f, 1.0f), "Sweeping Lights Study");
+        const char* studyNames[] = {
+            "Off (Scene Default)",
+            "180 deg Sun Sweep",
+            "Fast-Light Whip & Cuts",
+            "Sweeping Neon Spots",
+            "Firefly Swarm (16)"
+        };
+        int studyIdx = static_cast<int>(modifiers.lightStudy);
+        ImGui::SetNextItemWidth(fullW);
+        if (ImGui::Combo("##LightStudy", &studyIdx, studyNames, 5)) {
+            modifiers.setLightStudy(scene, settings, static_cast<LightStudyMode>(studyIdx), actions);
+        }
+        if (modifiers.lightStudy != LightStudyMode::Off) {
+            ImGui::SetNextItemWidth(fullW - 76.0f);
+            ImGui::SliderFloat("##StudySpeed", &modifiers.studySpeed, 0.25f, 3.0f, "Speed %.2fx");
+            ImGui::SameLine();
+            ImGui::Checkbox("Hold", &modifiers.studyPaused);
+        }
+
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.62f, 0.94f, 0.72f, 1.0f), "Atmosphere & Look-Dev");
+        const char* moodNames[] = {
+            "Mood: Scene Default",
+            "Mood: Golden Hour",
+            "Mood: Cyber Night + Neon",
+            "Mood: Heavy God-Rays",
+            "Mood: Overcast Softbox"
+        };
+        int moodIdx = static_cast<int>(modifiers.mood);
+        ImGui::SetNextItemWidth(fullW);
+        if (ImGui::Combo("##AtmoMood", &moodIdx, moodNames, 5)) {
+            modifiers.applyAtmosphereMood(scene, settings, static_cast<AtmosphereMood>(moodIdx), actions);
+        }
+
+        const char* matNames[] = {
+            "Material: Authored PBR",
+            "Material: Clay / White GI",
+            "Material: Chrome Mirror",
+            "Material: Brushed Gold",
+            "Material: Wet Obsidian"
+        };
+        int matIdx = static_cast<int>(modifiers.materialStudy);
+        ImGui::SetNextItemWidth(fullW);
+        if (ImGui::Combo("##MatStudy", &matIdx, matNames, 5)) {
+            modifiers.applyMaterialStudy(scene, static_cast<MaterialStudyMode>(matIdx), actions);
+        }
+
+        if (modifiers.lightStudy == LightStudyMode::Off) {
+            bool sunChanged = false;
+            ImGui::SetNextItemWidth(fullW);
+            sunChanged |= ImGui::SliderFloat("##SunAz", &modifiers.sunAzimuthDeg, -180.0f, 180.0f, "Sun Azimuth %.0f deg");
+            ImGui::SetNextItemWidth(fullW);
+            sunChanged |= ImGui::SliderFloat("##SunEl", &modifiers.sunElevationDeg, 4.0f, 86.0f, "Sun Elevation %.0f deg");
+            ImGui::SetNextItemWidth(fullW);
+            sunChanged |= ImGui::SliderFloat("##FogDen", &modifiers.fogDensity, 0.0f, 0.08f, "Fog Density %.3f");
+            if (sunChanged) {
+                modifiers.applyManualSunAndFog(scene, settings, actions);
+            }
+        }
+
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Rain, Puddles & Bokeh Optics");
+        ImGui::SetNextItemWidth(fullW);
+        ImGui::SliderFloat("##RainWet", &settings.rainWetness, 0.0f, 1.0f, "Rain Wetness %.2f");
+        if (settings.rainWetness > 0.01f) {
+            ImGui::SetNextItemWidth(fullW);
+            ImGui::SliderFloat("##Puddles", &settings.puddleCoverage, 0.0f, 1.0f, "Puddle Coverage %.2f");
+            ImGui::SetNextItemWidth(fullW);
+            ImGui::SliderFloat("##RainFall", &settings.rainIntensity, 0.0f, 1.0f, "Falling Rain %.2f");
+        }
+        ImGui::SetNextItemWidth(fullW);
+        ImGui::SliderFloat("##Caustics", &settings.waterCausticsStrength, 0.0f, 1.0f, "Water Caustics %.2f");
+        ImGui::Checkbox("GPU Fire & Embers", &settings.fireParticlesEnabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("Bokeh DoF", &settings.dofEnabled);
+        if (settings.dofEnabled) {
+            f32 prevFStop = camera.fStop;
+            ImGui::SetNextItemWidth(halfW);
+            if (ImGui::SliderFloat("##DofFStop", &camera.fStop, 1.2f, 16.0f, "f/%.1f")) {
+                f32 ratio = prevFStop / std::max(0.5f, camera.fStop);
+                camera.shutterSpeedInv = std::clamp(camera.shutterSpeedInv * ratio * ratio, 1.0f, 32000.0f);
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(halfW);
+            ImGui::SliderFloat("##DofFocus", &camera.focusDistance, 0.5f, 25.0f, "Focus %.1fm");
+        }
+
+        if (ImGui::Button("Reset All Modifiers", ImVec2(fullW, 24.0f))) {
+            modifiers.resetAll(scene, physics, settings, actions);
+            settings.rainWetness = 0.0f;
+            settings.rainIntensity = 0.0f;
+            settings.waterCausticsStrength = 0.0f;
+            settings.dofEnabled = false;
+        }
+        ImGui::Separator();
+    }
+
     if (ImGui::Checkbox("Debug Mode", &debugMode)) {
         if (!debugMode && settings.debugView != DebugViewMode::Beauty) {
             settings.debugView = DebugViewMode::Beauty;
@@ -197,6 +327,39 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
                     actions.setFrameGen = fgOn ? 1 : 0;
                 }
             }
+            bool drsOn = settings.dynamicResEnabled;
+            if (ImGui::Checkbox("Dynamic Resolution (DRS)", &drsOn)) {
+                actions.setDrsEnabled = drsOn ? 1 : 0;
+            }
+            if (settings.dynamicResEnabled) {
+                const char* fpsOpts[] = {"Target: 60 FPS", "Target: 90 FPS", "Target: 120 FPS", "Target: 144 FPS"};
+                const f32 fpsVals[] = {60.0f, 90.0f, 120.0f, 144.0f};
+                int fi = (settings.targetFps >= 132.0f) ? 3
+                       : (settings.targetFps >= 105.0f) ? 2
+                       : (settings.targetFps >= 75.0f)  ? 1 : 0;
+                ImGui::SetNextItemWidth(fullW);
+                if (ImGui::Combo("##DrsTargetFps", &fi, fpsOpts, 4)) {
+                    actions.setTargetFps = fpsVals[fi];
+                }
+            }
+            if (renderer.supportsReflex()) {
+                const char* rfxOpts[] = {"Reflex: Off", "Reflex: On", "Reflex: On + Boost"};
+                int ri = !settings.reflexEnabled ? 0 : (settings.reflexBoost ? 2 : 1);
+                ImGui::SetNextItemWidth(fullW);
+                if (ImGui::Combo("##ReflexMode", &ri, rfxOpts, 3)) {
+                    actions.setReflexMode = ri;
+                }
+                const char* capOpts[] = {"FPS Cap: Uncapped", "FPS Cap: 60", "FPS Cap: 90", "FPS Cap: 120", "FPS Cap: 144"};
+                const int capVals[] = {0, 60, 90, 120, 144};
+                int ci = (settings.maxFps == 0u) ? 0
+                       : (settings.maxFps <= 65u) ? 1
+                       : (settings.maxFps <= 95u) ? 2
+                       : (settings.maxFps <= 125u) ? 3 : 4;
+                ImGui::SetNextItemWidth(fullW);
+                if (ImGui::Combo("##ReflexFpsCap", &ci, capOpts, 5)) {
+                    actions.setMaxFps = capVals[ci];
+                }
+            }
         }
 
         // Camera Rig quick switch (properly spawns character & updates cursor lock via EngineActions)
@@ -226,8 +389,13 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         if (ImGui::Button("Save PNG [F12]")) actions.captureScreenshot = true;
 
         ImGui::Separator();
-        ImGui::Text("RT Internal: %ux%u | Scale: %.2fx",
-            renderer.renderWidth(), renderer.renderHeight(), settings.renderScale);
+        ImGui::Text("RT Internal: %ux%u | Scale: %.2fx%s",
+            renderer.renderWidth(), renderer.renderHeight(), renderer.activeRenderScale(),
+            settings.dynamicResEnabled ? " (DRS)" : "");
+        if (renderer.supportsReflex() && settings.reflexEnabled && renderer.reflexPcLatencyMs() > 0.1f) {
+            ImGui::Text("Reflex PC Latency: %.1f ms%s", renderer.reflexPcLatencyMs(),
+                settings.reflexBoost ? " [Boost]" : "");
+        }
         f32 totalGpu = 0.0f;
         for (const auto& pt : renderer.passTimings()) {
             ImGui::Text("  %-15s %6.2f ms", pt.name.c_str(), pt.gpuMs);

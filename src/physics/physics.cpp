@@ -404,6 +404,22 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
         rb.velocity *= std::max(0.0f, 1.0f - rb.linearDamping * subDt);
         rb.angularVelocity *= std::max(0.0f, 1.0f - rb.angularDamping * subDt);
 
+        // Guard against NaNs and runaway explosion velocities that could tunnel through thin walls/floors
+        if (!std::isfinite(rb.velocity.x) || !std::isfinite(rb.velocity.y) || !std::isfinite(rb.velocity.z)) {
+            rb.velocity = glm::vec3(0.0f);
+        }
+        if (!std::isfinite(rb.angularVelocity.x) || !std::isfinite(rb.angularVelocity.y) || !std::isfinite(rb.angularVelocity.z)) {
+            rb.angularVelocity = glm::vec3(0.0f);
+        }
+        const f32 linSpeed = glm::length(rb.velocity);
+        if (linSpeed > 18.0f) {
+            rb.velocity *= (18.0f / linSpeed);
+        }
+        const f32 angMag = glm::length(rb.angularVelocity);
+        if (angMag > 30.0f) {
+            rb.angularVelocity *= (30.0f / angMag);
+        }
+
         tf.position += rb.velocity * subDt;
         f32 angSpeed = glm::length(rb.angularVelocity);
         if (angSpeed > 1e-5f) {
@@ -413,9 +429,157 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
         }
     }
 
-    // Contact generation
+    // Contact generation (O(N) 3D spatial hash broadphase when > 64 bodies -> 1000+ rigid balls in <0.5 ms!)
     std::vector<Contact> contacts;
-    for (std::size_t i = 0; i < bodies.size(); ++i) {
+    const auto checkPlane = [&](Entity ePlane, const Collider& cPlane, Entity eBody, const Collider& cBody, const Transform& tfBody) {
+        glm::vec3 n = glm::normalize(cPlane.planeNormal);
+        if (cBody.shape == ColliderShape::Sphere) {
+            f32 dist = glm::dot(tfBody.position, n) - cPlane.planeOffset;
+            if (dist < cBody.radius) {
+                contacts.push_back({ePlane, eBody, tfBody.position - n * dist, n, cBody.radius - dist});
+            }
+        } else if (cBody.shape == ColliderShape::Box) {
+            glm::mat3 R = glm::mat3_cast(tfBody.rotation);
+            f32 effR = std::abs(glm::dot(n, R[0])) * cBody.halfExtents.x
+                     + std::abs(glm::dot(n, R[1])) * cBody.halfExtents.y
+                     + std::abs(glm::dot(n, R[2])) * cBody.halfExtents.z;
+            f32 dist = glm::dot(tfBody.position, n) - cPlane.planeOffset;
+            if (dist < effR) {
+                contacts.push_back({ePlane, eBody, tfBody.position - n * dist, n, effR - dist});
+            }
+        }
+    };
+
+    if (bodies.size() > 64u) {
+        struct SphereProxy { Entity e; glm::vec3 pos; f32 rad; bool isStatic; };
+        std::vector<SphereProxy> spheres;
+        std::vector<Entity> nonSpheres;
+        spheres.reserve(bodies.size());
+        f32 maxR = 0.20f;
+        for (Entity e : bodies) {
+            if (!reg.has<Collider>(e) || !reg.has<Transform>(e)) continue;
+            const auto& col = reg.get<Collider>(e);
+            const auto& rb  = reg.get<RigidBody>(e);
+            const auto& tf  = reg.get<Transform>(e);
+            if (col.shape == ColliderShape::Sphere) {
+                spheres.push_back({e, tf.position, col.radius, rb.isStatic});
+                maxR = std::max(maxR, col.radius);
+            } else {
+                nonSpheres.push_back(e);
+            }
+        }
+
+        // Flat lock-free spatial hash grid (4096 buckets, zero per-bucket allocations)
+        constexpr u32 kBuckets = 4096u;
+        constexpr u32 kMask = kBuckets - 1u;
+        int head[kBuckets];
+        std::fill(std::begin(head), std::end(head), -1);
+        std::vector<int> next(spheres.size(), -1);
+        const f32 invCell = 1.0f / std::max(0.15f, maxR * 2.1f);
+        auto hashCell = [&](int cx, int cy, int cz) -> u32 {
+            u32 h = static_cast<u32>(cx) * 73856093u ^ static_cast<u32>(cy) * 19349663u ^ static_cast<u32>(cz) * 83492791u;
+            return h & kMask;
+        };
+        for (std::size_t i = 0; i < spheres.size(); ++i) {
+            int cx = static_cast<int>(std::floor(spheres[i].pos.x * invCell));
+            int cy = static_cast<int>(std::floor(spheres[i].pos.y * invCell));
+            int cz = static_cast<int>(std::floor(spheres[i].pos.z * invCell));
+            u32 b = hashCell(cx, cy, cz);
+            next[i] = head[b];
+            head[b] = static_cast<int>(i);
+        }
+        contacts.reserve(spheres.size() * 4u);
+        for (std::size_t i = 0; i < spheres.size(); ++i) {
+            const auto& a = spheres[i];
+            int cx = static_cast<int>(std::floor(a.pos.x * invCell));
+            int cy = static_cast<int>(std::floor(a.pos.y * invCell));
+            int cz = static_cast<int>(std::floor(a.pos.z * invCell));
+            u32 seenBuckets[27];
+            u32 seenCount = 0;
+            for (int dz = -1; dz <= 1; ++dz) {
+                for (int dy = -1; dy <= 1; ++dy) {
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        u32 b = hashCell(cx + dx, cy + dy, cz + dz);
+                        bool dup = false;
+                        for (u32 sk = 0; sk < seenCount; ++sk) {
+                            if (seenBuckets[sk] == b) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        seenBuckets[seenCount++] = b;
+                        for (int j = head[b]; j >= 0; j = next[static_cast<std::size_t>(j)]) {
+                            if (static_cast<std::size_t>(j) <= i) continue;
+                            const auto& sB = spheres[static_cast<std::size_t>(j)];
+                            if (a.isStatic && sB.isStatic) continue;
+                            glm::vec3 d = sB.pos - a.pos;
+                            f32 rSum = a.rad + sB.rad;
+                            f32 dist2 = glm::dot(d, d);
+                            if (dist2 < rSum * rSum) {
+                                f32 dist = std::sqrt(std::max(1e-8f, dist2));
+                                glm::vec3 n = dist > 1e-4f ? d / dist : glm::vec3(0, 1, 0);
+                                contacts.push_back({a.e, sB.e, a.pos + n * a.rad, n, rSum - dist});
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Check non-sphere colliders (planes/boxes) against all spheres AND against each other
+        for (std::size_t ni = 0; ni < nonSpheres.size(); ++ni) {
+            Entity eNS = nonSpheres[ni];
+            const auto& colNS = reg.get<Collider>(eNS);
+            const auto& rbNS  = reg.get<RigidBody>(eNS);
+            const auto& tfNS  = reg.get<Transform>(eNS);
+            for (const auto& s : spheres) {
+                if (rbNS.isStatic && s.isStatic) continue;
+                if (colNS.shape == ColliderShape::Plane) {
+                    checkPlane(eNS, colNS, s.e, reg.get<Collider>(s.e), reg.get<Transform>(s.e));
+                } else if (colNS.shape == ColliderShape::Box) {
+                    glm::mat3 R = glm::mat3_cast(tfNS.rotation);
+                    glm::vec3 localP = glm::transpose(R) * (s.pos - tfNS.position);
+                    glm::vec3 clamped = glm::clamp(localP, -colNS.halfExtents, colNS.halfExtents);
+                    glm::vec3 worldClosest = tfNS.position + R * clamped;
+                    glm::vec3 d = s.pos - worldClosest;
+                    f32 dist2 = glm::dot(d, d);
+                    if (dist2 < s.rad * s.rad) {
+                        f32 dist = std::sqrt(std::max(1e-8f, dist2));
+                        glm::vec3 n = dist > 1e-4f ? d / dist : glm::vec3(0, 1, 0);
+                        contacts.push_back({eNS, s.e, worldClosest, n, s.rad - dist});
+                    }
+                }
+            }
+            for (std::size_t nj = ni + 1; nj < nonSpheres.size(); ++nj) {
+                Entity eNS2 = nonSpheres[nj];
+                const auto& rbNS2  = reg.get<RigidBody>(eNS2);
+                if (rbNS.isStatic && rbNS2.isStatic) continue;
+                const auto& colNS2 = reg.get<Collider>(eNS2);
+                const auto& tfNS2  = reg.get<Transform>(eNS2);
+                if (colNS.shape == ColliderShape::Plane && colNS2.shape != ColliderShape::Plane) {
+                    checkPlane(eNS, colNS, eNS2, colNS2, tfNS2);
+                } else if (colNS2.shape == ColliderShape::Plane && colNS.shape != ColliderShape::Plane) {
+                    checkPlane(eNS2, colNS2, eNS, colNS, tfNS);
+                } else if (colNS.shape == ColliderShape::Box && colNS2.shape == ColliderShape::Box) {
+                    glm::vec3 d = tfNS2.position - tfNS.position;
+                    glm::vec3 sumH = colNS.halfExtents + colNS2.halfExtents;
+                    glm::vec3 overlap = sumH - glm::abs(d);
+                    if (overlap.x > 0 && overlap.y > 0 && overlap.z > 0) {
+                        glm::vec3 n(0.0f);
+                        f32 pen = overlap.x;
+                        if (overlap.x <= overlap.y && overlap.x <= overlap.z) {
+                            n = glm::vec3(d.x >= 0 ? 1.0f : -1.0f, 0, 0);
+                            pen = overlap.x;
+                        } else if (overlap.y <= overlap.x && overlap.y <= overlap.z) {
+                            n = glm::vec3(0, d.y >= 0 ? 1.0f : -1.0f, 0);
+                            pen = overlap.y;
+                        } else {
+                            n = glm::vec3(0, 0, d.z >= 0 ? 1.0f : -1.0f);
+                            pen = overlap.z;
+                        }
+                        contacts.push_back({eNS, eNS2, tfNS.position + d * 0.5f, n, pen});
+                    }
+                }
+            }
+        }
+    } else for (std::size_t i = 0; i < bodies.size(); ++i) {
         Entity ea = bodies[i];
         if (!reg.has<Collider>(ea) || !reg.has<Transform>(ea)) continue;
         const auto& rbA = reg.get<RigidBody>(ea);
@@ -430,26 +594,6 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
 
             const auto& colB = reg.get<Collider>(eb);
             const auto& tfB = reg.get<Transform>(eb);
-
-            // Order Sphere/Box vs Plane cleanly
-            auto checkPlane = [&](Entity ePlane, const Collider& cPlane, Entity eBody, const Collider& cBody, const Transform& tfBody) {
-                glm::vec3 n = glm::normalize(cPlane.planeNormal);
-                if (cBody.shape == ColliderShape::Sphere) {
-                    f32 dist = glm::dot(tfBody.position, n) - cPlane.planeOffset;
-                    if (dist < cBody.radius) {
-                        contacts.push_back({ePlane, eBody, tfBody.position - n * dist, n, cBody.radius - dist});
-                    }
-                } else if (cBody.shape == ColliderShape::Box) {
-                    glm::mat3 R = glm::mat3_cast(tfBody.rotation);
-                    f32 effR = std::abs(glm::dot(n, R[0])) * cBody.halfExtents.x
-                             + std::abs(glm::dot(n, R[1])) * cBody.halfExtents.y
-                             + std::abs(glm::dot(n, R[2])) * cBody.halfExtents.z;
-                    f32 dist = glm::dot(tfBody.position, n) - cPlane.planeOffset;
-                    if (dist < effR) {
-                        contacts.push_back({ePlane, eBody, tfBody.position - n * dist, n, effR - dist});
-                    }
-                }
-            };
 
             if (colA.shape == ColliderShape::Plane && colB.shape != ColliderShape::Plane) {
                 checkPlane(ea, colA, eb, colB, tfB);

@@ -20,8 +20,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iostream>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -34,7 +38,7 @@ namespace {
 using namespace aether;
 
 bool runSelfTest() {
-    AETHER_INFO("SelfTest", "=== Running Aether Engine Self-Test ===");
+    AETHER_INFO("SelfTest", "=== Running CYBRVYBE Engine Self-Test ===");
 
     // 1. JobSystem test
     {
@@ -130,6 +134,22 @@ bool runSelfTest() {
             PhysicsRayHit staticHit = bvhPhys.raycast(bvhScene, {0.0f, 1.5f, 1.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, true);
             if (!staticHit.hit || staticHit.entity != wall) {
                 AETHER_ERROR("SelfTest", "Static mesh BVH raycast failed");
+                return false;
+            }
+
+            // Verify spatial-hash broadphase (>64 bodies) still resolves Plane-vs-Box collisions cleanly
+            for (int si = 0; si < 70; ++si) {
+                f32 fx = -2.0f + static_cast<f32>(si % 10) * 0.4f;
+                f32 fz = -2.0f + static_cast<f32>(si / 10) * 0.4f;
+                bvhScene.spawnPhysicsSphere({fx, 1.2f, fz}, {0.0f, 0.0f, 0.0f}, 0.12f, bvhScene.glassBallMaterialId(), 1.0f);
+            }
+            Entity testBox = bvhScene.spawnPhysicsBox({0.0f, 0.6f, 1.2f}, {0.25f, 0.25f, 0.25f}, bvhScene.goldBallMaterialId(), 2.0f);
+            for (int f = 0; f < 45; ++f) {
+                bvhPhys.step(bvhScene, 1.0f / 60.0f, static_cast<f32>(f) / 60.0f);
+            }
+            const f32 boxY = bvhScene.registry().get<Transform>(testBox).position.y;
+            if (!std::isfinite(boxY) || boxY < 0.15f) {
+                AETHER_ERROR("SelfTest", "Spatial-hash >64-body Plane-vs-Box collision failed (boxY=%.3f)", boxY);
                 return false;
             }
         }
@@ -236,7 +256,7 @@ bool runSelfTest() {
         AETHER_INFO("SelfTest", "Skeletal Animation, 4-Bone LBS Cross-Fade Blending & Character Capsule BVH passed");
     }
 
-    // 5. GLSL 4.60 -> SPIR-V 1.6 compilation test (all Zorah + Post-FX + DLSS Prep shaders)
+    // 5. GLSL 4.60 -> SPIR-V 1.6 compilation test (all Realtime + Post-FX + DLSS Prep shaders)
     if (!Renderer::runShaderCompileSelfTest()) {
         return false;
     }
@@ -276,7 +296,7 @@ bool parseVec3(const std::string& s, glm::vec3& out) {
 void showGuiError(const char* msg) {
 #ifdef _WIN32
     if (GetConsoleWindow() == nullptr) {
-        MessageBoxA(nullptr, msg, "Aether Engine — Startup Error", MB_OK | MB_ICONERROR);
+        MessageBoxA(nullptr, msg, "CYBRVYBE Engine — Startup Error", MB_OK | MB_ICONERROR);
     }
 #else
     (void)msg;
@@ -296,7 +316,7 @@ const char* showcaseTitle(ShowcaseSceneId id) {
     case ShowcaseSceneId::FirearmsStudio:     return "CYBR-Geo Firearms Studio";
     case ShowcaseSceneId::AutomotiveShowroom: return "5-Car Automotive Showroom";
     }
-    return "Aether Scene";
+    return "CYBRVYBE Scene";
 }
 
 void drawLoadingOverlay(const std::string& sceneTitle, const std::string& statusLabel,
@@ -309,11 +329,11 @@ void drawLoadingOverlay(const std::string& sceneTitle, const std::string& status
     ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(540.0f, 0.0f), ImGuiCond_Always);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
-    ImGui::Begin("##AetherLoading", nullptr,
+    ImGui::Begin("##CybrvybeLoading", nullptr,
         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
 
-    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "AETHER ENGINE // VULKAN 1.3 PATH TRACING");
+    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "CYBRVYBE ENGINE // VULKAN 1.3 PATH TRACING");
     ImGui::Separator();
     ImGui::Spacing();
     ImGui::Text("Loading: %s", sceneTitle.c_str());
@@ -397,15 +417,19 @@ int main(int argc, char** argv) {
     using namespace aether;
 
     bool selfTest = false;
+    bool verifyRtx = false;
+    bool verifySkipFps = false;
+    bool daemonMode = false;
     bool headless = false;
     bool headlessPhysics = false;
     bool benchmark = false;
     bool forceReference = false;
-    bool forceZorah = false;
+    bool forceRealtime = false;
     bool forceGameFx = false;
     bool sceneExplicit = false;
     bool framesExplicit = false;
     bool shootDemo = false;
+    bool hasResOverride = false;
     u32 width = 1600;
     u32 height = 900;
     u32 samples = 64;
@@ -418,12 +442,21 @@ int main(int argc, char** argv) {
     std::string renderFramePath = "renders/frame.png";
     std::string recordRawPath;
     std::string courseConfigPath;
+    std::string recordBatchPath;
     std::string camMotionMode = "default";
     std::string qualityPresetArg;
     std::string dlssArg;
     int dlssFgOverride = -1; // -1 = default (ON in interactive Studio, OFF in headless), 0 = force off, 1 = force on
     f32 drsTargetFps = 0.0f;
+    bool disableReflex = false;
+    u32 maxFpsOverride = 0;
     f32 fogDensityOverride = -1.0f;
+    f32 wetnessOverride = -1.0f;
+    f32 puddleOverride = -1.0f;
+    f32 rainOverride = -1.0f;
+    f32 causticsOverride = -1.0f;
+    f32 focusOverride = -1.0f;
+    bool forceDof = false;
     int debugViewOverride = -1;
     bool forceFlashlight = false;
     std::string gltfPath;
@@ -441,15 +474,18 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--self-test") selfTest = true;
+        else if (arg == "--verify-rtx") verifyRtx = true;
+        else if (arg == "--skip-fps") verifySkipFps = true;
+        else if (arg == "--daemon") { daemonMode = true; headless = true; }
         else if (arg == "--headless") headless = true;
         else if (arg == "--headless-physics") headlessPhysics = true;
         else if (arg == "--benchmark") benchmark = true;
         else if (arg == "--reference") forceReference = true;
-        else if (arg == "--zorah") forceZorah = true;
+        else if (arg == "--realtime") forceRealtime = true;
         else if (arg == "--game-fx") forceGameFx = true;
         else if (arg == "--shoot-demo") shootDemo = true;
-        else if (arg == "--width" && i + 1 < argc) width = static_cast<u32>(std::stoi(argv[++i]));
-        else if (arg == "--height" && i + 1 < argc) height = static_cast<u32>(std::stoi(argv[++i]));
+        else if (arg == "--width" && i + 1 < argc) { width = static_cast<u32>(std::clamp(std::stoi(argv[++i]), 64, 7680)); hasResOverride = true; }
+        else if (arg == "--height" && i + 1 < argc) { height = static_cast<u32>(std::clamp(std::stoi(argv[++i]), 64, 4320)); hasResOverride = true; }
         else if (arg == "--samples" && i + 1 < argc) samples = static_cast<u32>(std::stoi(argv[++i]));
         else if (arg == "--frames" && i + 1 < argc) { benchFrames = static_cast<u32>(std::stoi(argv[++i])); framesExplicit = true; }
         else if ((arg == "--scale" || arg == "--render-scale") && i + 1 < argc) renderScaleOverride = std::clamp(std::stof(argv[++i]), 0.5f, 1.0f);
@@ -461,13 +497,22 @@ int main(int argc, char** argv) {
         else if (arg == "--render-frame" && i + 1 < argc) renderFramePath = argv[++i];
         else if ((arg == "--record-raw" || arg == "--record-mp4") && i + 1 < argc) recordRawPath = argv[++i];
         else if (arg == "--course-config" && i + 1 < argc) courseConfigPath = argv[++i];
+        else if (arg == "--record-batch" && i + 1 < argc) recordBatchPath = argv[++i];
         else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
         else if (arg == "--preset" && i + 1 < argc) qualityPresetArg = argv[++i];
         else if (arg == "--dlss" && i + 1 < argc) dlssArg = argv[++i];
         else if (arg == "--dlss-fg") dlssFgOverride = 1;
         else if (arg == "--no-dlss-fg") dlssFgOverride = 0;
+        else if (arg == "--no-reflex") disableReflex = true;
+        else if (arg == "--fps-cap" && i + 1 < argc) maxFpsOverride = static_cast<u32>(std::clamp(std::stoi(argv[++i]), 0, 360));
         else if (arg == "--target-fps" && i + 1 < argc) drsTargetFps = std::clamp(std::stof(argv[++i]), 15.0f, 240.0f);
         else if (arg == "--fog" && i + 1 < argc) fogDensityOverride = std::clamp(std::stof(argv[++i]), 0.0f, 0.25f);
+        else if (arg == "--wetness" && i + 1 < argc) wetnessOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--puddles" && i + 1 < argc) puddleOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--rain" && i + 1 < argc) rainOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--caustics" && i + 1 < argc) causticsOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--focus" && i + 1 < argc) focusOverride = std::clamp(std::stof(argv[++i]), 0.3f, 100.0f);
+        else if (arg == "--dof") forceDof = true;
         else if (arg == "--debug-view" && i + 1 < argc) debugViewOverride = std::clamp(std::stoi(argv[++i]), 0, 6);
         else if (arg == "--flashlight") forceFlashlight = true;
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
@@ -488,7 +533,7 @@ int main(int argc, char** argv) {
             sceneExposureScale = std::stof(argv[++i]);
     }
 
-    const bool interactiveMode = (!benchmark && !headless && !headlessPhysics && recordRawPath.empty());
+    const bool interactiveMode = (!benchmark && !headless && !headlessPhysics && !verifyRtx && !daemonMode && recordRawPath.empty() && recordBatchPath.empty());
     if ((!authoredHdrPath.empty() || lensShiftY != 0.0f) && !neutralGltf) return 2;
     if (!std::isfinite(hdrRotate) || !std::isfinite(hdrStrength) || hdrStrength <= 0.0f ||
         !std::isfinite(lensShiftY) || std::abs(lensShiftY) > 2.0f) return 2;
@@ -497,12 +542,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (neutralGltf && (gltfPath.empty() || sceneExplicit || interactiveMode ||
-                       (!forceReference && !forceZorah) ||
+                       (!forceReference && !forceRealtime) ||
                        !std::isfinite(sceneExposureScale) || sceneExposureScale <= 0.0f)) {
-        AETHER_ERROR("Main", "--neutral-gltf requires standalone --gltf, non-interactive --reference or --zorah, and positive --scene-exposure-scale.");
+        AETHER_ERROR("Main", "--neutral-gltf requires standalone --gltf, non-interactive --reference or --realtime, and positive --scene-exposure-scale.");
         return 2;
     }
-    const bool offlineReference = headless && forceReference && !forceZorah &&
+    const bool offlineReference = headless && forceReference && !forceRealtime &&
         !benchmark && recordRawPath.empty();
     if (selfTest) {
         return runSelfTest() ? 0 : 1;
@@ -578,6 +623,122 @@ int main(int argc, char** argv) {
         return (sbState.koFrames == 0 && sbState.maxFractures == 0) ? 0 : 1;
     }
 
+    if (verifyRtx) {
+        auto tSuite0 = std::chrono::steady_clock::now();
+        std::printf("=== 1. Running --self-test ===\n");
+        std::fflush(stdout);
+        if (!runSelfTest()) {
+            std::fprintf(stderr, "FAIL: --self-test failed!\n");
+            return 1;
+        }
+        std::printf("PASS: --self-test (all compute shaders + ECS/Physics/Skeleton)\n");
+
+        const u32 vw = hasResOverride ? width : 1920u;
+        const u32 vh = hasResOverride ? height : 1080u;
+        const f32 vScale = (renderScaleOverride > 0.0f) ? renderScaleOverride : 0.60f;
+        const u32 vFrames = (benchFrames != 120u) ? benchFrames : 45u;
+
+        Renderer renderer;
+        if (!renderer.init(nullptr, vw, vh, true, true)) {
+            std::fprintf(stderr, "FAIL: Renderer initialization failed!\n");
+            return 1;
+        }
+
+        std::printf("=== 2. Running RTX Real-Time Regression Gates (%ux%u scale=%.2f, single-process) ===\n", vw, vh, vScale);
+        std::fflush(stdout);
+
+        std::vector<std::string> failures;
+        auto check = [&](bool cond, const std::string& msg) {
+            if (!cond) {
+                failures.push_back(msg);
+                std::printf("  [FAIL] %s\n", msg.c_str());
+            }
+        };
+        auto checkFps = [&](f64 fpsVal, f64 minFps, const char* tag) {
+            if (!verifySkipFps) {
+                char buf[128];
+                std::snprintf(buf, sizeof(buf), "%s FPS %.1f < %.1f", tag, fpsVal, minFps);
+                check(fpsVal >= minFps, buf);
+            }
+        };
+
+        auto loadAndSettle = [&](ShowcaseSceneId sid, Scene& sc, PhysicalCamera& cam, PhysicsWorld& phys) {
+            sc.loadShowcase(sid);
+            cam.applySceneDefaults(sc.environment());
+            for (int i = 0; i < 48; ++i) {
+                phys.step(sc, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+            }
+        };
+
+        Scene vScene;
+        PhysicalCamera vCam;
+        PhysicsWorld vPhys;
+        RendererSettings vSet;
+        vSet.applyRealtimePreset();
+        vSet.renderScale = vScale;
+
+        // 1. Sponza (loaded ONCE for BOTH DLSS-RR and DLSS-SR!)
+        loadAndSettle(ShowcaseSceneId::Sponza, vScene, vCam, vPhys);
+
+        vSet.upscalerMode = UpscalerMode::DLSS_RR;
+        VerifyGateMetrics spRR{};
+        renderer.runVerifyGate(vScene, vCam, vSet, vFrames, spRR);
+        std::printf("sponza_rr  : %5.1f FPS (%5.2fms) | mean=%5.2f L_curt=%4.1f R_curt=%4.1f L_col=%4.1f | diff=%.3f pct>20=%.4f%%\n",
+            spRR.fps, spRR.avgMs, spRR.meanLuma, spRR.leftCurtLuma, spRR.rightCurtLuma, spRR.leftColLuma, spRR.meanDiff, spRR.pctGt20);
+        std::fflush(stdout);
+        checkFps(spRR.fps, 35.0, "sponza_rr");
+        check(spRR.meanLuma >= 58.0, "sponza_rr mean < 58.0");
+        check(spRR.leftCurtLuma >= 12.0, "sponza_rr L_curt < 12.0");
+        check(spRR.rightCurtLuma >= 16.0, "sponza_rr R_curt < 16.0");
+        check(spRR.leftColLuma >= 40.0, "sponza_rr L_col < 40.0");
+        check(spRR.meanDiff <= 0.25, "sponza_rr diff > 0.25");
+        check(spRR.pctGt20 <= 0.01, "sponza_rr pct>20 > 0.01%");
+
+        vSet.upscalerMode = UpscalerMode::DLSS_SR;
+        VerifyGateMetrics spSR{};
+        renderer.runVerifyGate(vScene, vCam, vSet, vFrames, spSR);
+        std::printf("sponza_sr  : %5.1f FPS (%5.2fms) | mean=%5.2f | diff=%.3f pct>20=%.4f%%\n",
+            spSR.fps, spSR.avgMs, spSR.meanLuma, spSR.meanDiff, spSR.pctGt20);
+        std::fflush(stdout);
+        checkFps(spSR.fps, 35.0, "sponza_sr");
+        check(std::abs(spSR.meanLuma - spRR.meanLuma) <= 5.0, "DLSS-SR/RR mean drift > 5.0");
+
+        // 2. Jungle Ruins (DLSS-RR)
+        loadAndSettle(ShowcaseSceneId::JungleRuins, vScene, vCam, vPhys);
+        vSet.upscalerMode = UpscalerMode::DLSS_RR;
+        VerifyGateMetrics jgRR{};
+        renderer.runVerifyGate(vScene, vCam, vSet, vFrames, jgRR);
+        std::printf("jungle_rr  : %5.1f FPS (%5.2fms) | mean=%5.2f | diff=%.3f pct>20=%.4f%%\n",
+            jgRR.fps, jgRR.avgMs, jgRR.meanLuma, jgRR.meanDiff, jgRR.pctGt20);
+        std::fflush(stdout);
+        checkFps(jgRR.fps, 22.0, "jungle_rr");
+        check(jgRR.meanLuma >= 42.0, "jungle_rr mean < 42.0");
+        check(jgRR.meanDiff <= 0.30, "jungle_rr diff > 0.30");
+        check(jgRR.pctGt20 <= 0.01, "jungle_rr pct>20 > 0.01%");
+
+        // 3. Automotive Showroom (DLSS-RR)
+        loadAndSettle(ShowcaseSceneId::AutomotiveShowroom, vScene, vCam, vPhys);
+        vSet.upscalerMode = UpscalerMode::DLSS_RR;
+        VerifyGateMetrics carsRR{};
+        renderer.runVerifyGate(vScene, vCam, vSet, vFrames, carsRR);
+        std::printf("cars_rr    : %5.1f FPS (%5.2fms) | mean=%5.2f | diff=%.3f pct>20=%.4f%%\n",
+            carsRR.fps, carsRR.avgMs, carsRR.meanLuma, carsRR.meanDiff, carsRR.pctGt20);
+        std::fflush(stdout);
+        checkFps(carsRR.fps, 36.0, "cars_rr");
+        check(carsRR.meanLuma >= 52.0, "cars_rr mean < 52.0");
+        check(carsRR.meanDiff <= 0.15, "cars_rr diff > 0.15");
+        check(carsRR.pctGt20 <= 0.01, "cars_rr pct>20 > 0.01%");
+
+        renderer.shutdown();
+        f64 totalSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - tSuite0).count();
+        if (!failures.empty()) {
+            std::fprintf(stderr, "\nREGRESSION SUITE FAILED (%zu checks failed) in %.2f s.\n", failures.size(), totalSec);
+            return 1;
+        }
+        std::printf("\nALL RTX REGRESSION GATES PASSED! (%.2f s total)\n", totalSec);
+        return 0;
+    }
+
     if (interactiveMode && !sceneExplicit && gltfPath.empty()) {
         sceneId = ShowcaseSceneId::Sponza;
     }
@@ -590,11 +751,11 @@ int main(int argc, char** argv) {
         settings.applyUnbiasedReferencePreset();
         settings.offlineReference = offlineReference;
     } else {
-        // Default interactive & Zorah real-time path-tracing configuration (ReSTIR DI + NRC + SVGF)
-        settings.applyZorahRealtimePreset();
+        // Default interactive & Realtime path-tracing configuration (ReSTIR DI + GI + Radiance Cache + DLSS-RR / SVGF)
+        settings.applyRealtimePreset();
     }
-    if (forceZorah) {
-        settings.applyZorahRealtimePreset();
+    if (forceRealtime) {
+        settings.applyRealtimePreset();
     }
     if (forceGameFx) {
         settings.applyGameEffectsPreset();
@@ -695,21 +856,225 @@ int main(int argc, char** argv) {
             scene.environment().godRayStrength = (fogDensityOverride > 0.001f) ? 1.0f : 0.0f;
             settings.volumetricEnabled = (fogDensityOverride > 0.001f);
         }
+        if (wetnessOverride >= 0.0f) settings.rainWetness = wetnessOverride;
+        if (puddleOverride >= 0.0f) settings.puddleCoverage = puddleOverride;
+        if (rainOverride >= 0.0f) settings.rainIntensity = rainOverride;
+        if (causticsOverride >= 0.0f) settings.waterCausticsStrength = causticsOverride;
+        if (focusOverride > 0.0f) camera.focusDistance = focusOverride;
+        if (forceDof) settings.dofEnabled = true;
         if (debugViewOverride >= 0) {
             settings.debugView = static_cast<DebugViewMode>(debugViewOverride);
         }
     };
 
     if (!interactiveMode) {
+        if (!recordBatchPath.empty()) {
+            struct BatchShot {
+                ShowcaseSceneId sc;
+                std::string camMotion;
+                u32 frames;
+                std::string outPath;
+            };
+            std::ifstream bf(recordBatchPath);
+            if (!bf.is_open()) {
+                AETHER_ERROR("Main", "Failed to open --record-batch manifest: %s", recordBatchPath.c_str());
+                return 1;
+            }
+            std::vector<BatchShot> batchShots;
+            std::string line;
+            while (std::getline(bf, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                auto firstNonWs = line.find_first_not_of(" \t");
+                if (firstNonWs == std::string::npos || line[firstNonWs] == '#') continue;
+                std::istringstream iss(line);
+                std::string scStr, motionStr, outStr;
+                u32 nFrames = 110;
+                if (iss >> scStr >> motionStr >> nFrames) {
+                    std::getline(iss >> std::ws, outStr);
+                    if (!outStr.empty()) {
+                        if (outStr.size() >= 2 && outStr.front() == '"' && outStr.back() == '"') {
+                            outStr = outStr.substr(1, outStr.size() - 2);
+                        }
+                        batchShots.push_back({parseSceneArg(scStr), motionStr, std::max(1u, nFrames), outStr});
+                    }
+                }
+            }
+            if (batchShots.empty()) {
+                AETHER_ERROR("Main", "No valid shots found in --record-batch manifest: %s", recordBatchPath.c_str());
+                return 1;
+            }
+
+            // Apply CLI preset / DLSS settings before init so needDlss reflects batch flags accurately
+            if (!qualityPresetArg.empty() && !forceReference) {
+                if (qualityPresetArg == "ultra")       settings.applyQualityPreset(QualityPreset::Ultra);
+                else if (qualityPresetArg == "high")   settings.applyQualityPreset(QualityPreset::High);
+                else if (qualityPresetArg == "medium") settings.applyQualityPreset(QualityPreset::Medium);
+                else if (qualityPresetArg == "low")    settings.applyQualityPreset(QualityPreset::Low);
+            }
+            if (!dlssArg.empty() && !forceReference) {
+                if (dlssArg == "sr" || dlssArg == "dlss" || dlssArg == "on") settings.upscalerMode = UpscalerMode::DLSS_SR;
+                else if (dlssArg == "rr" || dlssArg == "dlss-rr" || dlssArg == "dlssd") settings.upscalerMode = UpscalerMode::DLSS_RR;
+                else settings.upscalerMode = UpscalerMode::NativeTSR;
+            }
+            if (dlssFgOverride >= 0 && !forceReference) {
+                settings.dlssFrameGenEnabled = (dlssFgOverride == 1);
+            }
+            const bool needBatchDlss = !forceReference && ((settings.upscalerMode != UpscalerMode::NativeTSR) || settings.dlssFrameGenEnabled);
+
+            const auto batchT0 = std::chrono::steady_clock::now();
+            Renderer renderer;
+            if (!renderer.init(nullptr, width, height, true, needBatchDlss)) {
+                AETHER_ERROR("Main", "Batch video renderer initialization failed.");
+                return 1;
+            }
+
+            bool hasLoadedScene = false;
+            ShowcaseSceneId loadedSceneId = ShowcaseSceneId::Sponza;
+            bool allOk = true;
+            for (std::size_t si = 0; si < batchShots.size(); ++si) {
+                const auto& sh = batchShots[si];
+                if (!hasLoadedScene || sh.sc != loadedSceneId) {
+                    sceneId = sh.sc;
+                    populateScene();
+                    finalizeSceneCameraAndScale();
+                    for (int pi = 0; pi < 48; ++pi) {
+                        physics.step(scene, 1.0f / 60.0f, static_cast<f32>(pi) / 60.0f);
+                    }
+                    loadedSceneId = sh.sc;
+                    hasLoadedScene = true;
+                } else {
+                    camera.applySceneDefaults(scene.environment());
+                    camera.lensShiftUpNdc = lensShiftY;
+                }
+                AETHER_INFO("Batch", "[%zu/%zu] Recording %s (%u frames) -> %s",
+                    si + 1, batchShots.size(), sh.camMotion.c_str(), sh.frames, sh.outPath.c_str());
+                if (!renderer.recordRealtimeRaw(scene, camera, settings, sh.frames, sh.outPath, sh.camMotion)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            renderer.shutdown();
+            const f64 batchWallSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - batchT0).count();
+            AETHER_INFO("Batch", "Completed %zu batch video shots in %.2f s total wall time!", batchShots.size(), batchWallSec);
+            return allOk ? 0 : 1;
+        }
+
         populateScene();
         finalizeSceneCameraAndScale();
+
+        if (daemonMode) {
+            for (int i = 0; i < 48; ++i) {
+                physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+            }
+            Renderer renderer;
+            if (!renderer.init(nullptr, width, height, true, true)) {
+                std::printf("ERR init_failed\n");
+                std::fflush(stdout);
+                return 1;
+            }
+            renderer.syncSceneResources(scene);
+            std::printf("READY %ux%u scale=%.2f\n", width, height, settings.renderScale);
+            std::fflush(stdout);
+
+            std::string line;
+            while (std::getline(std::cin, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                std::istringstream iss(line);
+                std::string cmd;
+                if (!(iss >> cmd)) continue;
+                auto tCmd0 = std::chrono::steady_clock::now();
+                if (cmd == "quit" || cmd == "exit") {
+                    std::printf("OK bye\n");
+                    std::fflush(stdout);
+                    break;
+                } else if (cmd == "reload") {
+                    bool ok = renderer.reloadShaders();
+                    f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
+                    std::printf("%s reload %.1fms\n", ok ? "OK" : "ERR", ms);
+                } else if (cmd == "verify") {
+                    u32 nFrames = 30u;
+                    iss >> nFrames;
+                    nFrames = std::clamp(nFrames, 4u, 240u);
+                    VerifyGateMetrics vm{};
+                    bool ok = renderer.runVerifyGate(scene, camera, settings, nFrames, vm);
+                    f64 wallMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
+                    std::printf("%s verify fps=%.1f gpu_ms=%.2f mean=%.2f diff=%.3f pct20=%.4f L_curt=%.1f R_curt=%.1f L_col=%.1f wall_ms=%.0f\n",
+                        ok ? "OK" : "ERR", vm.fps, vm.avgMs, vm.meanLuma, vm.meanDiff, vm.pctGt20,
+                        vm.leftCurtLuma, vm.rightCurtLuma, vm.leftColLuma, wallMs);
+                } else if (cmd == "bench") {
+                    u32 nFrames = 30u;
+                    iss >> nFrames;
+                    bool ok = renderer.runRealtimeBenchmark(scene, camera, settings, std::clamp(nFrames, 4u, 240u));
+                    f64 wallMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
+                    std::printf("%s bench wall_ms=%.0f\n", ok ? "OK" : "ERR", wallMs);
+                } else if (cmd == "dlss") {
+                    std::string mode;
+                    iss >> mode;
+                    if (mode == "rr") settings.upscalerMode = UpscalerMode::DLSS_RR;
+                    else if (mode == "sr") settings.upscalerMode = UpscalerMode::DLSS_SR;
+                    else settings.upscalerMode = UpscalerMode::NativeTSR;
+                    renderer.requestDlssReset();
+                    std::printf("OK dlss=%s\n", mode.c_str());
+                } else if (cmd == "scale") {
+                    f32 sc = settings.renderScale;
+                    if (iss >> sc) settings.renderScale = std::clamp(sc, 0.50f, 1.0f);
+                    std::printf("OK scale=%.2f\n", settings.renderScale);
+                } else if (cmd == "scene") {
+                    std::string sname;
+                    if (iss >> sname) {
+                        scene.loadShowcase(parseSceneArg(sname));
+                        camera.applySceneDefaults(scene.environment());
+                        for (int i = 0; i < 48; ++i) physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+                        renderer.syncSceneResources(scene);
+                        f64 wallMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
+                        std::printf("OK scene=%s wall_ms=%.0f\n", sname.c_str(), wallMs);
+                    } else {
+                        std::printf("ERR missing_scene\n");
+                    }
+                } else if (cmd == "cam") {
+                    std::string pStr, tStr;
+                    f32 foc = 0.0f;
+                    glm::vec3 p, t;
+                    if ((iss >> pStr >> tStr) && parseVec3(pStr, p) && parseVec3(tStr, t)) {
+                        camera.position = p;
+                        camera.orbitTarget = t;
+                        glm::vec3 d = glm::normalize(t - p);
+                        camera.yawDeg = glm::degrees(std::atan2(d.z, d.x));
+                        camera.pitchDeg = glm::degrees(std::asin(std::clamp(d.y, -0.99f, 0.99f)));
+                        if (iss >> foc && foc > 5.0f) camera.focalLengthMm = foc;
+                        camera.updateBasis(width, height);
+                        renderer.requestDlssReset();
+                        std::printf("OK cam\n");
+                    } else {
+                        std::printf("ERR bad_cam\n");
+                    }
+                } else if (cmd == "png") {
+                    std::string outP;
+                    u32 nSpp = 1u;
+                    if (iss >> outP) {
+                        iss >> nSpp;
+                        bool ok = renderer.renderHeadlessToPNG(scene, camera, settings, std::max(1u, nSpp), outP);
+                        std::printf("%s png %s\n", ok ? "OK" : "ERR", outP.c_str());
+                    } else {
+                        std::printf("ERR missing_path\n");
+                    }
+                } else {
+                    std::printf("ERR unknown_cmd %s\n", cmd.c_str());
+                }
+                std::fflush(stdout);
+            }
+            renderer.shutdown();
+            return 0;
+        }
+
+        const bool needDlss = !forceReference && ((settings.upscalerMode != UpscalerMode::NativeTSR) || settings.dlssFrameGenEnabled);
 
         if (benchmark) {
             for (int i = 0; i < 48; ++i) {
                 physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
             }
             Renderer renderer;
-            if (!renderer.init(nullptr, width, height, true)) {
+            if (!renderer.init(nullptr, width, height, true, needDlss)) {
                 AETHER_ERROR("Main", "Benchmark renderer initialization failed.");
                 return 1;
             }
@@ -723,7 +1088,7 @@ int main(int argc, char** argv) {
                 physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
             }
             Renderer renderer;
-            if (!renderer.init(nullptr, width, height, true)) {
+            if (!renderer.init(nullptr, width, height, true, needDlss)) {
                 AETHER_ERROR("Main", "Video recording renderer initialization failed.");
                 return 1;
             }
@@ -772,7 +1137,7 @@ int main(int argc, char** argv) {
                 }
             }
             Renderer renderer;
-            if (!renderer.init(nullptr, width, height, true)) {
+            if (!renderer.init(nullptr, width, height, true, false)) {
                 AETHER_ERROR("Main", "Headless renderer initialization failed.");
                 return 1;
             }
@@ -784,7 +1149,7 @@ int main(int argc, char** argv) {
     }
 
     // Interactive Windowed Mode: open Vulkan window immediately with animated loading splash
-    setLogFile("aether_engine.log");
+    setLogFile("cybrvybe_engine.log");
     if (!glfwInit()) {
         AETHER_ERROR("Main", "glfwInit failed");
         showGuiError("Failed to initialize GLFW windowing system.");
@@ -792,7 +1157,7 @@ int main(int argc, char** argv) {
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     GLFWwindow* window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height),
-                                          "Aether Engine // Vulkan 1.3 Zorah Real-Time Path Tracing", nullptr, nullptr);
+                                          "CYBRVYBE Engine // Vulkan 1.3 Real-Time Path Tracing", nullptr, nullptr);
     if (!window) {
         AETHER_ERROR("Main", "glfwCreateWindow failed");
         showGuiError("Failed to create Vulkan application window.");
@@ -816,7 +1181,7 @@ int main(int argc, char** argv) {
     Renderer renderer;
     if (!renderer.init(window, width, height, false)) {
         AETHER_ERROR("Main", "Renderer Vulkan initialization failed.");
-        showGuiError("Failed to initialize Vulkan 1.3 ray-tracing renderer.\nCheck aether_engine.log for details.");
+        showGuiError("Failed to initialize Vulkan 1.3 ray-tracing renderer.\nCheck cybrvybe_engine.log for details.");
         glfwDestroyWindow(window);
         glfwTerminate();
         return 1;
@@ -837,6 +1202,12 @@ int main(int argc, char** argv) {
     finalizeSceneCameraAndScale();
     if (!forceReference) {
         settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable(), renderer.isDlssFGAvailable());
+        if (!qualityPresetArg.empty()) {
+            if (qualityPresetArg == "ultra")       settings.applyQualityPreset(QualityPreset::Ultra);
+            else if (qualityPresetArg == "high")   settings.applyQualityPreset(QualityPreset::High);
+            else if (qualityPresetArg == "medium") settings.applyQualityPreset(QualityPreset::Medium);
+            else if (qualityPresetArg == "low")    settings.applyQualityPreset(QualityPreset::Low);
+        }
         if (!dlssArg.empty()) {
             if (dlssArg == "sr" || dlssArg == "dlss" || dlssArg == "on") settings.upscalerMode = UpscalerMode::DLSS_SR;
             else if (dlssArg == "rr" || dlssArg == "dlss-rr" || dlssArg == "dlssd") settings.upscalerMode = UpscalerMode::DLSS_RR;
@@ -845,8 +1216,28 @@ int main(int argc, char** argv) {
         if (dlssFgOverride >= 0) {
             settings.dlssFrameGenEnabled = (dlssFgOverride == 1);
         }
+        if (disableReflex) {
+            settings.reflexEnabled = false;
+            settings.reflexBoost = false;
+        }
+        if (maxFpsOverride > 0u) {
+            settings.maxFps = maxFpsOverride;
+        }
+        if (drsTargetFps > 0.0f) {
+            settings.dynamicResEnabled = true;
+            settings.targetFps = drsTargetFps;
+        }
         if (renderScaleOverride > 0.0f) {
             settings.renderScale = renderScaleOverride;
+        }
+        if (forceFlashlight) {
+            settings.flashlightEnabled = true;
+        }
+        if (fogDensityOverride >= 0.0f) {
+            settings.volumetricEnabled = (fogDensityOverride > 0.001f);
+        }
+        if (debugViewOverride >= 0) {
+            settings.debugView = static_cast<DebugViewMode>(debugViewOverride);
         }
         if (forceGameFx) {
             settings.applyGameEffectsPreset();
@@ -856,6 +1247,8 @@ int main(int argc, char** argv) {
     renderer.resetCacheAndExposure(camera.computeManualEV100());
 
     GameplayController controller;
+    SceneModifiers modifiers;
+    modifiers.onSceneLoaded(scene, physics);
     StudioUI ui;
     Clock clock;
     f32 totalTime = 0.0f;
@@ -863,12 +1256,16 @@ int main(int argc, char** argv) {
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        if (fbW == 0 || fbH == 0) {
+            glfwWaitEventsTimeout(0.05);
+            continue;
+        }
+        renderer.beginInteractiveFrame(settings);
         f32 dt = clock.tick();
         totalTime += dt;
 
-        int fbW = 0, fbH = 0;
-        glfwGetFramebufferSize(window, &fbW, &fbH);
-        if (fbW == 0 || fbH == 0) continue;
         if (static_cast<u32>(fbW) != renderer.width() || static_cast<u32>(fbH) != renderer.height()) {
             renderer.resize(static_cast<u32>(fbW), static_cast<u32>(fbH));
         }
@@ -877,10 +1274,11 @@ int main(int argc, char** argv) {
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        ui.draw(scene, camera, physics, renderer, settings, controller, clock.fps(), actions);
+        ui.draw(scene, camera, physics, renderer, settings, controller, modifiers, clock.fps(), actions);
         ImGui::Render();
 
         controller.update(window, camera, scene, physics, dt, actions);
+        bool modifiersActive = modifiers.update(scene, camera, physics, settings, dt, actions);
 
         if (actions.setRenderMode >= 0) {
             if (actions.setRenderMode == 1) {
@@ -908,8 +1306,25 @@ int main(int argc, char** argv) {
             settings.dlssFrameGenEnabled = (actions.setFrameGen == 1) && renderer.isDlssFGAvailable();
             renderer.requestDlssReset();
         }
+        if (actions.setDrsEnabled >= 0) {
+            settings.dynamicResEnabled = (actions.setDrsEnabled == 1);
+            if (!settings.dynamicResEnabled) {
+                settings.renderScale = renderer.activeRenderScale();
+            }
+        }
+        if (actions.setTargetFps > 0.0f) {
+            settings.targetFps = actions.setTargetFps;
+        }
+        if (actions.setReflexMode >= 0) {
+            settings.reflexEnabled = (actions.setReflexMode > 0);
+            settings.reflexBoost = (actions.setReflexMode == 2);
+        }
+        if (actions.setMaxFps >= 0) {
+            settings.maxFps = static_cast<u32>(actions.setMaxFps);
+        }
         if (actions.setRenderScale > 0.0f) {
             renderScaleOverride = actions.setRenderScale;
+            settings.dynamicResEnabled = false;
             settings.renderScale = actions.setRenderScale;
             renderer.resetCacheAndExposure(camera.computeManualEV100());
         }
@@ -971,13 +1386,24 @@ int main(int argc, char** argv) {
             });
             if (glfwWindowShouldClose(window)) break;
             camera.applySceneDefaults(scene.environment());
+            modifiers.onSceneLoaded(scene, physics);
             camera.autoExposure = false;
             if (settings.restirDIEnabled) {
                 UpscalerMode prevUpscaler = settings.upscalerMode;
                 bool prevFg = settings.dlssFrameGenEnabled;
+                bool prevDrs = settings.dynamicResEnabled;
+                f32 prevTargetFps = settings.targetFps;
+                bool prevReflex = settings.reflexEnabled;
+                bool prevReflexBoost = settings.reflexBoost;
+                u32 prevMaxFps = settings.maxFps;
                 settings.applyInteractiveRealtimePreset(renderer.isDlssRRAvailable(), renderer.isDlssSRAvailable(), renderer.isDlssFGAvailable());
                 settings.upscalerMode = prevUpscaler;
                 settings.dlssFrameGenEnabled = prevFg;
+                settings.dynamicResEnabled = prevDrs;
+                settings.targetFps = prevTargetFps;
+                settings.reflexEnabled = prevReflex;
+                settings.reflexBoost = prevReflexBoost;
+                settings.maxFps = prevMaxFps;
                 if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
             } else {
                 settings.applyUnbiasedReferencePreset();
@@ -994,6 +1420,7 @@ int main(int argc, char** argv) {
             });
             if (glfwWindowShouldClose(window)) break;
             camera.applySceneDefaults(scene.environment());
+            modifiers.onSceneLoaded(scene, physics);
             renderer.resetCacheAndExposure(camera.computeManualEV100());
             continue;
         }
@@ -1004,7 +1431,7 @@ int main(int argc, char** argv) {
             renderer.resetAccumulation();
         }
 
-        bool anyDynamicMotion = physics.step(scene, dt, totalTime);
+        bool anyDynamicMotion = physics.step(scene, dt, totalTime) || modifiersActive;
         if (controller.character.active && controller.character.isRagdollRunning()) {
             controller.character.postPhysicsUpdate(scene, physics, camera, dt);
             anyDynamicMotion = true;
@@ -1012,7 +1439,7 @@ int main(int argc, char** argv) {
         if (scene.stepAnimations(dt)) {
             anyDynamicMotion = true;
         }
-        camera.updateBasis(renderer.renderWidth(), renderer.renderHeight());
+        camera.updateBasis(renderer.width(), renderer.height());
 
         renderer.renderInteractiveFrame(scene, camera, settings, totalTime, dt, anyDynamicMotion, [](VkCommandBuffer cmd) {
             ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);

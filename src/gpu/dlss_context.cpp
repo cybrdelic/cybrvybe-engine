@@ -5,7 +5,10 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <set>
+#include <sstream>
 
 #if defined(AETHER_HAS_DLSS) && AETHER_HAS_DLSS
 #include <nvsdk_ngx_vk.h>
@@ -99,12 +102,65 @@ NVSDK_NGX_FeatureDiscoveryInfo makeDiscoveryInfo(
     return info;
 }
 
+std::string computeNgxDllFingerprint(const std::wstring& exeDir) {
+    std::error_code ec;
+    std::filesystem::path base(exeDir);
+    const wchar_t* dlls[3] = { L"nvngx_dlss.dll", L"nvngx_dlssd.dll", L"nvngx_dlssg.dll" };
+    std::ostringstream ss;
+    for (const wchar_t* d : dlls) {
+        std::filesystem::path p = base / d;
+        if (std::filesystem::exists(p, ec)) {
+            auto sz = std::filesystem::file_size(p, ec);
+            auto mt = std::filesystem::last_write_time(p, ec).time_since_epoch().count();
+            ss << sz << "_" << mt << ";";
+        } else {
+            ss << "0_0;";
+        }
+    }
+    return ss.str();
+}
+
+bool readNgxExtCache(const std::filesystem::path& cachePath, const std::string& expectedKey, std::vector<std::string>& outExts) {
+    std::ifstream ifs(cachePath);
+    if (!ifs) return false;
+    std::string key;
+    if (!std::getline(ifs, key)) return false;
+    if (!key.empty() && key.back() == '\r') key.pop_back();
+    if (key != expectedKey) return false;
+    outExts.clear();
+    std::string line;
+    while (std::getline(ifs, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) outExts.push_back(line);
+    }
+    return true;
+}
+
+void writeNgxExtCache(const std::filesystem::path& cachePath, const std::string& key, const std::vector<std::string>& exts) {
+    std::error_code ec;
+    std::filesystem::path tmp = cachePath;
+    tmp += ".tmp";
+    std::ofstream ofs(tmp, std::ios::trunc);
+    if (!ofs) return;
+    ofs << key << "\n";
+    for (const auto& e : exts) ofs << e << "\n";
+    ofs.close();
+    if (ofs) std::filesystem::rename(tmp, cachePath, ec);
+}
+
 } // namespace
 
 std::vector<std::string> DlssContext::queryRequiredInstanceExtensions() {
-    std::set<std::string> uniqueExts;
     std::wstring exeDir = getExecutableDirectoryW();
     std::wstring dataDir = getNgxDataDirectoryW();
+    const std::filesystem::path cachePath = std::filesystem::path(dataDir) / "ngx_inst_ext_cache_v1.txt";
+    const std::string cacheKey = "v1|" + computeNgxDllFingerprint(exeDir);
+    std::vector<std::string> cached;
+    if (readNgxExtCache(cachePath, cacheKey, cached)) {
+        return cached;
+    }
+
+    std::set<std::string> uniqueExts;
     const wchar_t* pathArr[1] = { exeDir.c_str() };
 
     NVSDK_NGX_Feature features[3] = {
@@ -124,13 +180,27 @@ std::vector<std::string> DlssContext::queryRequiredInstanceExtensions() {
             }
         }
     }
-    return std::vector<std::string>(uniqueExts.begin(), uniqueExts.end());
+    std::vector<std::string> out(uniqueExts.begin(), uniqueExts.end());
+    writeNgxExtCache(cachePath, cacheKey, out);
+    return out;
 }
 
 std::vector<std::string> DlssContext::queryRequiredDeviceExtensions(VkInstance instance, VkPhysicalDevice physicalDevice) {
-    std::set<std::string> uniqueExts;
     std::wstring exeDir = getExecutableDirectoryW();
     std::wstring dataDir = getNgxDataDirectoryW();
+    VkPhysicalDeviceProperties pdProps{};
+    vkGetPhysicalDeviceProperties(physicalDevice, &pdProps);
+    std::ostringstream keySs;
+    keySs << "v1|" << pdProps.vendorID << ":" << pdProps.deviceID << ":" << pdProps.driverVersion
+          << "|" << computeNgxDllFingerprint(exeDir);
+    const std::string cacheKey = keySs.str();
+    const std::filesystem::path cachePath = std::filesystem::path(dataDir) / "ngx_dev_ext_cache_v1.txt";
+    std::vector<std::string> cached;
+    if (readNgxExtCache(cachePath, cacheKey, cached)) {
+        return cached;
+    }
+
+    std::set<std::string> uniqueExts;
     const wchar_t* pathArr[1] = { exeDir.c_str() };
 
     NVSDK_NGX_Feature features[3] = {
@@ -150,7 +220,9 @@ std::vector<std::string> DlssContext::queryRequiredDeviceExtensions(VkInstance i
             }
         }
     }
-    return std::vector<std::string>(uniqueExts.begin(), uniqueExts.end());
+    std::vector<std::string> out(uniqueExts.begin(), uniqueExts.end());
+    writeNgxExtCache(cachePath, cacheKey, out);
+    return out;
 }
 
 bool DlssContext::init(const VkContext& ctx) {
@@ -234,6 +306,7 @@ void DlssContext::releaseFrameGen(const VkContext& ctx) {
         NVSDK_NGX_VULKAN_ReleaseFeature(m_fgHandle);
         m_fgHandle = nullptr;
     }
+    m_fgRenderW = m_fgRenderH = 0;
     m_fgOutputW = m_fgOutputH = 0;
     m_fgFormat = VK_FORMAT_UNDEFINED;
 }
@@ -435,7 +508,8 @@ bool DlssContext::evaluateRR(VkCommandBuffer cmd, const DlssRRInputs& in) {
 
 bool DlssContext::ensureFrameGen(const VkContext& ctx, u32 renderW, u32 renderH, u32 outputW, u32 outputH, VkFormat backbufferFmt) {
     if (!m_initialized || !m_fgAvailable || !m_fgEvalParams) return false;
-    if (m_fgHandle && m_fgOutputW == outputW && m_fgOutputH == outputH && m_fgFormat == backbufferFmt) {
+    if (m_fgHandle && m_fgRenderW == renderW && m_fgRenderH == renderH &&
+        m_fgOutputW == outputW && m_fgOutputH == outputH && m_fgFormat == backbufferFmt) {
         return true;
     }
 
@@ -480,16 +554,27 @@ bool DlssContext::ensureFrameGen(const VkContext& ctx, u32 renderW, u32 renderH,
         return false;
     }
 
+    m_fgRenderW = renderW;
+    m_fgRenderH = renderH;
     m_fgOutputW = outputW;
     m_fgOutputH = outputH;
     m_fgFormat = backbufferFmt;
-    AETHER_INFO("DLSS", "Created DLSS 4 Frame Generation feature (%ux%u, 2x AI Optical Flow + Transformer)", outputW, outputH);
+    AETHER_INFO("DLSS", "Created DLSS 4 Frame Generation feature (%ux%u internal -> %ux%u output, 2x AI Optical Flow + Transformer)",
+        renderW, renderH, outputW, outputH);
     return true;
 }
 
 bool DlssContext::evaluateFG(VkCommandBuffer cmd, const DlssFGInputs& in) {
     if (!m_fgHandle || !m_fgEvalParams) return false;
     if (!in.backbuffer || !in.outputInterp || !in.depth || !in.motionVectors) return false;
+    if (in.renderWidth == 0 || in.renderHeight == 0 || in.outputWidth == 0 || in.outputHeight == 0) return false;
+    if (in.renderWidth > m_fgRenderW || in.renderHeight > m_fgRenderH ||
+        in.outputWidth > m_fgOutputW || in.outputHeight > m_fgOutputH) {
+        AETHER_WARN("DLSS", "DLSS-G subrect exceeds created bounds (%ux%u/%ux%u > %ux%u/%ux%u), skipping frame",
+            in.renderWidth, in.renderHeight, in.outputWidth, in.outputHeight,
+            m_fgRenderW, m_fgRenderH, m_fgOutputW, m_fgOutputH);
+        return false;
+    }
 
     NVSDK_NGX_Resource_VK resBack   = makeNgxImageRes(*in.backbuffer, false);
     NVSDK_NGX_Resource_VK resDepth  = makeNgxImageRes(*in.depth, false);
@@ -529,7 +614,7 @@ bool DlssContext::evaluateFG(VkCommandBuffer cmd, const DlssFGInputs& in) {
     opt.cameraFar = in.camFar;
     opt.cameraFOV = in.camFovRad;
     opt.cameraAspectRatio = in.camAspect;
-    opt.colorBuffersHDR = false;
+    opt.colorBuffersHDR = in.isHdr;
     opt.depthInverted = false;
     opt.cameraMotionIncluded = true;
     opt.reset = in.reset;

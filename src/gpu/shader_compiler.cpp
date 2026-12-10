@@ -129,6 +129,18 @@ static EShLanguage toGlslangStage(VkShaderStageFlagBits stage) {
     }
 }
 
+u64 ShaderCompiler::computeShaderHash(const std::string& filename, VkShaderStageFlagBits stage) const {
+    std::filesystem::path fullPath = m_shaderDir / filename;
+    u64 contentHash = 14695981039346656037ull;
+    const char* versionSalt = "AETHER_SPV_V1_VK13_SPV16";
+    contentHash = fnv1a64(contentHash, versionSalt, std::strlen(versionSalt));
+    u32 stageTag = static_cast<u32>(stage);
+    contentHash = fnv1a64(contentHash, &stageTag, sizeof(stageTag));
+    std::unordered_set<std::string> visited;
+    hashShaderRecursive(fullPath, m_shaderDir, visited, contentHash);
+    return contentHash;
+}
+
 bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError) const {
     const EShLanguage lang = toGlslangStage(stage);
     std::filesystem::path fullPath = m_shaderDir / filename;
@@ -142,15 +154,7 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
     std::string source = ss.str();
 
     // Content-addressed disk SPIR-V cache (tracks main shader + all recursive #include headers + stage)
-    u64 contentHash = 14695981039346656037ull;
-    const char* versionSalt = "AETHER_SPV_V1_VK13_SPV16";
-    contentHash = fnv1a64(contentHash, versionSalt, std::strlen(versionSalt));
-    u32 stageTag = static_cast<u32>(stage);
-    contentHash = fnv1a64(contentHash, &stageTag, sizeof(stageTag));
-    {
-        std::unordered_set<std::string> visited;
-        hashShaderRecursive(fullPath, m_shaderDir, visited, contentHash);
-    }
+    const u64 contentHash = computeShaderHash(filename, stage);
     std::ostringstream hexHash;
     hexHash << std::hex << std::setfill('0') << std::setw(16) << contentHash;
     std::filesystem::path cacheDir = m_shaderDir / ".cache";

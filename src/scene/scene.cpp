@@ -18,6 +18,8 @@ void Scene::clear() {
     m_dynamicLights.clear();
     m_skeletons.clear();
     m_projectiles.clear();
+    m_fixtureEntities.clear();
+    m_particleEmitters.clear();
     m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;
     m_env.envMapPath.clear();
@@ -33,6 +35,7 @@ void Scene::clear() {
     m_textures.push_back(std::move(white));
 
     m_materialsDirty = true;
+    ++m_clearVersion;
     ++m_topologyVersion;
     ++m_textureVersion;
 }
@@ -321,6 +324,11 @@ void Scene::rebuildEmissiveLights() {
 
     m_registry.each<MeshRenderer>([&](Entity e, const MeshRenderer& mr) {
         if (!mr.visible || mr.meshId >= m_meshes.size() || mr.materialId >= m_materials.size()) return;
+        // Never bake fast-moving dynamic RigidBody emissive orbs into static world-space emissive triangle CDF
+        if (m_registry.has<RigidBody>(e)) {
+            const auto& rb = m_registry.get<RigidBody>(e);
+            if (!rb.isStatic && glm::length(rb.velocity) > 0.25f) return;
+        }
         const auto& mat = m_materials[mr.materialId].gpu;
         f32 powerScalar = mat.emissive.w * (mat.emissive.x + mat.emissive.y + mat.emissive.z);
         if (powerScalar <= 1e-4f) return;
@@ -361,10 +369,10 @@ void Scene::ensureProjectileAssets() {
     m_sphereMeshId = addMesh(procedural::createUVSphere(0.35f, 40, 28));
     m_boxMeshId = addMesh(procedural::createBeveledBox({0.35f, 0.35f, 0.35f}, 0.03f, 3));
 
-    m_glassBallMat     = addMaterial(materials::makeGlass("CrystalProjectile",  {0.96f, 0.99f, 0.98f}, 0.01f, 1.54f, {0.06f, 0.02f, 0.04f}, 0.035f));
-    m_emeraldGlassMat  = addMaterial(materials::makeGlass("EmeraldGlassBall",   {0.82f, 0.99f, 0.88f}, 0.015f, 1.56f, {0.55f, 0.06f, 0.38f}, 0.035f));
-    m_sapphireGlassMat = addMaterial(materials::makeGlass("SapphireGlassBall",  {0.82f, 0.91f, 0.99f}, 0.015f, 1.58f, {0.52f, 0.20f, 0.04f}, 0.040f));
-    m_amberGlassMat    = addMaterial(materials::makeGlass("AmberGlassBall",     {0.99f, 0.91f, 0.78f}, 0.02f, 1.52f, {0.05f, 0.28f, 0.65f}, 0.030f));
+    m_glassBallMat     = addMaterial(materials::makeGlass("CrystalProjectile",  {0.99f, 0.995f, 0.995f}, 0.008f, 1.50f, {0.015f, 0.006f, 0.010f}, 0.028f));
+    m_emeraldGlassMat  = addMaterial(materials::makeGlass("EmeraldGlassBall",   {0.88f, 0.995f, 0.92f},  0.010f, 1.52f, {0.28f,  0.03f,  0.20f},  0.030f));
+    m_sapphireGlassMat = addMaterial(materials::makeGlass("SapphireGlassBall",  {0.88f, 0.94f,  0.995f}, 0.010f, 1.54f, {0.26f,  0.10f,  0.02f},  0.032f));
+    m_amberGlassMat    = addMaterial(materials::makeGlass("AmberGlassBall",     {0.995f, 0.94f, 0.84f},  0.012f, 1.50f, {0.02f,  0.14f,  0.34f},  0.028f));
     m_goldBallMat      = addMaterial(materials::makeMetal("BrushedGoldOrb",     {0.95f, 0.77f, 0.36f}, 0.14f, ProceduralMaterialType::BrushedMetal, 4.0f, 0.35f));
     m_emissiveBallMat  = addMaterial(materials::makeEmissive("WarmTungstenOrb", {1.0f, 0.65f, 0.28f}, 4500.0f));
     m_projectileAssetsReady = true;
@@ -404,7 +412,7 @@ void Scene::clearDynamicProjectiles() {
     }
     m_projectiles.clear();
     rebuildEmissiveLights();
-    bumpTopologyVersion();
+    // Do NOT bumpTopologyVersion(): sphere/box BLASes stay intact; TLAS updates in 0.05 ms automatically.
 }
 
 Entity Scene::spawnPhysicsBox(glm::vec3 pos, glm::vec3 halfExtents, u32 materialId, f32 mass) {
@@ -559,6 +567,7 @@ void Scene::spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{tubeMesh, glowId, true, false});
+        m_fixtureEntities.push_back(e);
     }
 
     // Two anodized dark-metal end-cap sockets + mounting spine
@@ -571,6 +580,7 @@ void Scene::spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{capMesh, metalId, true, true});
+        m_fixtureEntities.push_back(e);
     }
     u32 railMesh = addMesh(procedural::createBeveledBox(glm::vec3(radius * 0.9f, length * 0.52f, radius * 0.85f), 0.008f, 2));
     {
@@ -583,6 +593,7 @@ void Scene::spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{railMesh, metalId, true, true});
+        m_fixtureEntities.push_back(e);
     }
 }
 
@@ -619,6 +630,7 @@ Scene::LightFixture Scene::spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir
         m_registry.emplace<Transform>(fx.body, tf);
         m_registry.emplace<PrevTransform>(fx.body, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.body, MeshRenderer{bodyMesh, metalId, true, true});
+        m_fixtureEntities.push_back(fx.body);
     }
 
     fx.lens = m_registry.create();
@@ -630,6 +642,7 @@ Scene::LightFixture Scene::spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir
         m_registry.emplace<Transform>(fx.lens, tf);
         m_registry.emplace<PrevTransform>(fx.lens, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.lens, MeshRenderer{lensMesh, lensId, true, false});
+        m_fixtureEntities.push_back(fx.lens);
     }
     return fx;
 }
@@ -650,19 +663,118 @@ void Scene::aimSpotlightFixture(const LightFixture& fx, glm::vec3 aimDir) {
     }
 }
 
+namespace {
+MeshData createCharredFirewoodLog(f32 baseRadius, f32 length, u32 seed) {
+    MeshData m;
+    const u32 segR = 18;
+    const u32 segH = 12;
+    auto h3 = [&](f32 x, f32 y, f32 z) -> f32 {
+        f32 v = std::sin(x * 12.9898f + y * 78.233f + z * 37.719f + f32(seed) * 19.37f) * 43758.5453f;
+        return v - std::floor(v);
+    };
+    const f32 bendX = (h3(1.1f, 2.3f, 3.7f) - 0.5f) * 0.036f;
+    const f32 bendZ = (h3(4.2f, 1.7f, 5.1f) - 0.5f) * 0.036f;
+    const f32 halfL = length * 0.5f;
+
+    for (u32 iy = 0; iy <= segH; ++iy) {
+        f32 v = f32(iy) / f32(segH);
+        f32 y = (v - 0.5f) * length;
+        // Organic taper & charred burnt ends (pinched tips, zero machined flat caps!)
+        f32 endPinch = 1.0f;
+        if (v < 0.14f) endPinch = 0.25f + 0.75f * (v / 0.14f);
+        else if (v > 0.86f) endPinch = 0.20f + 0.80f * ((1.0f - v) / 0.14f);
+        f32 curve = std::sin(v * glm::pi<f32>());
+        f32 cx = bendX * curve;
+        f32 cz = bendZ * curve;
+
+        for (u32 ir = 0; ir <= segR; ++ir) {
+            f32 u = f32(ir) / f32(segR);
+            f32 ang = u * glm::two_pi<f32>();
+            // Longitudinal bark ridges + charred knots + jagged burnt tip splinters
+            f32 bark = 0.14f * std::sin(ang * 5.0f + v * 3.2f + f32(seed))
+                     + 0.09f * std::cos(ang * 9.0f - v * 6.5f + f32(seed) * 2.1f)
+                     + 0.08f * (h3(std::cos(ang) * 3.0f, v * 5.0f, std::sin(ang) * 3.0f) - 0.5f);
+            f32 r = baseRadius * endPinch * (1.0f + bark);
+            f32 yJagged = y + ((v < 0.1f || v > 0.9f) ? (bark * 0.05f) : 0.0f);
+            VertexGPU vert{};
+            vert.position = glm::vec3(cx + std::cos(ang) * r, yJagged, cz + std::sin(ang) * r);
+            vert.normal = glm::normalize(glm::vec3(std::cos(ang), 0.0f, std::sin(ang)));
+            vert.u = u * 2.0f;
+            vert.v = v * 3.0f;
+            vert.tangent = glm::vec4(-std::sin(ang), 0.0f, std::cos(ang), 1.0f);
+            m.vertices.push_back(vert);
+        }
+    }
+    const u32 stride = segR + 1;
+    for (u32 iy = 0; iy < segH; ++iy) {
+        for (u32 ir = 0; ir < segR; ++ir) {
+            u32 a = iy * stride + ir;
+            u32 b = a + 1;
+            u32 c = (iy + 1) * stride + ir;
+            u32 d = c + 1;
+            m.indices.push_back(a); m.indices.push_back(c); m.indices.push_back(b);
+            m.indices.push_back(b); m.indices.push_back(c); m.indices.push_back(d);
+        }
+    }
+    // Close tips with center pole vertex
+    u32 botCenter = static_cast<u32>(m.vertices.size());
+    {
+        VertexGPU pole{};
+        pole.position = {0.0f, -halfL, 0.0f};
+        pole.normal = {0.0f, -1.0f, 0.0f};
+        pole.u = 0.5f; pole.v = 0.0f;
+        m.vertices.push_back(pole);
+    }
+    u32 topCenter = static_cast<u32>(m.vertices.size());
+    {
+        VertexGPU pole{};
+        pole.position = {0.0f, halfL, 0.0f};
+        pole.normal = {0.0f, 1.0f, 0.0f};
+        pole.u = 0.5f; pole.v = 1.0f;
+        m.vertices.push_back(pole);
+    }
+    for (u32 ir = 0; ir < segR; ++ir) {
+        m.indices.push_back(botCenter); m.indices.push_back(ir); m.indices.push_back(ir + 1);
+        u32 row = segH * stride;
+        m.indices.push_back(topCenter); m.indices.push_back(row + ir + 1); m.indices.push_back(row + ir);
+    }
+    recomputeNormalsAndTangents(m);
+    computeBounds(m);
+    return m;
+}
+
+MeshData createCharcoalChunk(f32 baseRadius, u32 seed) {
+    MeshData m = procedural::createUVSphere(baseRadius, 12, 8);
+    for (auto& v : m.vertices) {
+        glm::vec3 d = glm::normalize(v.position);
+        f32 crag = 1.0f + 0.24f * std::sin(d.x * 5.3f + f32(seed) * 1.7f) * std::cos(d.z * 4.7f - f32(seed))
+                 + 0.16f * std::cos(d.y * 7.1f + d.x * 3.9f + f32(seed) * 2.9f);
+        v.position *= glm::vec3(crag * 1.12f, crag * 0.68f, crag * 0.96f);
+    }
+    recomputeNormalsAndTangents(m);
+    computeBounds(m);
+    return m;
+}
+} // namespace
+
 void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emissiveNits) {
     MaterialEntry ironMat{};
     ironMat.name = "WroughtIronBrazier";
-    ironMat.gpu.baseColor = glm::vec4(0.08f, 0.075f, 0.072f, 1.0f);
-    ironMat.gpu.roughness = 0.48f;
+    ironMat.gpu.baseColor = glm::vec4(0.065f, 0.060f, 0.058f, 1.0f);
+    ironMat.gpu.roughness = 0.52f;
     ironMat.gpu.metallic = 0.88f;
     u32 ironId = addMaterial(ironMat);
 
     MaterialEntry coalMat{};
-    coalMat.name = "GlowingEmbers";
-    coalMat.gpu.baseColor = glm::vec4(color, 1.0f);
-    coalMat.gpu.emissive = glm::vec4(color, emissiveNits);
-    coalMat.gpu.roughness = 0.65f;
+    coalMat.name = "BrazierCharredCoals";
+    coalMat.gpu.baseColor = glm::vec4(0.008f, 0.007f, 0.007f, 1.0f);
+    coalMat.gpu.emissive = glm::vec4(color, emissiveNits * 0.72f);
+    coalMat.gpu.roughness = 0.97f;
+    coalMat.gpu.metallic = 0.0f;
+    coalMat.gpu.ior = 1.08f; // low F0 matte soot kills plastic grazing glare on charred firewood!
+    coalMat.gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::CharredCoals);
+    coalMat.gpu.proceduralScale = 3.2f;
+    coalMat.gpu.normalStrength = 1.6f;
     u32 coalId = addMaterial(coalMat);
 
     // 1. Heavy grounded wrought-iron pedestal base (y = 0.0 .. 0.18 m)
@@ -674,6 +786,7 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{baseMesh, ironId, true, true});
+        m_fixtureEntities.push_back(e);
     }
     // 2. Iron pillar stem (y = 0.16 .. 0.94 m)
     u32 stemMesh = addMesh(procedural::createFlutedColumn(0.065f, 0.78f, 8, 24, 2));
@@ -684,9 +797,10 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{stemMesh, ironId, true, true});
+        m_fixtureEntities.push_back(e);
     }
     // 3. Wide wrought-iron fire bowl (y = 0.92 .. 1.18 m)
-    u32 bowlMesh = addMesh(procedural::createSculptureStand(0.34f, 0.24f));
+    u32 bowlMesh = addMesh(procedural::createSculptureStand(0.35f, 0.24f));
     {
         Entity e = m_registry.create();
         Transform tf{};
@@ -695,18 +809,65 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{bowlMesh, ironId, true, true});
+        m_fixtureEntities.push_back(e);
     }
-    // 4. Glowing bed of molten coals & flame core sitting cleanly inside the iron bowl (castShadows=false)
-    u32 emberMesh = addMesh(procedural::createUVSphere(0.24f, 24, 14));
-    {
+    // 4. Organically sculpted gnarled charred firewood branches + heaped irregular glowing charcoal bed!
+    u32 logMeshA = addMesh(createCharredFirewoodLog(0.042f, 0.38f, 11u));
+    u32 logMeshB = addMesh(createCharredFirewoodLog(0.036f, 0.34f, 29u));
+    u32 logMeshC = addMesh(createCharredFirewoodLog(0.032f, 0.30f, 47u));
+    u32 coalMeshA = addMesh(createCharcoalChunk(0.068f, 7u));
+    u32 coalMeshB = addMesh(createCharcoalChunk(0.052f, 19u));
+
+    const glm::vec3 logPos[6] = {
+        { 0.05f, 1.21f,  0.04f},
+        {-0.06f, 1.20f, -0.02f},
+        { 0.04f, 1.22f, -0.06f},
+        {-0.04f, 1.21f,  0.06f},
+        { 0.01f, 1.18f,  0.01f},
+        {-0.01f, 1.24f, -0.04f}
+    };
+    const glm::vec3 logRot[6] = {
+        { 58.0f,  24.0f,  16.0f},
+        {-54.0f, 116.0f, -20.0f},
+        { 62.0f, -52.0f,  22.0f},
+        {-60.0f, 162.0f, -14.0f},
+        { 82.0f,  74.0f,   6.0f},
+        { 46.0f, -125.0f, 18.0f}
+    };
+    const u32 logMeshes[6] = {logMeshA, logMeshB, logMeshA, logMeshC, logMeshB, logMeshC};
+    for (int li = 0; li < 6; ++li) {
         Entity e = m_registry.create();
         Transform tf{};
-        tf.position = floorPos + glm::vec3(0.0f, 1.14f, 0.0f);
-        tf.scale = glm::vec3(1.0f, 0.42f, 1.0f);
+        tf.position = floorPos + logPos[li];
+        tf.rotation = glm::quat(glm::radians(logRot[li]));
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
-        m_registry.emplace<MeshRenderer>(e, MeshRenderer{emberMesh, coalId, true, false});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{logMeshes[li], coalId, true, false});
+        m_fixtureEntities.push_back(e);
     }
+    const glm::vec3 coalOff[9] = {
+        { 0.00f, 1.16f,  0.00f},
+        {-0.09f, 1.15f,  0.07f},
+        { 0.10f, 1.15f,  0.05f},
+        { 0.01f, 1.15f, -0.10f},
+        {-0.11f, 1.14f, -0.06f},
+        { 0.09f, 1.14f, -0.08f},
+        {-0.02f, 1.17f,  0.11f},
+        { 0.14f, 1.13f, -0.01f},
+        {-0.14f, 1.13f,  0.02f}
+    };
+    for (int ci = 0; ci < 9; ++ci) {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = floorPos + coalOff[ci];
+        tf.rotation = glm::quat(glm::radians(glm::vec3(ci * 37.0f, ci * 71.0f, ci * 23.0f)));
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{(ci % 2 == 0) ? coalMeshA : coalMeshB, coalId, true, false});
+        m_fixtureEntities.push_back(e);
+    }
+    // Pair every iron brazier with a true 3D volumetric fluid fire + billowing smoke plume + GPU ballistic spark emitter!
+    addParticleEmitter(floorPos + glm::vec3(0.0f, 1.16f, 0.0f), 0.21f, color, std::max(1400.0f, emissiveNits * 0.45f), 0.0f, 1.05f, 0.65f, 1.0f, 1.25f);
 }
 
 Scene::LightFixture Scene::spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f32 emissiveNits) {
@@ -736,6 +897,7 @@ Scene::LightFixture Scene::spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f
         m_registry.emplace<Transform>(fx.body, tf);
         m_registry.emplace<PrevTransform>(fx.body, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.body, MeshRenderer{capMesh, ironId, true, true});
+        m_fixtureEntities.push_back(fx.body);
     }
     fx.lens = m_registry.create();
     {
@@ -744,8 +906,19 @@ Scene::LightFixture Scene::spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f
         m_registry.emplace<Transform>(fx.lens, tf);
         m_registry.emplace<PrevTransform>(fx.lens, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.lens, MeshRenderer{coreMesh, glassId, true, false});
+        m_fixtureEntities.push_back(fx.lens);
     }
     return fx;
+}
+
+void Scene::clearLightFixtures() {
+    m_particleEmitters.clear();
+    if (m_fixtureEntities.empty()) return;
+    for (Entity e : m_fixtureEntities) {
+        m_registry.destroy(e);
+    }
+    m_fixtureEntities.clear();
+    rebuildEmissiveLights();
 }
 
 void Scene::moveLanternFixture(const LightFixture& fx, glm::vec3 newPos) {

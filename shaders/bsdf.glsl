@@ -49,12 +49,12 @@ float G2_GGX(float NdotV, float NdotL, float alpha) {
 
 // Heitz Visible Normal Distribution (VNDF) importance sampling
 vec3 sampleGGX_VNDF(vec3 Ve, float ax, float ay, vec2 u) {
-    vec3 Vh = normalize(vec3(ax * Ve.x, ay * Ve.y, Ve.z));
+    vec3 Vh = safeNormalize(vec3(ax * Ve.x, ay * Ve.y, Ve.z), vec3(0.0, 0.0, 1.0));
     float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
     vec3 T1 = lensq > 1e-7 ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
     vec3 T2 = cross(Vh, T1);
 
-    float r = sqrt(u.x);
+    float r = sqrt(clamp(u.x, 0.0, 1.0));
     float phi = TWO_PI * u.y;
     float t1 = r * cos(phi);
     float t2 = r * sin(phi);
@@ -62,7 +62,7 @@ vec3 sampleGGX_VNDF(vec3 Ve, float ax, float ay, vec2 u) {
     t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
 
     vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
-    return normalize(vec3(ax * Nh.x, ay * Nh.y, max(0.0, Nh.z)));
+    return safeNormalize(vec3(ax * Nh.x, ay * Nh.y, max(0.0, Nh.z)), vec3(0.0, 0.0, 1.0));
 }
 
 // Evaluate Charlie Sheen microfacet NDF (safe against sin2h == 0)
@@ -183,7 +183,7 @@ void sampleBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 geomN, vec3 N,
 
         vec3 Ve = vec3(dot(V, T), dot(V, B), max(1e-4, dot(V, N)));
         vec3 Hlocal = (surf.roughness < 0.03) ? vec3(0.0, 0.0, 1.0) : sampleGGX_VNDF(Ve, alpha, alpha, xi);
-        vec3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
+        vec3 H = safeNormalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z, N);
         if (dot(H, V) < 0.0) H = -H;
 
         float cosI = clamp(dot(V, H), 0.0, 1.0);
@@ -195,11 +195,11 @@ void sampleBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 geomN, vec3 N,
             outWeight = vec3(1.0);
         } else {
             vec3 refr = refract(-V, H, eta);
-            if (dot(refr, refr) < 0.001) {
+            if (!(dot(refr, refr) >= 0.001)) {
                 outL = reflect(-V, H);
                 outWeight = vec3(1.0);
             } else {
-                outL = normalize(refr);
+                outL = safeNormalize(refr, -N);
                 outWeight = surf.albedo;
                 outDidRefract = true;
             }
@@ -256,12 +256,12 @@ void sampleBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 geomN, vec3 N,
         float coatAlpha = coatRough * coatRough;
         vec3 Ve = vec3(dot(V, T), dot(V, B), max(1e-4, dot(V, N)));
         vec3 Hlocal = sampleGGX_VNDF(Ve, coatAlpha, coatAlpha, xi);
-        vec3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
+        vec3 H = safeNormalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z, N);
         outL = reflect(-V, H);
     } else if (uLobe < coatProb + specProb) {
         vec3 Ve = vec3(dot(V, T), dot(V, B), max(1e-4, dot(V, N)));
         vec3 Hlocal = sampleGGX_VNDF(Ve, alpha, alpha, xi);
-        vec3 H = normalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z);
+        vec3 H = safeNormalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z, N);
         outL = reflect(-V, H);
     } else {
         float phi = TWO_PI * xi.x;

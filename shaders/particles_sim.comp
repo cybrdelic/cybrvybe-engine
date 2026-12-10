@@ -1,0 +1,499 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_ray_query : require
+
+#include "common.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 5) uniform accelerationStructureEXT uTLAS;
+
+float pHash11(float p) {
+    p = fract(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return fract(p);
+}
+
+vec3 pHash31(uint n) {
+    uint s = n * 747796405u + 2891336453u;
+    uint w1 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    w1 ^= (w1 >> 22u);
+    s = w1 * 747796405u + 2891336453u;
+    uint w2 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    w2 ^= (w2 >> 22u);
+    s = w2 * 747796405u + 2891336453u;
+    uint w3 = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    w3 ^= (w3 >> 22u);
+    return vec3(w1 & 0xFFFFu, w2 & 0xFFFFu, w3 & 0xFFFFu) * (1.0 / 65535.0);
+}
+
+// Lightweight analytical 3D divergence-free curl turbulence for rising fire embers & sparks
+vec3 evalCurlTurbulence(vec3 p, float t) {
+    vec3 q = p * 1.45 + vec3(t * 0.45, -t * 0.95, t * 0.35);
+    float s1 = sin(q.y * 1.7 + cos(q.z * 1.3 + t * 0.8));
+    float s2 = cos(q.z * 1.5 - sin(q.x * 1.4 - t * 0.7));
+    float s3 = sin(q.x * 1.6 + cos(q.y * 1.2 + t * 0.6));
+    return vec3(s1 - s2 * 0.45, 0.35 * sin(q.x + q.z), s3 + s1 * 0.45);
+}
+
+// Physical blackbody fire color curve tuned for AgX (deep rich golden-orange core -> fiery red-orange -> crimson tips)
+vec3 fireBlackbodyColor(float lifeFrac, vec3 emitterTint) {
+    vec3 goldCore  = vec3(1.00, 0.54, 0.07);
+    vec3 fieryOrg  = vec3(0.98, 0.20, 0.012);
+    vec3 deepCrim  = vec3(0.55, 0.03, 0.002);
+    vec3 c = (lifeFrac < 0.35)
+        ? mix(goldCore, fieryOrg, lifeFrac / 0.35)
+        : mix(fieryOrg, deepCrim, clamp((lifeFrac - 0.35) / 0.65, 0.0, 1.0));
+    return c * mix(vec3(1.0), emitterTint * 1.15, 0.25);
+}
+
+// Evaluate true 3D sun/sky Mie forward-scatter + dynamic point/spot lights on a raindrop/splash at wp!
+vec3 evalRainLightingAt(vec3 wp, vec3 rd) {
+    float invLMax = 1.0 / preExposureLMax();
+    float sunScale = clamp(uSettings.sunDirIntensity.w * 0.000018, 0.25, 1.85);
+    vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+    // Physical water Mie forward/side refraction lobe + restrained skylight Fresnel glint
+    float cosS = dot(rd, -sunDir);
+    float hg = pow(max(0.0, cosS), 5.0) * 1.45 + 0.22;
+    vec3 sunTint = mix(vec3(0.64, 0.80, 1.00), uSettings.sunColorTurbidity.rgb, clamp(sunScale * 0.70, 0.18, 0.90));
+    vec3 lightCol = sunTint * (0.20 + 0.85 * sunScale * hg);
+
+    uint dlCount = min(uSettings.dynamicLightCount, 32u);
+    for (uint li = 0u; li < dlCount; ++li) {
+        DynamicLightGPU dl = dynamicLights[li];
+        vec3 toL = dl.posRadius.xyz - wp;
+        float d2 = dot(toL, toL);
+        float maxR = max(1.0, dl.spotParams.y);
+        if (d2 > maxR * maxR) continue;
+        float dist = sqrt(max(1e-4, d2));
+        vec3 lDir = toL / dist;
+        vec3 spot = evalDynamicSpotProfile(dl, -lDir);
+        float atten = 1.0 / (0.60 + d2 * 0.38);
+        float rangeFade = clamp(1.0 - dist / maxR, 0.0, 1.0);
+        float phase = 0.45 + 0.95 * pow(max(0.0, dot(rd, lDir)), 3.0);
+        lightCol += dl.colorIntensity.rgb * spot * (dl.colorIntensity.w * invLMax * atten * rangeFade * rangeFade * phase * 0.078);
+    }
+    return clamp(lightCol, vec3(0.14), vec3(4.0));
+}
+
+// Coherent 3D gusting storm wind field -> visible waves of falling rain sweeping diagonally in 3D space!
+vec3 evalStormVelocity(vec3 wp, float dropSeed, float t) {
+    // Diagonal storm wind vector in world XZ (sweeps naturally across both Sponza & Jungle views)
+    vec2 baseWind = vec2(2.45, -1.65);
+    // Travelling coherent storm gust waves across the courtyard & canopy
+    float gustWave = 0.72 + 0.52 * sin(dot(wp.xz, vec2(0.32, 0.24)) - t * 2.35)
+                   + 0.22 * cos(dot(wp.xz, vec2(-0.18, 0.41)) - t * 3.80);
+    float fallSpd = mix(11.5, 16.5, dropSeed);
+    vec2 microFlutter = vec2(sin(t * 7.5 + dropSeed * 43.0), cos(t * 6.8 + dropSeed * 29.0)) * 0.18;
+    return vec3(baseWind.x * gustWave + microFlutter.x, -fallSpd, baseWind.y * gustWave + microFlutter.y);
+}
+
+void spawnFireParticle(uint idx, uint emIdx, ParticleEmitterGPU em, bool initialWarm, out ParticleGPU p) {
+    uint rngKey = idx * 1973u + (uSettings.frameIndex + 17u) * 9277u + emIdx * 313u;
+    vec3 r0 = pHash31(rngKey);
+    vec3 r1 = pHash31(rngKey ^ 0x9E3779B9u);
+
+    float emType = em.params.x; // 0 = fire sparks/embers, 1 = neon sparks, 2 = embers only
+    float pType = (emType >= 0.5 && emType < 1.5) ? 2.0 : 0.0;
+
+    float ang = r0.x * TWO_PI;
+    float radFrac = sqrt(r0.y) * 0.82;
+    float spawnR = max(0.04, em.posRadius.w) * radFrac;
+    float yStart = 0.04 + r0.z * 0.16;
+    vec3 offset = vec3(cos(ang) * spawnR, yStart, sin(ang) * spawnR);
+
+    float riseSpd = max(0.3, em.params.y);
+    float spread = max(0.05, em.params.z);
+    float szScale = max(0.2, em.params.w);
+
+    vec3 vel;
+    float maxLife;
+    float radius;
+    float power;
+    if (pType > 1.5) {
+        vel = vec3((r1.x - 0.5) * 2.1 * spread, (0.3 + r1.y * 0.9) * riseSpd, (r1.z - 0.5) * 2.1 * spread);
+        maxLife = 0.25 + r0.z * 0.32;
+        radius = (0.0014 + r1.x * 0.0016) * szScale;
+        power = (r0.y < 0.14) ? (em.colorPower.w * 1.1) : 0.0;
+    } else {
+        bool fastSpark = ((idx & 3u) == 0u);
+        vel = vec3((r1.x - 0.5) * 1.15 * spread - 0.16,
+                   (fastSpark ? (1.20 + r1.y * 1.35) : (0.70 + r1.y * 0.90)) * riseSpd,
+                   (r1.z - 0.5) * 1.15 * spread - 0.06);
+        maxLife = fastSpark ? (0.85 + r0.z * 1.15) : (1.55 + r0.z * 2.10);
+        radius = (fastSpark ? (0.0013 + r1.x * 0.0015) : (0.0018 + r1.x * 0.0020)) * szScale;
+        power = (r0.y < 0.45) ? (em.colorPower.w * (fastSpark ? 1.95 : 1.25)) : 0.0;
+    }
+
+    vec3 pos = em.posRadius.xyz + offset;
+    float age = 0.005;
+    if (initialWarm) {
+        float warmFrac = fract(pHash11(float(idx) * 0.754877 + float(emIdx) * 0.56984));
+        age = max(0.005, warmFrac * maxLife * 0.96);
+        vec3 curl = evalCurlTurbulence(pos, uSettings.time - age * 0.5);
+        pos += vel * age + curl * (age * age * 0.34);
+        if (pType > 1.5 && pType < 2.5) pos.y -= 0.5 * 6.5 * age * age;
+    }
+
+    p.posLife = vec4(pos, age);
+    p.velMaxLife = vec4(vel, maxLife);
+    p.colorSize = vec4(em.colorPower.rgb, radius);
+    p.meta = vec4(pType, fract(r0.x * 13.7 + r1.y * 7.3), float(emIdx), power);
+}
+
+// Query hardware TLAS along exact sloped rain path:
+// 1) Upward sky visibility -> 0.0 under solid roofs/arches (ZERO indoor rain!), 40% drip under foliage canopy!
+// 2) Downward surface impact height -> exact world impactY for splash crowns on wet stone/steps!
+void queryRainPathTLAS(vec3 topPos, vec3 rainDir, vec3 rnd, out float skyOpen, out float impactY) {
+    skyOpen = 1.0;
+    impactY = topPos.y - 18.0;
+
+    // 1. Upward sky occlusion ray along -rainDir
+    rayQueryEXT rqUp;
+    rayQueryInitializeEXT(rqUp, uTLAS, gl_RayFlagsOpaqueEXT, 0x02u, topPos, 0.02, -rainDir, 36.0);
+    rayQueryProceedEXT(rqUp);
+    if (rayQueryGetIntersectionTypeEXT(rqUp, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rqUp, true);
+        MaterialGPU mat = materials[instances[instIdx].materialId];
+        if (mat.gltfAlphaMode == 2u) {
+            // Alpha-tested jungle canopy foliage: allow natural canopy drip-through (~40%)!
+            skyOpen = (rnd.z < 0.42) ? 1.0 : 0.0;
+        } else {
+            // Solid architectural roof / stone vault -> sheltered dry interior!
+            skyOpen = 0.0;
+            return;
+        }
+    }
+
+    // 2. Downward surface-hit ray along +rainDir to cache exact floor / step impact height
+    rayQueryEXT rqDown;
+    rayQueryInitializeEXT(rqDown, uTLAS, gl_RayFlagsOpaqueEXT, 0x02u, topPos, 0.05, rainDir, 32.0);
+    rayQueryProceedEXT(rqDown);
+    if (rayQueryGetIntersectionTypeEXT(rqDown, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        float tHit = rayQueryGetIntersectionTEXT(rqDown, true);
+        vec3 hitPt = topPos + rainDir * tHit;
+        impactY = hitPt.y;
+    }
+}
+
+void spawnRainParticle(uint idx, vec3 camPos, vec3 camFwd, vec3 camRight, float tanHalfFovX, vec3 boxCenter, vec3 boxHalf, bool initialWarm, out ParticleGPU p) {
+    uint rngKey = idx * 2657u + (uSettings.frameIndex + 31u) * 6173u;
+    vec3 r0 = pHash31(rngKey);
+    vec3 r1 = pHash31(rngKey ^ 0xA5A55A5Au);
+
+    float seed = fract(r0.x * 17.3 + r1.y * 5.9);
+    float topY = boxCenter.y + boxHalf.y;
+    vec3 topPos = vec3(boxCenter.x, topY, boxCenter.z);
+    vec3 vel = vec3(0.0, -14.0, 0.0);
+    float skyOpen = 0.0;
+    float impactY = boxCenter.y - boxHalf.y;
+
+    // Sample directly inside the visible 3D camera frustum pyramid (zero wasted off-screen/behind-camera drops!)
+    // Dedicate ~16% of the rain budget directly to crisp transient 3D wet-surface splash impacts on TLAS-verified open floors!
+    bool dedicatedSplash = ((idx % 6u) == 0u);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        vec3 rTry = (attempt == 0) ? r0 : pHash31(rngKey ^ (uint(attempt) * 0x517CC1B7u));
+        vec3 rMsk = (attempt == 0) ? r1 : pHash31(rngKey ^ (uint(attempt) * 0x9E3779B9u));
+        float distT = dedicatedSplash ? mix(1.0, 14.5, pow(rTry.y, 0.78)) : mix(1.4, 13.5, pow(rTry.y, 0.72));
+        float halfSpanX = max(1.6, distT * tanHalfFovX * 1.18);
+        float latX = (rTry.x * 2.0 - 1.0) * halfSpanX;
+        vec2 xz = camPos.xz + camFwd.xz * distT + camRight.xz * latX + vec2((rMsk.x - 0.5) * 0.6, (rMsk.z - 0.5) * 0.6);
+        topPos = vec3(xz.x, topY, xz.y);
+        vel = evalStormVelocity(topPos, seed, uSettings.time);
+        vec3 rainDir = normalize(vel);
+        queryRainPathTLAS(topPos, rainDir, rMsk, skyOpen, impactY);
+        if (skyOpen > 0.5) break;
+    }
+
+    vec3 pos = topPos;
+    float pType = 3.0; // falling 3D raindrop
+    float age = 0.0;
+    float splashMaxLife = 0.15 + 0.11 * seed;
+    vec3 rainDir = normalize(vel);
+
+    if (dedicatedSplash && skyOpen > 0.5 && impactY > (boxCenter.y - boxHalf.y - 2.0)) {
+        float tImpact = max(0.0, (impactY - topPos.y) / min(-0.1, rainDir.y));
+        pos = topPos + rainDir * tImpact;
+        pos.y = impactY + 0.012;
+        pType = 4.0;
+        age = initialWarm ? (r1.y * splashMaxLife * 0.95) : 0.0;
+    } else if (initialWarm && skyOpen > 0.5) {
+        float minY = max(impactY + 0.02, boxCenter.y - boxHalf.y);
+        if (r1.x < 0.12 && impactY > (boxCenter.y - boxHalf.y - 2.0)) {
+            float tImpact = max(0.0, (impactY - topPos.y) / min(-0.1, rainDir.y));
+            pos = topPos + rainDir * tImpact;
+            pos.y = impactY + 0.012;
+            pType = 4.0;
+            age = r1.y * splashMaxLife * 0.90;
+        } else {
+            float targetY = mix(minY, topY - 0.05, r0.z);
+            float tDrop = max(0.0, (targetY - topPos.y) / min(-0.1, rainDir.y));
+            pos = topPos + rainDir * tDrop;
+        }
+    }
+
+    float dropDiaMm = mix(1.4, 2.8, r1.y);
+    p.posLife = vec4(pos, age);
+    p.velMaxLife = vec4(vel, impactY);
+    p.colorSize = vec4(dropDiaMm, skyOpen, seed, splashMaxLife);
+    p.meta = vec4(pType, seed, splashMaxLife, 1.0);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= GPU_PARTICLE_COUNT) return;
+
+    float outW = floor(float(uSettings.width) / max(0.25, uSettings.renderScale) + 0.5);
+    float outH = floor(float(uSettings.height) / max(0.25, uSettings.renderScale) + 0.5);
+    float projScale = abs(uCam.proj[1][1]) * 0.5 * outH;
+    float dt = clamp(uSettings.deltaTime, 0.004, 0.05);
+    bool hardReset = (uSettings.frameIndex <= 1u) || ((uSettings.flags & RF_LIGHTING_CUT) != 0u);
+
+    // =========================================================================
+    // LANE A (idx < FIRE_SPARK_COUNT): Fire / Neon Sparks & Glowing Embers
+    // =========================================================================
+    if (idx < FIRE_SPARK_COUNT) {
+        uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+        if (emCount == 0u) {
+            projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+            return;
+        }
+
+        uint emIdx = idx % emCount;
+        ParticleEmitterGPU em = particleEmitters[emIdx];
+        ParticleGPU p = gpuParticles[idx];
+
+        bool needsInit = hardReset || (p.velMaxLife.w <= 0.05) || (p.meta.x > 2.5)
+                      || (uint(p.meta.z + 0.5) != emIdx) || !isFiniteVec3(p.posLife.xyz);
+
+        if (needsInit) {
+            spawnFireParticle(idx, emIdx, em, true, p);
+        } else {
+            float age = p.posLife.w + dt;
+            if (age >= p.velMaxLife.w) {
+                spawnFireParticle(idx, emIdx, em, false, p);
+            } else {
+                float pType = p.meta.x;
+                vec3 pos = p.posLife.xyz;
+                vec3 vel = p.velMaxLife.xyz;
+                vec3 curl = evalCurlTurbulence(pos + vec3(p.meta.y * 5.0), uSettings.time);
+                if (pType > 1.5) {
+                    vel.y -= 6.5 * dt;
+                    vel *= (1.0 - 0.9 * dt);
+                } else {
+                    vel += (curl * 1.35 + vec3(0.0, 0.24, 0.0)) * dt;
+                    vel *= (1.0 - 0.32 * dt);
+                }
+                pos += vel * dt;
+                p.posLife = vec4(pos, age);
+                p.velMaxLife.xyz = vel;
+            }
+        }
+        gpuParticles[idx] = p;
+
+        if (p.meta.w <= 1e-4) {
+            projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+            return;
+        }
+
+        vec3 wp = p.posLife.xyz;
+        vec4 clip = uCam.proj * uCam.view * vec4(wp, 1.0);
+        if (clip.w <= 0.15) {
+            projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+            return;
+        }
+        vec2 ndc = clip.xy / clip.w;
+        if (abs(ndc.x) > 1.35 || abs(ndc.y) > 1.35) {
+            projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+            return;
+        }
+
+        float lifeFrac = clamp(p.posLife.w / max(0.05, p.velMaxLife.w), 0.0, 1.0);
+        vec2 centerPx = (ndc * 0.5 + 0.5) * vec2(outW, outH);
+        float viewDist = length(wp - uCam.position.xyz);
+        float pType = p.meta.x;
+        float worldR = p.colorSize.w * mix(1.05, 0.40, lifeFrac);
+        float radiusPx = clamp((worldR * projScale) / max(0.25, clip.w), 0.85, 2.3);
+
+        vec3 tailWp = wp - p.velMaxLife.xyz * ((pType > 1.5) ? 0.018 : 0.012);
+        vec4 tailClip = uCam.proj * uCam.view * vec4(tailWp, 1.0);
+        vec2 tailPx = (tailClip.w > 0.1) ? ((tailClip.xy / tailClip.w * 0.5 + 0.5) * vec2(outW, outH)) : centerPx;
+        vec2 streakPx = centerPx - tailPx;
+        float sLen = length(streakPx);
+        if (sLen > 8.0) streakPx *= (8.0 / sLen);
+
+        float invLMax = 1.0 / preExposureLMax();
+        float alpha = smoothstep(0.0, 0.10, lifeFrac) * smoothstep(1.0, 0.45, lifeFrac);
+        vec3 hdrCol;
+        if (pType > 1.5) {
+            hdrCol = p.colorSize.rgb * (p.meta.w * invLMax * (1.0 - 0.55 * lifeFrac));
+        } else {
+            float glint = 0.68 + 0.32 * sin(uSettings.time * 18.0 + p.meta.y * 53.0);
+            hdrCol = fireBlackbodyColor(0.25 + lifeFrac * 0.75, p.colorSize.rgb) * (p.meta.w * invLMax * glint);
+        }
+        float peak = max(hdrCol.r, max(hdrCol.g, hdrCol.b));
+        if (peak > 5.5) hdrCol *= (5.5 / peak);
+
+        projParticles[idx].screenRect = vec4(centerPx, radiusPx, viewDist);
+        projParticles[idx].colorAlpha = vec4(hdrCol, alpha);
+        projParticles[idx].velType = vec4(streakPx, pType, p.meta.y);
+        projParticles[idx].lifeParams = vec4(lifeFrac, worldR, 0.0, 0.0);
+        return;
+    }
+
+    // =========================================================================
+    // LANE B (idx >= FIRE_SPARK_COUNT): 7,168 Hardware Ray-Queried 3D Raindrops & Splash Crowns
+    // =========================================================================
+    float rainAmt = uSettings.weatherFx.z;
+    if (rainAmt <= 0.01) {
+        projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
+    uint rainIdx = idx - FIRE_SPARK_COUNT;
+    // Scale active particle budget smoothly with rainIntensity slider
+    if (fract(float(rainIdx) * 0.61803399) > mix(0.22, 1.0, rainAmt)) {
+        projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
+    vec3 camFwd = normalize(mat3(uCam.invView) * vec3(0.0, 0.0, -1.0));
+    vec3 camRight = normalize(cross(camFwd, vec3(0.0, 1.0, 0.0)));
+    float tanHalfFovX = (outW / max(1.0, outH)) / max(0.25, abs(uCam.proj[1][1]));
+    vec3 boxHalf = vec3(11.5, 6.2, 11.5);
+    vec3 boxCenter = uCam.position.xyz + camFwd * 5.8 + vec3(0.0, 2.2, 0.0);
+
+    ParticleGPU p = gpuParticles[idx];
+    bool needsInit = hardReset || (p.meta.x < 2.5) || !isFiniteVec3(p.posLife.xyz);
+
+    if (!needsInit) {
+        vec3 dBox = abs(p.posLife.xyz - boxCenter);
+        if (dBox.x > boxHalf.x + 2.0 || dBox.z > boxHalf.z + 2.0 || p.posLife.y > boxCenter.y + boxHalf.y + 1.5) {
+            needsInit = true;
+        }
+    }
+
+    if (needsInit) {
+        spawnRainParticle(idx, uCam.position.xyz, camFwd, camRight, tanHalfFovX, boxCenter, boxHalf, hardReset, p);
+    } else {
+        float pType = p.meta.x;
+        float skyOpen = p.colorSize.y;
+        float impactY = p.velMaxLife.w;
+        float seed = p.meta.y;
+
+        if (skyOpen < 0.5) {
+            if ((uSettings.frameIndex & 3u) == (idx & 3u)) {
+                spawnRainParticle(idx, uCam.position.xyz, camFwd, camRight, tanHalfFovX, boxCenter, boxHalf, false, p);
+            }
+        } else if (pType < 3.5) {
+            vec3 vel = evalStormVelocity(p.posLife.xyz, seed, uSettings.time);
+            vec3 nextPos = p.posLife.xyz + vel * dt;
+            p.velMaxLife.xyz = vel;
+            if (nextPos.y <= impactY) {
+                float impactFloorOk = step(boxCenter.y - boxHalf.y - 2.0, impactY);
+                if (impactFloorOk > 0.5 && fract(seed * 37.3) < 0.55) {
+                    p.posLife = vec4(nextPos.x, impactY + 0.012, nextPos.z, 0.0);
+                    p.meta.x = 4.0;
+                } else {
+                    spawnRainParticle(idx, uCam.position.xyz, camFwd, camRight, tanHalfFovX, boxCenter, boxHalf, false, p);
+                }
+            } else if (nextPos.y < boxCenter.y - boxHalf.y) {
+                spawnRainParticle(idx, uCam.position.xyz, camFwd, camRight, tanHalfFovX, boxCenter, boxHalf, false, p);
+            } else {
+                p.posLife.xyz = nextPos;
+            }
+        } else {
+            float age = p.posLife.w + dt;
+            float splashMax = max(0.06, p.meta.z);
+            if (age >= splashMax) {
+                spawnRainParticle(idx, uCam.position.xyz, camFwd, camRight, tanHalfFovX, boxCenter, boxHalf, false, p);
+            } else {
+                p.posLife.w = age;
+            }
+        }
+    }
+    gpuParticles[idx] = p;
+
+    // Cull sheltered indoor drops & anything outside camera frustum
+    if (p.colorSize.y < 0.5) {
+        projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
+    vec3 wp = p.posLife.xyz;
+    vec4 clip = uCam.proj * uCam.view * vec4(wp, 1.0);
+    if (clip.w <= 0.25) {
+        projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+    vec2 ndc = clip.xy / clip.w;
+    if (abs(ndc.x) > 1.30 || abs(ndc.y) > 1.30) {
+        projParticles[idx].screenRect = vec4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
+    vec2 centerPx = (ndc * 0.5 + 0.5) * vec2(outW, outH);
+    vec3 viewVec = wp - uCam.position.xyz;
+    float viewDist = length(viewVec);
+    vec3 rd = viewVec / max(1e-4, viewDist);
+    float pType = p.meta.x;
+    float seed = p.meta.y;
+
+    // Physical thin-lens CoC defocus (gentle energy-preserving optical spread so foreground drops glow cleanly!)
+    float absCocPx = 0.0;
+    if ((uSettings.flags & RF_POST_DOF_HDR) != 0u) {
+        float fM = max(0.012, uCam.position.w * 0.001);
+        float fStop = clamp(uCam.forward.w, 1.0, 22.0);
+        if (fStop < 20.0) {
+            float focusDist = max(0.35, uCam.right.w);
+            float sensorH = max(0.012, uCam.up.w * 0.001);
+            float denom = max(0.02, fStop * max(0.05, focusDist - fM));
+            float cocSensor = (fM * fM / denom) * ((viewDist - focusDist) / max(0.25, viewDist));
+            absCocPx = min(20.0, abs((cocSensor / sensorH) * outH));
+        }
+    }
+    float blurExtra = min(2.6, absCocPx * 0.13);
+
+    vec3 litCol = evalRainLightingAt(wp, rd);
+
+    if (pType > 3.5) {
+        // Delicate Crisp 3D Surface Splash Glint (small specular water-bead jump on mirror puddles)
+        float splashFrac = clamp(p.posLife.w / max(0.05, p.meta.z), 0.0, 1.0);
+        float worldSplashR = mix(0.022, 0.044, p.colorSize.x * 0.35) * (0.35 + 0.65 * splashFrac);
+        float radiusPx = clamp((worldSplashR * projScale) / max(0.25, clip.w) + blurExtra * 0.16, 1.8, 9.5);
+        float alpha = sin(splashFrac * PI) * 0.52 * (0.72 + 0.28 * rainAmt) / (1.0 + blurExtra * 0.28);
+
+        projParticles[idx].screenRect = vec4(centerPx, radiusPx, viewDist);
+        projParticles[idx].colorAlpha = vec4(litCol * 1.05, alpha);
+        projParticles[idx].velType = vec4(0.0, 0.0, 4.0, seed);
+        projParticles[idx].lifeParams = vec4(splashFrac, worldSplashR, 0.0, 0.0);
+    } else {
+        // 3D Falling Raindrop with natural wind-swept cinema shutter (delicate backlit filament!)
+        vec3 camVel = (uCam.position.xyz - uCam.prevPosition.xyz) / dt;
+        float camSpd = length(camVel);
+        if (camSpd > 15.0) camVel *= (15.0 / camSpd);
+
+        float shutterSec = 0.020;
+        vec3 tailWp = wp - (p.velMaxLife.xyz - camVel * 0.22) * shutterSec;
+        vec4 tailClip = uCam.proj * uCam.view * vec4(tailWp, 1.0);
+        vec2 tailPx = (tailClip.w > 0.15) ? ((tailClip.xy / tailClip.w * 0.5 + 0.5) * vec2(outW, outH)) : centerPx;
+        vec2 streakPx = centerPx - tailPx;
+        float sLen = length(streakPx);
+        if (sLen > 78.0) streakPx *= (78.0 / sLen);
+
+        // Hair-thin physical liquid glass filament (understated in shadow, sparkling when backlit!)
+        float dropWorldR = p.colorSize.x * 0.0011;
+        float basePxR = clamp((dropWorldR * projScale) / max(0.25, clip.w), 0.40, 0.72);
+        float radiusPx = basePxR + min(0.45, absCocPx * 0.030);
+        float alpha = (0.30 + 0.32 * seed) * (0.70 + 0.30 * rainAmt);
+
+        projParticles[idx].screenRect = vec4(centerPx, radiusPx, viewDist);
+        projParticles[idx].colorAlpha = vec4(litCol, alpha);
+        projParticles[idx].velType = vec4(streakPx, 3.0, seed);
+        projParticles[idx].lifeParams = vec4(absCocPx, dropWorldR, 0.0, 0.0);
+    }
+}

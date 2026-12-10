@@ -95,6 +95,40 @@ GpuImage createImage2D(const VkContext& ctx, u32 width, u32 height, VkFormat for
     return img;
 }
 
+GpuImage createImage3D(const VkContext& ctx, u32 width, u32 height, u32 depth, VkFormat format, VkImageUsageFlags usage) {
+    GpuImage img{};
+    img.width = std::max(1u, width);
+    img.height = std::max(1u, height);
+    img.depth = std::max(1u, depth);
+    img.mipLevels = 1;
+    img.format = format;
+    img.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_3D;
+    ici.format = format;
+    ici.extent = {img.width, img.height, img.depth};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    AETHER_CHECK_VK(vmaCreateImage(ctx.allocator(), &ici, &aci, &img.image, &img.allocation, nullptr));
+
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = img.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    vci.format = format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    AETHER_CHECK_VK(vkCreateImageView(ctx.device(), &vci, nullptr, &img.view));
+    return img;
+}
+
 void destroyImage(const VkContext& ctx, GpuImage& img) {
     if (img.view != VK_NULL_HANDLE) {
         vkDestroyImageView(ctx.device(), img.view, nullptr);
@@ -163,6 +197,8 @@ GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u
         copy.imageExtent = {width, height, 1};
         vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 
+        const VkPipelineStageFlags2 texDstStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            | (ctx.supportsRayTracingPipeline() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0ull);
         i32 mipW = static_cast<i32>(width);
         i32 mipH = static_cast<i32>(height);
         for (u32 m = 1; m < mipLevels; ++m) {
@@ -190,7 +226,7 @@ GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u
 
             barrierMip(m - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                texDstStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
             mipW = nextW;
             mipH = nextH;
@@ -198,7 +234,7 @@ GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u
 
         barrierMip(mipLevels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            texDstStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     });
     img.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     destroyBuffer(ctx, staging);
@@ -274,7 +310,8 @@ GpuImage uploadTexture(const VkContext& ctx, const TextureData& td) {
         VkImageMemoryBarrier2 b1{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
         b1.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         b1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b1.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        b1.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+                        | (ctx.supportsRayTracingPipeline() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0ull);
         b1.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
         b1.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         b1.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -288,6 +325,208 @@ GpuImage uploadTexture(const VkContext& ctx, const TextureData& td) {
     img.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     destroyBuffer(ctx, staging);
     return img;
+}
+
+void uploadTexturesBatched(const VkContext& ctx, const std::vector<TextureData>& srcTextures,
+                           std::size_t startIndex, std::vector<GpuImage>& outImages) {
+    if (startIndex >= srcTextures.size()) return;
+    const VkPipelineStageFlags2 texDstStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+        | (ctx.supportsRayTracingPipeline() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0ull);
+
+    struct PendingTexUpload {
+        GpuImage img{};
+        GpuBuffer staging{};
+        bool generateMips = false;
+        std::vector<VkBufferImageCopy> copies;
+    };
+
+    constexpr VkDeviceSize kMaxBatchBytes = 64ull * 1024ull * 1024ull;
+    constexpr std::size_t kMaxBatchCount = 64u;
+    const u8 fallbackWhite[4] = {255, 255, 255, 255};
+
+    std::size_t cursor = startIndex;
+    while (cursor < srcTextures.size()) {
+        std::vector<PendingTexUpload> batch;
+        batch.reserve(std::min(kMaxBatchCount, srcTextures.size() - cursor));
+        VkDeviceSize batchBytes = 0;
+
+        while (cursor < srcTextures.size() && batch.size() < kMaxBatchCount) {
+            const TextureData& td = srcTextures[cursor];
+            const bool isCompressed = (td.format != TextureFormat::RGBA8) && ctx.supportsBC() && !td.pixels.empty();
+            const VkDeviceSize estBytes = isCompressed
+                ? static_cast<VkDeviceSize>(td.pixels.size())
+                : (td.pixels.empty() ? 4ull : static_cast<VkDeviceSize>(std::max(1u, td.width)) * std::max(1u, td.height) * 4ull);
+            if (!batch.empty() && (batchBytes + estBytes) > kMaxBatchBytes) break;
+
+            PendingTexUpload up{};
+            if (!isCompressed) {
+                const bool useFallback = td.pixels.empty() ||
+                    td.pixels.size() < static_cast<std::size_t>(std::max(1u, td.width)) * std::max(1u, td.height) * 4u;
+                const u32 w = useFallback ? 1u : std::max(1u, td.width);
+                const u32 h = useFallback ? 1u : std::max(1u, td.height);
+                const u8* srcPtr = useFallback ? fallbackWhite : td.pixels.data();
+                VkFormat fmt = td.srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+                u32 mipLevels = static_cast<u32>(std::floor(std::log2(static_cast<f32>(std::max(1u, std::max(w, h)))))) + 1u;
+                up.img = createImage2D(ctx, w, h, fmt,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mipLevels);
+                VkDeviceSize byteSize = static_cast<VkDeviceSize>(w) * h * 4u;
+                up.staging = createBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO, true);
+                std::memcpy(up.staging.mapped, srcPtr, static_cast<std::size_t>(byteSize));
+                vmaFlushAllocation(ctx.allocator(), up.staging.allocation, 0, byteSize);
+                VkBufferImageCopy c{};
+                c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.imageExtent = {w, h, 1};
+                up.copies.push_back(c);
+                up.generateMips = (mipLevels > 1u);
+                batchBytes += byteSize;
+            } else {
+                VkFormat fmt = (td.format == TextureFormat::BC1)
+                    ? (td.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK)
+                    : (td.srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK);
+                u32 blockBytes = (td.format == TextureFormat::BC1) ? 8u : 16u;
+                u32 mipLevels = std::max(1u, td.mipLevels);
+                up.img = createImage2D(ctx, td.width, td.height, fmt,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mipLevels);
+                VkDeviceSize totalBytes = static_cast<VkDeviceSize>(td.pixels.size());
+                up.staging = createBuffer(ctx, totalBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO, true);
+                std::memcpy(up.staging.mapped, td.pixels.data(), static_cast<std::size_t>(totalBytes));
+                vmaFlushAllocation(ctx.allocator(), up.staging.allocation, 0, totalBytes);
+                up.copies.reserve(mipLevels);
+                VkDeviceSize offset = 0;
+                u32 mw = td.width, mh = td.height;
+                for (u32 m = 0; m < mipLevels; ++m) {
+                    VkDeviceSize mipBytes = static_cast<VkDeviceSize>((mw + 3u) / 4u) * ((mh + 3u) / 4u) * blockBytes;
+                    if (offset + mipBytes > totalBytes) break;
+                    VkBufferImageCopy c{};
+                    c.bufferOffset = offset;
+                    c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+                    c.imageExtent = {mw, mh, 1};
+                    up.copies.push_back(c);
+                    offset += mipBytes;
+                    mw = std::max(1u, mw / 2u);
+                    mh = std::max(1u, mh / 2u);
+                }
+                up.generateMips = false;
+                batchBytes += totalBytes;
+            }
+            batch.push_back(std::move(up));
+            ++cursor;
+        }
+
+        ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+            std::vector<VkImageMemoryBarrier2> initBarriers;
+            initBarriers.reserve(batch.size());
+            for (const auto& up : batch) {
+                VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+                b.srcAccessMask = VK_ACCESS_2_NONE;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                b.image = up.img.image;
+                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, up.img.mipLevels, 0, 1};
+                initBarriers.push_back(b);
+            }
+            VkDependencyInfo initDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            initDep.imageMemoryBarrierCount = static_cast<u32>(initBarriers.size());
+            initDep.pImageMemoryBarriers = initBarriers.data();
+            vkCmdPipelineBarrier2(cmd, &initDep);
+
+            std::vector<VkImageMemoryBarrier2> finalBarriers;
+            finalBarriers.reserve(batch.size());
+            for (const auto& up : batch) {
+                if (!up.copies.empty()) {
+                    vkCmdCopyBufferToImage(cmd, up.staging.buffer, up.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        static_cast<u32>(up.copies.size()), up.copies.data());
+                }
+                if (up.generateMips) {
+                    i32 mipW = static_cast<i32>(up.img.width);
+                    i32 mipH = static_cast<i32>(up.img.height);
+                    for (u32 m = 1; m < up.img.mipLevels; ++m) {
+                        VkImageMemoryBarrier2 bSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                        bSrc.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                        bSrc.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                        bSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                        bSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        bSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        bSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        bSrc.image = up.img.image;
+                        bSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 1, 0, 1};
+                        VkDependencyInfo dSrc{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                        dSrc.imageMemoryBarrierCount = 1;
+                        dSrc.pImageMemoryBarriers = &bSrc;
+                        vkCmdPipelineBarrier2(cmd, &dSrc);
+
+                        i32 nextW = std::max(1, mipW / 2);
+                        i32 nextH = std::max(1, mipH / 2);
+                        VkImageBlit2 blit{VK_STRUCTURE_TYPE_IMAGE_BLIT_2};
+                        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 0, 1};
+                        blit.srcOffsets[1] = {mipW, mipH, 1};
+                        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, 1};
+                        blit.dstOffsets[1] = {nextW, nextH, 1};
+                        VkBlitImageInfo2 bi{VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2};
+                        bi.srcImage = up.img.image;
+                        bi.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        bi.dstImage = up.img.image;
+                        bi.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        bi.regionCount = 1;
+                        bi.pRegions = &blit;
+                        bi.filter = VK_FILTER_LINEAR;
+                        vkCmdBlitImage2(cmd, &bi);
+
+                        VkImageMemoryBarrier2 bDone{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                        bDone.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                        bDone.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                        bDone.dstStageMask = texDstStage;
+                        bDone.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                        bDone.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                        bDone.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        bDone.image = up.img.image;
+                        bDone.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, m - 1, 1, 0, 1};
+                        finalBarriers.push_back(bDone);
+
+                        mipW = nextW;
+                        mipH = nextH;
+                    }
+                    VkImageMemoryBarrier2 bLast{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                    bLast.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                    bLast.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    bLast.dstStageMask = texDstStage;
+                    bLast.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    bLast.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    bLast.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    bLast.image = up.img.image;
+                    bLast.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, up.img.mipLevels - 1, 1, 0, 1};
+                    finalBarriers.push_back(bLast);
+                } else {
+                    VkImageMemoryBarrier2 bAll{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                    bAll.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                    bAll.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                    bAll.dstStageMask = texDstStage;
+                    bAll.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                    bAll.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                    bAll.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                    bAll.image = up.img.image;
+                    bAll.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, up.img.mipLevels, 0, 1};
+                    finalBarriers.push_back(bAll);
+                }
+            }
+
+            if (!finalBarriers.empty()) {
+                VkDependencyInfo finDep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                finDep.imageMemoryBarrierCount = static_cast<u32>(finalBarriers.size());
+                finDep.pImageMemoryBarriers = finalBarriers.data();
+                vkCmdPipelineBarrier2(cmd, &finDep);
+            }
+        });
+
+        for (auto& up : batch) {
+            up.img.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            destroyBuffer(ctx, up.staging);
+            outImages.push_back(up.img);
+        }
+    }
 }
 
 u16 floatToHalfBits(f32 f) {
@@ -348,6 +587,8 @@ GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const
         copy.imageExtent = {width, height, 1};
         vkCmdCopyBufferToImage(cmd, staging.buffer, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
 
+        const VkPipelineStageFlags2 texDstStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+            | (ctx.supportsRayTracingPipeline() ? VK_PIPELINE_STAGE_2_RAY_TRACING_SHADER_BIT_KHR : 0ull);
         i32 mipW = static_cast<i32>(width);
         i32 mipH = static_cast<i32>(height);
         for (u32 m = 1; m < mipLevels; ++m) {
@@ -375,7 +616,7 @@ GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const
 
             barrierMip(m - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                texDstStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
 
             mipW = nextW;
             mipH = nextH;
@@ -383,7 +624,7 @@ GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const
 
         barrierMip(mipLevels - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            texDstStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
     });
     img.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     destroyBuffer(ctx, staging);

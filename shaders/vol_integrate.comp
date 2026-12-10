@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 31, rgba16f) uniform readonly image3D uVolFroxelCurr;
+layout(set = 1, binding = 33, rgba16f) uniform writeonly image3D uVolFroxelAccum;
+
+// Front-to-Back Exact Analytical Beer-Lambert Froxel Integration (Frostbite / Hillaire)
+// Produces cumulative pre-exposed in-scattering (RGB) + exact scalar transmittance T (A) across 64 exponential slices!
+void main() {
+    uvec2 xy = gl_GlobalInvocationID.xy;
+    if (xy.x >= VOL_FROXEL_DIM.x || xy.y >= VOL_FROXEL_DIM.y) return;
+
+    vec3 accumScatter = vec3(0.0);
+    float accumTrans = 1.0;
+
+    for (uint z = 0u; z < VOL_FROXEL_DIM.z; ++z) {
+        vec4 cell = imageLoad(uVolFroxelCurr, ivec3(xy.x, xy.y, z));
+        vec3 S = isFiniteVec3(cell.rgb) ? max(vec3(0.0), cell.rgb) : vec3(0.0);
+        float sigma = (!isnan(cell.a) && !isinf(cell.a)) ? max(0.0, cell.a) : 0.0;
+
+        float d0 = volSliceToDepth(float(z));
+        float d1 = volSliceToDepth(float(z + 1u));
+        float dt = max(1e-4, d1 - d0);
+
+        float sliceTrans = exp(-sigma * dt);
+        // Exact analytical integral of constant scattering S across slice [d0, d1]:
+        // integral_0^dt S * exp(-sigma * s) ds = S * (1 - exp(-sigma * dt)) / sigma
+        vec3 sliceInt = (sigma > 1e-5) ? (S * ((1.0 - sliceTrans) / sigma)) : (S * dt);
+
+        accumScatter += accumTrans * sliceInt;
+        accumTrans *= sliceTrans;
+
+        imageStore(uVolFroxelAccum, ivec3(xy.x, xy.y, z), vec4(accumScatter, clamp(accumTrans, 0.0, 1.0)));
+    }
+}

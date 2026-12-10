@@ -31,8 +31,16 @@ const uint RF_HDR_SCRGB            = 1u << 16;
 const uint RF_OFFLINE_REFERENCE    = 1u << 17;
 const uint RF_DLSS_ACTIVE          = 1u << 18;
 const uint RF_DLSS_RR              = 1u << 19;
+const uint RF_LIGHTING_CUT         = 1u << 20;
+const uint RF_CACHE_WARMING        = 1u << 21;
+const uint RF_CACHE_COLD           = 1u << 22;
+const uint RF_POST_FX_HDR          = 1u << 23;
+const uint RF_POST_DOF_HDR         = 1u << 24;
 
 const uint RADIANCE_CACHE_SIZE = 262144u;
+const uint GPU_PARTICLE_COUNT  = 8192u;
+const uint FIRE_SPARK_COUNT    = 1024u;
+const uint MAX_PARTICLE_EMITTERS = 16u;
 
 struct VertexGPU {
     vec3 position;
@@ -191,12 +199,34 @@ layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
     vec4 postFxB;
     vec4 colorGrade;
     vec4 envMapParams;
+    vec4 weatherFx; // x=rainWetness, y=puddleCoverage, z=rainIntensity, w=waterCaustics
 
     uint dynamicLightCount;
-    uint dynPad0;
-    uint dynPad1;
-    uint dynPad2;
+    uint prevWidth;
+    uint prevHeight;
+    uint particleEmitterCount;
 } uSettings;
+
+struct ParticleGPU {
+    vec4 posLife;
+    vec4 velMaxLife;
+    vec4 colorSize;
+    vec4 meta;
+};
+
+struct ProjectedParticleGPU {
+    vec4 screenRect;
+    vec4 colorAlpha;
+    vec4 velType;
+    vec4 lifeParams;
+};
+
+struct ParticleEmitterGPU {
+    vec4 posRadius;
+    vec4 colorPower;
+    vec4 params;
+    vec4 extra;
+};
 
 layout(set = 0, binding = 2, std430) readonly buffer MaterialBuf {
     MaterialGPU materials[];
@@ -240,6 +270,18 @@ layout(set = 0, binding = 13) uniform sampler2D uEnvMap;
 
 layout(set = 0, binding = 14, std430) readonly buffer DynamicLightBuf {
     DynamicLightGPU dynamicLights[];
+};
+
+layout(set = 0, binding = 15, std430) buffer ParticleBuf {
+    ParticleGPU gpuParticles[];
+};
+
+layout(set = 0, binding = 16, std430) buffer ProjectedParticleBuf {
+    ProjectedParticleGPU projParticles[];
+};
+
+layout(set = 0, binding = 17, std430) readonly buffer ParticleEmitterBuf {
+    ParticleEmitterGPU particleEmitters[];
 };
 
 // Dual-lobe physical spotlight / tactical flashlight beam profile (hotspot + reflector ring + wide spill)
@@ -305,6 +347,24 @@ bool evalDynamicLightSample(DynamicLightGPU dl, vec3 P, vec2 xi,
     float invSq = 1.0 / max(0.04, centerDist2 + radius * radius);
     outIrradiance = dl.colorIntensity.rgb * spotProfile * (dl.colorIntensity.w * invSq * window * window);
     return (dot(outIrradiance, outIrradiance) > 1e-10);
+}
+
+// High-quality xxhash32 pixel+frame seed (recommended by NVIDIA DLSS-RR Guide 3.5: zero spatial/temporal correlation!)
+uint xxhash32Seed(uvec4 v) {
+    uint h = v.w * 374761393u + 374761393u;
+    h = ((h + v.x * 3266489917u) << 17u | (h + v.x * 3266489917u) >> 15u) * 668265263u;
+    h = ((h + v.y * 3266489917u) << 17u | (h + v.y * 3266489917u) >> 15u) * 668265263u;
+    h = ((h + v.z * 3266489917u) << 17u | (h + v.z * 3266489917u) >> 15u) * 668265263u;
+    h ^= h >> 15u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    h *= 3266489917u;
+    h ^= h >> 16u;
+    return h;
+}
+
+uint seedPixel(ivec2 px, uint frameIdx, uint salt) {
+    return xxhash32Seed(uvec4(uint(px.x), uint(px.y), frameIdx, salt));
 }
 
 // PCG32 RNG
@@ -404,6 +464,11 @@ bool isFiniteVec3(vec3 v) {
     return !any(isnan(v)) && !any(isinf(v));
 }
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12 && !isinf(l2)) ? (v * inversesqrt(l2)) : fallback;
+}
+
 // Camera-invariant world-space spatial hash + collision checksum tag for Radiance Cache (zero LOD-snap flashing when orbiting)
 uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
     const float cellSize = 0.25;
@@ -432,9 +497,9 @@ uint hashRadianceCell(vec3 worldPos, vec3 N, vec3 camPos) {
 
 // --- Canonical Cross-Shader Constants & Classification Helpers (Single Source of Truth) ---
 
-// Pre-exposed diffuse irradiance cache E/(pi*Lmax) range & quantization (12-bit shadow precision, overflow-proof >52K hits/cell/frame)
-const float RAD_CACHE_QUANT = 4096.0;
-const float RAD_CACHE_MAX   = 20.0;
+// Pre-exposed diffuse irradiance cache E/(pi*Lmax) range & quantization (0..256*Lmax covers bright daylight sky/sun with zero clipping, overflow-proof >32K hits/cell/frame)
+const float RAD_CACHE_QUANT = 512.0;
+const float RAD_CACHE_MAX   = 256.0;
 
 float preExposureLMax() {
     return max(1.0, 1.2 * exp2(uSettings.exposureEV100));
@@ -458,7 +523,34 @@ float preExposureLMax() {
     || ((mat).flags <= 0.15 && (((met) > 0.35 && (rgh) < 0.42) || (rgh) < 0.18)) \
 )
 
+// --- Canonical 3D Temporal Froxel Volumetric Grid (160x90x64 exponential radial depth) ---
+const uvec3 VOL_FROXEL_DIM = uvec3(160u, 90u, 64u);
+const float VOL_NEAR_DIST  = 0.35;
+const float VOL_FAR_DIST   = 64.0;
+const float VOL_LOG_RATIO  = 5.2087093; // log(64.0 / 0.35)
+
+float volSliceToDepth(float sliceF) {
+    float u = clamp(sliceF / float(VOL_FROXEL_DIM.z), 0.0, 1.0);
+    return VOL_NEAR_DIST * exp(u * VOL_LOG_RATIO);
+}
+
+float volDepthToSliceF(float depth) {
+    float u = clamp(log(max(depth, VOL_NEAR_DIST) / VOL_NEAR_DIST) / VOL_LOG_RATIO, 0.0, 1.0);
+    return u * float(VOL_FROXEL_DIM.z);
+}
+
+float volDepthToTexW(float depth, float sliceDither) {
+    // Map radial ray distance to normalized 3D texture W coordinate where slice z covers [d(z), d(z+1)]
+    // and texel center (z + 0.5) / D holds cumulative integral at d(z + 1)
+    float sf = volDepthToSliceF(depth) + sliceDither;
+    return clamp((sf - 0.5) / float(VOL_FROXEL_DIM.z), 0.5 / float(VOL_FROXEL_DIM.z), 1.0 - 0.5 / float(VOL_FROXEL_DIM.z));
+}
+
 float computeFogTransmittance(vec3 ro, vec3 rd, float maxDist) {
+    // Real-time modes apply exact analytical Beer-Lambert transmittance via the 3D Froxel volume in tonemap/bloom
+    if ((uSettings.flags & RF_RESTIR_DI) != 0u) {
+        return 1.0;
+    }
     if ((uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 0.018 || uSettings.fogParams.z <= 1e-5) {
         return 1.0;
     }

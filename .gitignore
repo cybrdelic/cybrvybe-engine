@@ -1,5 +1,7 @@
 # Build outputs & logs
 build/
+build-fast/
+scripts/__pycache__/
 *.log
 imgui.ini
 .vs/
@@ -19,4 +21,5 @@ renders/videos/
 *.raw
 *.mp4
 *.aether
+*.hdr
 shaders/.cache/

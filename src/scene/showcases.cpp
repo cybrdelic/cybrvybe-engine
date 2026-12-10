@@ -740,8 +740,7 @@ void Scene::buildFirearmsStudio() {
     namespace fs = std::filesystem;
     const std::vector<fs::path> hdrCands = {
         "assets/studios/cybr_firearm_studio_dark_v3.hdr",
-        "../cybr-geo/demo_outputs/cybr_2011_pistol/zorah_dark/_tmp_aether/cybr_firearm_studio_dark_v3.hdr",
-        fs::path(AETHER_SHADER_DIR).parent_path().parent_path() / "cybr-geo/demo_outputs/cybr_2011_pistol/zorah_dark/_tmp_aether/cybr_firearm_studio_dark_v3.hdr"
+        fs::path(AETHER_SHADER_DIR).parent_path() / "assets/studios/cybr_firearm_studio_dark_v3.hdr"
     };
     for (const auto& hp : hdrCands) {
         if (fs::exists(hp)) {

@@ -63,33 +63,41 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
     float marchDist = min(maxDist, 32.0);
     if (marchDist < 0.05) return vec3(0.0);
 
-    bool isZorah  = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    bool isRealtime = (uSettings.flags & RF_RESTIR_DI) != 0u;
     bool isDlssRR = (uSettings.flags & RF_DLSS_RR) != 0u;
     float density = uSettings.fogParams.x;
-    if (isZorah && density <= 0.0055) {
+    if (isRealtime && density <= 0.0055) {
         return vec3(0.0);
     }
     float heightFalloff = uSettings.fogParams.y;
     float godRayStrength = uSettings.fogParams.z;
     float hgG = uSettings.fogParams.w;
 
-    bool denseFog = (density > 0.018);
-    int steps = isZorah ? (denseFog ? 12 : 1) : 4;
+    bool denseFog = (density > 0.012);
+    int steps = isRealtime ? (denseFog ? 12 : 2) : 4;
 
-    vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
-    vec3 sunRadiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * (denseFog ? 0.26 : 0.025);
+    vec3 sunDir = safeNormalize(uSettings.sunDirIntensity.xyz, vec3(0.0, 1.0, 0.0));
+    // Smooth, exposure-safe scattering gain (zero 10x jump at density=0.018, never blows out daylight Sponza to pitch white!)
+    float fogLMax = preExposureLMax();
+    float sunGain = mix(0.018, 0.052, smoothstep(0.006, 0.055, density));
+    vec3 rawSunRad = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * sunGain);
+    float maxSunFogRad = fogLMax * 2.4;
+    float sRadL = max(rawSunRad.r, max(rawSunRad.g, rawSunRad.b));
+    vec3 sunRadiance = (sRadL > maxSunFogRad) ? (rawSunRad * (maxSunFogRad / sRadL)) : rawSunRad;
     float phase = denseFog ? phaseFogDualLobe(dot(rd, sunDir), max(0.72, hgG)) : phaseHG(dot(rd, sunDir), hgG);
     // Unlit air must stay dark — only a whisper of ambient sky scatter so shadow floors never turn milky grey
     vec3 mistAmbient = denseFog
-        ? (uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * 0.00022)
-           + evalSkyAtmosphere(vec3(0.0, 0.35, 0.0), false) * 0.010)
+        ? min(vec3(fogLMax * 0.04),
+              uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * 0.00014)
+              + evalSkyAtmosphere(vec3(0.0, 0.35, 0.0), false) * 0.008)
         : vec3(0.0);
 
     vec3 scatter = vec3(0.0);
-    if (!isZorah || density > 0.010) {
+    if (!isRealtime || density > 0.006) {
         float transmittance = 1.0;
-        // Uncorrelated per-pixel jitter eliminates IGN diagonal lattice patterns under post-DLSS bilateral filtering
-        float jitter = rand01(rng);
+        // Golden-ratio temporally-rotated IGN jitter: silky-smooth volumetric shafts under temporal blending (zero boiling!)
+        float ign = fract(52.9829189 * fract(dot(vec2(px), vec2(0.06711056, 0.00583715))));
+        float jitter = fract(ign + float(uSettings.frameIndex & 63u) * 0.61803399);
 
         for (int i = 0; i < steps; ++i) {
             float u0 = float(i) / float(steps);
@@ -125,19 +133,23 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
     }
 
     // Multi-Light Volumetrics:
-    // Evaluates all contributing dynamic lights per jittered step (skipping out-of-cone/out-of-range lights early),
-    // eliminating both stochastic 1-of-N light-pick leopard spots and IGN diagonal lattice patterns!
+    // Evaluates all contributing dynamic lights when <= 6 (zero 1/N roulette boiling), and stochastically
+    // bounds ray work when > 6 lights or offline multi-spp to prevent 200+ shadow-ray/px GPU TDRs.
     if (uSettings.dynamicLightCount > 0u && density > 0.004) {
-        uint nDyn = min(uSettings.dynamicLightCount, 12u);
+        uint nDyn = min(uSettings.dynamicLightCount, 24u);
         float vEnd = min(maxDist, denseFog ? 24.0 : 18.0);
         if (vEnd > 0.45) {
-            int vSteps = denseFog ? 8 : 5;
+            int vSteps = isRealtime ? (denseFog ? 8 : 5) : 4;
             bool onlyHandheld = (nDyn == 1u && dynamicLights[0].dirSpot.w > -1.5 && length(dynamicLights[0].posRadius.xyz - ro) < 1.25);
             float vStart = min(vEnd, onlyHandheld ? 2.0 : 0.40);
             float vSpan = vEnd - vStart;
             if (vSpan > 0.20) {
-                float vJit = rand01(rng);
+                // Golden-ratio temporally-rotated IGN jitter for dynamic-light fog (silky-smooth flashlight cones, zero white-noise boiling!)
+                float vIgn = fract(52.9829189 * fract(dot(vec2(px) + vec2(17.3, 31.7), vec2(0.06711056, 0.00583715))));
+                float vJit = fract(vIgn + float(uSettings.frameIndex & 63u) * 0.61803399);
                 float camTrans = 1.0;
+                uint nEval = (nDyn <= 6u) ? nDyn : 4u;
+                float lightScale = (nDyn <= 6u) ? 1.0 : (float(nDyn) / float(nEval));
                 for (int si = 0; si < vSteps; ++si) {
                     float u0 = float(si) / float(vSteps);
                     float u1 = float(si + 1) / float(vSteps);
@@ -149,7 +161,8 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
                     float localSigma = denseFog ? fogSampleDensity(p, density, heightFalloff) : (density * 0.85);
                     if (localSigma <= 1e-5) continue;
 
-                    for (uint li = 0u; li < nDyn; ++li) {
+                    for (uint ei = 0u; ei < nEval; ++ei) {
+                        uint li = (nDyn <= 6u) ? ei : min(nDyn - 1u, uint(rand01(rng) * float(nDyn)));
                         DynamicLightGPU dl = dynamicLights[li];
                         if (dl.colorIntensity.w <= 1e-4) continue;
                         bool isPoint = (dl.dirSpot.w <= -1.5);
@@ -174,8 +187,8 @@ vec3 integrateVolumetrics(ivec2 px, vec3 ro, vec3 rd, float maxDist, inout uint 
                         float lightExt = denseFog ? exp(-d * density * 0.45) : 1.0;
                         float att = (win * win) / (isPoint ? max(0.95, d2 + 0.45) : (isHandheld ? max(4.8, d2 + 2.4) : max(1.8, d2 + 0.8)));
                         float sc = denseFog ? (isPoint ? 0.52 : (isHandheld ? 0.78 : 0.95)) : 0.085;
-                        vec3 c = dl.colorIntensity.rgb * spotP * (dl.colorIntensity.w * att * localSigma * ph * camTrans * lightExt * nearRamp * vDt * sc);
-                        if (luminance(c) > 1e-5 && traceShadow(p, L, max(0.05, d - 0.05))) {
+                        vec3 c = dl.colorIntensity.rgb * spotP * (dl.colorIntensity.w * att * localSigma * ph * camTrans * lightExt * nearRamp * vDt * sc * lightScale);
+                        if (luminance(c) > 1e-5 && traceShadowOpaque(p, L, max(0.05, d - 0.05))) {
                             scatter += c;
                         }
                     }

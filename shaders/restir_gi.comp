@@ -86,7 +86,7 @@ void mergeGI(inout GIReservoirGPU dst, GIReservoirGPU src, float targetPHat, flo
 
 GIReservoirGPU runSpatialGIReuse(
     ivec2 px, vec4 posDepth, vec3 surfN, vec3 geomN, vec4 mot, MaterialGPU mat,
-    bool isCloth, bool isFoliage, bool isDlssRR, bool readPrev, int spatStage, float wCap,
+    bool isCloth, bool isFoliage, bool isDlssRR, bool isDarkShadow, bool readPrev, int spatStage, float wCap,
     GIReservoirGPU rCanon, inout uint seed)
 {
     float Mc = min(rCanon.samplePosLen.w, isDlssRR ? 6.0 : 12.0);
@@ -98,15 +98,15 @@ GIReservoirGPU runSpatialGIReuse(
         return rCanon;
     }
 
-    vec2 bn0 = isDlssRR ? rand02(seed) : blueNoise2D(px, uSettings.frameIndex, 2u);
+    vec2 bn0 = rand02(seed);
     float baseAng = bn0.x * TWO_PI;
     bool isDynPix = (mot.z < 0.0);
     // Under DLSS-RR, Pass 0 (Temporal) is skipped (0.0 temporal correlation -> zero moving noise/fireflies!).
     // Pass 1 runs ONE single temporally-independent wide-ring spatial RIS pass (4 fresh candidates static / 6 dynamic)
     // reading directly from pathtrace.comp's fresh giResCurr -> <0.3% neighbor overlap (0 clouds) & 0 dark-alcove white boiling!
     bool isCheckerUntraced = isDlssRR && (Mc <= 0.0);
-    int maxTries = isDlssRR ? ((isDynPix || isCheckerUntraced) ? 8 : 6) : 3;
-    int targetQ  = isDlssRR ? (isDynPix ? 4 : 3) : 3;
+    int maxTries = isDlssRR ? (isDarkShadow ? 7 : ((isDynPix || isCheckerUntraced) ? 7 : 5)) : 3;
+    int targetQ  = isDlssRR ? (isDarkShadow ? 4 : (isDynPix ? 4 : 3)) : 3;
 
     vec3 qPosArr[8];
     vec3 qSurfNArr[8];
@@ -124,18 +124,13 @@ GIReservoirGPU runSpatialGIReuse(
             radMin   = isCloth ? 3.5 : (isDynPix ? 4.0 : 6.5);
             radScale = isCloth ? 8.5 : (isDynPix ? 10.0 : 18.0);
         } else {
-            radMin   = 1.0;
-            radScale = isCloth ? 2.0 : 2.5;
+            // Balanced cache-coherent ring for TSR/DLSS-SR: breaks 1px neighbor correlation while staying fast (40+ FPS!)
+            radMin   = isCloth ? 3.0 : 2.0;
+            radScale = isCloth ? 5.5 : 4.5;
         }
         float rad = radMin + (isDlssRR ? sqrt(rand01(seed)) : fract(bn0.y + float(tries) * 0.61803399)) * radScale;
         ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rad));
         if (q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
-        // Snap spatial probe to traced checkerboard parity under DLSS-RR so 100% of probes land on valid traced reservoirs!
-        if (isDlssRR) {
-            if (((uint(q.x) + uint(q.y) + uSettings.frameIndex) & 1u) != 0u) {
-                q.x += (q.x + 1 < int(uSettings.width)) ? 1 : -1;
-            }
-        }
         if (q == px) continue;
 
         vec4 qGeom = imageLoad(uGGeomNormal, q);
@@ -208,6 +203,7 @@ GIReservoirGPU runSpatialGIReuse(
         float mCanonAccum = 0.0;
         bool hasSample = false;
         bool pickedNeighbor = false;
+        bool pickedVisChecked = false;
         bool cIsSky = (uint(rCanon.meta.w + 0.5) & 1u) != 0u;
         // Under DLSS-RR, defer visibility to 1 exact shadow ray on the winning candidate (cuts 6 shadow rays -> 1 -> ~3x faster!)
         bool fastPrePass = isDlssRR;
@@ -240,13 +236,19 @@ GIReservoirGPU runSpatialGIReuse(
                 mCanonAccum += (Mi / M_sum_n) * ((Mc * pHatC) / max(1e-8, Mc * pHatC + M_sum_n * pIofC_shifted));
             }
 
-            // Neighbor i pairwise MIS share (Pass 0 defers visibility to 1 final shadow ray; Pass 1 traces exact per-neighbor visibility)
+            // Neighbor i pairwise MIS share: under DLSS-RR, validate visibility inline for non-coplanar / close-wall
+            // neighbors (prevents occluded sunlit slits behind curtains/pillars from winning RIS and zeroing the pixel!)
             if (qr.radiancePHat.w > 1e-6 && qr.sampleNormalW.w > 0.0) {
                 float invJi2c; vec3 dR; float distR;
                 float pCofI = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPosArr[i], qr, mat.flags, invJi2c, dR, distR);
                 if (pCofI > 1e-6) {
                     bool visOk = true;
-                    if (!fastPrePass && !sameCluster) {
+                    bool checkInlineVis = !sameCluster && (!fastPrePass
+                        || isDarkShadow
+                        || (dot(geomN, qGeomNArr[i]) < 0.97)
+                        || (abs(dot(qPosArr[i] - posDepth.xyz, geomN)) > 0.02)
+                        || (distR < 2.0));
+                    if (checkInlineVis) {
                         bool qIsSky = (uint(qr.meta.w + 0.5) & 1u) != 0u;
                         float maxD = qIsSky ? 400.0 : max(0.02, distR - 0.03);
                         vec3 rayStart = (dot(geomN, dR) < 0.0) ? (posDepth.xyz - geomN * 0.002) : (posDepth.xyz + geomN * 0.002);
@@ -265,6 +267,7 @@ GIReservoirGPU runSpatialGIReuse(
                                 outR.meta.w            = qr.meta.w;
                                 hasSample = true;
                                 pickedNeighbor = true;
+                                pickedVisChecked = checkInlineVis;
                             }
                         }
                     }
@@ -287,8 +290,8 @@ GIReservoirGPU runSpatialGIReuse(
         outR.sampleNormalW.w = (hasSample && outR.radiancePHat.w > 1e-6)
                              ? min(wSum / outR.radiancePHat.w, wCap) : 0.0;
 
-        // Pass 0 deferred single-ray visibility validation keeps contact shadows crisp at ~0.6 ms
-        if (fastPrePass && pickedNeighbor && outR.sampleNormalW.w > 0.0) {
+        // Deferred single-ray visibility validation for coplanar far winners (skip if already validated inline)
+        if (fastPrePass && pickedNeighbor && !pickedVisChecked && outR.sampleNormalW.w > 0.0) {
             vec3 toW = outR.samplePosLen.xyz - posDepth.xyz;
             float distW = length(toW);
             vec3 dirW = toW / max(1e-5, distW);
@@ -440,37 +443,41 @@ void main() {
     unpackPrimaryHitMeta(mot.w, matId, ff);
     MaterialGPU mat = materials[matId];
 
-    uint seed = uint(px.x) * 4099u + uint(px.y) * 7919u + uSettings.frameIndex * 31337u + uint(pc.pass) * 541u + 29u;
-    pcgHash(seed);
+    uint seed = seedPixel(px, uSettings.frameIndex, 29u + uint(pc.pass) * 541u);
 
     bool isCloth = isClothMaterial(mat);
     bool isFoliage = isFoliageMaterial(mat);
     // Preserve full cosine-hemisphere horizon energy (1/srcPdf up to ~14 at grazing cosG) so dark columns/curtains never lose bounce light
     float wCap = isDlssRR
         ? (isFoliage ? 32.0 : (isCloth ? 14.0 : 14.0))
-        : (isFoliage ? 42.0 : (isCloth ? 16.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0)));
+        : (isFoliage ? 42.0 : (isCloth ? 10.0 : ((uSettings.accumFrameCount <= 1u) ? 12.0 : 16.0)));
 
     if (pc.pass == 0) {
-        // PASS 0 (DLSS-RR & SVGF): Unbiased Pairwise-MIS Temporal GI Reservoir Reuse (0 px spatial correlation!)
-        if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && r.samplePosLen.w > 0.0) {
-            vec2 jitDiff = cameraJitter(uSettings.frameIndex) - cameraJitter(uSettings.frameIndex - 1u);
-            vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
+        // PASS 0 (DLSS-RR & SVGF): Unbiased Pairwise-MIS Own-Pixel Temporal GI Reservoir Reuse (0 px spatial correlation!)
+        // Also carries prevR onto untraced checkerboard pixels (bit 16) so 100% of pixels maintain M=3..4 unbiased history.
+        bool canTemporal = (r.samplePosLen.w > 0.0) || ((metaFlags & 16u) != 0u);
+        if (uSettings.frameIndex > 0u && uSettings.accumFrameCount <= 1u && canTemporal && (uSettings.flags & RF_LIGHTING_CUT) == 0u) {
+            vec2 currJit = cameraJitter(uSettings.frameIndex);
+            vec2 prevJit = cameraJitter(uSettings.frameIndex - 1u);
+            vec2 prevUv = (vec2(px) + currJit) / vec2(uSettings.width, uSettings.height) - mot.xy;
+            vec2 prevBase = prevUv * vec2(uSettings.prevWidth, uSettings.prevHeight) - prevJit;
             ivec2 prevPx = ivec2(round(prevBase));
-            if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.width) && prevPx.y < int(uSettings.height)) {
+            if (prevPx.x >= 0 && prevPx.y >= 0 && prevPx.x < int(uSettings.prevWidth) && prevPx.y < int(uSettings.prevHeight)) {
                 vec4 prevND = imageLoad(uPrevNormalDepth, prevPx);
                 vec3 prevN = normalize(prevND.xyz);
                 float nDot = dot(geomN, prevN);
                 float expectedPrevDist = (abs(mot.z) > 1e-4) ? abs(mot.z) : length(posDepth.xyz - uCam.prevPosition.xyz);
                 float dDiff = abs(expectedPrevDist - prevND.w) / max(0.25, expectedPrevDist);
-                float tempNDotMin = isCloth ? 0.80 : (mot.z < 0.0 ? 0.86 : 0.92);
-                if (nDot >= tempNDotMin && dDiff <= 0.06) {
-                    uint prevIdx = uint(prevPx.y) * uSettings.width + uint(prevPx.x);
+                float tempNDotMin = isCloth ? 0.80 : (mot.z < 0.0 ? 0.86 : 0.94);
+                float tempDDiffMax = isDlssRR ? 0.045 : 0.06;
+                if (nDot >= tempNDotMin && dDiff <= tempDDiffMax) {
+                    uint prevIdx = uint(prevPx.y) * uSettings.prevWidth + uint(prevPx.x);
                     GIReservoirGPU prevR = giResPrev[prevIdx];
-                    if (prevR.samplePosLen.w > 0.0 && (uint(prevR.meta.w + 0.5) & 2u) == 0u) {
+                    if (prevR.samplePosLen.w > 0.0 && (uint(prevR.meta.w + 0.5) & 30u) == 0u) {
                         float Mc = r.samplePosLen.w;
-                        // Short temporal cap under DLSS-RR (5 static / 3 dynamic) prevents temporal sample lock-in
-                        // while feeding rich ~6-sample reservoirs into the single non-persistent wide-ring Pass 1 RIS!
-                        float maxMp = isDlssRR ? ((mot.z < 0.0) ? 3.0 : 5.0) : 5.0;
+                        // Short own-pixel temporal cap under DLSS-RR (3 static / 2 dynamic) keeps fast-lighting response (~50ms)
+                        // while feeding rich ~4-sample reservoirs into the single non-persistent wide-ring Pass 1 RIS!
+                        float maxMp = isDlssRR ? ((mot.z < 0.0) ? 2.0 : 3.0) : 3.0;
                         float Mp = min(prevR.samplePosLen.w, maxMp);
                         float Wc = min(r.sampleNormalW.w, wCap);
                         float Wp = min(prevR.sampleNormalW.w, wCap);
@@ -483,43 +490,64 @@ void main() {
                             float invJ;
                             pHatPrevAtC = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, invJ, dR, distR);
                         }
-                        float pPrevOfC = 0.0;
-                        if (Wc > 0.0 && pHatC > 1e-6) {
-                            vec3 dirC = normalize(r.samplePosLen.xyz - posDepth.xyz);
-                            pPrevOfC = computeGITargetPHat(prevN, prevN, dirC, r.radiancePHat.rgb, mat.flags);
-                        }
+                        if (Mc <= 0.0) {
+                            // Checkerboard untraced pixel: carry valid own-pixel history cleanly with zero bias
+                            if (pHatPrevAtC > 1e-6 && Wp > 0.0) {
+                                r.samplePosLen.xyz = prevR.samplePosLen.xyz;
+                                r.sampleNormalW.xyz = prevR.sampleNormalW.xyz;
+                                r.radiancePHat = vec4(prevR.radiancePHat.rgb, pHatPrevAtC);
+                                r.meta.z = prevR.meta.z;
+                                r.meta.w = prevR.meta.w; // clears bit 16
+                                float carryW = min(Wp, wCap);
+                                if (mot.z < 0.0 && carryW > 0.0) {
+                                    bool pIsSky = (uint(r.meta.w + 0.5) & 1u) != 0u;
+                                    float maxD = pIsSky ? 400.0 : max(0.02, distR - 0.03);
+                                    vec3 rayStart = (dot(geomN, dR) < 0.0) ? (posDepth.xyz - geomN * 0.002) : (posDepth.xyz + geomN * 0.002);
+                                    if (!traceShadow(rayStart, dR, maxD)) carryW = 0.0;
+                                }
+                                r.samplePosLen.w = Mp;
+                                r.sampleNormalW.w = carryW;
+                                r.meta.x = carryW * Mp * pHatPrevAtC;
+                            }
+                        } else {
+                            float pPrevOfC = 0.0;
+                            if (Wc > 0.0 && pHatC > 1e-6) {
+                                vec3 dirC = normalize(r.samplePosLen.xyz - posDepth.xyz);
+                                pPrevOfC = computeGITargetPHat(prevN, prevN, dirC, r.radiancePHat.rgb, mat.flags);
+                            }
 
-                        float mCurr = (pHatC > 1e-6)
-                            ? ((Mc * pHatC) / max(1e-8, Mc * pHatC + Mp * pPrevOfC)) : 0.0;
-                        float mPrev = (pHatPrevAtC > 1e-6 && pHatPrevNative > 1e-6)
-                            ? ((Mp * pHatPrevNative) / max(1e-8, Mp * pHatPrevNative + Mc * pHatPrevAtC)) : 0.0;
+                            float mCurr = (pHatC > 1e-6)
+                                ? ((Mc * pHatC) / max(1e-8, Mc * pHatC + Mp * pPrevOfC)) : 0.0;
+                            float mPrev = (pHatPrevAtC > 1e-6 && pHatPrevNative > 1e-6)
+                                ? ((Mp * pHatPrevNative) / max(1e-8, Mp * pHatPrevNative + Mc * pHatPrevAtC)) : 0.0;
 
-                        float wCurr = mCurr * pHatC * Wc;
-                        float wPrev = mPrev * pHatPrevAtC * Wp;
-                        float wTotal = wCurr + wPrev;
+                            float wCurr = mCurr * pHatC * Wc;
+                            float wPrev = mPrev * pHatPrevAtC * Wp;
+                            float wTotal = wCurr + wPrev;
 
-                        bool pickedPrev = false;
-                        if (wTotal > 0.0 && rand01(seed) * wTotal < wPrev) {
-                            r.samplePosLen.xyz = prevR.samplePosLen.xyz;
-                            r.sampleNormalW.xyz = prevR.sampleNormalW.xyz;
-                            r.radiancePHat = vec4(prevR.radiancePHat.rgb, pHatPrevAtC);
-                            r.meta.z = prevR.meta.z;
-                            r.meta.w = prevR.meta.w;
-                            pickedPrev = true;
+                            bool pickedPrev = false;
+                            if (wTotal > 0.0 && rand01(seed) * wTotal < wPrev) {
+                                r.samplePosLen.xyz = prevR.samplePosLen.xyz;
+                                r.sampleNormalW.xyz = prevR.sampleNormalW.xyz;
+                                r.radiancePHat = vec4(prevR.radiancePHat.rgb, pHatPrevAtC);
+                                r.meta.z = prevR.meta.z;
+                                r.meta.w = prevR.meta.w;
+                                pickedPrev = true;
+                            }
+                            float newM = Mc + Mp;
+                            float newW = (r.radiancePHat.w > 1e-6 && wTotal > 0.0)
+                                       ? min(wTotal / r.radiancePHat.w, wCap) : 0.0;
+                            // Verify visibility for temporally reused samples on moving character limbs (prevents light leaking)
+                            if (pickedPrev && mot.z < 0.0 && newW > 0.0) {
+                                bool pIsSky = (uint(r.meta.w + 0.5) & 1u) != 0u;
+                                float maxD = pIsSky ? 400.0 : max(0.02, distR - 0.03);
+                                vec3 rayStart = (dot(geomN, dR) < 0.0) ? (posDepth.xyz - geomN * 0.002) : (posDepth.xyz + geomN * 0.002);
+                                if (!traceShadow(rayStart, dR, maxD)) newW = 0.0;
+                            }
+                            r.samplePosLen.w = newM;
+                            r.sampleNormalW.w = newW;
+                            r.meta.x = newW * newM * r.radiancePHat.w;
                         }
-                        float newM = Mc + Mp;
-                        float newW = (r.radiancePHat.w > 1e-6 && wTotal > 0.0)
-                                   ? min(wTotal / r.radiancePHat.w, wCap) : 0.0;
-                        // Verify visibility for temporally reused samples on moving character limbs (prevents light leaking)
-                        if (pickedPrev && mot.z < 0.0 && newW > 0.0) {
-                            bool pIsSky = (uint(r.meta.w + 0.5) & 1u) != 0u;
-                            float maxD = pIsSky ? 400.0 : max(0.02, distR - 0.03);
-                            vec3 rayStart = (dot(geomN, dR) < 0.0) ? (posDepth.xyz - geomN * 0.002) : (posDepth.xyz + geomN * 0.002);
-                            if (!traceShadow(rayStart, dR, maxD)) newW = 0.0;
-                        }
-                        r.samplePosLen.w = newM;
-                        r.sampleNormalW.w = newW;
-                        r.meta.x = newW * newM * r.radiancePHat.w;
                     }
                 }
             }
@@ -538,7 +566,8 @@ void main() {
 
         if (pc.pass == 1) {
             // Single non-persistent spatial RIS pass (never written back to giResCurr -> zero multi-pass cloud correlation!)
-            r = runSpatialGIReuse(px, posDepth, surfN, geomN, mot, mat, isCloth, isFoliage, isDlssRR, false, 1, wCap, r, seed);
+            bool isDarkShadow = (dot(diffDirect, vec3(1.0)) < 1e-3);
+            r = runSpatialGIReuse(px, posDepth, surfN, geomN, mot, mat, isCloth, isFoliage, isDlssRR, isDarkShadow, false, 1, wCap, r, seed);
         } else {
             r.sampleNormalW.w = (r.samplePosLen.w > 0.0 && r.radiancePHat.w > 1e-6) ? min(r.sampleNormalW.w, wCap) : 0.0;
         }
@@ -579,9 +608,9 @@ void main() {
             }
             float lMax = preExposureLMax();
             float giCapMult = isDlssRR
-                ? (isFoliage ? 20.0 : (isCloth ? 12.0 : 14.0))
-                : (isFoliage ? 28.0 : (isCloth ? 16.0 : 20.0));
-            float giCap = min(uSettings.fireflyClamp, giCapMult * lMax);
+                ? (isFoliage ? 24.0 : (isCloth ? 24.0 : 48.0))
+                : (isFoliage ? 32.0 : (isCloth ? 28.0 : 48.0));
+            float giCap = isSky ? max(uSettings.fireflyClamp, 180.0 * lMax) : min(uSettings.fireflyClamp, giCapMult * lMax);
             float giLum = fireflyMetric(giContrib);
             if (giLum > giCap) giContrib *= (giCap / giLum);
             totalDiff += giContrib;

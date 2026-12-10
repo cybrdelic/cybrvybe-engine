@@ -44,6 +44,7 @@ private:
     void buildSingleBLAS(const VkContext& ctx, const Scene& scene, const MeshData& meshData, i32 singleMatId, GpuMeshBLAS& gpuMesh);
 
     std::vector<GpuMeshBLAS> m_meshes;
+    u32 m_syncedClearVersion = 0;
     u32 m_syncedTopologyVersion = 0;
 
     GpuBuffer m_instanceBuffer{};
@@ -57,6 +58,7 @@ private:
     bool m_tlasHasDynamic = true;
     std::size_t m_lastMeshRendererCount = 0;
     u64 m_lastTlasHash = 0;
+    u64 m_lastTlasTopoHash = 0;
     u64 m_tlasRefitTotal = 0;
     u64 m_tlasRebuildTotal = 0;
     u64 m_tlasSkipTotal = 0;

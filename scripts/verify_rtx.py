@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Aether Engine RTX Regression Suite (1-command verification gate).
+CYBRVYBE Engine RTX Regression Suite (1-command verification gate).
 Runs --self-test + key real-time scenes (Sponza DLSS-RR/SR parity, Jungle Ruins,
 Automotive Showroom) and fails immediately if FPS, shadow GI brightness, or
 temporal stability regress.
@@ -15,16 +15,32 @@ import tempfile
 import numpy as np
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE_PATH = os.path.join(REPO_ROOT, "build", "Release", "aether_engine.exe")
+
+
+def locate_exe():
+    cands = [
+        os.path.join(REPO_ROOT, "build-fast", "cybrvybe_engine.exe"),
+        os.path.join(REPO_ROOT, "build", "Release", "cybrvybe_engine.exe"),
+    ]
+    existing = [p for p in cands if os.path.exists(p)]
+    if not existing:
+        return cands[-1]
+    return max(existing, key=lambda p: os.path.getmtime(p))
+
+
+EXE_PATH = locate_exe()
 
 
 def sync_shaders():
     src = os.path.join(REPO_ROOT, "shaders")
-    dst = os.path.join(REPO_ROOT, "build", "Release", "shaders")
-    os.makedirs(dst, exist_ok=True)
+    dst_dir = os.path.join(os.path.dirname(EXE_PATH), "shaders")
+    os.makedirs(dst_dir, exist_ok=True)
     for fn in os.listdir(src):
         if fn.endswith((".comp", ".glsl", ".rgen", ".rahit", ".rmiss")):
-            shutil.copy2(os.path.join(src, fn), os.path.join(dst, fn))
+            s = os.path.join(src, fn)
+            d = os.path.join(dst_dir, fn)
+            if not os.path.exists(d) or os.path.getmtime(s) > os.path.getmtime(d):
+                shutil.copy2(s, d)
 
 
 def luma(rgb):
@@ -32,10 +48,10 @@ def luma(rgb):
 
 
 def run_scene_gate(tag, scene, dlss, frames=45, width=1920, height=1080, scale=0.60, motion="static", game_fx=False):
-    with tempfile.TemporaryDirectory(prefix="aether_rtx_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="cybrvybe_rtx_") as tmpdir:
         raw_path = os.path.join(tmpdir, f"{tag}.raw")
         cmd = [
-            EXE_PATH, "--headless", "--scene", scene, "--zorah", "--dlss", dlss,
+            EXE_PATH, "--headless", "--scene", scene, "--realtime", "--dlss", dlss,
             "--width", str(width), "--height", str(height), "--scale", f"{scale:.2f}",
             "--frames", str(frames), "--cam-motion", motion, "--record-raw", raw_path,
         ]
@@ -71,8 +87,10 @@ def run_scene_gate(tag, scene, dlss, frames=45, width=1920, height=1080, scale=0
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--no-sync", action="store_true", help="Skip copying shaders/ to build/Release/shaders/")
+    ap.add_argument("--no-sync", action="store_true", help="Skip copying shaders/ to output shaders/")
     ap.add_argument("--skip-fps", action="store_true", help="Skip strict FPS floors (useful when sharing the GPU)")
+    ap.add_argument("--legacy-raw", action="store_true", help="Use legacy 5-process .raw disk-dump path")
+    ap.add_argument("--frames", type=int, default=45, help="Measured frames per scene gate")
     args = ap.parse_args()
 
     if not os.path.exists(EXE_PATH):
@@ -81,6 +99,14 @@ def main():
 
     if not args.no_sync:
         sync_shaders()
+
+    # Fast single-process path: 1 Vulkan/NGX init, 1 Sponza load for RR+SR, zero 1.44 GB .raw disk I/O!
+    if not args.legacy_raw:
+        cmd = [EXE_PATH, "--verify-rtx", "--width", "1920", "--height", "1080", "--frames", str(args.frames)]
+        if args.skip_fps:
+            cmd.append("--skip-fps")
+        res = subprocess.run(cmd, cwd=REPO_ROOT)
+        return res.returncode
 
     print("=== 1. Running --self-test ===")
     st = subprocess.run([EXE_PATH, "--self-test"], cwd=REPO_ROOT, capture_output=True, text=True)

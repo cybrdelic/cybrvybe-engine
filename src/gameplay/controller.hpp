@@ -27,6 +27,10 @@ struct EngineActions {
     int setRenderMode = -1;   // -1 = unchanged, 0 = Reference, 1 = Real-Time
     int setUpscalerMode = -1; // -1 = unchanged, 0 = NativeTSR, 1 = DLSS_SR, 2 = DLSS_RR
     int setFrameGen = -1;     // -1 = unchanged, 0 = off, 1 = on
+    int setDrsEnabled = -1;   // -1 = unchanged, 0 = off, 1 = on
+    f32 setTargetFps = -1.0f;
+    int setReflexMode = -1;   // -1 = unchanged, 0 = Off, 1 = On, 2 = On + Boost
+    int setMaxFps = -1;       // -1 = unchanged, >= 0 = FPS cap (0 = uncapped)
     f32 setRenderScale = -1.0f;
     bool autofocus = false;
 };

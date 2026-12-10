@@ -2,6 +2,7 @@
 
 #include "gpu/vk_context.hpp"
 #include <string>
+#include <vector>
 
 namespace aether {
 
@@ -20,6 +21,7 @@ struct GpuImage {
     VkFormat format = VK_FORMAT_UNDEFINED;
     u32 width = 1;
     u32 height = 1;
+    u32 depth = 1;
     u32 mipLevels = 1;
     VkImageLayout currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
@@ -31,12 +33,15 @@ void destroyBuffer(const VkContext& ctx, GpuBuffer& buf);
 void uploadBufferStaged(const VkContext& ctx, GpuBuffer& dst, const void* data, VkDeviceSize size);
 
 GpuImage createImage2D(const VkContext& ctx, u32 width, u32 height, VkFormat format, VkImageUsageFlags usage, u32 mipLevels = 1);
+GpuImage createImage3D(const VkContext& ctx, u32 width, u32 height, u32 depth, VkFormat format, VkImageUsageFlags usage);
 void destroyImage(const VkContext& ctx, GpuImage& img);
 
 struct TextureData;
 
 GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u8* pixels, bool srgb);
 GpuImage uploadTexture(const VkContext& ctx, const TextureData& td);
+void uploadTexturesBatched(const VkContext& ctx, const std::vector<TextureData>& srcTextures,
+                           std::size_t startIndex, std::vector<GpuImage>& outImages);
 GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels);
 u16 floatToHalfBits(f32 f);
 

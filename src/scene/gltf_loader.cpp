@@ -299,11 +299,17 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         }
     }
 
+    if (hdr.texCount > 65536u || hdr.matCount > 262144u || hdr.meshCount > 262144u || hdr.entityCount > 10000000u) {
+        return false;
+    }
+
     const i32 texBase = static_cast<i32>(scene.textures().size());
     const u32 matBase = static_cast<u32>(scene.materials().size());
     const u32 meshBase = static_cast<u32>(scene.meshes().size());
 
-    // 1. Cooked textures (BC1/BC3/RGBA8 with pre-baked mip chains)
+    // Stage all deserialized data locally first so a truncated/corrupt .aether pack NEVER partially mutates scene!
+    std::vector<TextureData> tmpTextures;
+    tmpTextures.reserve(hdr.texCount);
     u64 totalTexBytes = 0;
     for (u32 i = 0; i < hdr.texCount; ++i) {
         TextureData td{};
@@ -315,27 +321,41 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         if (!ifs.read(reinterpret_cast<char*>(&td.mipLevels), sizeof(td.mipLevels))) return false;
         if (!ifs.read(reinterpret_cast<char*>(flags), sizeof(flags))) return false;
         if (!ifs.read(reinterpret_cast<char*>(&dataBytes), sizeof(dataBytes))) return false;
+        if (td.width == 0 || td.height == 0 || td.width > 16384u || td.height > 16384u ||
+            dataBytes > (256ull * 1024ull * 1024ull) || flags[1] > static_cast<u8>(TextureFormat::BC3)) {
+            return false;
+        }
         td.srgb = (flags[0] != 0);
         td.format = static_cast<TextureFormat>(flags[1]);
         td.pixels.resize(static_cast<std::size_t>(dataBytes));
         if (dataBytes > 0 && !ifs.read(reinterpret_cast<char*>(td.pixels.data()), static_cast<std::streamsize>(dataBytes))) return false;
         totalTexBytes += dataBytes;
-        scene.addTexture(std::move(td));
+        tmpTextures.push_back(std::move(td));
     }
 
     // 2. Materials (re-base local texture indices -> global scene texture indices)
+    std::vector<MaterialEntry> tmpMaterials;
+    tmpMaterials.reserve(hdr.matCount);
+    const i32 localTexLim = static_cast<i32>(hdr.texCount);
+    auto rebaseTex = [texBase, localTexLim](i32& idx) -> bool {
+        if (idx < -1 || idx >= localTexLim) return false;
+        if (idx >= 0) idx += texBase;
+        return true;
+    };
     for (u32 i = 0; i < hdr.matCount; ++i) {
         MaterialEntry entry{};
         if (!readStringBin(ifs, entry.name)) return false;
         if (!ifs.read(reinterpret_cast<char*>(&entry.gpu), sizeof(entry.gpu))) return false;
-        if (entry.gpu.albedoTex >= 0) entry.gpu.albedoTex += texBase;
-        if (entry.gpu.normalTex >= 0) entry.gpu.normalTex += texBase;
-        if (entry.gpu.mrTex >= 0) entry.gpu.mrTex += texBase;
-        if (entry.gpu.emissiveTex >= 0) entry.gpu.emissiveTex += texBase;
-        scene.addMaterial(std::move(entry));
+        if (!rebaseTex(entry.gpu.albedoTex) || !rebaseTex(entry.gpu.normalTex) ||
+            !rebaseTex(entry.gpu.mrTex) || !rebaseTex(entry.gpu.emissiveTex)) {
+            return false;
+        }
+        tmpMaterials.push_back(std::move(entry));
     }
 
     // 3. Meshes (precomputed vertices, tangents, indices, AABBs)
+    std::vector<MeshData> tmpMeshes;
+    tmpMeshes.reserve(hdr.meshCount);
     u64 totalTris = 0;
     for (u32 i = 0; i < hdr.meshCount; ++i) {
         MeshData mesh{};
@@ -347,6 +367,7 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         if (!ifs.read(reinterpret_cast<char*>(&mesh.aabbMax), sizeof(mesh.aabbMax))) return false;
         if (!ifs.read(reinterpret_cast<char*>(&vCount), sizeof(vCount))) return false;
         if (!ifs.read(reinterpret_cast<char*>(&iCount), sizeof(iCount))) return false;
+        if (vCount > 50000000u || iCount > 150000000u) return false;
         mesh.dynamic = (flags[0] != 0);
         mesh.alphaTested = (flags[1] != 0);
         mesh.vertices.resize(vCount);
@@ -354,25 +375,36 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         if (vCount > 0 && !ifs.read(reinterpret_cast<char*>(mesh.vertices.data()), static_cast<std::streamsize>(vCount * sizeof(VertexGPU)))) return false;
         if (iCount > 0 && !ifs.read(reinterpret_cast<char*>(mesh.indices.data()), static_cast<std::streamsize>(iCount * sizeof(u32)))) return false;
         totalTris += iCount / 3u;
-        scene.addMesh(std::move(mesh));
+        tmpMeshes.push_back(std::move(mesh));
     }
 
     if (hdr.version == 1u) {
-        // 4. Static Entities (v1)
+        // 4. Static Entities (v1) with validation before atomic commit
         std::vector<AetherPackEntity> ents(hdr.entityCount);
         if (hdr.entityCount > 0 && !ifs.read(reinterpret_cast<char*>(ents.data()), static_cast<std::streamsize>(hdr.entityCount * sizeof(AetherPackEntity)))) {
             return false;
         }
         for (const auto& pe : ents) {
+            if (pe.localMeshId >= hdr.meshCount || pe.localMatId >= hdr.matCount) return false;
+        }
+        if (hdr.entityCount == 0) return false;
+        for (auto& td : tmpTextures) scene.addTexture(std::move(td));
+        for (auto& mat : tmpMaterials) scene.addMaterial(std::move(mat));
+        for (auto& mesh : tmpMeshes) scene.addMesh(std::move(mesh));
+        for (const auto& pe : ents) {
             Entity e = scene.registry().create();
             scene.registry().emplace<Transform>(e, pe.tf);
             scene.registry().emplace<PrevTransform>(e, PrevTransform{pe.prevWorld});
             scene.registry().emplace<MeshRenderer>(e, MeshRenderer{
-                meshBase + pe.localMeshId, matBase + pe.localMatId, pe.castShadows != 0u, pe.visible != 0u
+                meshBase + pe.localMeshId, matBase + pe.localMatId, pe.visible != 0u, pe.castShadows != 0u
             });
         }
     } else {
         // 4. Skeletal Rig + Dynamic Entities (v2 — transform-independent canonical character/rig cache!)
+        for (auto& td : tmpTextures) scene.addTexture(std::move(td));
+        for (auto& mat : tmpMaterials) scene.addMaterial(std::move(mat));
+        for (auto& mesh : tmpMeshes) scene.addMesh(std::move(mesh));
+
         u32 hasSkel = 0;
         if (!ifs.read(reinterpret_cast<char*>(&hasSkel), sizeof(hasSkel))) return false;
         u32 unifiedSkelId = UINT32_MAX;
@@ -506,7 +538,7 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
     AETHER_INFO("glTF", "Loaded cooked .aether pack (v%u) in %.2f s (%u primitives, %llu tris, %u BLASes, %u textures [%.1f MB]) from %s",
                 hdr.version, loadSec, hdr.entityCount, static_cast<unsigned long long>(totalTris), hdr.meshCount, hdr.texCount,
                 static_cast<f64>(totalTexBytes) / (1024.0 * 1024.0), packPath.string().c_str());
-    return hdr.entityCount > 0;
+    return true;
 }
 
 static void saveCookedPack(const std::string& gltfPath, const Scene& scene,
@@ -963,6 +995,23 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 entry.gpu.transmission = 0.88f;
             }
         }
+        // Smooth untextured glTF BLEND glass (e.g. automotive windshields/windows like "Smoke grey glass"):
+        // convert to physical tinted transmissive glass instead of letting GBuffer's flat decal bypass delete the windshield!
+        if (cm.alpha_mode == cgltf_alpha_mode_blend && entry.gpu.albedoTex < 0 && entry.gpu.transmission <= 0.01f && entry.gpu.roughness < 0.28f) {
+            f32 factorA = cm.has_pbr_metallic_roughness ? cm.pbr_metallic_roughness.base_color_factor[3] : 1.0f;
+            if (factorA < 0.90f) {
+                glm::vec3 tint = glm::mix(glm::vec3(0.88f, 0.91f, 0.93f),
+                                          glm::clamp(glm::vec3(entry.gpu.baseColor) * 2.2f + glm::vec3(0.28f), glm::vec3(0.22f), glm::vec3(0.92f)),
+                                          std::clamp(factorA, 0.0f, 1.0f));
+                entry.gpu.baseColor = glm::vec4(tint, 0.0f);
+                entry.gpu.gltfAlphaMode = 1u; // OPAQUE primary hit -> real specular/clearcoat + physical glass refraction!
+                entry.gpu.gltfAlphaFactor = 1.0f;
+                entry.gpu.metallic = 0.0f;
+                entry.gpu.roughness = std::clamp(entry.gpu.roughness, 0.02f, 0.14f);
+                entry.gpu.ior = (entry.gpu.ior > 1.05f) ? entry.gpu.ior : 1.50f;
+                entry.gpu.transmission = std::clamp(1.0f - factorA * 0.55f, 0.45f, 0.92f);
+            }
+        }
         if (!authored && hasEmissive && !daytimeUnlitLamps && !cm.has_emissive_strength && lowerName.find("light_bulb") != std::string::npos) {
             entry.gpu.emissive = glm::vec4(1.0f, 0.56f, 0.20f, 35000.0f);
         }
@@ -1138,7 +1187,33 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
     setLoadProgressStatus("Building mesh geometry (" + fileLabel + ")...", std::max(0.84f, g_loadProgFraction.load(std::memory_order_relaxed)));
 
+    // Follow glTF 2.0 active scene graph (data->scene or scenes[0]) so retired/orphan nodes are skipped
+    std::vector<bool> nodeInActiveScene(data->nodes_count, false);
+    const cgltf_scene* activeScene = data->scene ? data->scene : ((data->scenes_count > 0) ? &data->scenes[0] : nullptr);
+    if (activeScene && activeScene->nodes_count > 0 && data->nodes_count > 0) {
+        std::vector<const cgltf_node*> stack;
+        stack.reserve(data->nodes_count);
+        for (cgltf_size ri = 0; ri < activeScene->nodes_count; ++ri) {
+            if (activeScene->nodes[ri]) stack.push_back(activeScene->nodes[ri]);
+        }
+        while (!stack.empty()) {
+            const cgltf_node* cur = stack.back();
+            stack.pop_back();
+            if (cur >= data->nodes && cur < data->nodes + data->nodes_count) {
+                const cgltf_size idx = static_cast<cgltf_size>(cur - data->nodes);
+                if (nodeInActiveScene[idx]) continue;
+                nodeInActiveScene[idx] = true;
+            }
+            for (cgltf_size ci = 0; ci < cur->children_count; ++ci) {
+                if (cur->children[ci]) stack.push_back(cur->children[ci]);
+            }
+        }
+    } else {
+        std::fill(nodeInActiveScene.begin(), nodeInActiveScene.end(), true);
+    }
+
     for (cgltf_size ni = 0; ni < data->nodes_count; ++ni) {
+        if (!nodeInActiveScene[ni]) continue;
         const cgltf_node* node = &data->nodes[ni];
         if (!node->mesh) continue;
 

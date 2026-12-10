@@ -128,6 +128,7 @@ public:
     void spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emissiveNits = 32000.0f);
     LightFixture spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f32 emissiveNits = 28000.0f);
     void moveLanternFixture(const LightFixture& fx, glm::vec3 newPos);
+    void clearLightFixtures();
 
     Registry& registry() { return m_registry; }
     const Registry& registry() const { return m_registry; }
@@ -139,12 +140,29 @@ public:
     const std::vector<MaterialEntry>& materials() const { return m_materials; }
 
     const std::vector<TextureData>& textures() const { return m_textures; }
+    std::vector<TextureData>& mutableTextures() { return m_textures; }
     const std::vector<EmissiveTriGPU>& emissiveTris() const { return m_emissiveTris; }
     f32 totalEmissivePower() const { return m_totalEmissivePower; }
 
     std::vector<DynamicLightGPU>& dynamicLights() { return m_dynamicLights; }
     const std::vector<DynamicLightGPU>& dynamicLights() const { return m_dynamicLights; }
     void clearDynamicLights() { m_dynamicLights.clear(); }
+
+    static constexpr u32 MAX_PARTICLE_EMITTERS = 16;
+    std::vector<ParticleEmitterGPU>& particleEmitters() { return m_particleEmitters; }
+    const std::vector<ParticleEmitterGPU>& particleEmitters() const { return m_particleEmitters; }
+    void clearParticleEmitters() { m_particleEmitters.clear(); }
+    void addParticleEmitter(glm::vec3 pos, f32 spawnRadius, glm::vec3 color, f32 nitsPower,
+                            f32 type = 0.0f, f32 riseSpeed = 1.15f, f32 spread = 0.55f,
+                            f32 sizeScale = 1.0f, f32 flameHeight = 1.0f) {
+        if (m_particleEmitters.size() >= MAX_PARTICLE_EMITTERS) return;
+        ParticleEmitterGPU em{};
+        em.posRadius = glm::vec4(pos, spawnRadius);
+        em.colorPower = glm::vec4(color, nitsPower);
+        em.params = glm::vec4(type, riseSpeed, spread, sizeScale);
+        em.extra = glm::vec4(flameHeight, 0.0f, 0.0f, 0.0f);
+        m_particleEmitters.push_back(em);
+    }
     void addPointLight(glm::vec3 pos, glm::vec3 color, f32 intensity, f32 radius = 0.12f, f32 range = 22.0f) {
         if (m_dynamicLights.size() >= MAX_DYNAMIC_LIGHTS) return;
         DynamicLightGPU dl{};
@@ -169,6 +187,7 @@ public:
     const SceneEnvironment& environment() const { return m_env; }
 
     ShowcaseSceneId activeShowcase() const { return m_activeShowcase; }
+    u32 clearVersion() const { return m_clearVersion; }
     u32 topologyVersion() const { return m_topologyVersion; }
     u32 textureVersion() const { return m_textureVersion; }
     void bumpTopologyVersion() { ++m_topologyVersion; }
@@ -207,6 +226,7 @@ private:
     f32 m_totalEmissivePower = 0.0f;
     SceneEnvironment m_env{};
     ShowcaseSceneId m_activeShowcase = ShowcaseSceneId::Courtyard;
+    u32 m_clearVersion = 1;
     u32 m_topologyVersion = 1;
     u32 m_textureVersion = 1;
     bool m_materialsDirty = true;
@@ -221,6 +241,8 @@ private:
     u32 m_sapphireGlassMat = 0;
     u32 m_amberGlassMat = 0;
     std::vector<Entity> m_projectiles;
+    std::vector<Entity> m_fixtureEntities;
+    std::vector<ParticleEmitterGPU> m_particleEmitters;
 };
 
 } // namespace aether
