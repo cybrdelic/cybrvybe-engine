@@ -161,6 +161,14 @@ target_compile_definitions(aether_deps INTERFACE
     VMA_DYNAMIC_VULKAN_FUNCTIONS=1
 )
 
+# 7. CYBR MOTION (Zero-Python Pure C++20 76-Muscle Active Ragdoll & Phase 2 Zero-Root RL)
+set(CYBR_MOTION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../cybr-motion" CACHE PATH "Path to cybr-motion library")
+if(NOT EXISTS "${CYBR_MOTION_DIR}/CMakeLists.txt")
+    message(FATAL_ERROR "cybr-motion not found at ${CYBR_MOTION_DIR}. Set -DCYBR_MOTION_DIR=<path>.")
+endif()
+set(CYBR_MOTION_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${CYBR_MOTION_DIR}" "${CMAKE_BINARY_DIR}/_deps/cybr_motion-build")
+
 # Core static library shared between CLI (aether_engine) and GUI (aether_studio)
 set(AETHER_CORE_SOURCES
     src/core/log.cpp
@@ -198,6 +206,7 @@ target_link_libraries(aether_core PUBLIC
     aether_volk
     aether_imgui
     aether_deps
+    cybr::motion
     glfw
     glslang
     SPIRV
@@ -298,4 +307,33 @@ if (AETHER_DLSS_SDK_DIR)
             "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
             "$<TARGET_FILE_DIR:aether_studio>/nvngx_dlssg.dll"
     )
+endif()
+
+# Copy MuJoCo 3.3.7 runtime DLL next to executables when discovered on Windows for turnkey zero-config execution
+if (WIN32)
+    set(AETHER_MUJOCO_DLL "")
+    foreach(_mj_cand
+        "${CYBR_MOTION_DIR}/assets/bin/mujoco.dll"
+        "${CYBR_MOTION_DIR}/third_party/mujoco/bin/mujoco.dll"
+        "$ENV{LOCALAPPDATA}/Programs/Python/Python312/Lib/site-packages/mujoco/mujoco.dll"
+        "$ENV{LOCALAPPDATA}/Programs/Python/Python311/Lib/site-packages/mujoco/mujoco.dll"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../mujoco-anatomy-parkour/.venv_gpu/Lib/site-packages/mujoco/mujoco.dll"
+    )
+        if (EXISTS "${_mj_cand}" AND NOT AETHER_MUJOCO_DLL)
+            set(AETHER_MUJOCO_DLL "${_mj_cand}")
+        endif()
+    endforeach()
+    if (AETHER_MUJOCO_DLL)
+        message(STATUS "Aether: Staging MuJoCo runtime DLL from ${AETHER_MUJOCO_DLL}")
+        add_custom_command(TARGET aether_engine POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${AETHER_MUJOCO_DLL}"
+                "$<TARGET_FILE_DIR:aether_engine>/mujoco.dll"
+        )
+        add_custom_command(TARGET aether_studio POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${AETHER_MUJOCO_DLL}"
+                "$<TARGET_FILE_DIR:aether_studio>/mujoco.dll"
+        )
+    endif()
 endif()

@@ -205,7 +205,8 @@ public:
     bool runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings, u32 frames);
     bool recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                            u32 frames, const std::string& outRawPath,
-                           const std::string& camMotionMode = "default");
+                           const std::string& camMotionMode = "default",
+                           const std::string& courseConfigPath = "");
 
     bool captureOutputPNG(const std::string& outPngPath);
 

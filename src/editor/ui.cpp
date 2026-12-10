@@ -66,6 +66,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
     struct SceneOpt { const char* label; ShowcaseSceneId id; };
     const SceneOpt sceneOpts[] = {
         {"Full-Fledged Sponza",  ShowcaseSceneId::Sponza},
+        {"Motion Sandbox",       ShowcaseSceneId::MotionSandbox},
         {"Jungle Ruins",         ShowcaseSceneId::JungleRuins},
         {"Spectrocity Gems",     ShowcaseSceneId::SpectrocityGems},
         {"Firearms Studio",      ShowcaseSceneId::FirearmsStudio},
@@ -125,19 +126,24 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
 
     if (controller.character.active) {
         bool ragOn = controller.character.useActiveRagdoll;
-        if (ImGui::Checkbox("76-Muscle Active Ragdoll [T]", &ragOn)) {
+        if (ImGui::Checkbox("cybr::motion Active Ragdoll [T]", &ragOn)) {
             CharacterInput ci{};
             ci.toggleRagdoll = true;
             controller.character.step(scene, physics, camera, ci, 1.0f / 60.0f);
         }
         if (controller.character.isRagdollRunning()) {
+            ImGui::Checkbox("Phase 2 Zero-Root RL (0N/0Nm) [Z]", &controller.character.useZeroRootPolicy);
+            ImGui::Checkbox("Combat Strafe-Lock [Q]", &controller.character.strafeLock);
             const auto tel = controller.character.ragdollTelemetry();
+            ImGui::TextDisabled("%s | %.2f ms/step",
+                controller.character.isNativeMotionCpp() ? "NativeCpp 0-Python (MuJoCo 3.3.7)" : "Python IPC",
+                controller.character.motionLastStepMs());
             ImGui::TextColored(ImVec4(0.45f, 0.96f, 0.72f, 1.0f), "State: %s", tel.phaseLabel.c_str());
-            ImGui::Text("Bal: %3.0f%% | GRF: %3.0fN | Str: %.2f | Frac: %d",
-                        tel.balanceIntegrity * 100.0f, tel.totalGrfN, tel.peakStress, tel.fractureCount);
+            ImGui::Text("Bal: %3.0f%% | Mus: %2.0f%% | GRF: %3.0fN | Frac: %d",
+                        tel.balanceIntegrity * 100.0f, tel.muscleTorqueShare * 100.0f, tel.totalGrfN, tel.fractureCount);
             const f32 thirdW = (fullW - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
             if (ImGui::Button("Shove [J]", ImVec2(thirdW, 24.0f))) {
-                controller.character.triggerShove(620.0f);
+                controller.character.triggerShove(0.0f);
             }
             ImGui::SameLine();
             if (ImGui::Button("KO [K]", ImVec2(thirdW, 24.0f))) {
@@ -250,8 +256,10 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         const char* viewStr = controller.character.firstPerson ? "1st-Person" : "3rd-Person";
         if (controller.character.isRagdollRunning()) {
             const auto tel = controller.character.ragdollTelemetry();
-            ImGui::Text("[%s | %s | Bal %.0f%% | GRF %.0fN | Str %.2f]  WASD Move | Shift Sprint | Space Jump | J Shove | K Knockdown | T Ragdoll | V View | LMB Orb | Tab Exit",
-                controller.character.stateLabel(), viewStr, tel.balanceIntegrity * 100.0f, tel.totalGrfN, tel.peakStress);
+            ImGui::Text("[%s | %s%s | Mus %.0f%% | GRF %.0fN]  WASD Move | Shift Sprint | Space Jump | Ctrl/C Slide | Q Strafe | Z Zero-Root | J Shove | K KO | V View | Tab Exit",
+                controller.character.stateLabel(), viewStr,
+                controller.character.strafeLock ? " Strafe" : "",
+                tel.muscleTorqueShare * 100.0f, tel.totalGrfN);
         } else {
             ImGui::Text("[%s | %s]  WASD Move | Shift Sprint | Space Jump | E Wave | T Ragdoll | F Flashlight | V View | LMB Throw | Tab Exit",
                 controller.character.stateLabel(), viewStr);

@@ -1032,5 +1032,562 @@ void Scene::buildAutomotiveShowroom() {
     }
 }
 
+void Scene::buildMotionSandbox() {
+    // Dark Cyber-Architectural Motion & Parkour Sandbox (glossy obsidian grids, glowing neon trims & blue-hour rim light!)
+    m_env.sunDir           = glm::normalize(glm::vec3(-0.48f, 0.36f, 0.80f));
+    m_env.sunIntensity     = 19000.0f;
+    m_env.sunColor         = glm::vec3(0.76f, 0.86f, 1.00f);
+    m_env.skyTurbidity     = 1.65f;
+    m_env.skyExposure      = 0.22f;
+    m_env.fogDensity       = 0.0038f;
+    m_env.fogHeightFalloff = 0.075f;
+    m_env.godRayStrength   = 0.45f;
+    m_env.hgG              = 0.72f;
+    m_env.exposureEV100    = 11.45f;
+
+    m_env.defaultCamPos      = glm::vec3(-10.5f, 6.2f, 11.5f);
+    m_env.defaultOrbitTarget = glm::vec3(11.5f, 1.2f, -1.0f);
+    m_env.defaultFocalMm     = 32.0f;
+    m_env.defaultFStop       = 5.6f;
+    m_env.defaultShutterInv  = 125.0f;
+    m_env.defaultISO         = 100.0f;
+    m_env.defaultExpComp     = 0.0f;
+    m_env.defaultFocusDist   = 22.0f;
+
+    // 1. Procedural 512x512 sRGB Dark Cyber-Architectural 1-Meter Grid Textures
+    //    Features: dark obsidian/carbon diagonal micro-weave, recessed 1m tile bevel, luminous major gridlines with soft bloom halo,
+    //    precision corner L-brackets, dashed 0.5m engineering reticles, and optional directional speed chevrons!
+    auto makeCyberGridTex = [&](const std::string& name,
+                                glm::vec3 baseA, glm::vec3 baseB,
+                                glm::vec3 lineCore, glm::vec3 lineHalo,
+                                glm::vec3 subLine, bool addChevrons = false) -> i32 {
+        constexpr u32 S = 512;
+        TextureData tex{};
+        tex.name = name;
+        tex.width = S;
+        tex.height = S;
+        tex.mipLevels = 1;
+        tex.srgb = true;
+        tex.format = TextureFormat::RGBA8;
+        tex.pixels.resize(static_cast<std::size_t>(S) * S * 4u);
+        auto toByte = [](f32 v) -> u8 {
+            return static_cast<u8>(std::clamp(std::round(v * 255.0f), 0.0f, 255.0f));
+        };
+        for (u32 y = 0; y < S; ++y) {
+            for (u32 x = 0; x < S; ++x) {
+                bool qX = (x >= S / 2);
+                bool qY = (y >= S / 2);
+                glm::vec3 c = (qX ^ qY) ? baseB : baseA;
+
+                // Subtle diagonal carbon-fiber micro-weave (8px pitch)
+                u32 weave = ((x + y) / 4u) & 1u;
+                c *= (weave ? 1.055f : 0.945f);
+
+                // Subtle architectural bevel shading toward tile interior (gives dark panels depth!)
+                u32 bdx = std::min(x, S - 1 - x);
+                u32 bdy = std::min(y, S - 1 - y);
+                u32 edgeD = std::min(bdx, bdy);
+                f32 bevelShade = 0.84f + 0.16f * std::clamp(static_cast<f32>(edgeD) / 44.0f, 0.0f, 1.0f);
+                c *= bevelShade;
+
+                // Quarter-meter (0.25m) ultra-fine engineering hairlines
+                const u32 modQ = S / 4;
+                u32 qdx = std::min(x % modQ, modQ - (x % modQ));
+                u32 qdy = std::min(y % modQ, modQ - (y % modQ));
+                if (qdx == 0 || qdy == 0) {
+                    c = glm::mix(c, subLine, 0.34f);
+                }
+
+                // Half-meter (0.5m) dashed technical reticle line
+                u32 hdx = (x > S / 2) ? (x - S / 2) : (S / 2 - x);
+                u32 hdy = (y > S / 2) ? (y - S / 2) : (S / 2 - y);
+                bool dashX = ((x / 16u) & 1u) == 0u;
+                bool dashY = ((y / 16u) & 1u) == 0u;
+                if ((hdx <= 1 && dashY) || (hdy <= 1 && dashX)) {
+                    c = glm::mix(c, subLine, 0.78f);
+                }
+                // Precision center '+' reticle dot at (0.5m, 0.5m)
+                if ((hdx <= 12 && hdy <= 1) || (hdy <= 12 && hdx <= 1)) {
+                    c = glm::mix(c, lineCore, 0.55f);
+                }
+
+                // Optional directional cyber speed-chevrons (for ramps & high-speed slide zones!)
+                if (addChevrons) {
+                    int dyC = std::abs(static_cast<int>(y) - static_cast<int>(S / 2));
+                    int chevPhase = (static_cast<int>(x) + dyC) % 128;
+                    if (chevPhase < 14 && edgeD > 24 && dyC < 185) {
+                        f32 chevFade = 1.0f - std::abs(static_cast<f32>(chevPhase) - 7.0f) / 7.5f;
+                        c = glm::mix(c, lineCore, 0.42f * chevFade);
+                    }
+                }
+
+                // Soft glowing halo bleed around the 1.0m major grid border (12px exponential glow!)
+                if (edgeD <= 14) {
+                    f32 glow = std::exp(-static_cast<f32>(edgeD) * 0.24f);
+                    c = glm::mix(c, lineHalo, std::clamp(glow * 0.85f, 0.0f, 0.85f));
+                }
+                // Razor-sharp luminous 1.0m major border core
+                if (edgeD <= 3) {
+                    c = lineCore;
+                } else if (edgeD == 4) {
+                    c = glm::mix(c, lineCore, 0.65f);
+                }
+
+                // Crisp precision chamfered L-corner registration brackets at every 1.0m intersection!
+                if ((bdx <= 28 && bdy >= 8 && bdy <= 11) || (bdy <= 28 && bdx >= 8 && bdx <= 11)) {
+                    c = glm::mix(c, lineCore, 0.72f);
+                }
+
+                const std::size_t idx = (static_cast<std::size_t>(y) * S + x) * 4u;
+                tex.pixels[idx + 0] = toByte(c.r);
+                tex.pixels[idx + 1] = toByte(c.g);
+                tex.pixels[idx + 2] = toByte(c.b);
+                tex.pixels[idx + 3] = 255u;
+            }
+        }
+        return addTexture(std::move(tex));
+    };
+
+    auto makeCyberHazardTex = [&]() -> i32 {
+        constexpr u32 S = 512;
+        TextureData tex{};
+        tex.name = "CyberHazardStripe";
+        tex.width = S;
+        tex.height = S;
+        tex.mipLevels = 1;
+        tex.srgb = true;
+        tex.format = TextureFormat::RGBA8;
+        tex.pixels.resize(static_cast<std::size_t>(S) * S * 4u);
+        for (u32 y = 0; y < S; ++y) {
+            for (u32 x = 0; x < S; ++x) {
+                u32 band = ((x + y) / 48u) & 1u;
+                bool border = (y < 14 || y > S - 15);
+                u8 r = border ? 14u : (band ? 255u : 18u);
+                u8 g = border ? 16u : (band ? 156u : 20u);
+                u8 b = border ? 20u : (band ?  18u : 25u);
+                const std::size_t idx = (static_cast<std::size_t>(y) * S + x) * 4u;
+                tex.pixels[idx + 0] = r;
+                tex.pixels[idx + 1] = g;
+                tex.pixels[idx + 2] = b;
+                tex.pixels[idx + 3] = 255u;
+            }
+        }
+        return addTexture(std::move(tex));
+    };
+
+    // High-contrast dark obsidian & glowing cyber-accent grid textures
+    i32 floorTex   = makeCyberGridTex("CyberFloorGrid",   {0.105f, 0.125f, 0.158f}, {0.082f, 0.098f, 0.128f}, {0.26f, 0.84f, 0.96f}, {0.10f, 0.42f, 0.56f}, {0.20f, 0.36f, 0.46f}, false);
+    i32 wallTex    = makeCyberGridTex("CyberWallGrid",    {0.115f, 0.135f, 0.168f}, {0.092f, 0.110f, 0.140f}, {0.32f, 0.52f, 0.66f}, {0.14f, 0.26f, 0.36f}, {0.20f, 0.28f, 0.36f}, false);
+    i32 orangeTex  = makeCyberGridTex("CyberAmberGrid",   {0.200f, 0.105f, 0.062f}, {0.155f, 0.080f, 0.048f}, {1.00f, 0.58f, 0.14f}, {0.70f, 0.28f, 0.05f}, {0.55f, 0.30f, 0.14f}, true);
+    i32 cyanTex    = makeCyberGridTex("CyberCyanGrid",    {0.068f, 0.165f, 0.230f}, {0.052f, 0.132f, 0.188f}, {0.24f, 0.94f, 1.00f}, {0.08f, 0.52f, 0.68f}, {0.16f, 0.46f, 0.58f}, true);
+    i32 limeTex    = makeCyberGridTex("CyberEmeraldGrid", {0.065f, 0.175f, 0.125f}, {0.050f, 0.140f, 0.098f}, {0.22f, 0.98f, 0.58f}, {0.08f, 0.50f, 0.28f}, {0.14f, 0.44f, 0.30f}, false);
+    i32 darkTex    = makeCyberGridTex("CyberCarbonGrid",  {0.085f, 0.098f, 0.118f}, {0.068f, 0.078f, 0.096f}, {0.28f, 0.36f, 0.44f}, {0.14f, 0.19f, 0.24f}, {0.18f, 0.22f, 0.28f}, false);
+    i32 hazardTex  = makeCyberHazardTex();
+
+    auto makeTexturedCyberMat = [&](const std::string& name, i32 texId, f32 roughness, f32 clearcoat = 0.0f, f32 coatRough = 0.12f) -> u32 {
+        MaterialEntry m = materials::makeMatte(name, {1.0f, 1.0f, 1.0f}, roughness);
+        m.gpu.albedoTex = texId;
+        m.gpu.clearcoat = clearcoat;
+        m.gpu.clearcoatRoughness = coatRough;
+        return addMaterial(std::move(m));
+    };
+
+    // Satin-glossy clearcoat obsidian floor & cyber obstacle materials (rich velvety neon reflections + high FPS!)
+    u32 floorMat       = makeTexturedCyberMat("CyberSandboxFloor",  floorTex,  0.30f, 0.48f, 0.18f);
+    u32 wallMat        = makeTexturedCyberMat("CyberSandboxWall",   wallTex,   0.52f, 0.18f, 0.22f);
+    u32 orangeMat      = makeTexturedCyberMat("CyberSandboxAmber",  orangeTex, 0.32f, 0.48f, 0.10f);
+    u32 cyanMat        = makeTexturedCyberMat("CyberSandboxCyan",   cyanTex,   0.30f, 0.52f, 0.10f);
+    u32 limeMat        = makeTexturedCyberMat("CyberSandboxEmerald",limeTex,   0.34f, 0.42f, 0.12f);
+    u32 darkMat        = makeTexturedCyberMat("CyberSandboxCarbon", darkTex,   0.38f, 0.35f, 0.14f);
+    u32 hazardMat      = makeTexturedCyberMat("CyberSandboxHazard", hazardTex, 0.34f, 0.32f, 0.12f);
+    u32 trackCyanMat   = addMaterial(materials::makeClearcoat("CyberTrackBand", {0.035f, 0.16f, 0.24f}, 0.22f, 0.78f, 0.08f));
+    u32 laneLineMat    = addMaterial(materials::makeEmissive("CyberLaneLED",    {0.18f, 0.85f, 1.00f}, 3600.0f));
+    u32 metalTrimMat   = addMaterial(materials::makeMetal("DarkAnodizedSteel",  {0.22f, 0.25f, 0.30f}, 0.22f, ProceduralMaterialType::BrushedMetal, 2.8f, 0.22f));
+    u32 cyanBeaconMat  = addMaterial(materials::makeEmissive("CyberCyanLED",    {0.08f, 0.90f, 1.00f}, 11500.0f));
+    u32 orangeGlowMat  = addMaterial(materials::makeEmissive("CyberAmberLED",   {1.00f, 0.46f, 0.06f}, 12000.0f));
+    u32 emeraldGlowMat = addMaterial(materials::makeEmissive("CyberEmeraldLED", {0.10f, 1.00f, 0.52f}, 9500.0f));
+    u32 stadiumSoftMat = addMaterial(materials::makeEmissive("ArenaTrussLight", {0.90f, 0.95f, 1.00f}, 15500.0f));
+
+    // 2. Custom World-Meter UV-Tiled Geometry Builders (1 UV unit == exact 1.0m on every face!)
+    auto makeMeterBoxMesh = [&](const std::string& name, glm::vec3 halfExtents) -> u32 {
+        MeshData md;
+        md.name = name;
+        const f32 hx = halfExtents.x, hy = halfExtents.y, hz = halfExtents.z;
+        const f32 sx = hx * 2.0f, sy = hy * 2.0f, sz = hz * 2.0f;
+        auto addQuad = [&](glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3,
+                           glm::vec3 n, glm::vec3 t, f32 uMax, f32 vMax) {
+            u32 base = static_cast<u32>(md.vertices.size());
+            VertexGPU v0{}; v0.position = p0; v0.normal = n; v0.tangent = glm::vec4(t, 1.0f); v0.u = 0.0f; v0.v = 0.0f;
+            VertexGPU v1{}; v1.position = p1; v1.normal = n; v1.tangent = glm::vec4(t, 1.0f); v1.u = uMax; v1.v = 0.0f;
+            VertexGPU v2{}; v2.position = p2; v2.normal = n; v2.tangent = glm::vec4(t, 1.0f); v2.u = uMax; v2.v = vMax;
+            VertexGPU v3{}; v3.position = p3; v3.normal = n; v3.tangent = glm::vec4(t, 1.0f); v3.u = 0.0f; v3.v = vMax;
+            md.vertices.push_back(v0);
+            md.vertices.push_back(v1);
+            md.vertices.push_back(v2);
+            md.vertices.push_back(v3);
+            md.indices.push_back(base + 0); md.indices.push_back(base + 1); md.indices.push_back(base + 2);
+            md.indices.push_back(base + 0); md.indices.push_back(base + 2); md.indices.push_back(base + 3);
+        };
+        addQuad({-hx,  hy, -hz}, {-hx,  hy,  hz}, { hx,  hy,  hz}, { hx,  hy, -hz}, { 0,  1,  0}, { 1, 0,  0}, sz, sx);
+        addQuad({-hx, -hy,  hz}, {-hx, -hy, -hz}, { hx, -hy, -hz}, { hx, -hy,  hz}, { 0, -1,  0}, { 1, 0,  0}, sz, sx);
+        addQuad({ hx, -hy,  hz}, { hx, -hy, -hz}, { hx,  hy, -hz}, { hx,  hy,  hz}, { 1,  0,  0}, { 0, 0, -1}, sz, sy);
+        addQuad({-hx, -hy, -hz}, {-hx, -hy,  hz}, {-hx,  hy,  hz}, {-hx,  hy, -hz}, {-1,  0,  0}, { 0, 0,  1}, sz, sy);
+        addQuad({-hx, -hy,  hz}, { hx, -hy,  hz}, { hx,  hy,  hz}, {-hx,  hy,  hz}, { 0,  0,  1}, { 1, 0,  0}, sx, sy);
+        addQuad({ hx, -hy, -hz}, {-hx, -hy, -hz}, {-hx,  hy, -hz}, { hx,  hy, -hz}, { 0,  0, -1}, {-1, 0,  0}, sx, sy);
+        computeBounds(md);
+        return addMesh(std::move(md));
+    };
+
+    // Wedge ramp: base from x=0..lenX, y=0..heightY, z=-widthZ/2..+widthZ/2 (climbs smoothly along +X!)
+    auto makeWedgeRampMesh = [&](const std::string& name, f32 lenX, f32 heightY, f32 widthZ) -> u32 {
+        MeshData md;
+        md.name = name;
+        const f32 hz = widthZ * 0.5f;
+        const f32 slopeLen = std::hypot(lenX, heightY);
+        const glm::vec3 nSlope = glm::normalize(glm::vec3(-heightY, lenX, 0.0f));
+        const glm::vec3 tSlope = glm::normalize(glm::vec3(lenX, heightY, 0.0f));
+        auto addQuad = [&](glm::vec3 p0, glm::vec3 p1, glm::vec3 p2, glm::vec3 p3,
+                           glm::vec3 n, glm::vec3 t, f32 uMax, f32 vMax) {
+            u32 base = static_cast<u32>(md.vertices.size());
+            VertexGPU v0{}; v0.position = p0; v0.normal = n; v0.tangent = glm::vec4(t, 1.0f); v0.u = 0.0f; v0.v = 0.0f;
+            VertexGPU v1{}; v1.position = p1; v1.normal = n; v1.tangent = glm::vec4(t, 1.0f); v1.u = uMax; v1.v = 0.0f;
+            VertexGPU v2{}; v2.position = p2; v2.normal = n; v2.tangent = glm::vec4(t, 1.0f); v2.u = uMax; v2.v = vMax;
+            VertexGPU v3{}; v3.position = p3; v3.normal = n; v3.tangent = glm::vec4(t, 1.0f); v3.u = 0.0f; v3.v = vMax;
+            md.vertices.push_back(v0); md.vertices.push_back(v1); md.vertices.push_back(v2); md.vertices.push_back(v3);
+            md.indices.push_back(base + 0); md.indices.push_back(base + 1); md.indices.push_back(base + 2);
+            md.indices.push_back(base + 0); md.indices.push_back(base + 2); md.indices.push_back(base + 3);
+        };
+        auto addTri = [&](glm::vec3 p0, glm::vec3 p1, glm::vec3 p2,
+                          glm::vec3 n, glm::vec3 t, glm::vec2 uv0, glm::vec2 uv1, glm::vec2 uv2) {
+            u32 base = static_cast<u32>(md.vertices.size());
+            VertexGPU v0{}; v0.position = p0; v0.normal = n; v0.tangent = glm::vec4(t, 1.0f); v0.u = uv0.x; v0.v = uv0.y;
+            VertexGPU v1{}; v1.position = p1; v1.normal = n; v1.tangent = glm::vec4(t, 1.0f); v1.u = uv1.x; v1.v = uv1.y;
+            VertexGPU v2{}; v2.position = p2; v2.normal = n; v2.tangent = glm::vec4(t, 1.0f); v2.u = uv2.x; v2.v = uv2.y;
+            md.vertices.push_back(v0); md.vertices.push_back(v1); md.vertices.push_back(v2);
+            md.indices.push_back(base + 0); md.indices.push_back(base + 1); md.indices.push_back(base + 2);
+        };
+        addQuad({0.0f, 0.0f,  hz}, {lenX, heightY,  hz}, {lenX, heightY, -hz}, {0.0f, 0.0f, -hz}, nSlope, tSlope, slopeLen, widthZ);
+        addQuad({lenX, 0.0f,  hz}, {lenX, 0.0f, -hz}, {lenX, heightY, -hz}, {lenX, heightY,  hz}, {1, 0, 0}, {0, 0, -1}, widthZ, heightY);
+        addQuad({0.0f, 0.0f, -hz}, {lenX, 0.0f, -hz}, {lenX, 0.0f,  hz}, {0.0f, 0.0f,  hz}, {0, -1, 0}, {1, 0, 0}, lenX, widthZ);
+        addTri({0.0f, 0.0f,  hz}, {lenX, 0.0f,  hz}, {lenX, heightY,  hz}, {0, 0,  1}, { 1, 0, 0}, {0, 0}, {lenX, 0}, {lenX, heightY});
+        addTri({lenX, 0.0f, -hz}, {0.0f, 0.0f, -hz}, {lenX, heightY, -hz}, {0, 0, -1}, {-1, 0, 0}, {0, 0}, {lenX, 0}, {0, heightY});
+        computeBounds(md);
+        return addMesh(std::move(md));
+    };
+
+    // Flat floor ring (for the glowing Cyber Circle-Run Track Plaza)
+    auto makeFloorRingMesh = [&](const std::string& name, f32 innerR, f32 outerR, u32 segs) -> u32 {
+        MeshData md;
+        md.name = name;
+        for (u32 i = 0; i <= segs; ++i) {
+            f32 a = (static_cast<f32>(i) / static_cast<f32>(segs)) * glm::two_pi<f32>();
+            f32 ca = std::cos(a), sa = std::sin(a);
+            VertexGPU vi{}; vi.position = {innerR * ca, 0.0f, innerR * sa}; vi.normal = {0, 1, 0}; vi.tangent = {1, 0, 0, 1}; vi.u = 0.0f; vi.v = a * innerR;
+            VertexGPU vo{}; vo.position = {outerR * ca, 0.0f, outerR * sa}; vo.normal = {0, 1, 0}; vo.tangent = {1, 0, 0, 1}; vo.u = 1.0f; vo.v = a * outerR;
+            md.vertices.push_back(vi);
+            md.vertices.push_back(vo);
+        }
+        for (u32 i = 0; i < segs; ++i) {
+            u32 b = i * 2u;
+            md.indices.push_back(b + 0); md.indices.push_back(b + 2); md.indices.push_back(b + 3);
+            md.indices.push_back(b + 0); md.indices.push_back(b + 3); md.indices.push_back(b + 1);
+        }
+        computeBounds(md);
+        return addMesh(std::move(md));
+    };
+
+    auto placeStatic = [&](u32 mesh, u32 mat, glm::vec3 pos, glm::vec3 rotDeg = {0,0,0}, glm::vec3 scl = {1,1,1}, bool castShadow = true) -> Entity {
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = pos;
+        tf.rotation = glm::quat(glm::radians(rotDeg));
+        tf.scale = scl;
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mesh, mat, true, castShadow});
+        return e;
+    };
+
+    auto placeBoxBottom = [&](const std::string& name, u32 mat, glm::vec3 bottomCenter, glm::vec3 fullSize, bool castShadow = true) -> Entity {
+        u32 m = makeMeterBoxMesh(name, fullSize * 0.5f);
+        return placeStatic(m, mat, bottomCenter + glm::vec3(0.0f, fullSize.y * 0.5f, 0.0f), {0,0,0}, {1,1,1}, castShadow);
+    };
+
+    // 3. Glossy Obsidian Cyber-Grid Arena Floor (144m x 38m Mega Parkour Gauntlet!) + Physics Floor Plane
+    placeBoxBottom("ArenaFloor", floorMat, {54.0f, -0.25f, 0.0f}, {144.0f, 0.25f, 38.0f});
+    {
+        Entity physFloor = m_registry.create();
+        m_registry.emplace<Transform>(physFloor, Transform{});
+        Collider col{}; col.shape = ColliderShape::Plane; col.planeNormal = {0, 1, 0}; col.planeOffset = 0.0f;
+        m_registry.emplace<Collider>(physFloor, col);
+        RigidBody rb{}; rb.isStatic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+        m_registry.emplace<RigidBody>(physFloor, rb);
+    }
+
+    // Perimeter Dark Titanium Retaining Walls + Architectural Pilasters + Continuous Glowing Cyan & Amber Horizon Strips!
+    placeBoxBottom("WallNorth", wallMat, { 54.0f, 0.0f, -19.0f}, {144.6f, 4.2f, 0.6f});
+    placeBoxBottom("WallSouth", wallMat, { 54.0f, 0.0f,  19.0f}, {144.6f, 4.2f, 0.6f});
+    placeBoxBottom("WallWest",  wallMat, {-18.0f, 0.0f,   0.0f}, {  0.6f, 4.2f, 38.6f});
+    placeBoxBottom("WallEast",  wallMat, {126.0f, 0.0f,   0.0f}, {  0.6f, 4.2f, 38.6f});
+    placeBoxBottom("CapNorth",  metalTrimMat, { 54.0f, 4.2f, -19.0f}, {144.8f, 0.20f, 0.78f});
+    placeBoxBottom("CapSouth",  metalTrimMat, { 54.0f, 4.2f,  19.0f}, {144.8f, 0.20f, 0.78f});
+    placeBoxBottom("CapWest",   metalTrimMat, {-18.0f, 4.2f,   0.0f}, {  0.78f, 0.20f, 38.8f});
+    placeBoxBottom("CapEast",   metalTrimMat, {126.0f, 4.2f,   0.0f}, {  0.78f, 0.20f, 38.8f});
+
+    // Architectural wall pilasters every 8m for dramatic parallax & shadow relief across the full 144m hall
+    for (int i = 0; i < 18; ++i) {
+        f32 px = -14.0f + static_cast<f32>(i) * 8.0f;
+        placeBoxBottom("PilasterN_" + std::to_string(i), darkMat, {px, 0.0f, -18.55f}, {0.65f, 4.2f, 0.45f});
+        placeBoxBottom("PilasterS_" + std::to_string(i), darkMat, {px, 0.0f,  18.55f}, {0.65f, 4.2f, 0.45f});
+    }
+    // Glowing electric-cyan lower horizon strips + molten-amber upper perimeter accent ribbons
+    placeBoxBottom("WallCyanN",  cyanBeaconMat, { 54.0f, 0.16f, -18.67f}, {143.0f, 0.07f, 0.05f}, false);
+    placeBoxBottom("WallCyanS",  cyanBeaconMat, { 54.0f, 0.16f,  18.67f}, {143.0f, 0.07f, 0.05f}, false);
+    placeBoxBottom("WallCyanE",  cyanBeaconMat, {125.67f, 0.16f,  0.0f},  {  0.05f, 0.07f, 37.0f}, false);
+    placeBoxBottom("WallCyanW",  cyanBeaconMat, {-17.67f, 0.16f,  0.0f},  {  0.05f, 0.07f, 37.0f}, false);
+    placeBoxBottom("WallAmberN", orangeGlowMat, { 54.0f, 2.55f, -18.67f}, {143.0f, 0.09f, 0.05f}, false);
+    placeBoxBottom("WallAmberS", orangeGlowMat, { 54.0f, 2.55f,  18.67f}, {143.0f, 0.09f, 0.05f}, false);
+    placeBoxBottom("WallAmberE", orangeGlowMat, {125.67f, 2.55f,  0.0f},  {  0.05f, 0.09f, 37.0f}, false);
+
+    // Overhead Cyber-Lab Architectural Light-Truss Gantries (15 sleek overhead studio rigs across the 120m gauntlet!)
+    u32 softPanelMesh = addMesh(procedural::createSubdividedPlane(1.0f, 1.0f, 1, 1, false));
+    for (int g = 0; g < 15; ++g) {
+        f32 gx = -2.0f + static_cast<f32>(g) * 8.6f;
+        placeBoxBottom("TrussBeam_" + std::to_string(g), metalTrimMat, {gx, 6.45f,  0.0f}, {0.42f, 0.28f, 18.8f});
+        placeBoxBottom("TrussLegN_" + std::to_string(g), darkMat,      {gx, 0.0f, -9.2f}, {0.38f, 6.50f, 0.38f});
+        placeBoxBottom("TrussLegS_" + std::to_string(g), darkMat,      {gx, 0.0f,  9.2f}, {0.38f, 6.50f, 0.38f});
+        placeStatic(softPanelMesh, stadiumSoftMat, {gx, 6.43f, 0.0f}, {180.0f, 0.0f, 0.0f}, {0.95f, 1.0f, 12.0f}, false);
+    }
+
+    // 4. ZONE 1: Glowing Cyber Circle-Run Track Plaza — North Side Plaza at (1.5, 0, -6.2) with R = 3.00m
+    const glm::vec3 circleCenter(1.5f, 0.0f, -6.2f);
+    u32 trackOuterRing = makeFloorRingMesh("CircleTrackBand",  2.42f, 3.56f, 72);
+    u32 trackLedOuter  = makeFloorRingMesh("CircleLedOuter",   3.56f, 3.66f, 72);
+    u32 trackLedInner  = makeFloorRingMesh("CircleLedInner",   2.32f, 2.42f, 72);
+    u32 trackCenterLine= makeFloorRingMesh("CircleTrackLine",  2.96f, 3.04f, 72);
+    u32 trackInnerAmber= makeFloorRingMesh("CircleAmberRing",  0.74f, 0.86f, 48);
+    placeStatic(trackOuterRing,  trackCyanMat,  circleCenter + glm::vec3(0.0f, 0.004f, 0.0f));
+    placeStatic(trackLedOuter,   cyanBeaconMat, circleCenter + glm::vec3(0.0f, 0.006f, 0.0f), {0,0,0}, {1,1,1}, false);
+    placeStatic(trackLedInner,   cyanBeaconMat, circleCenter + glm::vec3(0.0f, 0.006f, 0.0f), {0,0,0}, {1,1,1}, false);
+    placeStatic(trackCenterLine, laneLineMat,   circleCenter + glm::vec3(0.0f, 0.006f, 0.0f), {0,0,0}, {1,1,1}, false);
+    placeStatic(trackInnerAmber, orangeGlowMat, circleCenter + glm::vec3(0.0f, 0.006f, 0.0f), {0,0,0}, {1,1,1}, false);
+
+    u32 pylonCol = addMesh(procedural::createFlutedColumn(0.30f, 1.55f, 16, 48, 4));
+    u32 beaconOrb= addMesh(procedural::createUVSphere(0.20f, 24, 16));
+    placeBoxBottom("CirclePylonBase",   darkMat,       circleCenter, {1.05f, 0.20f, 1.05f});
+    placeStatic(pylonCol,               metalTrimMat,  circleCenter + glm::vec3(0.0f, 0.20f, 0.0f));
+    placeBoxBottom("CirclePylonCollar", cyanBeaconMat, circleCenter + glm::vec3(0.0f, 1.52f, 0.0f), {0.76f, 0.10f, 0.76f}, false);
+    placeStatic(beaconOrb,              cyanBeaconMat, circleCenter + glm::vec3(0.0f, 1.94f, 0.0f), {0,0,0}, {1,1,1}, false);
+
+    // Glowing emerald Start Pad + continuous electric-cyan mega-gauntlet lane rails (x = -2 -> 118m!)
+    placeBoxBottom("StartPad",     limeMat,        {-3.0f, 0.0f,  0.0f},  {2.2f, 0.008f, 3.2f});
+    placeBoxBottom("StartPadLedW", emeraldGlowMat, {-4.12f, 0.0f, 0.0f},  {0.08f, 0.014f, 3.24f}, false);
+    placeBoxBottom("StartPadLedE", emeraldGlowMat, {-1.88f, 0.0f, 0.0f},  {0.08f, 0.014f, 3.24f}, false);
+    placeBoxBottom("LaneStripeN1", laneLineMat,    { 9.5f, 0.0f, -1.92f}, {22.8f, 0.008f, 0.09f}, false);
+    placeBoxBottom("LaneStripeS1", laneLineMat,    { 9.5f, 0.0f,  1.92f}, {22.8f, 0.008f, 0.09f}, false);
+    placeBoxBottom("LaneStripeN2", laneLineMat,    {76.5f, 0.0f, -1.92f}, {78.0f, 0.008f, 0.09f}, false);
+    placeBoxBottom("LaneStripeS2", laneLineMat,    {76.5f, 0.0f,  1.92f}, {78.0f, 0.008f, 0.09f}, false);
+
+    // Reusable Mega-Gauntlet obstacle builders (exact calibrated 0.0 N / 0.0 Nm physical geometry!)
+    auto placeHurdle = [&](const std::string& tag, f32 hx, f32 totalH = 0.50f, f32 baseY = 0.0f) {
+        const f32 bodyH = std::max(0.20f, totalH - 0.04f);
+        placeBoxBottom(tag + "_Bar",   cyanMat,       {hx, baseY, 0.0f},              {0.24f, bodyH, 3.20f});
+        placeBoxBottom(tag + "_Trim",  hazardMat,     {hx, baseY + bodyH, 0.0f},      {0.26f, 0.04f, 3.22f});
+        placeBoxBottom(tag + "_LedW",  cyanBeaconMat, {hx - 0.14f, baseY + bodyH - 0.12f, 0.0f}, {0.03f, 0.06f, 3.16f}, false);
+        placeBoxBottom(tag + "_PostN", metalTrimMat,  {hx, baseY, -1.72f},            {0.32f, totalH + 0.28f, 0.24f});
+        placeBoxBottom(tag + "_PostS", metalTrimMat,  {hx, baseY,  1.72f},            {0.32f, totalH + 0.28f, 0.24f});
+        placeBoxBottom(tag + "_CapN",  cyanBeaconMat, {hx, baseY + totalH + 0.28f, -1.72f}, {0.32f, 0.05f, 0.24f}, false);
+        placeBoxBottom(tag + "_CapS",  cyanBeaconMat, {hx, baseY + totalH + 0.28f,  1.72f}, {0.32f, 0.05f, 0.24f}, false);
+    };
+    auto placeOverheadPortal = [&](const std::string& tag, f32 px, f32 baseY = 0.0f) {
+        // Bottom lip strictly at baseY + 1.34m for crisp 40cm low-duck clearance + under-beam camera glide!
+        placeBoxBottom(tag + "_PilN", darkMat,       {px, baseY, -1.92f},         {0.42f, 2.60f, 0.42f});
+        placeBoxBottom(tag + "_PilS", darkMat,       {px, baseY,  1.92f},         {0.42f, 2.60f, 0.42f});
+        placeBoxBottom(tag + "_Beam", orangeMat,     {px, baseY + 1.42f, 0.0f},   {0.44f, 0.44f, 3.60f});
+        placeBoxBottom(tag + "_Haz",  hazardMat,     {px, baseY + 1.34f, 0.0f},   {0.46f, 0.08f, 3.58f});
+        placeBoxBottom(tag + "_Gant", metalTrimMat,  {px, baseY + 2.42f, 0.0f},   {0.46f, 0.22f, 4.30f});
+        placeBoxBottom(tag + "_LedN", orangeGlowMat, {px - 0.23f, baseY + 0.20f, -1.92f}, {0.05f, 2.10f, 0.11f}, false);
+        placeBoxBottom(tag + "_LedS", orangeGlowMat, {px - 0.23f, baseY + 0.20f,  1.92f}, {0.05f, 2.10f, 0.11f}, false);
+        placeBoxBottom(tag + "_LedT", orangeGlowMat, {px - 0.23f, baseY + 1.86f,  0.0f},  {0.05f, 0.08f, 3.56f}, false);
+        placeBoxBottom(tag + "_Pad",  cyanMat,       {px, baseY, 0.0f},           {3.40f, 0.008f, 3.20f});
+    };
+    auto placeVaultBox = [&](const std::string& tag, f32 vx, f32 totalH = 0.58f, f32 baseY = 0.0f) {
+        const f32 bodyH = std::max(0.30f, totalH - 0.04f);
+        placeBoxBottom(tag + "_Box",   orangeMat,     {vx, baseY, 0.0f},         {0.54f, bodyH, 2.80f});
+        placeBoxBottom(tag + "_Cap",   hazardMat,     {vx, baseY + bodyH, 0.0f}, {0.58f, 0.04f, 2.84f});
+        placeBoxBottom(tag + "_LedW",  orangeGlowMat, {vx - 0.29f, baseY + bodyH - 0.14f, 0.0f}, {0.04f, 0.06f, 2.76f}, false);
+        placeBoxBottom(tag + "_SideN", metalTrimMat,  {vx, baseY, -1.52f},       {0.64f, totalH + 0.04f, 0.24f});
+        placeBoxBottom(tag + "_SideS", metalTrimMat,  {vx, baseY,  1.52f},       {0.64f, totalH + 0.04f, 0.24f});
+    };
+    auto placeSlalomPylon = [&](const std::string& tag, f32 sx, f32 sz, bool isAmber) {
+        u32 glowM = isAmber ? orangeGlowMat : cyanBeaconMat;
+        u32 bodyM = isAmber ? orangeMat     : cyanMat;
+        placeBoxBottom(tag + "_Base", darkMat,      {sx, 0.0f,  sz}, {0.54f, 0.18f, 0.54f});
+        placeBoxBottom(tag + "_Col",  bodyM,        {sx, 0.18f, sz}, {0.42f, 1.82f, 0.42f});
+        placeBoxBottom(tag + "_Cap",  glowM,        {sx, 2.00f, sz}, {0.48f, 0.14f, 0.48f}, false);
+        placeBoxBottom(tag + "_Led",  glowM,        {sx - 0.22f, 0.30f, sz}, {0.04f, 1.55f, 0.14f}, false);
+    };
+
+    // =========================================================================
+    // 5. ZONE 2: 15-OBSTACLE CYBER-SANDBOX MEGA PARKOUR GAUNTLET (x = 6m -> 119m!)
+    // =========================================================================
+    // #1  Cyan Sprint Hurdle #1 (x = 6.2m, h = 0.50m)
+    placeHurdle("G1_Hurdle1", 6.2f, 0.50f);
+
+    // #2  Molten-Amber Overhead Portal #1 (x = 12.2m, bottom = 1.34m)
+    placeOverheadPortal("G2_Portal1", 12.2f, 0.0f);
+
+    // #3  Amber Speed-Vault Box #1 (x = 18.8m, h = 0.58m, d = 0.54m)
+    placeVaultBox("G3_Vault1", 18.8f, 0.58f);
+
+    // #4  3-Pylon Banked S-Curve Neon Slalom Chicane (x = 24.8, 30.8, 36.8m — smooth 6m high-speed weave!)
+    placeBoxBottom("G4_ChicanePad",  trackCyanMat,  {30.8f, 0.0f,  0.0f},  {17.0f, 0.006f, 5.8f});
+    placeBoxBottom("G4_RailN",       darkMat,       {30.8f, 0.0f, -3.15f}, {17.0f, 0.55f, 0.28f});
+    placeBoxBottom("G4_RailS",       darkMat,       {30.8f, 0.0f,  3.15f}, {17.0f, 0.55f, 0.28f});
+    placeBoxBottom("G4_LedN",        cyanBeaconMat, {30.8f, 0.55f,-3.15f}, {16.8f, 0.05f, 0.08f}, false);
+    placeBoxBottom("G4_LedS",        orangeGlowMat, {30.8f, 0.55f, 3.15f}, {16.8f, 0.05f, 0.08f}, false);
+    placeSlalomPylon("G4_Pylon1", 24.8f, +0.42f, true);
+    placeSlalomPylon("G4_Pylon2", 30.8f, -0.42f, false);
+    placeSlalomPylon("G4_Pylon3", 36.8f, +0.42f, true);
+
+    // #5  Double-Hurdle Rhythm #2 (x = 43.8m, h = 0.48m)
+    placeHurdle("G5_Hurdle2", 43.8f, 0.48f);
+
+    // #6  Double-Hurdle Rhythm #3 (x = 50.2m, h = 0.50m — rapid 2-stride rhythm combo!)
+    placeHurdle("G6_Hurdle3", 50.2f, 0.50f);
+
+    // #7  10-degree Amber Wedge Up-Ramp #1 (x = 54.2 -> 59.4m, y: 0.0 -> 0.92m)
+    u32 rampMesh1 = makeWedgeRampMesh("G7_RampUp1", 5.2f, 0.92f, 3.4f);
+    placeStatic(rampMesh1, orangeMat, {54.2f, 0.0f, 0.0f});
+    placeBoxBottom("G7_RailN", darkMat,       {56.8f, 0.0f, -1.82f}, {5.2f, 0.45f, 0.24f});
+    placeBoxBottom("G7_RailS", darkMat,       {56.8f, 0.0f,  1.82f}, {5.2f, 0.45f, 0.24f});
+    placeBoxBottom("G7_LedN",  orangeGlowMat, {56.8f, 0.45f,-1.82f}, {5.1f, 0.05f, 0.08f}, false);
+    placeBoxBottom("G7_LedS",  orangeGlowMat, {56.8f, 0.45f, 1.82f}, {5.1f, 0.05f, 0.08f}, false);
+
+    // #8 & #9 Elevated Emerald Skybridge (x = 59.4 -> 66.8m, y = 0.92m) + ELEVATED OVERHEAD PORTAL #2 (x = 63.0m, bottom = 2.26m!) + 0.92m Drop Lip!
+    placeBoxBottom("G8_Skybridge",   limeMat,        {63.1f, 0.0f,  0.0f},  {7.4f, 0.92f, 4.2f});
+    placeBoxBottom("G8_DeckLedN",    emeraldGlowMat, {63.1f, 0.92f,-2.08f}, {7.3f, 0.04f, 0.06f}, false);
+    placeBoxBottom("G8_DeckLedS",    emeraldGlowMat, {63.1f, 0.92f, 2.08f}, {7.3f, 0.04f, 0.06f}, false);
+    placeOverheadPortal("G8_SkyPortal2", 63.0f, 0.92f);
+    placeBoxBottom("G9_DropLip1",    hazardMat,      {66.70f, 0.92f, 0.0f}, {0.22f, 0.015f, 4.20f});
+
+    // #10 & #11 6-Step Cyber-Obsidian Staircase UP (x = 72.0 -> 74.4m -> y = 0.96m) + Cyan Stair Tower Deck (74.4 -> 78.2m) + 6-Step Stairs DOWN (78.2 -> 80.6m)!
+    for (int s = 0; s < 6; ++s) {
+        f32 stepH = (static_cast<f32>(s) + 1.0f) * 0.16f;
+        f32 stepX = 72.0f + (static_cast<f32>(s) + 0.5f) * 0.40f;
+        placeBoxBottom("G10_StairUp_" + std::to_string(s), (s % 2 == 0) ? darkMat : cyanMat, {stepX, 0.0f, 0.0f}, {0.40f, stepH, 3.6f});
+        placeBoxBottom("G10_StairUpLed_" + std::to_string(s), cyanBeaconMat, {stepX - 0.19f, stepH - 0.02f, 0.0f}, {0.03f, 0.025f, 3.56f}, false);
+    }
+    placeBoxBottom("G10_TowerDeck", cyanMat,       {76.3f, 0.0f,  0.0f},  {3.8f, 0.96f, 3.8f});
+    placeBoxBottom("G10_TowerLedN", cyanBeaconMat, {76.3f, 0.96f,-1.88f}, {3.7f, 0.04f, 0.06f}, false);
+    placeBoxBottom("G10_TowerLedS", cyanBeaconMat, {76.3f, 0.96f, 1.88f}, {3.7f, 0.04f, 0.06f}, false);
+    for (int s = 0; s < 6; ++s) {
+        f32 stepX = 78.2f + (static_cast<f32>(s) + 0.5f) * 0.40f;
+        f32 exactH = (static_cast<f32>(5 - s) + 1.0f) * 0.16f;
+        placeBoxBottom("G11_StairDn_" + std::to_string(s), (s % 2 == 0) ? cyanMat : darkMat, {stepX, 0.0f, 0.0f}, {0.40f, exactH, 3.6f});
+        placeBoxBottom("G11_StairDnLed_" + std::to_string(s), orangeGlowMat, {stepX + 0.19f, exactH - 0.02f, 0.0f}, {0.03f, 0.025f, 3.56f}, false);
+    }
+
+    // #12 Amber Speed-Vault Box #2 (x = 86.4m, h = 0.58m, d = 0.54m)
+    placeVaultBox("G12_Vault2", 86.4f, 0.58f);
+
+    // #13 Molten-Amber Overhead Portal #3 (x = 92.8m, bottom = 1.34m)
+    placeOverheadPortal("G13_Portal3", 92.8f, 0.0f);
+
+    // #14 Final 10-degree Amber Up-Ramp (x = 97.0 -> 102.2m) -> Elevated Emerald Victory Deck (102.2 -> 107.0m, y = 0.92m) -> 0.92m Ballistic Drop!
+    u32 rampMesh2 = makeWedgeRampMesh("G14_RampUp2", 5.2f, 0.92f, 3.4f);
+    placeStatic(rampMesh2, orangeMat, {97.0f, 0.0f, 0.0f});
+    placeBoxBottom("G14_RailN",     darkMat,        { 99.6f, 0.0f, -1.82f}, {5.2f, 0.45f, 0.24f});
+    placeBoxBottom("G14_RailS",     darkMat,        { 99.6f, 0.0f,  1.82f}, {5.2f, 0.45f, 0.24f});
+    placeBoxBottom("G14_LedN",      orangeGlowMat,  { 99.6f, 0.45f,-1.82f}, {5.1f, 0.05f, 0.08f}, false);
+    placeBoxBottom("G14_LedS",      orangeGlowMat,  { 99.6f, 0.45f, 1.82f}, {5.1f, 0.05f, 0.08f}, false);
+    placeBoxBottom("G14_VicDeck",   limeMat,        {104.6f, 0.0f,  0.0f},  {4.8f, 0.92f, 4.2f});
+    placeBoxBottom("G14_DropLip2",  hazardMat,      {106.90f, 0.92f, 0.0f}, {0.22f, 0.015f, 4.20f});
+    placeBoxBottom("G14_DeckLedN",  emeraldGlowMat, {104.6f, 0.92f,-2.08f}, {4.7f, 0.04f, 0.06f}, false);
+    placeBoxBottom("G14_DeckLedS",  emeraldGlowMat, {104.6f, 0.92f, 2.08f}, {4.7f, 0.04f, 0.06f}, false);
+
+    // #15 Final Cyan Sprint Hurdle #4 (x = 114.6m, h = 0.48m — crisp runway after 0.92m Victory Drop!) + Finish Arch (x = 120.2m)!
+    placeHurdle("G15_FinalHurdle4", 114.6f, 0.48f);
+    placeBoxBottom("FinishZone",    limeMat,        {118.9f, 0.0f,  0.0f},  {8.4f, 0.008f, 4.4f});
+    placeBoxBottom("FinishLedN",    emeraldGlowMat, {118.9f, 0.0f, -2.22f}, {8.4f, 0.015f, 0.07f}, false);
+    placeBoxBottom("FinishLedS",    emeraldGlowMat, {118.9f, 0.0f,  2.22f}, {8.4f, 0.015f, 0.07f}, false);
+    placeBoxBottom("FinishArchN",   darkMat,        {120.2f, 0.0f, -2.35f}, {0.46f, 3.4f, 0.46f});
+    placeBoxBottom("FinishArchS",   darkMat,        {120.2f, 0.0f,  2.35f}, {0.46f, 3.4f, 0.46f});
+    placeBoxBottom("FinishArchTop", metalTrimMat,   {120.2f, 3.2f,  0.0f},  {0.50f, 0.38f, 5.20f});
+    placeBoxBottom("FinishLedTop",  cyanBeaconMat,  {119.94f, 3.24f, 0.0f}, {0.06f, 0.18f, 4.60f}, false);
+    placeBoxBottom("FinishLedPN",   cyanBeaconMat,  {119.95f, 0.25f,-2.35f},{0.06f, 2.80f, 0.12f}, false);
+    placeBoxBottom("FinishLedPS",   cyanBeaconMat,  {119.95f, 0.25f, 2.35f},{0.06f, 2.80f, 0.12f}, false);
+
+    // 6. ZONE 3 (NORTH): 8-Step Dark Obsidian Staircase Tower + Neon-Trimmed Bridge + Tiered Stepping Stones + Wall-Run Wall
+    for (int s = 0; s < 8; ++s) {
+        f32 stepH = (static_cast<f32>(s) + 1.0f) * 0.17f;
+        f32 stepX = 6.2f + (static_cast<f32>(s) + 0.5f) * 0.38f;
+        placeBoxBottom("NorthStair_" + std::to_string(s), (s % 2 == 0) ? darkMat : cyanMat, {stepX, 0.0f, -11.5f}, {0.38f, stepH, 2.8f});
+    }
+    placeBoxBottom("NorthTowerDeck",  cyanMat,       {11.4f, 0.0f, -11.5f}, {4.4f, 1.36f, 3.4f});
+    placeBoxBottom("NorthTowerLed",   cyanBeaconMat, {11.4f, 1.36f,-9.82f}, {4.3f, 0.05f, 0.06f}, false);
+    placeBoxBottom("NorthBridge",     limeMat,       {15.8f, 1.16f,-11.5f}, {4.4f, 0.20f, 2.4f});
+    placeBoxBottom("NorthBridgeDeck", orangeMat,     {19.4f, 0.0f, -11.5f}, {2.8f, 1.36f, 3.2f});
+    placeBoxBottom("StepStone1",      cyanMat,       {22.8f, 0.0f, -11.5f}, {1.6f, 1.05f, 2.2f});
+    placeBoxBottom("StepStone2",      orangeMat,     {25.8f, 0.0f, -11.5f}, {1.6f, 0.72f, 2.2f});
+    placeBoxBottom("StepStone3",      limeMat,       {28.8f, 0.0f, -11.5f}, {1.6f, 0.42f, 2.2f});
+    placeBoxBottom("WallRunBlock",    darkMat,       {34.5f, 0.0f, -12.2f}, {8.0f, 3.40f, 0.60f});
+    placeBoxBottom("WallRunStripe",   cyanBeaconMat, {34.5f, 1.65f,-11.87f},{7.6f, 0.12f, 0.05f}, false);
+
+    // 7. ZONE 4 (SOUTH): Cyber Slalom Bollards + Dynamic Dark-Tech Crate Pyramid + Crystal/Gold/Emissive Orbs
+    for (int p = 0; p < 5; ++p) {
+        f32 px = 4.2f + static_cast<f32>(p) * 3.4f;
+        f32 pz = 6.8f + ((p % 2 == 0) ? -0.65f : 0.65f);
+        placeBoxBottom("SlalomPylon_" + std::to_string(p), darkMat, {px, 0.0f, pz}, {0.42f, 1.30f, 0.42f});
+        placeBoxBottom("SlalomGlow_" + std::to_string(p),  (p % 2 == 0) ? orangeGlowMat : cyanBeaconMat, {px, 1.30f, pz}, {0.44f, 0.10f, 0.44f}, false);
+    }
+    const f32 cSz = 0.68f;
+    for (int row = 0; row < 3; ++row) {
+        int count = 3 - row;
+        for (int i = 0; i < count; ++i) {
+            f32 cx = 12.2f + (static_cast<f32>(i) - 0.5f * static_cast<f32>(count - 1)) * (cSz + 0.04f);
+            f32 cy = (static_cast<f32>(row) + 0.5f) * cSz + 0.01f;
+            spawnPhysicsBox({cx, cy, 11.4f}, glm::vec3(cSz * 0.5f), ((row + i) % 2 == 0) ? orangeMat : cyanMat, 3.2f);
+        }
+    }
+    u32 sideRampMesh = makeWedgeRampMesh("SouthPracticeRamp", 4.2f, 0.78f, 2.8f);
+    placeStatic(sideRampMesh, cyanMat, {23.0f, 0.0f, 10.2f});
+    placeBoxBottom("SouthDeck",   limeMat,     {29.2f, 0.0f, 10.2f}, {4.0f, 0.78f, 3.0f});
+    placeBoxBottom("OrbPed0", darkMat, {19.0f, 0.0f, 11.4f}, {0.75f, 0.42f, 0.75f});
+    placeBoxBottom("OrbPed1", darkMat, {20.8f, 0.0f, 11.4f}, {0.75f, 0.42f, 0.75f});
+    u32 orbMesh = addMesh(procedural::createUVSphere(0.32f, 48, 32));
+    placeStatic(orbMesh, m_goldBallMat,  {19.0f, 0.74f, 11.4f});
+    placeStatic(orbMesh, m_glassBallMat, {20.8f, 0.74f, 11.4f});
+    // West dark-steel entry arch with glowing cyan crossbar behind spawn
+    placeBoxBottom("WestGateN", darkMat,       {-10.0f, 0.0f, -3.2f}, {0.48f, 3.4f, 0.48f});
+    placeBoxBottom("WestGateS", darkMat,       {-10.0f, 0.0f,  3.2f}, {0.48f, 3.4f, 0.48f});
+    placeBoxBottom("WestGateT", metalTrimMat,  {-10.0f, 3.2f,  0.0f}, {0.52f, 0.32f, 6.9f});
+    placeBoxBottom("WestLedT",  cyanBeaconMat, {-9.72f, 3.24f, 0.0f}, {0.05f, 0.10f, 6.4f}, false);
+
+    // 8. Dynamic Architectural Zone Lights across the full 120m 15-Obstacle Mega Parkour Gauntlet!
+    clearDynamicLights();
+    addPointLight({  1.5f, 3.8f, -6.2f}, {0.22f, 0.88f, 1.00f}, 24000.0f, 0.25f, 22.0f); // Circle-Run Plaza cyan glow
+    addPointLight({  6.2f, 3.8f,  0.0f}, {0.72f, 0.94f, 1.00f}, 22000.0f, 0.28f, 20.0f); // Hurdle #1 cool studio pool
+    addPointLight({ 12.2f, 3.2f,  0.0f}, {1.00f, 0.56f, 0.16f}, 26000.0f, 0.24f, 20.0f); // Portal #1 molten amber pool
+    addPointLight({ 18.8f, 4.0f,  0.0f}, {1.00f, 0.72f, 0.38f}, 24000.0f, 0.28f, 22.0f); // Vault #1 warm key
+    addPointLight({ 30.8f, 4.2f,  0.0f}, {0.18f, 0.90f, 1.00f}, 26000.0f, 0.28f, 24.0f); // 3-Pylon Slalom Chicane electric cyan
+    addPointLight({ 47.0f, 4.0f,  0.0f}, {0.76f, 0.96f, 1.00f}, 24000.0f, 0.28f, 22.0f); // Double-Hurdle Rhythm #2/#3 pool
+    addPointLight({ 56.8f, 4.0f,  0.0f}, {1.00f, 0.64f, 0.24f}, 24000.0f, 0.28f, 22.0f); // Ramp #1 molten amber
+    addPointLight({ 63.1f, 4.6f,  0.0f}, {0.42f, 1.00f, 0.68f}, 26000.0f, 0.28f, 22.0f); // Elevated Emerald Skybridge + Portal #2
+    addPointLight({ 76.3f, 4.6f,  0.0f}, {0.26f, 0.86f, 1.00f}, 26000.0f, 0.28f, 22.0f); // 6-Step Obsidian Stair Tower Up/Down
+    addPointLight({ 86.4f, 4.0f,  0.0f}, {1.00f, 0.66f, 0.28f}, 24000.0f, 0.28f, 22.0f); // Vault #2 amber pool
+    addPointLight({ 92.8f, 3.2f,  0.0f}, {1.00f, 0.52f, 0.14f}, 26000.0f, 0.24f, 20.0f); // Portal #3 molten amber
+    addPointLight({103.1f, 4.4f,  0.0f}, {0.40f, 1.00f, 0.66f}, 26000.0f, 0.28f, 22.0f); // Final Ramp & Victory Emerald Deck
+    addPointLight({114.6f, 3.8f,  0.0f}, {0.74f, 0.95f, 1.00f}, 22000.0f, 0.28f, 20.0f); // Final Hurdle #4 cyan key
+    addPointLight({120.2f, 3.8f,  0.0f}, {0.22f, 0.92f, 1.00f}, 28000.0f, 0.25f, 22.0f); // Electric-Cyan Finish Arch beacon!
+
+    // 9. Studio Camera Presets
+    m_env.cameraPresets.clear();
+    m_env.cameraPresets.push_back({"Cyber Sandbox Overview",        {-10.5f, 6.2f, 11.5f},  {11.5f, 1.2f, -1.0f}, 32.0f, 5.6f});
+    m_env.cameraPresets.push_back({"Parkour Obstacle Straightaway", {  2.5f, 2.2f,  3.6f},  {18.5f, 1.0f,  0.0f}, 34.0f, 4.0f});
+    m_env.cameraPresets.push_back({"Circle-Run Track Plaza",        { -5.8f, 3.4f,  3.5f},  { 1.5f, 0.9f, -3.0f}, 35.0f, 4.0f});
+    m_env.cameraPresets.push_back({"Stair Tower & Stepping Blocks", { 12.0f, 4.2f, -1.5f},  {16.5f, 1.1f,-11.5f}, 32.0f, 4.0f});
+}
+
 
 } // namespace aether

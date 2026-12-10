@@ -1,5 +1,6 @@
 #include "renderer/renderer.hpp"
 #include "gameplay/character_controller.hpp"
+#include "gameplay/sandbox_course.hpp"
 #include "physics/physics.hpp"
 #include "core/log.hpp"
 
@@ -9,9 +10,11 @@
 #include <imgui_impl_vulkan.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -176,13 +179,20 @@ bool Renderer::runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const 
 
 bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                                  u32 frames, const std::string& outRawPath,
-                                 const std::string& camMotionMode) {
+                                 const std::string& camMotionMode,
+                                 const std::string& courseConfigPath) {
+    const auto recordWallT0 = std::chrono::steady_clock::now();
     if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
         destroyResolutionImages();
         createResolutionImages(m_width, m_height, settings.renderScale);
     }
+    SandboxCourseConfig sbCfg{};
+    if (camMotionMode == "sandbox-parkour") {
+        loadSandboxCourseConfig(courseConfigPath, sbCfg);
+    }
     const bool isGameplayDemo = (camMotionMode == "gameplay-sponza" || camMotionMode == "gameplay-night"
-                               || camMotionMode == "gameplay-jungle" || camMotionMode == "ragdoll-sponza");
+                               || camMotionMode == "gameplay-jungle" || camMotionMode == "ragdoll-sponza"
+                               || camMotionMode == "cybr-motion-gameplay" || camMotionMode == "sandbox-parkour");
     if (camMotionMode == "glass-throw" || isGameplayDemo) {
         scene.ensureProjectileAssets();
     }
@@ -204,6 +214,12 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         if (camMotionMode == "ragdoll-sponza") {
             gpStart = glm::vec3(5.2f, 0.0f, 0.0f);
             gpYaw = -glm::half_pi<f32>();
+        } else if (camMotionMode == "cybr-motion-gameplay") {
+            gpStart = glm::vec3(6.4f, 0.0f, -0.10f);
+            gpYaw = -glm::half_pi<f32>();
+        } else if (camMotionMode == "sandbox-parkour") {
+            gpStart = glm::vec3(sbCfg.startX, sbCfg.startY, sbCfg.startZ);
+            gpYaw = glm::radians(sbCfg.startYawDeg); // facing +X toward Circle-Run Plaza & East Parkour Obstacle Course
         } else if (camMotionMode == "gameplay-night") {
             gpStart = glm::vec3(5.4f, 0.0f, 0.0f);
             gpYaw = -glm::half_pi<f32>();
@@ -211,7 +227,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             gpStart = glm::vec3(-11.8f, -2.2f, -12.4f);
             gpYaw = glm::radians(-135.0f);
         }
-        charCtrl.useActiveRagdoll = (camMotionMode == "ragdoll-sponza");
+        charCtrl.useActiveRagdoll = (camMotionMode == "ragdoll-sponza" || camMotionMode == "cybr-motion-gameplay" || camMotionMode == "sandbox-parkour");
+        // Sandbox-Parkour runs Phase 3 V3 Pure Procedural-IK -> Zero-Root (0.0 N / 0.0 Nm) RL (configurable in sandbox_course.json)!
+        charCtrl.useZeroRootPolicy = (camMotionMode == "sandbox-parkour") ? sbCfg.useZeroRoot : false;
         charCtrl.spawnOrAttach(scene, gpStart, gpYaw);
         if (camMotionMode == "gameplay-sponza") {
             charCtrl.camYawRad = glm::radians(60.0f); // start front-3/4 to frame wave emote, then swing behind shoulder
@@ -222,6 +240,16 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             charCtrl.camYawRad = glm::radians(-74.0f);
             charCtrl.camPitchRad = -0.15f;
             charCtrl.springArmDist = 2.90f;
+        } else if (camMotionMode == "cybr-motion-gameplay") {
+            // Rock-steady AAA 3rd-person over-the-shoulder gameplay camera inside Sponza's sunlit central nave
+            charCtrl.camYawRad = glm::radians(-86.0f);
+            charCtrl.camPitchRad = -0.13f;
+            charCtrl.springArmDist = 2.85f;
+        } else if (camMotionMode == "sandbox-parkour") {
+            // Dynamic AAA 3/4 side-rear chase camera showing full stride profile, pumping arms, jumps & power-slides!
+            charCtrl.camYawRad = glm::radians(sbCfg.camInitYawDeg);
+            charCtrl.camPitchRad = sbCfg.camInitPitchRad;
+            charCtrl.springArmDist = sbCfg.camSpringArmDist;
         } else if (camMotionMode == "gameplay-night") {
             charCtrl.camYawRad = gpYaw;
             charCtrl.camPitchRad = -0.06f;
@@ -301,10 +329,45 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     if (rawP.has_parent_path()) {
         std::filesystem::create_directories(rawP.parent_path());
     }
-    std::FILE* rawFile = std::fopen(outRawPath.c_str(), "wb");
-    if (!rawFile) {
-        AETHER_ERROR("Video", "Failed to open raw output file: %s", outRawPath.c_str());
-        return false;
+    std::string extLower = rawP.extension().string();
+    for (char& ch : extLower) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const bool isMp4Pipe = (extLower == ".mp4" || extLower == ".mkv" || extLower == ".mov");
+    bool usedNvenc = false;
+    std::string ffmpegLogPath = outRawPath + ".ffmpeg.log";
+    std::FILE* rawFile = nullptr;
+    if (isMp4Pipe) {
+        const u32 pipeFps = (settings.dlssFrameGenEnabled && m_dlss.isFGAvailable()) ? 60u : 30u;
+#ifdef _WIN32
+        usedNvenc = (std::system("ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=256x144:d=0.04 -c:v h264_nvenc -f null - >nul 2>nul") == 0);
+#else
+        usedNvenc = (std::system("ffmpeg -hide_banner -loglevel error -f lavfi -i color=c=black:s=256x144:d=0.04 -c:v h264_nvenc -f null - >/dev/null 2>&1") == 0);
+#endif
+        std::string ffCmd = "ffmpeg -y -hide_banner -loglevel error "
+                            "-f rawvideo -pixel_format rgba -video_size " +
+                            std::to_string(m_outputLDR.width) + "x" + std::to_string(m_outputLDR.height) +
+                            " -framerate " + std::to_string(pipeFps) + " -i - " +
+                            (usedNvenc
+                                ? "-c:v h264_nvenc -preset p4 -rc vbr -cq 19 -b:v 0 "
+                                : "-c:v libx264 -preset fast -crf 18 ") +
+                            "-pix_fmt yuv420p -movflags +faststart \"" + outRawPath + "\" 2>\"" + ffmpegLogPath + "\"";
+#ifdef _WIN32
+        rawFile = _popen(ffCmd.c_str(), "wb");
+#else
+        rawFile = popen(ffCmd.c_str(), "w");
+#endif
+        if (!rawFile) {
+            AETHER_ERROR("Video", "Failed to open direct ffmpeg MP4 pipe for: %s", outRawPath.c_str());
+            return false;
+        }
+        AETHER_INFO("Video", "Streaming direct RGBA -> %s MP4 pipe (%ux%u @ %u fps, 0 GB temp raw) -> %s",
+                    usedNvenc ? "GPU h264_nvenc" : "CPU libx264",
+                    m_outputLDR.width, m_outputLDR.height, pipeFps, outRawPath.c_str());
+    } else {
+        rawFile = std::fopen(outRawPath.c_str(), "wb");
+        if (!rawFile) {
+            AETHER_ERROR("Video", "Failed to open raw output file: %s", outRawPath.c_str());
+            return false;
+        }
     }
     std::string csvPath = outRawPath + ".csv";
     std::FILE* csvFile = std::fopen(csvPath.c_str(), "w");
@@ -531,6 +594,16 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().fogDensity = 0.0f;
         runSettings.volumetricEnabled = false;
         runSettings.flashlightEnabled = false;
+    } else if (camMotionMode == "cybr-motion-gameplay") {
+        // High golden afternoon sun flooding Sponza's full central nave (z in [-1.2, +1.2]) with rich stone grain & crisp moving shadows!
+        f32 azR = glm::radians(16.0f), elR = glm::radians(72.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.93f, 0.82f);
+        scene.environment().sunIntensity = 42000.0f;
+        scene.environment().skyExposure = 2.55f;
+        scene.environment().fogDensity = 0.0f;
+        runSettings.volumetricEnabled = false;
+        runSettings.flashlightEnabled = false;
     } else if (camMotionMode == "gameplay-night") {
         // Moonlit midnight Sponza with live over-the-shoulder volumetric tactical flashlight + ember braziers
         f32 azR = glm::radians(-28.0f), elR = glm::radians(54.0f);
@@ -669,6 +742,8 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         x = std::clamp(x, 0.0f, 1.0f);
         return x * x * (3.0f - 2.0f * x);
     };
+
+    SandboxParkourState sbState{};
 
     f64 sumGpuMs = 0.0;
     for (u32 f = 0; f < frames; ++f) {
@@ -1063,7 +1138,81 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 }
             };
 
-            if (camMotionMode == "ragdoll-sponza") {
+            if (camMotionMode == "sandbox-parkour") {
+                stepSandboxCourse(sbCfg, sbState, charCtrl, inp, f, t);
+            } else if (camMotionMode == "cybr-motion-gameplay") {
+                // Crisp, athletic, zero-drunk AAA Gameplay Camera showcase (Phase 1 Sober VCR Full-Gravity 76-Muscle VMC):
+                // 0.00-0.90s: Calm poised upright idle
+                // 0.90-3.30s: Confident straight Walk (1.48 m/s) down sunlit Sponza (ZERO zig-zag weaving!)
+                // 3.30-5.10s: Athletic Sprint (3.15 m/s) with dynamic spring-arm pullback & smooth 3/4 rear camera angle
+                // 5.10-8.65s: Crisp Combat Strafe-Lock (Strafe Left -> clean plant -> Strafe Right -> Backpedal)
+                // 8.65-10.60s: Crisp Walk + 620N physical shove stagger catch ([J] at f=280) & composed recovery
+                // 10.60-15.10s: 940N knockdown tackle ([K] at f=318) -> 0% active ragdoll fall -> floor get-up -> stand recovery
+                // 15.10-17.00s: Confident recovered walk-out straight down sunlit Sponza
+                // 17.00-18.00s: Smooth deceleration -> calm arrow-straight idle stop
+                auto aimCamYawDeg = [&](f32 targetDeg, f32 maxStepDeg = 0.45f) {
+                    f32 errRad = glm::radians(targetDeg) - charCtrl.camYawRad;
+                    while (errRad >  glm::pi<f32>()) errRad -= glm::two_pi<f32>();
+                    while (errRad < -glm::pi<f32>()) errRad += glm::two_pi<f32>();
+                    inp.lookDeltaYawDeg = -std::clamp(glm::degrees(errRad) * 0.09f, -maxStepDeg, maxStepDeg);
+                };
+                auto steerNaveZ = [&](f32 targetZ) -> f32 {
+                    return std::clamp((charCtrl.position.z - targetZ) * 0.40f, -0.22f, 0.22f);
+                };
+
+                if (t < 0.85f) {
+                    aimCamYawDeg(-90.0f, 0.30f);
+                } else if (t < 3.15f) {
+                    // Crisp, confident straight walk down sunlit Sponza courtyard
+                    inp.moveForward = 1.0f;
+                    inp.moveRight = steerNaveZ(0.0f);
+                    aimCamYawDeg(-90.0f, 0.30f);
+                } else if (t < 4.90f) {
+                    // Full athletic sprint with smooth 3/4 rear-right camera framing
+                    inp.moveForward = 1.0f;
+                    inp.sprint = true;
+                    inp.moveRight = steerNaveZ(-0.10f);
+                    aimCamYawDeg(-82.0f, 0.35f);
+                } else if (t < 5.75f) {
+                    // Smooth athletic deceleration out of sprint into balanced ready stance
+                    inp.moveForward = (t < 5.25f) ? 0.45f : 0.0f;
+                    aimCamYawDeg(-88.0f, 0.40f);
+                } else if (t < 8.75f) {
+                    // Combat Strafe-Lock: crisp upright Strafe Left -> plant -> Strafe Right -> Backpedal
+                    inp.strafeLock = true;
+                    if (t < 6.75f) {
+                        inp.moveRight = -1.0f; // A: Strafe Left (+Z)
+                        aimCamYawDeg(-88.0f, 0.30f);
+                    } else if (t < 7.05f) {
+                        aimCamYawDeg(-90.0f, 0.30f);
+                    } else if (t < 8.05f) {
+                        inp.moveRight = +1.0f; // D: Strafe Right (-Z)
+                        aimCamYawDeg(-90.0f, 0.30f);
+                    } else {
+                        inp.moveForward = -1.0f; // S: Athletic Backpedal (+X)
+                        aimCamYawDeg(-90.0f, 0.30f);
+                    }
+                } else if (t < 10.60f) {
+                    // Confident steady walk -> crisp 340N physical shoulder shove catch ([J] at f=276) & instant athletic recovery!
+                    inp.moveForward = 1.0f;
+                    inp.moveRight = steerNaveZ(0.0f);
+                    aimCamYawDeg(-84.0f, 0.40f);
+                    if (f == 276) inp.shovePressed = true;
+                } else if (t < 15.20f) {
+                    // 940N knockdown tackle ([K] at f=318) -> active ragdoll fall -> crisp single floor get-up
+                    if (f == 318) inp.knockdownPressed = true;
+                    if (t < 13.00f) aimCamYawDeg(-96.0f, 0.28f);
+                    else            aimCamYawDeg(-88.0f, 0.28f);
+                } else if (t < 18.60f) {
+                    // Clean 180-deg LIPM turn-in-place pivot + confident recovered walk-out straight down sunlit Sponza!
+                    inp.moveForward = 1.0f;
+                    inp.moveRight = steerNaveZ(0.0f);
+                    aimCamYawDeg(-90.0f, 0.35f);
+                } else {
+                    // Calm arrow-straight idle stop
+                    aimCamYawDeg(-84.0f, 0.28f);
+                }
+            } else if (camMotionMode == "ragdoll-sponza") {
                 // Full 76-Muscle Full-Gravity Active Ragdoll showcase inside sunlit Sponza:
                 // Idle -> natural walk -> athletic jog -> 620N shove stagger -> 940N knockdown -> floor get-up -> natural walk-out!
                 // Camera stays cleanly inside Sponza's open central nave so full body, foot grip & reflections stay 100% unobstructed.
@@ -1185,6 +1334,19 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             simPhysics.step(scene, dt, t);
             if (charCtrl.isRagdollRunning()) {
                 charCtrl.postPhysicsUpdate(scene, simPhysics, camera, dt);
+                if (camMotionMode == "sandbox-parkour") {
+                    recordSandboxCourseMetrics(sbState, charCtrl);
+                }
+                if ((camMotionMode == "cybr-motion-gameplay" && (f % 30 == 0 || f == frames - 1)) ||
+                    (camMotionMode == "sandbox-parkour" && (((sbState.phase == 3) ? (f % 15 == 0) : (f % 30 == 0)) || f == frames - 1))) {
+                    const auto tel = charCtrl.ragdollTelemetry();
+                    AETHER_INFO("CybrMotion",
+                        "f=%3u (t=%5.2fs) pos=(%5.2f,%4.2f,%5.2f) headY=%4.2f spd=%4.2f bal=%3.0f%% mus=%2.0f%% grf=%4.0fN frac=%d | %s",
+                        f, t, charCtrl.position.x, charCtrl.position.y, charCtrl.position.z,
+                        charCtrl.headWorldPos.y, tel.speed, tel.balanceIntegrity * 100.0f,
+                        tel.muscleTorqueShare * 100.0f, tel.totalGrfN, tel.fractureCount,
+                        tel.phaseLabel.c_str());
+                }
             }
             scene.stepAnimations(dt);
             explicitAngles = true;
@@ -1251,9 +1413,31 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.clearDynamicProjectiles();
     }
 
-    std::fclose(rawFile);
+    bool outputOk = true;
+    if (isMp4Pipe) {
+        std::fflush(rawFile);
+#ifdef _WIN32
+        int rc = _pclose(rawFile);
+#else
+        int rc = pclose(rawFile);
+#endif
+        std::error_code ec;
+        if (rc != 0 || !std::filesystem::exists(outRawPath, ec) || std::filesystem::file_size(outRawPath, ec) == 0) {
+            AETHER_ERROR("Video", "Direct ffmpeg MP4 pipe exited with code %d (see %s)", rc, ffmpegLogPath.c_str());
+            outputOk = false;
+        } else {
+            std::filesystem::remove(ffmpegLogPath, ec);
+        }
+    } else {
+        std::fclose(rawFile);
+    }
     if (csvFile) std::fclose(csvFile);
     vmaDestroyBuffer(m_ctx.allocator(), readbackBuf, readbackAlloc);
+
+    const f64 wallMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - recordWallT0).count();
+    if (camMotionMode == "sandbox-parkour") {
+        printSandboxCourseScorecard(sbState, frames, wallMs);
+    }
 
     f64 denom = static_cast<f64>(std::max(1u, frames));
     f64 avgMs = sumGpuMs / denom;
@@ -1265,9 +1449,12 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     f64 p95Ms = sortedMs.empty() ? 0.0 : sortedMs[std::min(sortedMs.size() - 1, static_cast<std::size_t>(sortedMs.size() * 0.95))];
     f64 p99Ms = sortedMs.empty() ? 0.0 : sortedMs[std::min(sortedMs.size() - 1, static_cast<std::size_t>(sortedMs.size() * 0.99))];
 
-    AETHER_INFO("Video", "Recorded %u 1-SPP real-time frames [%s] (%ux%u internal -> %ux%u output, scale=%.2f%s) -> %s",
+    AETHER_INFO("Video", "Recorded %u 1-SPP real-time frames [%s] (%ux%u internal -> %ux%u output, scale=%.2f%s%s) in %.2f s wall (%.1f end-to-end FPS) -> %s",
         frames, camMotionMode.c_str(), m_renderWidth, m_renderHeight, m_outputLDR.width, m_outputLDR.height, m_activeRenderScale,
-        m_dlssFGActiveThisFrame ? ", DLSS-FG 2x" : "", outRawPath.c_str());
+        m_dlssFGActiveThisFrame ? ", DLSS-FG 2x" : "",
+        isMp4Pipe ? (usedNvenc ? ", NVENC MP4" : ", x264 MP4") : ", RAW",
+        wallMs * 0.001, (wallMs > 1.0 ? (static_cast<f64>(frames) * 1000.0 / wallMs) : 0.0),
+        outRawPath.c_str());
     if (m_dlssFGActiveThisFrame) {
         AETHER_INFO("Video", "  GPU Frame: avg=%.3f ms (%.1f real FPS -> %.1f FPS w/ DLSS-G 2x) | min=%.3f ms | p95=%.3f ms (%.1f FPS) | max=%.3f ms",
             avgMs, avgFps, avgFps * 2.0, minMs, p95Ms, (p95Ms > 0.01 ? 1000.0 / p95Ms : 0.0), maxMs);
@@ -1278,7 +1465,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     for (std::size_t pi = 0; pi < sumPassMs.size(); ++pi) {
         AETHER_INFO("Video", "    %-16s : %.3f ms", passNames[pi].c_str(), sumPassMs[pi] / denom);
     }
-    return true;
+    return outputOk;
 }
 
 bool Renderer::captureOutputPNG(const std::string& outPngPath) {

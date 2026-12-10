@@ -4,6 +4,7 @@
 #include "editor/ui.hpp"
 #include "gameplay/camera.hpp"
 #include "gameplay/controller.hpp"
+#include "gameplay/sandbox_course.hpp"
 #include "physics/physics.hpp"
 #include "renderer/renderer.hpp"
 #include "scene/gltf_loader.hpp"
@@ -253,6 +254,7 @@ ShowcaseSceneId parseSceneArg(const std::string& s) {
     if (s == "gems" || s == "spectrocity" || s == "spectrocity_gems") return ShowcaseSceneId::SpectrocityGems;
     if (s == "firearms" || s == "guns" || s == "armory") return ShowcaseSceneId::FirearmsStudio;
     if (s == "cars" || s == "automotive" || s == "showroom" || s == "vehicles") return ShowcaseSceneId::AutomotiveShowroom;
+    if (s == "sandbox" || s == "obstacle" || s == "parkour" || s == "motion_sandbox" || s == "motion-sandbox") return ShowcaseSceneId::MotionSandbox;
     if (s == "sponza" || s == "sponza_curtains" || s == "sponza-curtains") return ShowcaseSceneId::Sponza;
     return ShowcaseSceneId::Courtyard;
 }
@@ -396,11 +398,13 @@ int main(int argc, char** argv) {
 
     bool selfTest = false;
     bool headless = false;
+    bool headlessPhysics = false;
     bool benchmark = false;
     bool forceReference = false;
     bool forceZorah = false;
     bool forceGameFx = false;
     bool sceneExplicit = false;
+    bool framesExplicit = false;
     bool shootDemo = false;
     u32 width = 1600;
     u32 height = 900;
@@ -413,6 +417,7 @@ int main(int argc, char** argv) {
     ShowcaseSceneId sceneId = ShowcaseSceneId::Courtyard;
     std::string renderFramePath = "renders/frame.png";
     std::string recordRawPath;
+    std::string courseConfigPath;
     std::string camMotionMode = "default";
     std::string qualityPresetArg;
     std::string dlssArg;
@@ -437,6 +442,7 @@ int main(int argc, char** argv) {
         std::string arg = argv[i];
         if (arg == "--self-test") selfTest = true;
         else if (arg == "--headless") headless = true;
+        else if (arg == "--headless-physics") headlessPhysics = true;
         else if (arg == "--benchmark") benchmark = true;
         else if (arg == "--reference") forceReference = true;
         else if (arg == "--zorah") forceZorah = true;
@@ -445,15 +451,16 @@ int main(int argc, char** argv) {
         else if (arg == "--width" && i + 1 < argc) width = static_cast<u32>(std::stoi(argv[++i]));
         else if (arg == "--height" && i + 1 < argc) height = static_cast<u32>(std::stoi(argv[++i]));
         else if (arg == "--samples" && i + 1 < argc) samples = static_cast<u32>(std::stoi(argv[++i]));
-        else if (arg == "--frames" && i + 1 < argc) benchFrames = static_cast<u32>(std::stoi(argv[++i]));
-        else if (arg == "--scale" && i + 1 < argc) renderScaleOverride = std::clamp(std::stof(argv[++i]), 0.5f, 1.0f);
+        else if (arg == "--frames" && i + 1 < argc) { benchFrames = static_cast<u32>(std::stoi(argv[++i])); framesExplicit = true; }
+        else if ((arg == "--scale" || arg == "--render-scale") && i + 1 < argc) renderScaleOverride = std::clamp(std::stof(argv[++i]), 0.5f, 1.0f);
         else if (arg == "--cam-pos" && i + 1 < argc) hasCamPos = parseVec3(argv[++i], camPosOverride);
         else if (arg == "--cam-target" && i + 1 < argc) hasCamTarget = parseVec3(argv[++i], camTargetOverride);
         else if (arg == "--focal" && i + 1 < argc) focalOverride = std::clamp(std::stof(argv[++i]), 10.0f, 200.0f);
         else if (arg == "--fstop" && i + 1 < argc) fstopOverride = std::clamp(std::stof(argv[++i]), 0.7f, 32.0f);
         else if (arg == "--scene" && i + 1 < argc) { sceneId = parseSceneArg(argv[++i]); sceneExplicit = true; }
         else if (arg == "--render-frame" && i + 1 < argc) renderFramePath = argv[++i];
-        else if (arg == "--record-raw" && i + 1 < argc) recordRawPath = argv[++i];
+        else if ((arg == "--record-raw" || arg == "--record-mp4") && i + 1 < argc) recordRawPath = argv[++i];
+        else if (arg == "--course-config" && i + 1 < argc) courseConfigPath = argv[++i];
         else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
         else if (arg == "--preset" && i + 1 < argc) qualityPresetArg = argv[++i];
         else if (arg == "--dlss" && i + 1 < argc) dlssArg = argv[++i];
@@ -481,7 +488,7 @@ int main(int argc, char** argv) {
             sceneExposureScale = std::stof(argv[++i]);
     }
 
-    const bool interactiveMode = (!benchmark && !headless && recordRawPath.empty());
+    const bool interactiveMode = (!benchmark && !headless && !headlessPhysics && recordRawPath.empty());
     if ((!authoredHdrPath.empty() || lensShiftY != 0.0f) && !neutralGltf) return 2;
     if (!std::isfinite(hdrRotate) || !std::isfinite(hdrStrength) || hdrStrength <= 0.0f ||
         !std::isfinite(lensShiftY) || std::abs(lensShiftY) > 2.0f) return 2;
@@ -499,6 +506,76 @@ int main(int argc, char** argv) {
         !benchmark && recordRawPath.empty();
     if (selfTest) {
         return runSelfTest() ? 0 : 1;
+    }
+
+    if (headlessPhysics) {
+        // Ultra-fast zero-Vulkan / zero-glTF / zero-LBS C++ physics-only course validator (<1s for 28s parkour run!)
+        const auto wallT0 = std::chrono::steady_clock::now();
+        if (!sceneExplicit) sceneId = ShowcaseSceneId::MotionSandbox;
+        const u32 simFrames = framesExplicit ? benchFrames : 840u;
+
+        Scene hpScene;
+        PhysicalCamera hpCamera;
+        PhysicsWorld hpPhysics;
+        hpScene.loadShowcase(sceneId);
+        hpCamera.applySceneDefaults(hpScene.environment());
+        // Mirror recordRealtimeRaw pre-settle (zero-cost on static sandbox)
+        for (int i = 0; i < 48; ++i) {
+            hpPhysics.step(hpScene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
+        }
+
+        SandboxCourseConfig sbCfg{};
+        loadSandboxCourseConfig(courseConfigPath, sbCfg);
+
+        PlayableCharacterController charCtrl{};
+        charCtrl.useActiveRagdoll = true;
+        charCtrl.useZeroRootPolicy = sbCfg.useZeroRoot;
+        const glm::vec3 gpStart(sbCfg.startX, sbCfg.startY, sbCfg.startZ);
+        const f32 gpYaw = glm::radians(sbCfg.startYawDeg);
+        // Load character via 80ms cooked v2 .aether cache so Retargeter + legScale + groundLift match Vulkan 1:1,
+        // while skipping LBS vertex skinning (no scene.stepAnimations in loop) and skipping all Vulkan/GPU work!
+        charCtrl.spawnOrAttach(hpScene, gpStart, gpYaw);
+        if (!charCtrl.isRagdollRunning()) {
+            AETHER_ERROR("HeadlessPhysics", "cybr::motion runtime failed to start.");
+            return 1;
+        }
+        charCtrl.camYawRad = glm::radians(sbCfg.camInitYawDeg);
+        charCtrl.camPitchRad = sbCfg.camInitPitchRad;
+        charCtrl.springArmDist = sbCfg.camSpringArmDist;
+        charCtrl.currArmDist = sbCfg.camSpringArmDist;
+
+        // Exact 24 settle frames matching Renderer::recordRealtimeRaw()
+        CharacterInput settleInp{};
+        for (u32 s = 0; s < 24; ++s) {
+            charCtrl.step(hpScene, hpPhysics, hpCamera, settleInp, 1.0f / 30.0f);
+            charCtrl.postPhysicsUpdate(hpScene, hpPhysics, hpCamera, 1.0f / 30.0f);
+        }
+
+        SandboxParkourState sbState{};
+        const f32 dt = 1.0f / 30.0f;
+        for (u32 f = 0; f < simFrames; ++f) {
+            const f32 t = static_cast<f32>(f) * dt;
+            CharacterInput inp{};
+            stepSandboxCourse(sbCfg, sbState, charCtrl, inp, f, t);
+            charCtrl.step(hpScene, hpPhysics, hpCamera, inp, dt);
+            hpPhysics.step(hpScene, dt, t);
+            charCtrl.postPhysicsUpdate(hpScene, hpPhysics, hpCamera, dt);
+            recordSandboxCourseMetrics(sbState, charCtrl);
+
+            if (((sbState.phase == 3) ? (f % 15 == 0) : (f % 30 == 0)) || f == simFrames - 1) {
+                const auto tel = charCtrl.ragdollTelemetry();
+                AETHER_INFO("CybrMotion",
+                    "f=%3u (t=%5.2fs) pos=(%5.2f,%4.2f,%5.2f) headY=%4.2f spd=%4.2f bal=%3.0f%% mus=%2.0f%% grf=%4.0fN frac=%d | %s",
+                    f, t, charCtrl.position.x, charCtrl.position.y, charCtrl.position.z,
+                    charCtrl.headWorldPos.y, tel.speed, tel.balanceIntegrity * 100.0f,
+                    tel.muscleTorqueShare * 100.0f, tel.totalGrfN, tel.fractureCount,
+                    tel.phaseLabel.c_str());
+            }
+        }
+
+        const f64 wallMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - wallT0).count();
+        printSandboxCourseScorecard(sbState, simFrames, wallMs);
+        return (sbState.koFrames == 0 && sbState.maxFractures == 0) ? 0 : 1;
     }
 
     if (interactiveMode && !sceneExplicit && gltfPath.empty()) {
@@ -650,7 +727,7 @@ int main(int argc, char** argv) {
                 AETHER_ERROR("Main", "Video recording renderer initialization failed.");
                 return 1;
             }
-            bool ok = renderer.recordRealtimeRaw(scene, camera, settings, benchFrames, recordRawPath, camMotionMode);
+            bool ok = renderer.recordRealtimeRaw(scene, camera, settings, benchFrames, recordRawPath, camMotionMode, courseConfigPath);
             renderer.shutdown();
             return ok ? 0 : 1;
         }

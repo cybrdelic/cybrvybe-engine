@@ -22,7 +22,9 @@ void PlayableCharacterController::reset() {
         m_ragdoll.reset();
     }
     active = false;
+    headlessPhysics = false;
     firstPerson = false;
+    strafeLock = false;
     grounded = true;
     position = glm::vec3(0.0f);
     headWorldPos = glm::vec3(0.0f, 1.55f, 0.0f);
@@ -36,10 +38,17 @@ void PlayableCharacterController::reset() {
     m_leanPitchRad = 0.0f;
     m_firstPose = true;
     m_camAnchorInit = false;
+    m_sprintZoomSmooth = 0.0f;
+    m_slideCamHold = 0.0f;
+    m_overheadCeilSmooth = 2.60f;
     m_cmdVTgt = 0.0f;
+    m_cmdVyTgt = 0.0f;
     m_cmdWzTgt = 0.0f;
     m_cmdJump = false;
+    m_cmdSlide = false;
     m_hasPendingStep = false;
+    m_hasLookDir = false;
+    m_cmdLookDir = glm::vec3(0.0f, 0.0f, 1.0f);
 }
 
 void PlayableCharacterController::attachToSkeleton(Scene& scene, u32 skelId, glm::vec3 startPos, f32 startYawRad) {
@@ -52,15 +61,22 @@ void PlayableCharacterController::attachToSkeleton(Scene& scene, u32 skelId, glm
     camPitchRad = -0.14f;
     currArmDist = springArmDist;
     grounded = true;
+    strafeLock = false;
     animState = CharacterAnimState::Idle;
     waveTimer = 0.0f;
     m_leanPitchRad = 0.0f;
     m_firstPose = true;
     m_camAnchorInit = false;
+    m_sprintZoomSmooth = 0.0f;
+    m_slideCamHold = 0.0f;
+    m_overheadCeilSmooth = 2.60f;
     m_cmdVTgt = 0.0f;
+    m_cmdVyTgt = 0.0f;
     m_cmdWzTgt = 0.0f;
     m_cmdJump = false;
+    m_cmdSlide = false;
     m_hasPendingStep = false;
+    m_hasLookDir = false;
     active = true;
 
     clipIdle = scene.findAnimationClip(skelId, "Idle");
@@ -80,13 +96,17 @@ void PlayableCharacterController::attachToSkeleton(Scene& scene, u32 skelId, glm
             glm::vec3 headPos = startPos + glm::vec3(0.0f, 1.58f, 0.0f);
             f32 yawOut = startYawRad;
             PhysicsWorld dummyPhys;
-            m_ragdoll->stepAndApplyPose(scene, skelId, dummyPhys, 0.0f, 0.0f, false, 0.001f, pelvPos, headPos, yawOut, m_firstPose);
+            m_ragdoll->stepAndApplyPose(
+                scene, skelId, dummyPhys,
+                0.0f, 0.0f, false, 0.001f,
+                pelvPos, headPos, yawOut, m_firstPose,
+                nullptr, 0.0f, useZeroRootPolicy);
             position = glm::vec3(pelvPos.x, startPos.y, pelvPos.z);
             headWorldPos = headPos;
             scene.stepAnimations(0.0f);
             return;
         }
-        AETHER_WARN("Character", "Active Ragdoll worker unavailable — using clip animation fallback.");
+        AETHER_WARN("Character", "cybr::motion unavailable — using clip animation fallback.");
     }
 
     if (skelId < scene.skeletons().size()) {
@@ -104,13 +124,70 @@ void PlayableCharacterController::spawnOrAttach(Scene& scene, glm::vec3 startPos
     attachToSkeleton(scene, sid, startPos, startYawRad);
 }
 
+bool PlayableCharacterController::startHeadlessPhysics(Scene& scene, glm::vec3 startPos, f32 startYawRad) {
+    skeletonId = UINT32_MAX;
+    headlessPhysics = true;
+    useActiveRagdoll = true;
+    position = startPos;
+    headWorldPos = startPos + glm::vec3(0.0f, 1.55f, 0.0f);
+    velocity = glm::vec3(0.0f);
+    charYawRad = startYawRad;
+    camYawRad = startYawRad;
+    camPitchRad = -0.14f;
+    currArmDist = springArmDist;
+    grounded = true;
+    strafeLock = false;
+    animState = CharacterAnimState::Idle;
+    waveTimer = 0.0f;
+    m_leanPitchRad = 0.0f;
+    m_firstPose = true;
+    m_camAnchorInit = false;
+    m_sprintZoomSmooth = 0.0f;
+    m_slideCamHold = 0.0f;
+    m_overheadCeilSmooth = 2.60f;
+    m_cmdVTgt = 0.0f;
+    m_cmdVyTgt = 0.0f;
+    m_cmdWzTgt = 0.0f;
+    m_cmdJump = false;
+    m_cmdSlide = false;
+    m_hasPendingStep = false;
+    m_hasLookDir = false;
+
+    if (!m_ragdoll) m_ragdoll = std::make_unique<ActiveRagdollBridge>();
+    if (!m_ragdoll->start(startPos, startYawRad)) {
+        AETHER_ERROR("Character", "Headless physics failed: cybr::motion unavailable.");
+        active = false;
+        headlessPhysics = false;
+        return false;
+    }
+    active = true;
+    // Mirror attachToSkeleton's initial 1ms standing tick against the real scene for 1:1 parity with Vulkan runs
+    glm::vec3 pelvPos = startPos + glm::vec3(0.0f, 0.95f, 0.0f);
+    glm::vec3 headPos = startPos + glm::vec3(0.0f, 1.58f, 0.0f);
+    f32 yawOut = startYawRad;
+    PhysicsWorld dummyPhys;
+    m_ragdoll->stepHeadless(
+        scene, dummyPhys,
+        0.0f, 0.0f, false, 0.001f,
+        pelvPos, headPos, yawOut,
+        nullptr, 0.0f, useZeroRootPolicy);
+    position = glm::vec3(pelvPos.x, startPos.y, pelvPos.z);
+    headWorldPos = headPos;
+    m_firstPose = false;
+    return true;
+}
+
 void PlayableCharacterController::triggerShove(f32 forceN) {
     if (!isRagdollRunning()) return;
-    // Lateral + slight oblique shove perpendicular to current character heading
+    // Auto-calibrate impulse: Phase 2 Zero-Root RL has 0.0N/0.0Nm magic pelvis support (195N is a genuine athletic shove catch!),
+    // while Phase 1 Full-Gravity VMC absorbs a heavier 620N shoulder check.
+    const f32 effForce = (forceN > 1.0f) ? forceN : (useZeroRootPolicy ? 195.0f : 340.0f);
+    const f32 upLift   = useZeroRootPolicy ? 18.0f : 32.0f;
+    const f32 durSec   = useZeroRootPolicy ? 0.14f : 0.14f;
     glm::vec3 fwd(std::sin(charYawRad), 0.0f, std::cos(charYawRad));
     glm::vec3 side(-fwd.z, 0.0f, fwd.x);
-    glm::vec3 fAether = glm::normalize(side * 0.92f - fwd * 0.35f) * forceN + glm::vec3(0.0f, 55.0f, 0.0f);
-    m_ragdoll->queueImpulse(2 /* thorax */, fAether, false, 0.16f);
+    glm::vec3 fAether = glm::normalize(side * 0.92f - fwd * 0.35f) * effForce + glm::vec3(0.0f, upLift, 0.0f);
+    m_ragdoll->queueImpulse(2 /* thorax */, fAether, false, durSec);
 }
 
 void PlayableCharacterController::triggerKnockdown(f32 forceN) {
@@ -131,12 +208,24 @@ void PlayableCharacterController::resetRagdollPose(Scene& scene) {
 
 void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera,
                                        const CharacterInput& input, f32 dt) {
-    if (!active || skeletonId >= scene.skeletons().size()) return;
+    if (!active || (!headlessPhysics && skeletonId >= scene.skeletons().size())) return;
     const f32 safeDt = std::clamp(dt, 1e-4f, 0.05f);
 
     if (input.toggleFirstPerson) {
         firstPerson = !firstPerson;
-        scene.setCharacterVisible(skeletonId, !firstPerson);
+        if (!headlessPhysics) scene.setCharacterVisible(skeletonId, !firstPerson);
+    }
+
+    if (input.toggleStrafeLock) {
+        strafeLock = !strafeLock;
+        AETHER_INFO("Character", "Combat Strafe-Lock %s", strafeLock ? "ENABLED" : "DISABLED");
+    }
+
+    if (input.toggleZeroRoot) {
+        useZeroRootPolicy = !useZeroRootPolicy;
+        AETHER_INFO("Character", "Switched cybr::motion controller -> %s",
+                    useZeroRootPolicy ? "Phase 2 V2.6b Zero-Root RL (0.0 N / 0.0 Nm)"
+                                      : "Phase 1 Sober VCR Full-Gravity VMC");
     }
 
     if (input.toggleRagdoll) {
@@ -146,7 +235,8 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
             if (m_ragdoll->start(position, charYawRad)) {
                 m_ragdoll->bindSkeleton(scene.skeletons()[skeletonId]);
                 m_firstPose = true;
-                AETHER_INFO("Character", "Switched to 76-Muscle MuJoCo Full-Gravity Active Ragdoll mode");
+                AETHER_INFO("Character", "Switched to cybr::motion Active Ragdoll (%s)",
+                            useZeroRootPolicy ? "Phase 2 Zero-Root RL" : "Phase 1 VMC");
             } else {
                 useActiveRagdoll = false;
             }
@@ -164,6 +254,11 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
 
     glm::vec3 camFlatFwd(std::sin(camYawRad), 0.0f, std::cos(camYawRad));
     glm::vec3 camFlatRight(-camFlatFwd.z, 0.0f, camFlatFwd.x); // cross(camFlatFwd, +Y)
+    glm::vec3 camLookDir = glm::normalize(glm::vec3(
+        std::sin(camYawRad) * std::cos(camPitchRad),
+        std::sin(camPitchRad),
+        std::cos(camYawRad) * std::cos(camPitchRad)
+    ));
 
     // 2. Desired horizontal direction relative to camera look basis
     glm::vec3 moveDir = camFlatFwd * input.moveForward + camFlatRight * input.moveRight;
@@ -175,29 +270,65 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
         waveTimer = 0.0f;
     }
 
-    // ---- MODE A: 76-MUSCLE FULL-GRAVITY MUJOCO ACTIVE RAGDOLL ----
+    // ---- MODE A: CYBR::MOTION PURE C++20 76-MUSCLE ACTIVE RAGDOLL ----
     if (isRagdollRunning()) {
-        if (input.shovePressed)     triggerShove(620.0f);
+        if (input.shovePressed)     triggerShove(0.0f);
         if (input.knockdownPressed) triggerKnockdown(940.0f);
 
-        f32 vTgt = 0.0f;
+        const bool useStrafe = strafeLock || input.strafeLock || firstPerson;
+        const f32 walkSpd    = useZeroRootPolicy ? 1.42f : walkSpeed;
+        const f32 sprintSpd  = useZeroRootPolicy ? 3.85f : std::min(sprintSpeed, 4.05f);
+        const f32 backSpd    = useZeroRootPolicy ? 0.85f : 0.85f;
+        const f32 strafeSpd  = useZeroRootPolicy ? 0.90f : 0.78f;
+        const f32 maxWz      = useZeroRootPolicy ? 1.75f : 2.40f;
+
+        f32 vTgt  = 0.0f;
+        f32 vyTgt = 0.0f;
         f32 wzTgt = 0.0f;
-        if (wantsMove) {
+
+        if (useStrafe) {
+            // Combat / First-Person Strafe-Lock: character tracks camera heading, W/S = fwd/backpedal, A/D = true lateral strafe!
+            f32 yawErr = wrapAnglePi(camYawRad - charYawRad);
+            wzTgt = std::clamp(yawErr * 3.0f, -maxWz, maxWz);
+            f32 fwdIn = std::clamp(input.moveForward, -1.0f, 1.0f);
+            f32 rgtIn = std::clamp(input.moveRight,   -1.0f, 1.0f);
+            if (fwdIn >= 0.0f) {
+                vTgt = fwdIn * (input.sprint ? sprintSpd : walkSpd);
+            } else {
+                vTgt = fwdIn * backSpd;
+            }
+            // In right-handed Y-up (+Z fwd, +X left), cybr::motion lateralSpeedMps > 0 = strafe LEFT (`A`, moveRight = -1).
+            vyTgt = -rgtIn * strafeSpd;
+        } else if (wantsMove) {
+            // Free 3rd-person exploration: character turns athletically into camera-relative movement vector with banked turns!
             f32 targetYaw = std::atan2(moveDir.x, moveDir.z);
             f32 yawErr = wrapAnglePi(targetYaw - charYawRad);
-            wzTgt = std::clamp(yawErr * 3.4f, -2.5f, 2.5f);
-            f32 maxSpd = input.sprint ? sprintSpeed : walkSpeed;
-            // Naturally ease speed into sharp hairpin turns (real athletic cornering inertia!)
-            f32 align = std::max(0.28f, std::cos(std::min(std::abs(yawErr), 1.35f)));
-            vTgt = maxSpd * moveMag * align;
-        } else if (firstPerson) {
-            f32 yawErr = wrapAnglePi(camYawRad - charYawRad);
-            wzTgt = std::clamp(yawErr * 3.2f, -2.2f, 2.2f);
+            f32 absYaw = std::abs(yawErr);
+            if (useZeroRootPolicy) {
+                // Phase 3 V3 Procedural-IK Zero-Root RL (0N/0Nm): silky banked curve sprints + smooth speed-aligned turning (ZERO sudden brake high-side!)
+                f32 pivotWzLim = (absYaw > 1.05f) ? 1.45f : 1.65f;
+                wzTgt = std::clamp(yawErr * 2.15f, -pivotWzLim, pivotWzLim);
+                f32 align = (absYaw > 1.65f) ? 0.0f : std::max(0.32f, std::pow(std::max(0.0f, std::cos(absYaw)), 0.85f));
+                f32 maxSpd = input.sprint ? sprintSpd : walkSpd;
+                vTgt = maxSpd * moveMag * align;
+            } else {
+                // Phase 1 Sober VCR Full-Gravity VMC: crisp LIPM turn-in-place on true >62 deg reversals,
+                // silky constant-speed banked curve sprints for circle runs & sweeping turns!
+                f32 turnLim = (absYaw > 1.08f) ? 1.65f : 2.15f;
+                wzTgt = std::clamp(yawErr * 2.6f, -turnLim, turnLim);
+                f32 maxSpd = input.sprint ? sprintSpd : walkSpd;
+                f32 align = (absYaw > 1.08f) ? 0.0f : std::pow(std::max(0.0f, std::cos(absYaw)), 1.05f);
+                vTgt = maxSpd * moveMag * align;
+            }
         }
 
-        m_cmdVTgt = vTgt;
-        m_cmdWzTgt = wzTgt;
-        if (input.jumpPressed) m_cmdJump = true;
+        m_cmdVTgt    = vTgt;
+        m_cmdVyTgt   = vyTgt;
+        m_cmdWzTgt   = wzTgt;
+        m_cmdLookDir = camLookDir;
+        m_hasLookDir = true;
+        if (input.jumpPressed)  m_cmdJump  = true;
+        if (input.slidePressed) m_cmdSlide = true;
         m_hasPendingStep = true;
         return; // Executed in postPhysicsUpdate() right after physics.step() for exact DLSS-RR motion vectors!
     }
@@ -271,23 +402,40 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
 }
 
 void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera, f32 dt) {
-    if (!active || !isRagdollRunning() || skeletonId >= scene.skeletons().size()) return;
+    if (!active || !isRagdollRunning() || (!headlessPhysics && skeletonId >= scene.skeletons().size())) return;
     const f32 safeDt = std::clamp(dt, 1e-4f, 0.05f);
 
     // Even when exiting Play mode into Orbit/Drone camera, keep the 76-muscle humanoid breathing & physics-reactive!
-    f32 vTgt = m_hasPendingStep ? m_cmdVTgt : 0.0f;
+    f32 vTgt  = m_hasPendingStep ? m_cmdVTgt  : 0.0f;
+    f32 vyTgt = m_hasPendingStep ? m_cmdVyTgt : 0.0f;
     f32 wzTgt = m_hasPendingStep ? m_cmdWzTgt : 0.0f;
-    bool jmp = m_hasPendingStep && m_cmdJump;
+    bool jmp  = m_hasPendingStep && m_cmdJump;
+    bool sld  = m_hasPendingStep && m_cmdSlide;
     bool updateCam = m_hasPendingStep;
-    m_cmdJump = false;
+    const auto prevTel = m_ragdoll->telemetry();
+    const glm::vec3* lookPtr = (m_hasPendingStep && m_hasLookDir && !prevTel.isKo && !prevTel.isGetup)
+                                   ? &m_cmdLookDir : nullptr;
+    m_cmdJump  = false;
+    m_cmdSlide = false;
     m_hasPendingStep = false;
 
     glm::vec3 pelvPos = position + glm::vec3(0.0f, 0.95f, 0.0f);
     glm::vec3 headPos = headWorldPos;
     f32 yawOut = charYawRad;
-    if (!m_ragdoll->stepAndApplyPose(scene, skeletonId, physics, vTgt, wzTgt, jmp, safeDt, pelvPos, headPos, yawOut, m_firstPose)) {
+    bool ok = headlessPhysics
+        ? m_ragdoll->stepHeadless(
+              scene, physics,
+              vTgt, wzTgt, jmp, safeDt,
+              pelvPos, headPos, yawOut,
+              lookPtr, vyTgt, useZeroRootPolicy, nullptr, sld)
+        : m_ragdoll->stepAndApplyPose(
+              scene, skeletonId, physics,
+              vTgt, wzTgt, jmp, safeDt,
+              pelvPos, headPos, yawOut, m_firstPose,
+              lookPtr, vyTgt, useZeroRootPolicy, nullptr, sld);
+    if (!ok) {
         useActiveRagdoll = false;
-        scene.skeletons()[skeletonId].externalPoseMode = false;
+        if (!headlessPhysics) scene.skeletons()[skeletonId].externalPoseMode = false;
         return;
     }
 
@@ -301,7 +449,7 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
     charYawRad = yawOut;
     grounded = (tel.totalGrfN > 40.0f);
 
-    if (tel.speed > 2.25f)      animState = CharacterAnimState::Sprint;
+    if (tel.speed > 2.05f)      animState = CharacterAnimState::Sprint;
     else if (tel.speed > 0.18f) animState = CharacterAnimState::Walk;
     else                        animState = CharacterAnimState::Idle;
 
@@ -320,16 +468,47 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
     camLookDir = glm::normalize(camLookDir);
     glm::vec3 camRight = glm::normalize(glm::cross(camLookDir, glm::vec3(0.0f, 1.0f, 0.0f)));
 
-    // Smooth camera anchor tracks live ragdoll head height cleanly (follows knockdown down to floor & back up!)
-    glm::vec3 targetAnchor = isRagdollRunning()
-        ? glm::vec3(headWorldPos.x, std::max(position.y + 0.55f, headWorldPos.y - 0.10f), headWorldPos.z)
-        : (position + glm::vec3(0.0f, 1.48f, 0.0f));
+    const auto tel = ragdollTelemetry();
+    const bool downState = isRagdollRunning() && (tel.isKo || tel.isGetup);
+    const bool isSliding = isRagdollRunning() && tel.isSliding;
+    if (isSliding) {
+        m_slideCamHold = 1.15f; // Hold low chase angle smoothly after slide so camera glides cleanly under overhead beams!
+    } else if (m_slideCamHold > 0.0f) {
+        m_slideCamHold = std::max(0.0f, m_slideCamHold - safeDt);
+    }
+    const bool lowSlideCam = isSliding || (m_slideCamHold > 0.0f);
+
+    // Organic momentum-lagged AAA 3rd-person action camera:
+    // silky damped horizontal follow + subtle velocity lead + jump/landing vertical breath + low floor-skimming slide angle!
+    glm::vec3 velXZ(velocity.x, 0.0f, velocity.z);
+    f32 vxzLen = glm::length(velXZ);
+    glm::vec3 velLead = (vxzLen > 0.25f && !downState)
+        ? (velXZ / vxzLen) * std::min(vxzLen * 0.075f, 0.28f)
+        : glm::vec3(0.0f);
+    f32 jumpVertBreath = (!downState && !lowSlideCam) ? std::clamp(velocity.y * 0.025f, -0.08f, 0.14f) : 0.0f;
+    glm::vec3 targetAnchor = downState
+        ? glm::vec3(headWorldPos.x, std::max(position.y + 0.62f, headWorldPos.y - 0.08f), headWorldPos.z)
+        : (lowSlideCam
+            ? glm::vec3(position.x + velLead.x * 0.5f, position.y + 0.66f, position.z + velLead.z * 0.5f)
+            : (position + velLead + glm::vec3(0.0f, 1.44f + jumpVertBreath, 0.0f)));
     if (!m_camAnchorInit) {
         m_camAnchorSmooth = targetAnchor;
         m_camAnchorInit = true;
     } else {
-        m_camAnchorSmooth += (targetAnchor - m_camAnchorSmooth) * (1.0f - std::exp(-12.0f * safeDt));
+        f32 xzRate = downState ? 6.0f : (lowSlideCam ? 8.0f : 6.8f);
+        f32 yRate  = isSliding ? 10.5f : (lowSlideCam ? 6.0f : (downState ? 6.0f : 6.8f));
+        f32 aXZ = 1.0f - std::exp(-xzRate * safeDt);
+        f32 aY  = 1.0f - std::exp(-yRate  * safeDt);
+        m_camAnchorSmooth.x += (targetAnchor.x - m_camAnchorSmooth.x) * aXZ;
+        m_camAnchorSmooth.z += (targetAnchor.z - m_camAnchorSmooth.z) * aXZ;
+        m_camAnchorSmooth.y += (targetAnchor.y - m_camAnchorSmooth.y) * aY;
     }
+
+    // Dynamic speed-reactive spring-arm pullback so explosive acceleration & sprint strides feel kinetic
+    f32 targetSprintZoom = (!firstPerson && !downState && tel.speed > 1.55f)
+        ? std::clamp((tel.speed - 1.55f) * 0.24f, 0.0f, 0.42f)
+        : 0.0f;
+    m_sprintZoomSmooth += (targetSprintZoom - m_sprintZoomSmooth) * (1.0f - std::exp(-4.0f * safeDt));
 
     if (firstPerson) {
         glm::vec3 eyePos = m_camAnchorSmooth + glm::vec3(0.0f, 0.10f, 0.0f) + camFlatFwd * 0.14f;
@@ -338,20 +517,73 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
         camera.focusDistance = 6.0f;
     } else {
         glm::vec3 headAnchor = m_camAnchorSmooth;
-        glm::vec3 shoulderPivot = headAnchor + camRight * 0.34f;
-        glm::vec3 idealCamPos = shoulderPivot - camLookDir * springArmDist + glm::vec3(0.0f, 0.14f, 0.0f);
+        // AAA Overhead Beam / Low-Doorway Camera Duck:
+        // Dense 11-point sweep (0.40m spacing < 0.46m beam thickness) ahead, above, and all along
+        // the camera spring-arm so low beams/lintels ALWAYS trigger a smooth glide underneath with
+        // ZERO black frames or beam clipping!
+        f32 minCeilRel = 2.60f;
+        const f32 probeBaseY = position.y + 0.65f;
+        for (int pi = 0; pi < 11; ++pi) {
+            const f32 sOff = 0.80f - static_cast<f32>(pi) * 0.40f; // +0.80m .. -3.20m along camFlatFwd
+            const glm::vec3 pp(position.x + camFlatFwd.x * sOff, probeBaseY, position.z + camFlatFwd.z * sOff);
+            PhysicsRayHit ch = physics.raycast(scene, pp, glm::vec3(0.0f, 1.0f, 0.0f), 1.95f, true);
+            if (ch.hit) {
+                f32 ceilRel = (pp.y + ch.distance) - position.y;
+                if (ceilRel > 0.85f && ceilRel < minCeilRel) {
+                    minCeilRel = ceilRel;
+                }
+            }
+        }
+        const f32 ceilRate = (minCeilRel < m_overheadCeilSmooth) ? 22.0f : 2.2f;
+        m_overheadCeilSmooth += (minCeilRel - m_overheadCeilSmooth) * (1.0f - std::exp(-ceilRate * safeDt));
+        const f32 maxSafeCamY = position.y + std::max(0.84f, m_overheadCeilSmooth - 0.36f);
+        if (headAnchor.y > maxSafeCamY) {
+            headAnchor.y = maxSafeCamY;
+        }
+
+        f32 shoulderOff = downState ? 0.14f : (lowSlideCam ? 0.22f : 0.32f);
+        glm::vec3 shoulderPivot = headAnchor + camRight * shoulderOff;
+        f32 desiredArm = springArmDist + m_sprintZoomSmooth;
+        f32 camLiftY = lowSlideCam ? -0.32f : 0.14f;
+        glm::vec3 idealCamPos = shoulderPivot - camLookDir * desiredArm + glm::vec3(0.0f, camLiftY, 0.0f);
+        if (idealCamPos.y > maxSafeCamY) {
+            idealCamPos.y = maxSafeCamY;
+        }
         glm::vec3 toCam = idealCamPos - headAnchor;
         f32 idealLen = glm::length(toCam);
         f32 targetDist = idealLen;
         if (idealLen > 0.1f) {
-            PhysicsRayHit wallHit = physics.raycast(scene, headAnchor, toCam / idealLen, idealLen, true);
-            if (wallHit.hit && wallHit.distance < idealLen) {
-                targetDist = std::max(0.55f, wallHit.distance - 0.24f);
+            const glm::vec3 camDir = toCam / idealLen;
+            // 5-ray camera-frustum whisker sweep (center + left/right +/-0.32m + up/down +/-0.22m)
+            // eliminates lateral pylon/wall near-plane clipping during banked slalom turns!
+            const glm::vec3 camUp(0.0f, 1.0f, 0.0f);
+            const glm::vec3 offsets[5] = {
+                glm::vec3(0.0f),
+                camRight * 0.32f,
+                -camRight * 0.32f,
+                camUp * 0.22f,
+                -camUp * 0.18f,
+            };
+            for (const glm::vec3& off : offsets) {
+                const glm::vec3 rayStart = headAnchor + off * 0.35f;
+                const glm::vec3 rayEnd   = idealCamPos + off;
+                const glm::vec3 dVec     = rayEnd - rayStart;
+                const f32 dLen           = glm::length(dVec);
+                if (dLen > 0.1f) {
+                    PhysicsRayHit wallHit = physics.raycast(scene, rayStart, dVec / dLen, dLen, true);
+                    if (wallHit.hit && wallHit.distance < dLen) {
+                        const f32 frac = std::clamp((wallHit.distance - 0.34f) / dLen, 0.0f, 1.0f);
+                        targetDist = std::min(targetDist, std::max(0.55f, idealLen * frac));
+                    }
+                }
             }
         }
-        f32 armRate = (targetDist < currArmDist) ? 26.0f : 7.0f;
+        f32 armRate = (targetDist < currArmDist) ? 32.0f : 6.5f;
         currArmDist += (targetDist - currArmDist) * (1.0f - std::exp(-armRate * safeDt));
         glm::vec3 finalCamPos = headAnchor + (toCam / std::max(0.01f, idealLen)) * currArmDist;
+        if (finalCamPos.y > maxSafeCamY) {
+            finalCamPos.y = maxSafeCamY;
+        }
 
         camera.position = finalCamPos;
         camera.orbitTarget = shoulderPivot + camLookDir * 3.5f;

@@ -15,7 +15,10 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
         std::size_t prevMeshes = scene.meshes().size();
         glm::vec3 spawnPos(3.6f, 0.0f, 0.0f);
         f32 spawnYaw = -glm::half_pi<f32>();
-        if (scene.activeShowcase() == ShowcaseSceneId::JungleRuins) {
+        if (scene.activeShowcase() == ShowcaseSceneId::MotionSandbox) {
+            spawnPos = glm::vec3(-3.0f, 0.0f, 0.0f);
+            spawnYaw = glm::half_pi<f32>(); // facing +X down the central circle plaza & parkour obstacle course
+        } else if (scene.activeShowcase() == ShowcaseSceneId::JungleRuins) {
             spawnPos = glm::vec3(-11.8f, -2.2f, -12.4f);
             spawnYaw = glm::radians(-135.0f); // face the towering sunlit Mayan pyramid
         } else if (scene.activeShowcase() == ShowcaseSceneId::AutomotiveShowroom) {
@@ -142,7 +145,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         if (keyPressedOnce(GLFW_KEY_R, m_rDown)) actions.resetScene = true;
         if (keyPressedOnce(GLFW_KEY_F5, m_f5Down)) actions.reloadShaders = true;
         if (keyPressedOnce(GLFW_KEY_F12, m_f12Down)) actions.captureScreenshot = true;
-        if (keyPressedOnce(GLFW_KEY_C, m_cDown)) actions.autofocus = true;
+        if (!playMode && keyPressedOnce(GLFW_KEY_C, m_cDown)) actions.autofocus = true;
         if (keyPressedOnce(GLFW_KEY_G, m_gDown)) launchProjectile(cam, scene, actions);
         if (keyPressedOnce(GLFW_KEY_F, m_fDown)) {
             if (playMode) {
@@ -287,11 +290,16 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                     if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS || glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS)  ci.moveRight   -= 1.0f;
                     ci.sprint            = shift;
                     ci.jumpPressed       = keyPressedOnce(GLFW_KEY_SPACE, m_spaceDown);
+                    ci.slidePressed      = keyPressedOnce(GLFW_KEY_LEFT_CONTROL, m_ctrlDown)
+                                        || keyPressedOnce(GLFW_KEY_C, m_cDown)
+                                        || keyPressedOnce(GLFW_KEY_X, m_xDown);
                     ci.wavePressed       = keyPressedOnce(GLFW_KEY_E, m_eDown);
                     ci.toggleFirstPerson = keyPressedOnce(GLFW_KEY_V, m_vDown);
                     ci.shovePressed      = keyPressedOnce(GLFW_KEY_J, m_jDown);
                     ci.knockdownPressed  = keyPressedOnce(GLFW_KEY_K, m_kDown);
                     ci.toggleRagdoll     = keyPressedOnce(GLFW_KEY_T, m_tDown);
+                    ci.toggleZeroRoot    = keyPressedOnce(GLFW_KEY_Z, m_zDown);
+                    ci.toggleStrafeLock  = keyPressedOnce(GLFW_KEY_Q, m_qDown);
                 }
                 character.step(scene, physics, cam, ci, dt);
             } else {

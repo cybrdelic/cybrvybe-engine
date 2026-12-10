@@ -1,0 +1,60 @@
+{
+  "useZeroRoot": true,
+  "startX": -3.0,
+  "startY": 0.0,
+  "startZ": 0.0,
+  "startYawDeg": 90.0,
+
+  "idleHoldSec": 0.25,
+  "sprintInZGain": 0.55,
+  "sprintInZClamp": 0.35,
+  "circleEntryX": 0.45,
+
+  "circleCenterX": 1.20,
+  "circleCenterZ": -3.55,
+  "circleRadius": 3.10,
+  "circleRadialGain": 0.65,
+  "circleRadialClamp": 0.52,
+  "circleExitMarginRad": 0.22,
+
+  "lanePdKp": 0.48,
+  "lanePdKd": 0.36,
+  "lanePdClamp": 0.45,
+  "prePortalStartX": 9.60,
+  "prePortalEndX": 13.80,
+  "prePortalTargetZ": 0.16,
+
+  "hurdleTriggerX": 5.85,
+  "hurdleMaxX": 8.15,
+
+  "portalTriggerX": 11.95,
+  "portalMaxX": 13.25,
+  "portalMinSpeed": 2.50,
+
+  "vaultTriggerX": 17.75,
+  "vaultMaxX": 19.25,
+
+  "rampEaseStartX": 21.40,
+  "rampEaseEndX": 24.20,
+  "rampEaseScale": 0.72,
+
+  "deckLeapTriggerX": 99.0,
+  "deckLeapMaxX": 99.5,
+
+  "victorySlideTriggerX": 99.0,
+  "victorySlideMaxY": 0.25,
+
+  "stopAfterSlideX": 39.20,
+  "stopHardX": 41.60,
+
+  "camInitYawDeg": 58.0,
+  "camInitPitchRad": -0.11,
+  "camSpringArmDist": 3.25,
+  "camCircleOffsetDeg": 28.0,
+  "camDefaultDeg": 60.0,
+  "camPortalDeg": 82.0,
+  "camVaultDeg": 50.0,
+  "camRampDeg": 58.0,
+  "camFinishDeg": 54.0,
+  "camStopDeg": 52.0
+}

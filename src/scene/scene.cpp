@@ -510,6 +510,7 @@ void Scene::loadShowcase(ShowcaseSceneId id) {
     else if (id == ShowcaseSceneId::SpectrocityGems) buildSpectrocityGems();
     else if (id == ShowcaseSceneId::FirearmsStudio) buildFirearmsStudio();
     else if (id == ShowcaseSceneId::AutomotiveShowroom) buildAutomotiveShowroom();
+    else if (id == ShowcaseSceneId::MotionSandbox) buildMotionSandbox();
     else buildSponza(true, true, false);
 
     rebuildEmissiveLights();

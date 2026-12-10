@@ -23,12 +23,16 @@ struct CharacterInput {
     f32 moveForward = 0.0f;  // +1 = W, -1 = S
     f32 moveRight   = 0.0f;  // +1 = D, -1 = A
     bool sprint = false;
+    bool strafeLock = false;        // Hold/override: combat strafe-lock (A/D lateral strafe, S backpedal, face camera)
     bool jumpPressed = false;
+    bool slidePressed = false;      // Left Ctrl / C / X: athletic tactical sprint-slide
     bool wavePressed = false;
-    bool toggleFirstPerson = false;
-    bool shovePressed = false;      // J: 620N lateral/oblique shove stagger
-    bool knockdownPressed = false;  // K: 940N knockdown tackle -> 0% ragdoll -> floor get-up
-    bool toggleRagdoll = false;     // T: toggle 76-muscle MuJoCo Active Ragdoll vs clip playback
+    bool toggleFirstPerson = false; // V: toggle 3rd-person over-the-shoulder vs 1st-person view
+    bool shovePressed = false;      // J: physical shove stagger (195N Zero-Root / 620N Phase 1 VMC)
+    bool knockdownPressed = false;  // K: 940N knockdown tackle -> 0% ragdoll -> floor get-up -> walk-out
+    bool toggleRagdoll = false;     // T: toggle cybr::motion Active Ragdoll vs clip playback
+    bool toggleZeroRoot = false;    // Z: toggle Phase 2 Zero-Root RL (0N/0Nm) vs Phase 1 Full-Gravity VMC
+    bool toggleStrafeLock = false;  // Q: toggle combat strafe-lock locomotion
     f32 lookDeltaYawDeg = 0.0f;
     f32 lookDeltaPitchDeg = 0.0f;
 };
@@ -36,9 +40,12 @@ struct CharacterInput {
 class PlayableCharacterController {
 public:
     bool active = false;
+    bool headlessPhysics = false;    // Zero-skeleton / zero-Vulkan physics-only mode (--headless-physics)
     bool firstPerson = false;
     bool grounded = true;
-    bool useActiveRagdoll = true;   // 76-muscle MuJoCo Full-Gravity Active Ragdoll enabled by default!
+    bool useActiveRagdoll = true;    // cybr::motion pure-C++20 76-muscle Active Ragdoll enabled by default!
+    bool useZeroRootPolicy = false;  // Phase 1 Sober VCR Full-Gravity VMC default for crisp AAA motion ([Z] toggles Phase 2 Zero-Root RL)
+    bool strafeLock = false;        // Combat strafe-lock (A/D lateral strafe, S backpedal, face camera aim)
     u32 skeletonId = 0;
 
     glm::vec3 position{0.0f};
@@ -53,7 +60,7 @@ public:
     f32 capsuleRadius = 0.34f;
     f32 capsuleHeight = 1.72f;
     f32 walkSpeed = 1.48f;
-    f32 sprintSpeed = 3.55f;
+    f32 sprintSpeed = 4.05f;
     f32 jumpVelocity = 6.6f;
 
     CharacterAnimState animState = CharacterAnimState::Idle;
@@ -69,15 +76,19 @@ public:
     void reset();
     void attachToSkeleton(Scene& scene, u32 skelId, glm::vec3 startPos, f32 startYawRad);
     void spawnOrAttach(Scene& scene, glm::vec3 startPos, f32 startYawRad);
+    bool startHeadlessPhysics(Scene& scene, glm::vec3 startPos, f32 startYawRad);
     void step(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera,
               const CharacterInput& input, f32 dt);
     // Called after physics.step() and before scene.stepAnimations() for exact DLSS-RR PrevTransform motion vectors
     void postPhysicsUpdate(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera, f32 dt);
 
-    void triggerShove(f32 forceN = 620.0f);
+    void triggerShove(f32 forceN = 0.0f);
     void triggerKnockdown(f32 forceN = 940.0f);
     void resetRagdollPose(Scene& scene);
     bool isRagdollRunning() const { return m_ragdoll && m_ragdoll->isRunning() && useActiveRagdoll; }
+    bool isNativeMotionCpp() const { return m_ragdoll && m_ragdoll->isNativeCpp(); }
+    int  motionMujocoVersion() const { return m_ragdoll ? m_ragdoll->mujocoVersion() : 0; }
+    double motionLastStepMs() const { return m_ragdoll ? m_ragdoll->lastStepMs() : 0.0; }
     ActiveRagdollTelemetry ragdollTelemetry() const {
         return m_ragdoll ? m_ragdoll->telemetry() : ActiveRagdollTelemetry{};
     }
@@ -91,12 +102,19 @@ private:
     bool m_firstPose = true;
     glm::vec3 m_camAnchorSmooth{0.0f, 1.48f, 0.0f};
     bool m_camAnchorInit = false;
+    f32 m_sprintZoomSmooth = 0.0f;
+    f32 m_slideCamHold = 0.0f;
+    f32 m_overheadCeilSmooth = 2.60f;
 
     // Stashed steering commands from controller.update() -> consumed in postPhysicsUpdate()
     f32 m_cmdVTgt = 0.0f;
+    f32 m_cmdVyTgt = 0.0f;
     f32 m_cmdWzTgt = 0.0f;
     bool m_cmdJump = false;
+    bool m_cmdSlide = false;
     bool m_hasPendingStep = false;
+    bool m_hasLookDir = false;
+    glm::vec3 m_cmdLookDir{0.0f, 0.0f, 1.0f};
     std::unique_ptr<ActiveRagdollBridge> m_ragdoll;
     mutable std::string m_stateLabelCache;
 };

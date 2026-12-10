@@ -238,6 +238,17 @@ struct AetherPackEntity {
     u32 visible;
 };
 
+struct AetherPackSkeletalEntity {
+    glm::mat4 localWorld{1.0f};
+    u32 localMeshId = 0;
+    u32 localMatId = 0;
+    u8 kind = 0; // 0=static, 1=SkinnedMesh, 2=AnimatedNode
+    u8 castShadows = 1;
+    u8 visible = 1;
+    u32 animNodeIndex = 0;
+    Entity entity = INVALID_ENTITY;
+};
+
 static std::filesystem::path cookedPackPathFor(const std::string& gltfPath, bool authored) {
     std::filesystem::path p(gltfPath);
     p += authored ? ".authored.aether" : ".aether";
@@ -261,7 +272,8 @@ static bool readStringBin(std::ifstream& ifs, std::string& s) {
 }
 
 static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::vec3 offset,
-                              f32 uniformScale, bool authored) {
+                              f32 uniformScale, const GltfImportOptions& importOptions) {
+    const bool authored = importOptions.authoredMaterialsOnly;
     std::error_code ec;
     if (!std::filesystem::exists(gltfPath, ec)) return false;
     std::filesystem::path packPath = cookedPackPathFor(gltfPath, authored);
@@ -277,12 +289,14 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
 
     AetherPackHeader hdr{};
     if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
-    if (std::memcmp(hdr.magic, "AETHPACK", 8) != 0 || hdr.version != 1u) return false;
+    if (std::memcmp(hdr.magic, "AETHPACK", 8) != 0 || (hdr.version != 1u && hdr.version != 2u)) return false;
     if (hdr.authored != (authored ? 1u : 0u)) return false;
     if (hdr.srcFileSize != srcSize || hdr.srcWriteTimeTicks != srcMtime) return false;
-    if (std::abs(hdr.offset[0] - offset.x) > 1e-5f || std::abs(hdr.offset[1] - offset.y) > 1e-5f ||
-        std::abs(hdr.offset[2] - offset.z) > 1e-5f || std::abs(hdr.uniformScale - uniformScale) > 1e-5f) {
-        return false;
+    if (hdr.version == 1u) {
+        if (std::abs(hdr.offset[0] - offset.x) > 1e-5f || std::abs(hdr.offset[1] - offset.y) > 1e-5f ||
+            std::abs(hdr.offset[2] - offset.z) > 1e-5f || std::abs(hdr.uniformScale - uniformScale) > 1e-5f) {
+            return false;
+        }
     }
 
     const i32 texBase = static_cast<i32>(scene.textures().size());
@@ -343,24 +357,154 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         scene.addMesh(std::move(mesh));
     }
 
-    // 4. Entities
-    std::vector<AetherPackEntity> ents(hdr.entityCount);
-    if (hdr.entityCount > 0 && !ifs.read(reinterpret_cast<char*>(ents.data()), static_cast<std::streamsize>(hdr.entityCount * sizeof(AetherPackEntity)))) {
-        return false;
-    }
-    for (const auto& pe : ents) {
-        Entity e = scene.registry().create();
-        scene.registry().emplace<Transform>(e, pe.tf);
-        scene.registry().emplace<PrevTransform>(e, PrevTransform{pe.prevWorld});
-        scene.registry().emplace<MeshRenderer>(e, MeshRenderer{
-            meshBase + pe.localMeshId, matBase + pe.localMatId, pe.castShadows != 0u, pe.visible != 0u
-        });
+    if (hdr.version == 1u) {
+        // 4. Static Entities (v1)
+        std::vector<AetherPackEntity> ents(hdr.entityCount);
+        if (hdr.entityCount > 0 && !ifs.read(reinterpret_cast<char*>(ents.data()), static_cast<std::streamsize>(hdr.entityCount * sizeof(AetherPackEntity)))) {
+            return false;
+        }
+        for (const auto& pe : ents) {
+            Entity e = scene.registry().create();
+            scene.registry().emplace<Transform>(e, pe.tf);
+            scene.registry().emplace<PrevTransform>(e, PrevTransform{pe.prevWorld});
+            scene.registry().emplace<MeshRenderer>(e, MeshRenderer{
+                meshBase + pe.localMeshId, matBase + pe.localMatId, pe.castShadows != 0u, pe.visible != 0u
+            });
+        }
+    } else {
+        // 4. Skeletal Rig + Dynamic Entities (v2 — transform-independent canonical character/rig cache!)
+        u32 hasSkel = 0;
+        if (!ifs.read(reinterpret_cast<char*>(&hasSkel), sizeof(hasSkel))) return false;
+        u32 unifiedSkelId = UINT32_MAX;
+        u32 initialClipIdx = 0u;
+        const std::string wantClip = toLowerCopy(importOptions.initialClipName);
+        if (hasSkel != 0u) {
+            SkeletonData skel{};
+            if (!readStringBin(ifs, skel.name)) return false;
+            u32 jCount = 0;
+            if (!ifs.read(reinterpret_cast<char*>(&jCount), sizeof(jCount))) return false;
+            skel.joints.resize(jCount);
+            for (u32 ji = 0; ji < jCount; ++ji) {
+                Joint& j = skel.joints[ji];
+                if (!readStringBin(ifs, j.name)) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&j.parentIndex), sizeof(j.parentIndex))) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&j.bindTranslation), sizeof(j.bindTranslation))) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&j.bindRotation), sizeof(j.bindRotation))) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&j.bindScale), sizeof(j.bindScale))) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&j.inverseBindMatrix), sizeof(j.inverseBindMatrix))) return false;
+            }
+            u32 clipCount = 0;
+            if (!ifs.read(reinterpret_cast<char*>(&clipCount), sizeof(clipCount))) return false;
+            skel.clips.resize(clipCount);
+            for (u32 ci = 0; ci < clipCount; ++ci) {
+                AnimationClip& clip = skel.clips[ci];
+                if (!readStringBin(ifs, clip.name)) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&clip.duration), sizeof(clip.duration))) return false;
+                u32 chCount = 0;
+                if (!ifs.read(reinterpret_cast<char*>(&chCount), sizeof(chCount))) return false;
+                clip.channels.resize(chCount);
+                for (u32 chi = 0; chi < chCount; ++chi) {
+                    AnimationChannel& ch = clip.channels[chi];
+                    u8 meta[2] = {0, 0};
+                    u32 tCount = 0, v3Count = 0, qCount = 0;
+                    if (!ifs.read(reinterpret_cast<char*>(&ch.targetJoint), sizeof(ch.targetJoint))) return false;
+                    if (!ifs.read(reinterpret_cast<char*>(meta), sizeof(meta))) return false;
+                    if (!ifs.read(reinterpret_cast<char*>(&tCount), sizeof(tCount))) return false;
+                    if (!ifs.read(reinterpret_cast<char*>(&v3Count), sizeof(v3Count))) return false;
+                    if (!ifs.read(reinterpret_cast<char*>(&qCount), sizeof(qCount))) return false;
+                    ch.path = static_cast<AnimationPath>(meta[0]);
+                    ch.interp = static_cast<AnimationInterp>(meta[1]);
+                    ch.times.resize(tCount);
+                    ch.vec3Values.resize(v3Count);
+                    ch.quatValues.resize(qCount);
+                    if (tCount > 0 && !ifs.read(reinterpret_cast<char*>(ch.times.data()), static_cast<std::streamsize>(tCount * sizeof(f32)))) return false;
+                    if (v3Count > 0 && !ifs.read(reinterpret_cast<char*>(ch.vec3Values.data()), static_cast<std::streamsize>(v3Count * sizeof(glm::vec3)))) return false;
+                    if (qCount > 0 && !ifs.read(reinterpret_cast<char*>(ch.quatValues.data()), static_cast<std::streamsize>(qCount * sizeof(glm::quat)))) return false;
+                }
+                if (!wantClip.empty() && toLowerCopy(clip.name).find(wantClip) != std::string::npos) {
+                    initialClipIdx = ci;
+                }
+            }
+            unifiedSkelId = scene.addSkeleton(std::move(skel));
+        }
+
+        glm::mat4 rootAdjust = glm::translate(glm::mat4(1.0f), offset)
+                             * glm::mat4_cast(glm::angleAxis(importOptions.yawRad, glm::vec3(0.0f, 1.0f, 0.0f)))
+                             * glm::scale(glm::mat4(1.0f), glm::vec3(uniformScale));
+
+        for (u32 ei = 0; ei < hdr.entityCount; ++ei) {
+            glm::mat4 localWorld(1.0f);
+            u32 localMeshId = 0, localMatId = 0;
+            u8 flags[3] = {0, 1, 1}; // kind, castShadows, visible
+            if (!ifs.read(reinterpret_cast<char*>(&localWorld), sizeof(localWorld))) return false;
+            if (!ifs.read(reinterpret_cast<char*>(&localMeshId), sizeof(localMeshId))) return false;
+            if (!ifs.read(reinterpret_cast<char*>(&localMatId), sizeof(localMatId))) return false;
+            if (!ifs.read(reinterpret_cast<char*>(flags), sizeof(flags))) return false;
+
+            glm::mat4 world = rootAdjust * localWorld;
+            Transform tf{};
+            tf.position = glm::vec3(world[3]);
+            glm::vec3 sx(glm::length(glm::vec3(world[0])), glm::length(glm::vec3(world[1])), glm::length(glm::vec3(world[2])));
+            tf.scale = sx;
+            glm::mat3 rotM(
+                glm::vec3(world[0]) / std::max(1e-6f, sx.x),
+                glm::vec3(world[1]) / std::max(1e-6f, sx.y),
+                glm::vec3(world[2]) / std::max(1e-6f, sx.z)
+            );
+            tf.rotation = glm::normalize(glm::quat_cast(rotM));
+
+            const u32 meshId = meshBase + localMeshId;
+            const u32 matId  = matBase  + localMatId;
+            Entity e = scene.registry().create();
+            scene.registry().emplace<Transform>(e, tf);
+            scene.registry().emplace<PrevTransform>(e, PrevTransform{world});
+            scene.registry().emplace<MeshRenderer>(e, MeshRenderer{meshId, matId, flags[2] != 0u, flags[1] != 0u});
+
+            if (flags[0] == 1u) {
+                SkinnedMesh sk{};
+                sk.meshId = meshId;
+                sk.skeletonId = unifiedSkelId;
+                sk.activeClip = initialClipIdx;
+                u32 jnmCount = 0, ibmCount = 0, vCount = 0;
+                if (!ifs.read(reinterpret_cast<char*>(&sk.invMeshWorldBind), sizeof(sk.invMeshWorldBind))) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&jnmCount), sizeof(jnmCount))) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&ibmCount), sizeof(ibmCount))) return false;
+                if (!ifs.read(reinterpret_cast<char*>(&vCount), sizeof(vCount))) return false;
+                sk.jointNodeMap.resize(jnmCount);
+                sk.inverseBindMats.resize(ibmCount);
+                sk.joints.resize(vCount);
+                sk.weights.resize(vCount);
+                if (jnmCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.jointNodeMap.data()), static_cast<std::streamsize>(jnmCount * sizeof(u32)))) return false;
+                if (ibmCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.inverseBindMats.data()), static_cast<std::streamsize>(ibmCount * sizeof(glm::mat4)))) return false;
+                if (vCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.joints.data()), static_cast<std::streamsize>(vCount * sizeof(glm::uvec4)))) return false;
+                if (vCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.weights.data()), static_cast<std::streamsize>(vCount * sizeof(glm::vec4)))) return false;
+                const auto& mv = scene.meshes()[meshId].vertices;
+                sk.bindPositions.resize(mv.size());
+                sk.bindNormals.resize(mv.size());
+                sk.bindTangents.resize(mv.size());
+                for (std::size_t vi = 0; vi < mv.size(); ++vi) {
+                    sk.bindPositions[vi] = mv[vi].position;
+                    sk.bindNormals[vi] = mv[vi].normal;
+                    sk.bindTangents[vi] = mv[vi].tangent;
+                }
+                scene.registry().emplace<SkinnedMesh>(e, std::move(sk));
+            } else if (flags[0] == 2u) {
+                u32 nodeIndex = 0;
+                if (!ifs.read(reinterpret_cast<char*>(&nodeIndex), sizeof(nodeIndex))) return false;
+                AnimatedNode an{};
+                an.skeletonId = unifiedSkelId;
+                an.nodeIndex = nodeIndex;
+                an.activeClip = initialClipIdx;
+                an.rootTransform = rootAdjust;
+                scene.registry().emplace<AnimatedNode>(e, std::move(an));
+            }
+        }
     }
 
     scene.rebuildEmissiveLights();
     f64 loadSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
-    AETHER_INFO("glTF", "Loaded cooked .aether pack in %.2f s (%u primitives, %llu tris, %u BLASes, %u textures [%.1f MB]) from %s",
-                loadSec, hdr.entityCount, static_cast<unsigned long long>(totalTris), hdr.meshCount, hdr.texCount,
+    AETHER_INFO("glTF", "Loaded cooked .aether pack (v%u) in %.2f s (%u primitives, %llu tris, %u BLASes, %u textures [%.1f MB]) from %s",
+                hdr.version, loadSec, hdr.entityCount, static_cast<unsigned long long>(totalTris), hdr.meshCount, hdr.texCount,
                 static_cast<f64>(totalTexBytes) / (1024.0 * 1024.0), packPath.string().c_str());
     return hdr.entityCount > 0;
 }
@@ -449,7 +593,156 @@ static void saveCookedPack(const std::string& gltfPath, const Scene& scene,
         std::filesystem::rename(tmpPath, packPath, ec);
         if (!ec) {
             f64 mb = static_cast<f64>(std::filesystem::file_size(packPath, ec)) / (1024.0 * 1024.0);
-            AETHER_INFO("glTF", "Saved cooked .aether pack (%.1f MB) -> %s", mb, packPath.string().c_str());
+            AETHER_INFO("glTF", "Saved cooked .aether pack (v1, %.1f MB) -> %s", mb, packPath.string().c_str());
+        }
+    }
+}
+
+static void saveCookedSkeletalPack(const std::string& gltfPath, const Scene& scene,
+                                   u32 texBase, u32 matBase, u32 meshBase,
+                                   u32 unifiedSkelId,
+                                   const std::vector<AetherPackSkeletalEntity>& entities,
+                                   bool authored, glm::vec3 sceneMin, glm::vec3 sceneMax) {
+    std::error_code ec;
+    u64 srcSize = static_cast<u64>(std::filesystem::file_size(gltfPath, ec));
+    i64 srcMtime = static_cast<i64>(std::filesystem::last_write_time(gltfPath, ec).time_since_epoch().count());
+    if (ec) return;
+
+    std::filesystem::path packPath = cookedPackPathFor(gltfPath, authored);
+    std::filesystem::path tmpPath = packPath;
+    tmpPath += ".tmp";
+
+    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+    if (!ofs) return;
+
+    const auto& textures = scene.textures();
+    const auto& materials = scene.materials();
+    const auto& meshes = scene.meshes();
+
+    AetherPackHeader hdr{};
+    std::memcpy(hdr.magic, "AETHPACK", 8);
+    hdr.version = 2u;
+    hdr.authored = authored ? 1u : 0u;
+    hdr.srcFileSize = srcSize;
+    hdr.srcWriteTimeTicks = srcMtime;
+    hdr.offset[0] = 0.0f; hdr.offset[1] = 0.0f; hdr.offset[2] = 0.0f;
+    hdr.uniformScale = 1.0f;
+    hdr.texCount = static_cast<u32>(textures.size() - texBase);
+    hdr.matCount = static_cast<u32>(materials.size() - matBase);
+    hdr.meshCount = static_cast<u32>(meshes.size() - meshBase);
+    hdr.entityCount = static_cast<u32>(entities.size());
+    hdr.sceneMin[0] = sceneMin.x; hdr.sceneMin[1] = sceneMin.y; hdr.sceneMin[2] = sceneMin.z;
+    hdr.sceneMax[0] = sceneMax.x; hdr.sceneMax[1] = sceneMax.y; hdr.sceneMax[2] = sceneMax.z;
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+
+    for (std::size_t i = texBase; i < textures.size(); ++i) {
+        const auto& td = textures[i];
+        writeStringBin(ofs, td.name);
+        u8 flags[2] = { static_cast<u8>(td.srgb ? 1 : 0), static_cast<u8>(td.format) };
+        u64 dataBytes = static_cast<u64>(td.pixels.size());
+        ofs.write(reinterpret_cast<const char*>(&td.width), sizeof(td.width));
+        ofs.write(reinterpret_cast<const char*>(&td.height), sizeof(td.height));
+        ofs.write(reinterpret_cast<const char*>(&td.mipLevels), sizeof(td.mipLevels));
+        ofs.write(reinterpret_cast<const char*>(flags), sizeof(flags));
+        ofs.write(reinterpret_cast<const char*>(&dataBytes), sizeof(dataBytes));
+        if (dataBytes > 0) ofs.write(reinterpret_cast<const char*>(td.pixels.data()), static_cast<std::streamsize>(dataBytes));
+    }
+
+    for (std::size_t i = matBase; i < materials.size(); ++i) {
+        const auto& m = materials[i];
+        writeStringBin(ofs, m.name);
+        MaterialGPU g = m.gpu;
+        if (g.albedoTex >= static_cast<i32>(texBase)) g.albedoTex -= static_cast<i32>(texBase);
+        if (g.normalTex >= static_cast<i32>(texBase)) g.normalTex -= static_cast<i32>(texBase);
+        if (g.mrTex >= static_cast<i32>(texBase)) g.mrTex -= static_cast<i32>(texBase);
+        if (g.emissiveTex >= static_cast<i32>(texBase)) g.emissiveTex -= static_cast<i32>(texBase);
+        ofs.write(reinterpret_cast<const char*>(&g), sizeof(g));
+    }
+
+    for (std::size_t i = meshBase; i < meshes.size(); ++i) {
+        const auto& mesh = meshes[i];
+        writeStringBin(ofs, mesh.name);
+        u8 flags[2] = { static_cast<u8>(mesh.dynamic ? 1 : 0), static_cast<u8>(mesh.alphaTested ? 1 : 0) };
+        u32 vCount = static_cast<u32>(mesh.vertices.size());
+        u32 iCount = static_cast<u32>(mesh.indices.size());
+        ofs.write(reinterpret_cast<const char*>(flags), sizeof(flags));
+        ofs.write(reinterpret_cast<const char*>(&mesh.aabbMin), sizeof(mesh.aabbMin));
+        ofs.write(reinterpret_cast<const char*>(&mesh.aabbMax), sizeof(mesh.aabbMax));
+        ofs.write(reinterpret_cast<const char*>(&vCount), sizeof(vCount));
+        ofs.write(reinterpret_cast<const char*>(&iCount), sizeof(iCount));
+        if (vCount > 0) ofs.write(reinterpret_cast<const char*>(mesh.vertices.data()), static_cast<std::streamsize>(vCount * sizeof(VertexGPU)));
+        if (iCount > 0) ofs.write(reinterpret_cast<const char*>(mesh.indices.data()), static_cast<std::streamsize>(iCount * sizeof(u32)));
+    }
+
+    const u32 hasSkel = (unifiedSkelId < scene.skeletons().size()) ? 1u : 0u;
+    ofs.write(reinterpret_cast<const char*>(&hasSkel), sizeof(hasSkel));
+    if (hasSkel != 0u) {
+        const auto& skel = scene.skeletons()[unifiedSkelId];
+        writeStringBin(ofs, skel.name);
+        u32 jCount = static_cast<u32>(skel.joints.size());
+        ofs.write(reinterpret_cast<const char*>(&jCount), sizeof(jCount));
+        for (const auto& j : skel.joints) {
+            writeStringBin(ofs, j.name);
+            ofs.write(reinterpret_cast<const char*>(&j.parentIndex), sizeof(j.parentIndex));
+            ofs.write(reinterpret_cast<const char*>(&j.bindTranslation), sizeof(j.bindTranslation));
+            ofs.write(reinterpret_cast<const char*>(&j.bindRotation), sizeof(j.bindRotation));
+            ofs.write(reinterpret_cast<const char*>(&j.bindScale), sizeof(j.bindScale));
+            ofs.write(reinterpret_cast<const char*>(&j.inverseBindMatrix), sizeof(j.inverseBindMatrix));
+        }
+        u32 clipCount = static_cast<u32>(skel.clips.size());
+        ofs.write(reinterpret_cast<const char*>(&clipCount), sizeof(clipCount));
+        for (const auto& clip : skel.clips) {
+            writeStringBin(ofs, clip.name);
+            ofs.write(reinterpret_cast<const char*>(&clip.duration), sizeof(clip.duration));
+            u32 chCount = static_cast<u32>(clip.channels.size());
+            ofs.write(reinterpret_cast<const char*>(&chCount), sizeof(chCount));
+            for (const auto& ch : clip.channels) {
+                u8 meta[2] = { static_cast<u8>(ch.path), static_cast<u8>(ch.interp) };
+                u32 tCount = static_cast<u32>(ch.times.size());
+                u32 v3Count = static_cast<u32>(ch.vec3Values.size());
+                u32 qCount = static_cast<u32>(ch.quatValues.size());
+                ofs.write(reinterpret_cast<const char*>(&ch.targetJoint), sizeof(ch.targetJoint));
+                ofs.write(reinterpret_cast<const char*>(meta), sizeof(meta));
+                ofs.write(reinterpret_cast<const char*>(&tCount), sizeof(tCount));
+                ofs.write(reinterpret_cast<const char*>(&v3Count), sizeof(v3Count));
+                ofs.write(reinterpret_cast<const char*>(&qCount), sizeof(qCount));
+                if (tCount > 0) ofs.write(reinterpret_cast<const char*>(ch.times.data()), static_cast<std::streamsize>(tCount * sizeof(f32)));
+                if (v3Count > 0) ofs.write(reinterpret_cast<const char*>(ch.vec3Values.data()), static_cast<std::streamsize>(v3Count * sizeof(glm::vec3)));
+                if (qCount > 0) ofs.write(reinterpret_cast<const char*>(ch.quatValues.data()), static_cast<std::streamsize>(qCount * sizeof(glm::quat)));
+            }
+        }
+    }
+
+    for (const auto& pe : entities) {
+        u8 flags[3] = { pe.kind, pe.castShadows, pe.visible };
+        ofs.write(reinterpret_cast<const char*>(&pe.localWorld), sizeof(pe.localWorld));
+        ofs.write(reinterpret_cast<const char*>(&pe.localMeshId), sizeof(pe.localMeshId));
+        ofs.write(reinterpret_cast<const char*>(&pe.localMatId), sizeof(pe.localMatId));
+        ofs.write(reinterpret_cast<const char*>(flags), sizeof(flags));
+        if (pe.kind == 1u && scene.registry().has<SkinnedMesh>(pe.entity)) {
+            const auto& sk = scene.registry().get<SkinnedMesh>(pe.entity);
+            u32 jnmCount = static_cast<u32>(sk.jointNodeMap.size());
+            u32 ibmCount = static_cast<u32>(sk.inverseBindMats.size());
+            u32 vCount = static_cast<u32>(sk.joints.size());
+            ofs.write(reinterpret_cast<const char*>(&sk.invMeshWorldBind), sizeof(sk.invMeshWorldBind));
+            ofs.write(reinterpret_cast<const char*>(&jnmCount), sizeof(jnmCount));
+            ofs.write(reinterpret_cast<const char*>(&ibmCount), sizeof(ibmCount));
+            ofs.write(reinterpret_cast<const char*>(&vCount), sizeof(vCount));
+            if (jnmCount > 0) ofs.write(reinterpret_cast<const char*>(sk.jointNodeMap.data()), static_cast<std::streamsize>(jnmCount * sizeof(u32)));
+            if (ibmCount > 0) ofs.write(reinterpret_cast<const char*>(sk.inverseBindMats.data()), static_cast<std::streamsize>(ibmCount * sizeof(glm::mat4)));
+            if (vCount > 0) ofs.write(reinterpret_cast<const char*>(sk.joints.data()), static_cast<std::streamsize>(vCount * sizeof(glm::uvec4)));
+            if (vCount > 0) ofs.write(reinterpret_cast<const char*>(sk.weights.data()), static_cast<std::streamsize>(vCount * sizeof(glm::vec4)));
+        } else if (pe.kind == 2u) {
+            ofs.write(reinterpret_cast<const char*>(&pe.animNodeIndex), sizeof(pe.animNodeIndex));
+        }
+    }
+
+    ofs.close();
+    if (ofs) {
+        std::filesystem::rename(tmpPath, packPath, ec);
+        if (!ec) {
+            f64 mb = static_cast<f64>(std::filesystem::file_size(packPath, ec)) / (1024.0 * 1024.0);
+            AETHER_INFO("glTF", "Saved cooked skeletal .aether pack (v2, %.1f MB) -> %s", mb, packPath.string().c_str());
         }
     }
 }
@@ -483,8 +776,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
     const std::string fileLabel = std::filesystem::path(path).filename().string();
     setLoadProgressStatus("Loading " + fileLabel + "...", std::max(0.05f, g_loadProgFraction.load(std::memory_order_relaxed)));
 
-    // Fast path: load pre-cooked binary .aether pack (BC1/BC3 mipmapped textures + precomputed tangents/AABBs)
-    if (tryLoadCookedPack(path, scene, offset, uniformScale, authored)) {
+    // Fast path: load pre-cooked binary .aether pack (BC1/BC3 mipmapped textures + precomputed tangents/AABBs + skeletal rigs)
+    if (tryLoadCookedPack(path, scene, offset, uniformScale, importOptions)) {
         return true;
     }
 
@@ -493,6 +786,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
     const u32 packMatBase  = static_cast<u32>(scene.materials().size());
     const u32 packMeshBase = static_cast<u32>(scene.meshes().size());
     std::vector<AetherPackEntity> packEntities;
+    std::vector<AetherPackSkeletalEntity> packSkelEntities;
 
     cgltf_options options{};
     cgltf_data* data = nullptr;
@@ -850,7 +1144,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
         const bool isSkinnedNode = (node->skin != nullptr) && (skinBindings.find(node->skin) != skinBindings.end());
         // glTF 2.0 Spec §3.7.3.1: only joint transforms apply to a skinned mesh (ignore mesh node's own transform)
-        glm::mat4 world = isSkinnedNode ? rootAdjust : (rootAdjust * nodeWorldMatrix(node));
+        glm::mat4 localNodeWorld = isSkinnedNode ? glm::mat4(1.0f) : nodeWorldMatrix(node);
+        glm::mat4 world = rootAdjust * localNodeWorld;
         for (cgltf_size pi = 0; pi < node->mesh->primitives_count; ++pi) {
             const cgltf_primitive& prim = node->mesh->primitives[pi];
             if (prim.type != cgltf_primitive_type_triangles) continue;
@@ -997,6 +1292,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             scene.registry().emplace<Transform>(e, tf);
             scene.registry().emplace<PrevTransform>(e, PrevTransform{world});
             scene.registry().emplace<MeshRenderer>(e, MeshRenderer{meshId, matId, true, true});
+            u8 skelKind = 0u;
+            u32 skelAnimNodeIdx = 0u;
             if (isSkinnedNode && !primJoints.empty() && unifiedSkelId != UINT32_MAX) {
                 const auto& sb = skinBindings[node->skin];
                 SkinnedMesh sk{};
@@ -1018,6 +1315,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 sk.joints = std::move(primJoints);
                 sk.weights = std::move(primWeights);
                 scene.registry().emplace<SkinnedMesh>(e, std::move(sk));
+                skelKind = 1u;
             } else if (!isSkinnedNode && unifiedSkelId != UINT32_MAX && !scene.skeletons()[unifiedSkelId].clips.empty()) {
                 AnimatedNode an{};
                 an.skeletonId = unifiedSkelId;
@@ -1025,8 +1323,15 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 an.activeClip = initialClipIdx;
                 an.rootTransform = rootAdjust;
                 scene.registry().emplace<AnimatedNode>(e, std::move(an));
+                skelKind = 2u;
+                skelAnimNodeIdx = static_cast<u32>(ni);
             }
             packEntities.push_back(AetherPackEntity{tf, world, meshId - packMeshBase, matId - packMatBase, 1u, 1u});
+            if (hasSkeletalData) {
+                packSkelEntities.push_back(AetherPackSkeletalEntity{
+                    localNodeWorld, meshId - packMeshBase, matId - packMatBase, skelKind, 1u, 1u, skelAnimNodeIdx, e
+                });
+            }
             ++importedPrims;
         }
     }
@@ -1037,9 +1342,14 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
     AETHER_INFO("glTF", "Loaded %u primitives (%llu tris, %zu unique BLASes, %zu textures) in %.2f s from %s | bounds [%.2f, %.2f, %.2f] -> [%.2f, %.2f, %.2f]",
                 importedPrims, static_cast<unsigned long long>(totalTris), primMeshCache.size(), texIndexMap[0].size() + texIndexMap[1].size(), loadSec, path.c_str(),
                 sceneMin.x, sceneMin.y, sceneMin.z, sceneMax.x, sceneMax.y, sceneMax.z);
-    if (importedPrims > 0 && !hasSkeletalData) {
-        saveCookedPack(path, scene, packTexBase, packMatBase, packMeshBase, packEntities,
-                       offset, uniformScale, authored, sceneMin, sceneMax);
+    if (importedPrims > 0) {
+        if (!hasSkeletalData) {
+            saveCookedPack(path, scene, packTexBase, packMatBase, packMeshBase, packEntities,
+                           offset, uniformScale, authored, sceneMin, sceneMax);
+        } else {
+            saveCookedSkeletalPack(path, scene, packTexBase, packMatBase, packMeshBase,
+                                   unifiedSkelId, packSkelEntities, authored, sceneMin, sceneMax);
+        }
     }
     return importedPrims > 0;
 }

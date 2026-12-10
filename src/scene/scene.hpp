@@ -21,7 +21,8 @@ enum class ShowcaseSceneId : u32 {
     JungleRuins = 6,         // Intel Jungle Ruins (Pyramid + Instanced Foliage)
     SpectrocityGems = 7,     // Spectrocity Procedural Faceted Gemstones Studio
     FirearmsStudio = 8,      // Modeled CYBR-Geo Firearms & Optics Dark Studio
-    AutomotiveShowroom = 9   // 5-Car Modeled Automotive Studio Showroom
+    AutomotiveShowroom = 9,  // 5-Car Modeled Automotive Studio Showroom
+    MotionSandbox = 10       // Unity/UE-Style Prototype Parkour & Motion Sandbox Arena
 };
 
 struct CameraPreset {
@@ -192,6 +193,7 @@ private:
     void buildSpectrocityGems();
     void buildFirearmsStudio();
     void buildAutomotiveShowroom();
+    void buildMotionSandbox();
 
     Entity createClothBanner(glm::vec3 origin, f32 width, f32 height, u32 segsX, u32 segsY, u32 matId);
 
