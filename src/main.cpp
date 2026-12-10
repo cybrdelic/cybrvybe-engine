@@ -446,6 +446,12 @@ int main(int argc, char** argv) {
     bool disableReflex = false;
     u32 maxFpsOverride = 0;
     f32 fogDensityOverride = -1.0f;
+    f32 wetnessOverride = -1.0f;
+    f32 puddleOverride = -1.0f;
+    f32 rainOverride = -1.0f;
+    f32 causticsOverride = -1.0f;
+    f32 focusOverride = -1.0f;
+    bool forceDof = false;
     int debugViewOverride = -1;
     bool forceFlashlight = false;
     std::string gltfPath;
@@ -494,6 +500,12 @@ int main(int argc, char** argv) {
         else if (arg == "--fps-cap" && i + 1 < argc) maxFpsOverride = static_cast<u32>(std::clamp(std::stoi(argv[++i]), 0, 360));
         else if (arg == "--target-fps" && i + 1 < argc) drsTargetFps = std::clamp(std::stof(argv[++i]), 15.0f, 240.0f);
         else if (arg == "--fog" && i + 1 < argc) fogDensityOverride = std::clamp(std::stof(argv[++i]), 0.0f, 0.25f);
+        else if (arg == "--wetness" && i + 1 < argc) wetnessOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--puddles" && i + 1 < argc) puddleOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--rain" && i + 1 < argc) rainOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--caustics" && i + 1 < argc) causticsOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
+        else if (arg == "--focus" && i + 1 < argc) focusOverride = std::clamp(std::stof(argv[++i]), 0.3f, 100.0f);
+        else if (arg == "--dof") forceDof = true;
         else if (arg == "--debug-view" && i + 1 < argc) debugViewOverride = std::clamp(std::stoi(argv[++i]), 0, 6);
         else if (arg == "--flashlight") forceFlashlight = true;
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
@@ -767,6 +779,12 @@ int main(int argc, char** argv) {
             scene.environment().godRayStrength = (fogDensityOverride > 0.001f) ? 1.0f : 0.0f;
             settings.volumetricEnabled = (fogDensityOverride > 0.001f);
         }
+        if (wetnessOverride >= 0.0f) settings.rainWetness = wetnessOverride;
+        if (puddleOverride >= 0.0f) settings.puddleCoverage = puddleOverride;
+        if (rainOverride >= 0.0f) settings.rainIntensity = rainOverride;
+        if (causticsOverride >= 0.0f) settings.waterCausticsStrength = causticsOverride;
+        if (focusOverride > 0.0f) camera.focusDistance = focusOverride;
+        if (forceDof) settings.dofEnabled = true;
         if (debugViewOverride >= 0) {
             settings.debugView = static_cast<DebugViewMode>(debugViewOverride);
         }

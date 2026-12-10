@@ -146,6 +146,22 @@ public:
     std::vector<DynamicLightGPU>& dynamicLights() { return m_dynamicLights; }
     const std::vector<DynamicLightGPU>& dynamicLights() const { return m_dynamicLights; }
     void clearDynamicLights() { m_dynamicLights.clear(); }
+
+    static constexpr u32 MAX_PARTICLE_EMITTERS = 16;
+    std::vector<ParticleEmitterGPU>& particleEmitters() { return m_particleEmitters; }
+    const std::vector<ParticleEmitterGPU>& particleEmitters() const { return m_particleEmitters; }
+    void clearParticleEmitters() { m_particleEmitters.clear(); }
+    void addParticleEmitter(glm::vec3 pos, f32 spawnRadius, glm::vec3 color, f32 nitsPower,
+                            f32 type = 0.0f, f32 riseSpeed = 1.15f, f32 spread = 0.55f,
+                            f32 sizeScale = 1.0f, f32 flameHeight = 1.0f) {
+        if (m_particleEmitters.size() >= MAX_PARTICLE_EMITTERS) return;
+        ParticleEmitterGPU em{};
+        em.posRadius = glm::vec4(pos, spawnRadius);
+        em.colorPower = glm::vec4(color, nitsPower);
+        em.params = glm::vec4(type, riseSpeed, spread, sizeScale);
+        em.extra = glm::vec4(flameHeight, 0.0f, 0.0f, 0.0f);
+        m_particleEmitters.push_back(em);
+    }
     void addPointLight(glm::vec3 pos, glm::vec3 color, f32 intensity, f32 radius = 0.12f, f32 range = 22.0f) {
         if (m_dynamicLights.size() >= MAX_DYNAMIC_LIGHTS) return;
         DynamicLightGPU dl{};
@@ -224,6 +240,7 @@ private:
     u32 m_amberGlassMat = 0;
     std::vector<Entity> m_projectiles;
     std::vector<Entity> m_fixtureEntities;
+    std::vector<ParticleEmitterGPU> m_particleEmitters;
 };
 
 } // namespace aether

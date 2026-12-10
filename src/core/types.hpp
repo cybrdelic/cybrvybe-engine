@@ -25,7 +25,8 @@ enum class ProceduralMaterialType : u32 {
     ArchitecturalConcrete = 4,
     WaterRipples = 5,
     VelvetCloth = 6,
-    StudioFloor = 7
+    StudioFloor = 7,
+    CharredCoals = 8
 };
 
 enum class ToneMapperMode : u32 {
@@ -217,13 +218,38 @@ struct alignas(16) RenderSettingsUBO {
     glm::vec4 postFxB{0.0f, 0.28f, 800.0f, 203.0f};    // x=motionBlur, y=sharpen, z=hdrPeakNits, w=hdrPaperWhite
     glm::vec4 colorGrade{0.0f, 0.0f, 1.0f, 1.0f};      // x=temp, y=tint, z=contrast, w=saturation
     glm::vec4 envMapParams{0.0f, 0.0f, 0.0f, 0.0f};    // x=envScale (>0 active), y=rotRad, z=pad, w=mipCount
+    glm::vec4 weatherFx{0.0f, 0.55f, 0.0f, 0.0f};      // x=rainWetness, y=puddleCoverage, z=rainIntensity, w=waterCaustics
 
     u32 dynamicLightCount = 0;
     u32 prevWidth = 1280;
     u32 prevHeight = 720;
-    u32 dynPad2 = 0;
+    u32 particleEmitterCount = 0;
 };
-static_assert(sizeof(RenderSettingsUBO) == 208, "RenderSettingsUBO must be 208 bytes");
+static_assert(sizeof(RenderSettingsUBO) == 224, "RenderSettingsUBO must be 224 bytes");
+
+struct alignas(16) ParticleGPU {
+    glm::vec4 posLife{0.0f};     // xyz = worldPos, w = age (<=0 inactive)
+    glm::vec4 velMaxLife{0.0f};  // xyz = velocity, w = maxLife
+    glm::vec4 colorSize{0.0f};   // rgb = base HDR color (nits), w = radius (m)
+    glm::vec4 meta{0.0f};        // x = type (0=ember, 1=flame, 2=spark), y = seed, z = emitterIdx, w = intensity
+};
+static_assert(sizeof(ParticleGPU) == 64, "ParticleGPU must be 64 bytes");
+
+struct alignas(16) ProjectedParticleGPU {
+    glm::vec4 screenRect{0.0f};  // x = centerPxX, y = centerPxY, z = radiusPx, w = viewDepth (<=0 culled)
+    glm::vec4 colorAlpha{0.0f};  // rgb = pre-exposed HDR color, w = opacity
+    glm::vec4 velType{0.0f};     // xy = screen velocity px (for spark streak), z = type, w = seed
+    glm::vec4 lifeParams{0.0f};  // x = lifeFrac (0..1), y = worldSize, z = pad, w = pad
+};
+static_assert(sizeof(ProjectedParticleGPU) == 64, "ProjectedParticleGPU must be 64 bytes");
+
+struct alignas(16) ParticleEmitterGPU {
+    glm::vec4 posRadius{0.0f};   // xyz = world origin, w = spawn disk radius
+    glm::vec4 colorPower{0.0f};  // rgb = tint, w = HDR nits scale
+    glm::vec4 params{0.0f};      // x = type (0=fire+embers, 1=neonSparks, 2=embersOnly), y = riseSpeed, z = spread, w = sizeScale
+    glm::vec4 extra{0.0f};       // x = flameHeight, y = pad, z = pad, w = pad
+};
+static_assert(sizeof(ParticleEmitterGPU) == 64, "ParticleEmitterGPU must be 64 bytes");
 
 enum RenderFlags : u32 {
     RF_DENOISER             = 1u << 0,
@@ -248,7 +274,9 @@ enum RenderFlags : u32 {
     RF_DLSS_RR              = 1u << 19,
     RF_LIGHTING_CUT         = 1u << 20,
     RF_CACHE_WARMING        = 1u << 21,
-    RF_CACHE_COLD           = 1u << 22
+    RF_CACHE_COLD           = 1u << 22,
+    RF_POST_FX_HDR          = 1u << 23,
+    RF_POST_DOF_HDR         = 1u << 24
 };
 
 } // namespace aether

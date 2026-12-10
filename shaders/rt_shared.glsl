@@ -523,6 +523,7 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
     }
 
     evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
+    applyDynamicWetnessAndPuddles(h.pos, h.geomN, mat.transmission, surf);
 
     if (dot(surf.normal, h.geomN) < 0.18) {
         surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));
@@ -578,6 +579,9 @@ SurfaceSample resolveSurfaceIndirectById(uint matId, HitSurface h, vec3 V, uint 
         MaterialGPU pMat = materials[matId];
         evaluateProceduralSurface(pMat, h.pos, h.uv, h.tangent, h.bitangent, surf);
     }
+    if (diffuseCount == 0u) {
+        applyDynamicWetnessIndirect(h.pos, h.geomN, outTransmission, surf);
+    }
     if (dot(surf.normal, h.geomN) < 0.18) {
         surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));
     }
@@ -616,6 +620,9 @@ SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint
     }
     if (mat.proceduralType != 0u) {
         evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
+    }
+    if (diffuseCount == 0u) {
+        applyDynamicWetnessIndirect(h.pos, h.geomN, mat.transmission, surf);
     }
     if (dot(surf.normal, h.geomN) < 0.18) {
         surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));

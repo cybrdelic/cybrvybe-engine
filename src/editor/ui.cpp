@@ -243,8 +243,39 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
             }
         }
 
+        ImGui::Separator();
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "Rain, Puddles & Bokeh Optics");
+        ImGui::SetNextItemWidth(fullW);
+        ImGui::SliderFloat("##RainWet", &settings.rainWetness, 0.0f, 1.0f, "Rain Wetness %.2f");
+        if (settings.rainWetness > 0.01f) {
+            ImGui::SetNextItemWidth(fullW);
+            ImGui::SliderFloat("##Puddles", &settings.puddleCoverage, 0.0f, 1.0f, "Puddle Coverage %.2f");
+            ImGui::SetNextItemWidth(fullW);
+            ImGui::SliderFloat("##RainFall", &settings.rainIntensity, 0.0f, 1.0f, "Falling Rain %.2f");
+        }
+        ImGui::SetNextItemWidth(fullW);
+        ImGui::SliderFloat("##Caustics", &settings.waterCausticsStrength, 0.0f, 1.0f, "Water Caustics %.2f");
+        ImGui::Checkbox("GPU Fire & Embers", &settings.fireParticlesEnabled);
+        ImGui::SameLine();
+        ImGui::Checkbox("Bokeh DoF", &settings.dofEnabled);
+        if (settings.dofEnabled) {
+            f32 prevFStop = camera.fStop;
+            ImGui::SetNextItemWidth(halfW);
+            if (ImGui::SliderFloat("##DofFStop", &camera.fStop, 1.2f, 16.0f, "f/%.1f")) {
+                f32 ratio = prevFStop / std::max(0.5f, camera.fStop);
+                camera.shutterSpeedInv = std::clamp(camera.shutterSpeedInv * ratio * ratio, 1.0f, 32000.0f);
+            }
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(halfW);
+            ImGui::SliderFloat("##DofFocus", &camera.focusDistance, 0.5f, 25.0f, "Focus %.1fm");
+        }
+
         if (ImGui::Button("Reset All Modifiers", ImVec2(fullW, 24.0f))) {
             modifiers.resetAll(scene, physics, settings, actions);
+            settings.rainWetness = 0.0f;
+            settings.rainIntensity = 0.0f;
+            settings.waterCausticsStrength = 0.0f;
+            settings.dofEnabled = false;
         }
         ImGui::Separator();
     }

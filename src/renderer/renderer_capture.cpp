@@ -23,6 +23,52 @@
 
 namespace aether {
 
+namespace {
+
+// Deterministic 1D smooth value noise for irregular, non-periodic campfire light dancing
+inline f32 fireValueNoise1D(f32 x) {
+    f32 xi = std::floor(x);
+    f32 xf = x - xi;
+    f32 u = xf * xf * (3.0f - 2.0f * xf);
+    auto h = [](f32 k) {
+        f32 s = std::sin(k * 127.1f + 311.7f) * 43758.5453f;
+        return s - std::floor(s);
+    };
+    return glm::mix(h(xi), h(xi + 1.0f), u);
+}
+
+// Evaluates haphazard flame brightness, color-temperature shift, 3D positional jitter, and source radius
+inline void evalHaphazardFire(f32 t, f32 seed, glm::vec3& outOffset, glm::vec3& outColor, f32& outIntensityMul, f32& outRadius) {
+    // Bi-modal chaotic flame envelope (avoids CLT averaging -> lingers moody & dim, then erupts unpredictably!)
+    f32 slowWave = fireValueNoise1D(t * 1.15f + seed * 11.7f);
+    f32 medBurst = fireValueNoise1D(t * 3.85f + seed * 17.3f);
+    f32 fastWhip = fireValueNoise1D(t * 9.40f + seed * 31.9f);
+    f32 crackle  = fireValueNoise1D(t * 19.3f + seed * 53.7f);
+
+    // Non-linear exponential skew: spends half its time low (~0.18-0.45x) and spikes sharply up to ~2.40x!
+    f32 raw = std::clamp(slowWave * 0.55f + medBurst * 0.30f + fastWhip * 0.15f, 0.0f, 1.0f);
+    f32 skew = std::pow(raw, 2.35f);
+    f32 snapFlare = std::pow(std::clamp((fastWhip * 0.6f + crackle * 0.4f - 0.50f) * 2.2f, 0.0f, 1.0f), 1.4f);
+    outIntensityMul = std::clamp(0.16f + skew * 1.75f + snapFlare * 0.72f, 0.16f, 2.40f);
+
+    // Blackbody temperature tracks instantaneous energy: deep crimson-ember on dips -> blazing golden-amber on flares
+    f32 heatFrac = std::clamp((outIntensityMul - 0.16f) / 2.24f, 0.0f, 1.0f);
+    glm::vec3 deepEmber(1.0f, 0.13f, 0.008f);
+    glm::vec3 hotAmber(1.0f, 0.58f, 0.13f);
+    outColor = glm::mix(deepEmber, hotAmber, heatFrac);
+
+    // Wide haphazard 3D spatial wander -> charred logs & brazier rim cast razor-crisp sweeping shadows!
+    f32 jx = (fireValueNoise1D(t * 3.7f + seed * 19.1f) - 0.5f) * 2.0f * 0.16f
+           + (fireValueNoise1D(t * 11.3f + seed * 43.3f) - 0.5f) * 2.0f * 0.05f;
+    f32 jz = (fireValueNoise1D(t * 3.3f + seed * 29.7f) - 0.5f) * 2.0f * 0.16f
+           + (fireValueNoise1D(t * 10.7f + seed * 61.9f) - 0.5f) * 2.0f * 0.05f;
+    f32 jy = (heatFrac - 0.25f) * 0.18f + (crackle - 0.5f) * 0.05f;
+    outOffset = glm::vec3(jx, jy, jz);
+    outRadius = glm::mix(0.042f, 0.078f, heatFrac);
+}
+
+} // namespace
+
 bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                                    u32 totalSamples, const std::string& outPngPath) {
     if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
@@ -336,7 +382,10 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     }
     const bool isGameplayDemo = (camMotionMode == "gameplay-sponza" || camMotionMode == "gameplay-night"
                                || camMotionMode == "gameplay-jungle" || camMotionMode == "ragdoll-sponza");
-    const bool isCinemaMode = (camMotionMode.rfind("cinema-", 0) == 0) || (camMotionMode.rfind("fog-", 0) == 0);
+    const bool isCinemaMode = (camMotionMode.rfind("cinema-", 0) == 0)
+                           || (camMotionMode.rfind("fog-", 0) == 0)
+                           || (camMotionMode.rfind("nextgen-", 0) == 0)
+                           || (camMotionMode.rfind("photo-", 0) == 0);
     if (camMotionMode == "glass-throw" || camMotionMode == "glass-pile" || camMotionMode == "cinema-glass-hero" || isGameplayDemo) {
         scene.ensureProjectileAssets();
     }
@@ -421,7 +470,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.stepAnimations(0.0f); // apply initial t=0 pose before initial BLAS build
     }
     scene.clearLightFixtures();
-    if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm") {
+    if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm" || camMotionMode == "nextgen-cyber-rain") {
         // Real 3D physical stage spotlights, anodized neon light bars & floor uplight trough (rich saturated AgX emissive cores)
         neonSpotA = scene.spawnSpotlightFixture(glm::vec3(2.2f, 5.4f, -3.4f), glm::normalize(glm::vec3(-2.8f, 0.6f, 2.2f) - glm::vec3(2.2f, 5.4f, -3.4f)), glm::vec3(0.06f, 0.92f, 1.0f), 14000.0f);
         neonSpotB = scene.spawnSpotlightFixture(glm::vec3(-1.6f, 5.4f, 3.4f), glm::normalize(glm::vec3(2.0f, 0.6f, -2.2f) - glm::vec3(-1.6f, 5.4f, 3.4f)), glm::vec3(1.0f, 0.10f, 0.68f), 14000.0f);
@@ -431,7 +480,12 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.spawnNeonTubeFixture(glm::vec3(-9.35f, 0.14f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f), 1.8f, 0.048f, glm::vec3(1.0f, 0.55f, 0.06f), 8500.0f);
         // Horizontal UV neon bar mounted cleanly along the upper balcony arch lintel behind the ivy
         scene.spawnNeonTubeFixture(glm::vec3(-4.2f, 5.55f, 0.0f), glm::vec3(0.0f, 0.0f, 1.0f), 2.4f, 0.042f, glm::vec3(0.55f, 0.18f, 1.0f), 8000.0f);
-    } else if (camMotionMode == "sunset-fire" || camMotionMode == "character-sunset" || camMotionMode == "fog-density-sweep" || camMotionMode == "fog-brazier-crane") {
+        if (camMotionMode == "nextgen-cyber-rain") {
+            // Crackling neon electric spark emitters arcing off the rain-soaked neon tubes!
+            scene.addParticleEmitter(glm::vec3(2.8f, 2.15f, 2.68f), 0.14f, glm::vec3(1.0f, 0.16f, 0.68f), 18000.0f, 1.0f, 1.25f, 1.10f, 1.15f, 1.0f);
+            scene.addParticleEmitter(glm::vec3(-1.4f, 2.15f, -2.68f), 0.14f, glm::vec3(0.08f, 0.94f, 1.0f), 18000.0f, 1.0f, 1.25f, 1.10f, 1.15f, 1.0f);
+        }
+    } else if (camMotionMode == "sunset-fire" || camMotionMode == "character-sunset" || camMotionMode == "fog-density-sweep" || camMotionMode == "fog-brazier-crane" || camMotionMode == "nextgen-fire-embers" || camMotionMode == "photo-brazier-closeup") {
         // 4 grounded medieval wrought-iron standing fire braziers resting solidly on the stone tiles along both colonnades
         scene.spawnFireBrazierFixture(glm::vec3(3.4f, 0.0f, 2.35f),  glm::vec3(1.0f, 0.34f, 0.05f), 6500.0f);
         scene.spawnFireBrazierFixture(glm::vec3(-2.6f, 0.0f, 2.35f), glm::vec3(1.0f, 0.36f, 0.06f), 6500.0f);
@@ -747,6 +801,17 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     const f32 savedHgG = scene.environment().hgG;
     const f32 savedExpComp = camera.exposureCompensation;
     const f32 savedFocalMm = camera.focalLengthMm;
+    const f32 savedFStop = camera.fStop;
+    const f32 savedShutterInv = camera.shutterSpeedInv;
+    const f32 savedFocusDist = camera.focusDistance;
+    // Aperture-priority exposure lock helper: adjusts f-stop for bokeh while preserving exact scene EV100!
+    auto setBokehAperture = [&](f32 targetFStop) {
+        f32 oldF = std::max(0.7f, camera.fStop);
+        f32 newF = std::clamp(targetFStop, 1.0f, 22.0f);
+        f32 ratio = oldF / newF;
+        camera.fStop = newF;
+        camera.shutterSpeedInv = std::clamp(camera.shutterSpeedInv * ratio * ratio, 1.0f, 64000.0f);
+    };
     const bool isNightFlash = (camMotionMode == "flash-narrow" || camMotionMode == "flash-zoom" || camMotionMode == "flash-wide");
     if (isCinemaMode) {
         // Subtle theatrical AgX filmic grade: deep shadow contrast, rich color separation, clean anamorphic highlights
@@ -973,6 +1038,235 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         camera.focalLengthMm = 44.0f;
         camera.position = glm::vec3(-8.4f, 0.95f, 2.90f);
         camera.orbitTarget = glm::vec3(-5.2f, 0.72f, -1.40f);
+    } else if (camMotionMode == "nextgen-cyber-rain") {
+        // Pouring Midnight Neon Rain + Mirror Puddles + Concentric Ripples + Electric Sparks + f/1.8 Bokeh!
+        scene.environment().sunDir = glm::normalize(glm::vec3(-0.25f, 0.78f, -0.57f));
+        scene.environment().sunColor = glm::vec3(0.22f, 0.36f, 0.92f);
+        scene.environment().sunIntensity = 180.0f;
+        scene.environment().skyExposure = 0.002f;
+        scene.environment().fogDensity = 0.017f;
+        scene.environment().fogHeightFalloff = 0.16f;
+        scene.environment().godRayStrength = 1.0f;
+        scene.environment().hgG = 0.82f;
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
+        runSettings.rainWetness = 1.0f;
+        runSettings.puddleCoverage = 0.72f;
+        runSettings.rainIntensity = 0.88f;
+        runSettings.fireParticlesEnabled = true;
+        runSettings.dofEnabled = true;
+        runSettings.lensFlareStrength = 0.26f;
+        camera.exposureCompensation = -0.15f;
+        camera.focalLengthMm = 34.0f;
+        setBokehAperture(1.8f);
+        camera.focusDistance = 5.8f;
+        camera.position = glm::vec3(7.4f, 0.50f, -1.35f);
+        camera.orbitTarget = glm::vec3(-3.6f, 1.45f, 0.35f);
+    } else if (camMotionMode == "nextgen-fire-embers") {
+        // Twilight Rain-Soaked Courtyard + 4 Roaring Fire Braziers + Swirling Embers + Wet Puddle Reflections + f/1.8 Bokeh!
+        f32 azR = glm::radians(144.0f), elR = glm::radians(22.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(0.36f, 0.55f, 1.0f);
+        scene.environment().sunIntensity = 5400.0f;
+        scene.environment().skyExposure = 0.035f;
+        scene.environment().fogDensity = 0.009f;
+        scene.environment().fogHeightFalloff = 0.20f;
+        scene.environment().godRayStrength = 0.90f;
+        scene.environment().hgG = 0.80f;
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
+        runSettings.rainWetness = 0.92f;
+        runSettings.puddleCoverage = 0.68f;
+        runSettings.rainIntensity = 0.25f;
+        runSettings.fireParticlesEnabled = true;
+        runSettings.dofEnabled = true;
+        runSettings.bloomStrength = 0.022f;
+        camera.exposureCompensation = -0.25f;
+        camera.focalLengthMm = 34.0f;
+        setBokehAperture(1.8f);
+        camera.focusDistance = 4.6f;
+        camera.position = glm::vec3(6.4f, 1.05f, -0.65f);
+        camera.orbitTarget = glm::vec3(-1.6f, 1.55f, 0.20f);
+    } else if (camMotionMode == "nextgen-cars-bokeh") {
+        // 54mm f/1.8 DLSS-Compatible Physical Bokeh + Live Rack Focus across Charger -> Stratos -> Lotus Seven!
+        scene.environment().fogDensity = 0.0085f;
+        scene.environment().fogHeightFalloff = 0.22f;
+        scene.environment().godRayStrength = 0.90f;
+        scene.environment().hgG = 0.80f;
+        runSettings.volumetricEnabled = true;
+        runSettings.rainWetness = 0.45f;
+        runSettings.puddleCoverage = 0.30f;
+        runSettings.rainIntensity = 0.0f;
+        runSettings.dofEnabled = true;
+        runSettings.lensFlareStrength = 0.22f;
+        camera.exposureCompensation = -0.15f;
+        camera.focalLengthMm = 54.0f;
+        setBokehAperture(1.8f);
+        camera.position = glm::vec3(-8.2f, 0.82f, 2.75f);
+        camera.orbitTarget = glm::vec3(-5.2f, 0.72f, -1.35f);
+        camera.focusDistance = std::max(1.8f, glm::length(camera.orbitTarget - camera.position) - 0.95f);
+    } else if (camMotionMode == "nextgen-firearms-bokeh") {
+        // 64mm f/1.6 Razor-Sharp Macro 2-Beat Rack-Focus Glide across Fore-Optic -> MK18 -> M4 Shotgun!
+        runSettings.dofEnabled = true;
+        runSettings.lensFlareStrength = 0.16f;
+        camera.exposureCompensation = -0.05f;
+        camera.focalLengthMm = 64.0f;
+        setBokehAperture(1.6f);
+        camera.position = glm::vec3(-1.12f, 1.08f, 1.56f);
+        camera.orbitTarget = glm::vec3(-0.55f, 0.92f, 0.02f);
+        camera.focusDistance = std::max(0.75f, glm::length(camera.orbitTarget - camera.position) - 0.52f);
+    } else if (camMotionMode == "nextgen-jungle-monsoon") {
+        // Tropical Monsoon Rain + Wet Glistening Mayan Stone + Golden Sunbeams + Water Caustics + f/2.0 Bokeh!
+        f32 azR = glm::radians(172.0f), elR = glm::radians(28.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.84f, 0.56f);
+        scene.environment().fogDensity = 0.011f;
+        scene.environment().fogHeightFalloff = 0.06f;
+        scene.environment().godRayStrength = 1.0f;
+        scene.environment().hgG = 0.84f;
+        runSettings.volumetricEnabled = true;
+        runSettings.rainWetness = 0.98f;
+        runSettings.puddleCoverage = 0.68f;
+        runSettings.rainIntensity = 0.85f;
+        runSettings.waterCausticsStrength = 0.50f;
+        runSettings.dofEnabled = true;
+        camera.exposureCompensation = -0.15f;
+        camera.focalLengthMm = 34.0f;
+        setBokehAperture(2.0f);
+        camera.focusDistance = 12.0f;
+        camera.position = glm::vec3(-9.4f, -1.1f, -9.8f);
+        camera.orbitTarget = glm::vec3(-22.0f, 2.2f, -24.0f);
+    } else if (camMotionMode == "nextgen-courtyard-caustics") {
+        // Sunlit Mediterranean Reflecting Pool: Animated Ripples + Dancing Golden Caustics + Full Emerald Crystal w/ f/1.8 Bokeh!
+        f32 azR = glm::radians(-42.0f), elR = glm::radians(36.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.88f, 0.66f);
+        scene.environment().sunIntensity = 94000.0f;
+        scene.environment().skyExposure = 1.20f;
+        scene.environment().fogDensity = 0.006f;
+        scene.environment().godRayStrength = 0.80f;
+        runSettings.volumetricEnabled = true;
+        runSettings.rainWetness = 0.22f;
+        runSettings.puddleCoverage = 0.35f;
+        runSettings.rainIntensity = 0.0f;
+        runSettings.waterCausticsStrength = 1.0f;
+        runSettings.dofEnabled = true;
+        camera.exposureCompensation = -0.10f;
+        camera.focalLengthMm = 40.0f;
+        setBokehAperture(1.8f);
+        camera.position = glm::vec3(3.8f, 2.05f, 6.2f);
+        camera.orbitTarget = glm::vec3(0.0f, 1.15f, -0.3f);
+        camera.focusDistance = 6.6f;
+    } else if (camMotionMode == "photo-gems-macro") {
+        // 56mm f/1.5 Luxury Jewelry Macro Rack-Focus: FULL Round-Brilliant Diamond, Moissanite & Emerald cleanly framed!
+        runSettings.volumetricEnabled = false;
+        runSettings.dofEnabled = true;
+        runSettings.dispersionEnabled = true;
+        runSettings.bloomStrength = 0.016f;
+        runSettings.lensFlareStrength = 0.14f;
+        camera.exposureCompensation = 0.0f;
+        camera.focalLengthMm = 56.0f;
+        setBokehAperture(1.5f);
+        camera.position = glm::vec3(-0.92f, 0.48f, 1.32f);
+        camera.orbitTarget = glm::vec3(-0.36f, 0.25f, 0.12f);
+        camera.focusDistance = glm::length(camera.orbitTarget - camera.position);
+    } else if (camMotionMode == "photo-sponza-rain-arch") {
+        // Brand-new open-courtyard diagonal storm angle: hardware ray-queried 3D rain pouring into open atrium (0 indoor rain!) + splash crowns on puddles!
+        f32 azR = glm::radians(135.0f), elR = glm::radians(42.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(0.38f, 0.58f, 1.00f);
+        scene.environment().sunIntensity = 5800.0f;
+        scene.environment().skyExposure = 0.022f;
+        scene.environment().fogDensity = 0.0030f; // crystal-clear dark night air, deep wet blacks!
+        scene.environment().fogHeightFalloff = 0.20f;
+        scene.environment().godRayStrength = 0.50f;
+        runSettings.volumetricEnabled = false;
+        runSettings.flashlightEnabled = false;
+        runSettings.rainWetness = 1.0f;
+        runSettings.puddleCoverage = 0.76f;
+        runSettings.rainIntensity = 0.92f;
+        runSettings.dofEnabled = true;
+        runSettings.bloomStrength = 0.016f;
+        runSettings.colorContrast = 1.16f;
+        camera.exposureCompensation = -0.14f;
+        camera.focalLengthMm = 40.0f;
+        setBokehAperture(1.6f);
+        camera.position = glm::vec3(5.6f, 0.72f, 2.15f);
+        camera.orbitTarget = glm::vec3(-3.8f, 1.65f, -2.05f);
+        camera.focusDistance = 5.4f;
+    } else if (camMotionMode == "photo-brazier-closeup") {
+        // Intimate 40mm f/1.8 hero arc framing wet puddle floor -> gnarled charred wood brazier -> roaring 3D flames -> billowing smoke!
+        f32 azR = glm::radians(146.0f), elR = glm::radians(32.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(0.28f, 0.48f, 1.0f);
+        scene.environment().sunIntensity = 1800.0f;
+        scene.environment().skyExposure = 0.008f;
+        scene.environment().fogDensity = 0.0035f;
+        runSettings.volumetricEnabled = false;
+        runSettings.flashlightEnabled = false;
+        runSettings.rainWetness = 0.88f;
+        runSettings.puddleCoverage = 0.62f;
+        runSettings.rainIntensity = 0.0f;
+        runSettings.fireParticlesEnabled = true;
+        runSettings.dofEnabled = true;
+        runSettings.bloomStrength = 0.018f;
+        runSettings.colorContrast = 1.15f;
+        camera.exposureCompensation = -0.32f;
+        camera.focalLengthMm = 38.0f;
+        setBokehAperture(1.8f);
+        camera.position = glm::vec3(6.65f, 1.48f, -0.05f);
+        camera.orbitTarget = glm::vec3(3.15f, 1.62f, 2.30f);
+        camera.focusDistance = glm::length(glm::vec3(3.4f, 1.38f, 2.35f) - camera.position);
+    } else if (camMotionMode == "photo-cars-rear-track") {
+        // Crisp dark-studio rear-3/4 Charger R/T -> FULL Lancia Stratos Bertone wedge -> scarlet Lotus Seven!
+        scene.environment().fogDensity = 0.0f;
+        runSettings.volumetricEnabled = false;
+        runSettings.rainWetness = 0.0f;
+        runSettings.dofEnabled = true;
+        runSettings.bloomStrength = 0.014f;
+        runSettings.lensFlareStrength = 0.14f;
+        runSettings.colorContrast = 1.14f;
+        camera.exposureCompensation = -0.10f;
+        camera.focalLengthMm = 46.0f;
+        setBokehAperture(1.7f);
+        camera.position = glm::vec3(-2.4f, 0.92f, -4.8f);
+        camera.orbitTarget = glm::vec3(-5.6f, 0.72f, -1.6f);
+        camera.focusDistance = std::max(2.0f, glm::length(camera.orbitTarget - camera.position) - 0.80f);
+    } else if (camMotionMode == "photo-firearms-barrel") {
+        // Dramatic low diagonal 60mm f/1.6 macro: 2011 Competition Pistol slide -> sweeping straight onto MK18 FDE quad-rail & optic!
+        runSettings.volumetricEnabled = false;
+        runSettings.dofEnabled = true;
+        runSettings.bloomStrength = 0.014f;
+        runSettings.lensFlareStrength = 0.10f;
+        runSettings.colorContrast = 1.14f;
+        camera.exposureCompensation = -0.04f;
+        camera.focalLengthMm = 60.0f;
+        setBokehAperture(1.6f);
+        camera.position = glm::vec3(-0.62f, 1.04f, 0.68f);
+        camera.orbitTarget = glm::vec3(-1.02f, 0.96f, 0.12f);
+        camera.focusDistance = glm::length(camera.orbitTarget - camera.position);
+    } else if (camMotionMode == "photo-jungle-sunlit-rain") {
+        // Brand-new elevated canopy-to-temple-steps sunlit tropical rain sweep: zero grey fog blanket, glistening wet stone & 3D backlit rain!
+        f32 azR = glm::radians(148.0f), elR = glm::radians(28.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.86f, 0.62f);
+        scene.environment().fogDensity = 0.0045f;
+        scene.environment().fogHeightFalloff = 0.07f;
+        scene.environment().godRayStrength = 0.85f;
+        scene.environment().hgG = 0.80f;
+        runSettings.volumetricEnabled = true;
+        runSettings.rainWetness = 0.95f;
+        runSettings.puddleCoverage = 0.68f;
+        runSettings.rainIntensity = 0.86f;
+        runSettings.waterCausticsStrength = 0.55f;
+        runSettings.dofEnabled = true;
+        runSettings.colorContrast = 1.14f;
+        camera.exposureCompensation = -0.10f;
+        camera.focalLengthMm = 34.0f;
+        setBokehAperture(1.8f);
+        camera.position = glm::vec3(2.2f, 5.8f, 1.8f);
+        camera.orbitTarget = glm::vec3(-20.0f, 2.4f, -22.0f);
+        camera.focusDistance = 26.0f;
     } else if (camMotionMode == "skinned-walk" || camMotionMode == "character-walk") {
         // High warm golden sun shining directly into Sponza's central courtyard so articulated reflections & live animated floor shadows pop dramatically
         f32 azR = glm::radians(-26.0f), elR = glm::radians(68.0f);
@@ -1326,7 +1620,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         glm::vec3 cFwd = glm::normalize(camera.orbitTarget - camera.position);
         camera.yawDeg = glm::degrees(std::atan2(cFwd.z, cFwd.x));
         camera.pitchDeg = glm::degrees(std::asin(std::clamp(cFwd.y, -0.99f, 0.99f)));
-        if (camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm") {
+        if (camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm" || camMotionMode == "nextgen-cyber-rain") {
             scene.clearDynamicLights();
             glm::vec3 cyanPos(2.2f, 5.4f, -3.4f);
             glm::vec3 cyanDir = glm::normalize(glm::vec3(-2.8f, 0.6f, 2.2f) - cyanPos);
@@ -1340,12 +1634,23 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             scene.addPointLight(glm::vec3(-1.4f, 2.2f, -2.65f), glm::vec3(0.05f, 0.88f, 1.0f), 15000.0f, 0.16f, 16.0f);
             scene.addPointLight(glm::vec3(-9.15f, 0.42f, 0.0f), glm::vec3(1.0f, 0.56f, 0.06f), 16000.0f * 0.90f, 0.15f, 15.0f);
             scene.addPointLight(glm::vec3(-4.2f, 5.35f, 0.0f), glm::vec3(0.55f, 0.18f, 1.0f), 13000.0f, 0.20f, 16.0f);
-        } else if (camMotionMode == "fog-brazier-crane") {
+        } else if (camMotionMode == "fog-brazier-crane" || camMotionMode == "nextgen-fire-embers" || camMotionMode == "photo-brazier-closeup") {
             scene.clearDynamicLights();
-            scene.addPointLight(glm::vec3(3.4f, 1.40f, 2.35f),  glm::vec3(1.0f, 0.36f, 0.06f), 17000.0f, 0.12f, 14.0f);
-            scene.addPointLight(glm::vec3(-2.6f, 1.40f, 2.35f), glm::vec3(1.0f, 0.40f, 0.08f), 17000.0f, 0.12f, 14.0f);
-            scene.addPointLight(glm::vec3(3.4f, 1.40f, -2.35f), glm::vec3(1.0f, 0.38f, 0.07f), 17000.0f, 0.12f, 14.0f);
-            scene.addPointLight(glm::vec3(-2.6f, 1.40f, -2.35f),glm::vec3(1.0f, 0.34f, 0.05f), 17000.0f, 0.12f, 14.0f);
+            scene.addPointLight(glm::vec3(3.4f, 1.48f, 2.35f),  glm::vec3(1.0f, 0.36f, 0.05f), 20000.0f, 0.12f, 15.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.48f, 2.35f), glm::vec3(1.0f, 0.40f, 0.07f), 20000.0f, 0.12f, 15.0f);
+            scene.addPointLight(glm::vec3(3.4f, 1.48f, -2.35f), glm::vec3(1.0f, 0.38f, 0.06f), 20000.0f, 0.12f, 15.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.48f, -2.35f),glm::vec3(1.0f, 0.34f, 0.04f), 20000.0f, 0.12f, 15.0f);
+        } else if (camMotionMode == "photo-sponza-rain-arch") {
+            scene.clearDynamicLights();
+            // Warm architectural 2800K colonnade uplights vs cool moonlit cyan rain reflections (Roger Deakins contrast!)
+            scene.addPointLight(glm::vec3(-1.2f, 2.6f, -3.4f), glm::vec3(1.0f, 0.56f, 0.18f), 26000.0f, 0.18f, 18.0f);
+            scene.addPointLight(glm::vec3(-6.2f, 2.4f, -3.2f), glm::vec3(1.0f, 0.48f, 0.14f), 24000.0f, 0.18f, 18.0f);
+            scene.addPointLight(glm::vec3(-8.8f, 1.8f,  0.0f), glm::vec3(1.0f, 0.62f, 0.24f), 22000.0f, 0.20f, 18.0f);
+            scene.addPointLight(glm::vec3( 2.8f, 3.6f,  3.2f), glm::vec3(0.32f, 0.62f, 1.0f), 16000.0f, 0.22f, 18.0f);
+        } else if (camMotionMode == "photo-firearms-barrel") {
+            scene.clearDynamicLights();
+            scene.addSpotLight(glm::vec3(-1.6f, 2.1f, 0.8f), glm::normalize(glm::vec3(-0.3f, 0.95f, 0.0f) - glm::vec3(-1.6f, 2.1f, 0.8f)),
+                               glm::vec3(1.0f, 0.88f, 0.72f), 22000.0f, 14.0f, 32.0f, 0.06f, 10.0f);
         } else if (camMotionMode == "fog-prism-lights") {
             scene.clearDynamicLights();
             auto addW = [&](glm::vec3 origin, glm::vec3 baseTgt, f32 phase, glm::vec3 col, f32 inten) {
@@ -1357,7 +1662,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             addW(glm::vec3(-5.8f, 6.6f, -2.25f), glm::vec3(-2.4f, 0.4f,  1.8f), 3.1f, glm::vec3(1.0f, 0.68f, 0.08f), 205000.0f);
             addW(glm::vec3( 0.8f, 6.6f,  2.25f), glm::vec3(-4.8f, 0.4f, -1.6f), 4.7f, glm::vec3(1.0f, 0.12f, 0.42f), 205000.0f);
             scene.addPointLight(glm::vec3(-8.8f, 1.45f, 0.0f), glm::vec3(0.55f, 0.24f, 1.0f), 9500.0f, 0.18f, 16.0f);
-        } else if (camMotionMode == "fog-cars-noir") {
+        } else if (camMotionMode == "fog-cars-noir" || camMotionMode == "nextgen-cars-bokeh") {
             scene.clearDynamicLights();
             glm::vec3 s1(-6.8f, 5.2f, -5.6f), s2(1.8f, 5.4f, -7.2f), s3(6.8f, 5.2f, -5.6f);
             scene.addSpotLight(s1, glm::normalize(glm::vec3(-5.6f, 0.5f, -1.2f) - s1), glm::vec3(0.28f, 0.78f, 1.0f), 1800000.0f, 10.0f, 24.0f, 0.14f, 26.0f);
@@ -1619,11 +1924,23 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             glm::vec3 lPosC(-1.2f + 2.8f * std::sin(t * 1.4f), 4.65f + 0.55f * std::sin(t * 2.2f), 0.2f + 1.1f * std::cos(t * 1.7f));
             scene.moveLanternFixture(flashLanternC, lPosC);
             scene.addPointLight(lPosC, glm::vec3(0.28f, 0.78f, 1.0f), 19000.0f, 0.18f, 24.0f);
-        } else if (camMotionMode == "neon" || camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm") {
+        } else if (camMotionMode == "neon" || camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm" || camMotionMode == "nextgen-cyber-rain") {
             // Cyberpunk Neon Sponza: dramatic courtyard dolly through crossing cyan/magenta volumetric spotlight shafts + physical housings
             f32 s = smooth01(u);
             f32 t = static_cast<f32>(f) / 30.0f;
-            if (camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm") {
+            if (camMotionMode == "nextgen-cyber-rain") {
+                // Ultra-low puddle-skimming midnight rain dolly showing crisp neon puddle reflections, ripples & electric sparks!
+                camera.position = glm::vec3(
+                    glm::mix(7.4f, 0.2f, s),
+                    glm::mix(0.50f, 0.92f, s) + 0.08f * std::sin(u * 3.14159265f),
+                    glm::mix(-1.35f, 1.05f, s) + 0.25f * std::sin(u * 6.2831853f));
+                camera.orbitTarget = glm::vec3(
+                    glm::mix(-3.6f, -7.2f, s),
+                    glm::mix(1.45f, 1.35f, s) + 0.25f * std::sin(u * 3.14159265f),
+                    glm::mix(0.35f, -0.20f, s));
+                camera.focalLengthMm = glm::mix(34.0f, 42.0f, s);
+                camera.focusDistance = glm::mix(5.8f, 4.2f, s);
+            } else if (camMotionMode == "cinema-neon-low" || camMotionMode == "fog-cyberpunk-storm") {
                 // Ultra-low heroic floor-skim sweeping diagonally across specular tiles & soaring neon spotlights!
                 camera.position = glm::vec3(
                     glm::mix(7.6f, -0.8f, s),
@@ -2153,6 +2470,196 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             scene.addSpotLight(s1, glm::normalize(glm::vec3(-5.6f, 0.5f, -1.2f) - s1), glm::vec3(0.28f, 0.78f, 1.0f), 1800000.0f, 10.0f, 24.0f, 0.14f, 26.0f);
             scene.addSpotLight(s2, glm::normalize(glm::vec3( 0.0f, 0.4f, -2.6f) - s2), glm::vec3(1.0f, 0.76f, 0.36f), 1800000.0f, 10.0f, 24.0f, 0.14f, 26.0f);
             scene.addSpotLight(s3, glm::normalize(glm::vec3( 5.4f, 0.4f, -1.2f) - s3), glm::vec3(1.0f, 0.26f, 0.22f), 1800000.0f, 10.0f, 24.0f, 0.14f, 26.0f);
+        } else if (camMotionMode == "nextgen-fire-embers") {
+            // Low wet-stone dolly framing ALL 4 roaring wrought-iron fire braziers + swirling pinpoint embers + mirror puddles!
+            f32 s = smooth01(u);
+            f32 t = static_cast<f32>(f) / 30.0f;
+            camera.position = glm::vec3(
+                glm::mix(6.4f, 1.8f, s),
+                glm::mix(1.05f, 1.38f, s) + 0.08f * std::sin(u * 3.14159265f),
+                glm::mix(-0.65f, 0.55f, s) + 0.18f * std::sin(u * 6.2831853f));
+            camera.orbitTarget = glm::vec3(
+                glm::mix(-1.6f, -3.8f, s),
+                glm::mix(1.55f, 1.65f, s),
+                glm::mix(0.20f, -0.10f, s));
+            camera.focalLengthMm = glm::mix(34.0f, 38.0f, s);
+            // Smooth rack focus from foreground braziers (3.4, 1.35, +-2.35) to midground braziers (-2.6, 1.35, +-2.35)
+            f32 dNear = glm::length(glm::vec3(3.4f, 1.35f, 2.35f) - camera.position);
+            f32 dFar  = glm::length(glm::vec3(-2.6f, 1.35f, 2.35f) - camera.position);
+            camera.focusDistance = glm::mix(dNear, dFar, smooth01((u - 0.18f) / 0.65f));
+            scene.clearDynamicLights();
+            auto fFlick = [&](f32 phase) { return 1.0f + 0.16f * std::sin(t * 17.5f + phase) + 0.09f * std::cos(t * 29.0f + phase * 1.6f); };
+            scene.addPointLight(glm::vec3(3.4f, 1.48f, 2.35f),  glm::vec3(1.0f, 0.36f, 0.05f), 22000.0f * fFlick(0.0f), 0.12f, 15.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.48f, 2.35f), glm::vec3(1.0f, 0.40f, 0.07f), 22000.0f * fFlick(1.9f), 0.12f, 15.0f);
+            scene.addPointLight(glm::vec3(3.4f, 1.48f, -2.35f), glm::vec3(1.0f, 0.38f, 0.06f), 22000.0f * fFlick(3.4f), 0.12f, 15.0f);
+            scene.addPointLight(glm::vec3(-2.6f, 1.48f, -2.35f),glm::vec3(1.0f, 0.34f, 0.04f), 22000.0f * fFlick(5.1f), 0.12f, 15.0f);
+        } else if (camMotionMode == "nextgen-cars-bokeh") {
+            // 54mm f/1.8 commercial tracking sweep with razor-sharp hero car focus & creamy adjacent car bokeh!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            f32 t = static_cast<f32>(f) / 30.0f;
+            glm::vec3 p0(-8.2f, 0.82f, 2.75f), p1(-1.4f, 0.68f, 1.25f), p2(6.8f, 0.96f, 2.55f);
+            glm::vec3 t0(-5.2f, 0.72f, -1.35f), t1(0.0f, 0.62f, -3.15f), t2(5.2f, 0.58f, -1.50f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(52.0f, 58.0f, std::sin(u * 3.14159265f));
+            // Lock focal plane tightly onto the front bumper / hood of whichever car is center-frame!
+            camera.focusDistance = std::max(1.8f, glm::length(camera.orbitTarget - camera.position) - 0.95f);
+            scene.clearDynamicLights();
+            glm::vec3 s1(-6.8f + 1.4f * std::sin(t * 1.1f), 5.2f, -5.6f);
+            glm::vec3 s2( 0.0f + 1.6f * std::cos(t * 1.2f), 5.4f, -7.2f);
+            glm::vec3 s3( 6.8f - 1.4f * std::sin(t * 1.3f), 5.2f, -5.6f);
+            scene.addSpotLight(s1, glm::normalize(glm::vec3(-5.6f, 0.5f, -1.2f) - s1), glm::vec3(0.28f, 0.78f, 1.0f), 1650000.0f, 10.0f, 24.0f, 0.14f, 26.0f);
+            scene.addSpotLight(s2, glm::normalize(glm::vec3( 0.0f, 0.4f, -2.6f) - s2), glm::vec3(1.0f, 0.76f, 0.36f), 1650000.0f, 10.0f, 24.0f, 0.14f, 26.0f);
+            scene.addSpotLight(s3, glm::normalize(glm::vec3( 5.4f, 0.4f, -1.2f) - s3), glm::vec3(1.0f, 0.26f, 0.22f), 1650000.0f, 10.0f, 24.0f, 0.14f, 26.0f);
+        } else if (camMotionMode == "nextgen-firearms-bokeh") {
+            // 64mm f/1.6 dark-armory macro 2-beat rack-focus glide: crisp fore-optic -> smooth focus pull -> razor-sharp MK18 & M4!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            glm::vec3 p0(-1.12f, 1.08f, 1.56f), p1(0.16f, 1.02f, 1.22f), p2(1.36f, 1.18f, 1.42f);
+            glm::vec3 t0(-0.55f, 0.92f, 0.02f), t1(0.22f, 0.93f, 0.02f), t2(0.88f, 0.92f, 0.02f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(60.0f, 68.0f, std::sin(u * 3.14159265f));
+            f32 baseDist = glm::length(camera.orbitTarget - camera.position);
+            // Smooth 2-beat cinema focus pull: near foreground optic -> crisp MK18 receiver & M4 barrel!
+            f32 pull = smooth01((u - 0.32f) / 0.22f);
+            camera.focusDistance = std::max(0.75f, baseDist + glm::mix(-0.52f, -0.05f, pull));
+        } else if (camMotionMode == "nextgen-jungle-monsoon") {
+            // Tropical monsoon crane reveal: razor-thin vertical rain, glistening wet stone, puddles & golden sunbeams!
+            f32 s = smooth01(u);
+            camera.position = glm::mix(glm::vec3(-9.4f, -1.1f, -9.8f), glm::vec3(-1.8f, 3.0f, -3.2f), s)
+                            + glm::vec3(0.0f, 0.35f * std::sin(u * 3.14159265f), 0.0f);
+            camera.orbitTarget = glm::mix(glm::vec3(-22.0f, 2.2f, -24.0f), glm::vec3(-24.0f, 5.4f, -26.0f), s);
+            camera.focalLengthMm = glm::mix(34.0f, 38.0f, s);
+            camera.focusDistance = glm::mix(11.5f, 18.5f, s);
+            f32 azR = glm::radians(172.0f + 50.0f * s), elR = glm::radians(28.0f + 10.0f * s);
+            scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        } else if (camMotionMode == "nextgen-courtyard-caustics") {
+            // Heroic sweep framing FULL emerald crystal torus knot + wide sunlit reflecting pool caustics + f/1.8 colonnade bokeh!
+            f32 s = smooth01(u);
+            camera.position = glm::mix(glm::vec3(3.8f, 2.05f, 6.2f), glm::vec3(-3.5f, 1.80f, 5.4f), s)
+                            + glm::vec3(0.0f, 0.14f * std::sin(u * 3.14159265f), -0.45f * std::sin(u * 3.14159265f));
+            camera.orbitTarget = glm::mix(glm::vec3(0.0f, 1.15f, -0.3f), glm::vec3(0.0f, 1.18f, -0.3f), s);
+            camera.focalLengthMm = glm::mix(38.0f, 44.0f, std::sin(u * 3.14159265f));
+            camera.focusDistance = std::max(2.5f, glm::length(camera.orbitTarget - camera.position) - 0.15f);
+            f32 azR = glm::radians(-42.0f + 26.0f * s), elR = glm::radians(36.0f + 6.0f * std::sin(u * 3.14159265f));
+            scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        } else if (camMotionMode == "photo-gems-macro") {
+            // 56mm f/2.0 Luxury Macro Slider framing FULL Moissanite -> Round-Brilliant Diamond -> Colombian Emerald cleanly!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            f32 t = static_cast<f32>(f) / 30.0f;
+            glm::vec3 p0(-0.92f, 0.48f, 1.32f), p1(0.02f, 0.50f, 1.12f), p2(0.90f, 0.48f, 1.30f);
+            glm::vec3 t0(-0.42f, 0.26f, 0.14f), t1(0.00f, 0.32f, 0.00f), t2(0.45f, 0.26f, 0.14f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(54.0f, 60.0f, std::sin(u * 3.14159265f));
+            camera.focusDistance = std::max(0.45f, glm::length(camera.orbitTarget - camera.position));
+            scene.clearDynamicLights();
+            glm::vec3 l1(-1.2f + 1.8f * s, 2.05f, 1.15f + 0.25f * std::sin(t * 1.6f));
+            glm::vec3 l2( 1.2f - 1.5f * s, 1.95f, 0.95f - 0.20f * std::cos(t * 1.4f));
+            scene.addSpotLight(l1, glm::normalize(glm::vec3(0.0f, 0.24f, 0.0f) - l1), glm::vec3(1.0f, 0.97f, 0.92f), 21000.0f, 16.0f, 34.0f, 0.03f, 12.0f);
+            scene.addSpotLight(l2, glm::normalize(glm::vec3(0.0f, 0.24f, 0.0f) - l2), glm::vec3(0.86f, 0.93f, 1.0f), 16000.0f, 16.0f, 34.0f, 0.03f, 12.0f);
+        } else if (camMotionMode == "photo-sponza-rain-arch") {
+            // Diagonal open-courtyard glide: hardware ray-queried 3D storm rain pouring into atrium (0 indoor rain!) + splash crowns on mirror puddles!
+            f32 s = smooth01(u);
+            f32 t = static_cast<f32>(f) / 30.0f;
+            camera.position = glm::vec3(
+                glm::mix(5.6f, 1.2f, s),
+                glm::mix(0.72f, 0.88f, s) + 0.04f * std::sin(u * 3.14159265f),
+                glm::mix(2.15f, 1.55f, s));
+            camera.orbitTarget = glm::vec3(
+                glm::mix(-3.8f, -6.0f, s),
+                glm::mix(1.65f, 1.50f, s),
+                glm::mix(-2.05f, -1.85f, s));
+            camera.focalLengthMm = glm::mix(38.0f, 44.0f, s);
+            camera.focusDistance = glm::mix(5.2f, 4.2f, s);
+            scene.clearDynamicLights();
+            glm::vec3 tOff1, tCol1, tOff2, tCol2, tOff3, tCol3;
+            f32 tMul1 = 1.0f, tRad1 = 0.16f, tMul2 = 1.0f, tRad2 = 0.16f, tMul3 = 1.0f, tRad3 = 0.16f;
+            evalHaphazardFire(t, 2.3f, tOff1, tCol1, tMul1, tRad1);
+            evalHaphazardFire(t, 4.7f, tOff2, tCol2, tMul2, tRad2);
+            evalHaphazardFire(t, 8.1f, tOff3, tCol3, tMul3, tRad3);
+            auto scaleTorch = [](f32 mul) { return std::clamp(0.72f + (mul - 0.38f) * 0.366f, 0.72f, 1.35f); };
+            scene.addPointLight(glm::vec3(-1.2f, 2.6f, -3.4f) + tOff1 * 0.5f, glm::mix(glm::vec3(1.0f, 0.56f, 0.18f), tCol1, 0.45f), 26000.0f * scaleTorch(tMul1), 0.18f, 18.0f);
+            scene.addPointLight(glm::vec3(-6.2f, 2.4f, -3.2f) + tOff2 * 0.5f, glm::mix(glm::vec3(1.0f, 0.48f, 0.14f), tCol2, 0.45f), 24000.0f * scaleTorch(tMul2), 0.18f, 18.0f);
+            scene.addPointLight(glm::vec3(-8.8f, 1.8f,  0.0f) + tOff3 * 0.5f, glm::mix(glm::vec3(1.0f, 0.62f, 0.24f), tCol3, 0.45f), 22000.0f * scaleTorch(tMul3), 0.20f, 18.0f);
+            scene.addPointLight(glm::vec3( 2.8f, 3.6f,  3.2f), glm::vec3(0.32f, 0.62f, 1.0f), 16000.0f, 0.22f, 18.0f);
+        } else if (camMotionMode == "photo-brazier-closeup") {
+            // Smooth heroic arc framing wet floor firelight -> gnarled charred wood brazier -> roaring 3D flames -> billowing smoke plume!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            f32 t = static_cast<f32>(f) / 30.0f;
+            glm::vec3 p0(6.65f, 1.48f, -0.05f), p1(3.85f, 1.56f, -1.25f), p2(0.85f, 1.44f, -0.05f);
+            glm::vec3 t0(3.15f, 1.62f,  2.30f), t1(3.30f, 1.68f,  2.30f), t2(3.55f, 1.60f,  2.30f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(36.0f, 40.0f, std::sin(u * 3.14159265f));
+            camera.focusDistance = std::max(1.4f, glm::length(glm::vec3(3.4f, 1.38f, 2.35f) - camera.position));
+            scene.clearDynamicLights();
+
+            // Dual coupled haphazard firelight lobes on foreground hero brazier:
+            // Lower core sits right inside the charred log bed (y=1.24m) so dish rim & logs cast dramatic moving shadows;
+            // Upper leaping tongue whips wide above to throw chaotic golden flashes onto columns, arches & curtains!
+            glm::vec3 coreOff, coreCol, tongueOff, tongueCol;
+            f32 coreMul = 1.0f, coreRad = 0.05f, tongueMul = 1.0f, tongueRad = 0.08f;
+            evalHaphazardFire(t, 0.7f, coreOff, coreCol, coreMul, coreRad);
+            evalHaphazardFire(t, 3.1f, tongueOff, tongueCol, tongueMul, tongueRad);
+            tongueOff.x *= 1.90f;
+            tongueOff.z *= 1.90f;
+            tongueOff.y = std::max(0.0f, tongueOff.y * 1.4f + 0.10f);
+            f32 coupledTongue = std::clamp(coreMul * (0.35f + 0.90f * (tongueMul / 2.40f)), 0.14f, 2.50f);
+            scene.addPointLight(glm::vec3(3.4f, 1.24f, 2.35f) + coreOff * 0.75f, coreCol, 15000.0f * coreMul, coreRad, 16.0f);
+            scene.addPointLight(glm::vec3(3.4f, 1.62f, 2.35f) + tongueOff, tongueCol, 14000.0f * coupledTongue, 0.085f, 16.0f);
+
+            // Out-of-phase haphazard firelight on the 3 background colonnade braziers
+            const glm::vec3 bgBraziers[3] = {
+                glm::vec3(-2.6f, 1.56f,  2.35f),
+                glm::vec3( 3.4f, 1.56f, -2.35f),
+                glm::vec3(-2.6f, 1.56f, -2.35f),
+            };
+            const f32 bgSeeds[3] = {1.9f, 3.7f, 5.3f};
+            for (int bi = 0; bi < 3; ++bi) {
+                glm::vec3 bOff, bCol;
+                f32 bMul = 1.0f, bRad = 0.06f;
+                evalHaphazardFire(t, bgSeeds[bi], bOff, bCol, bMul, bRad);
+                scene.addPointLight(bgBraziers[bi] + bOff, bCol, 13500.0f * bMul, bRad, 16.0f);
+            }
+        } else if (camMotionMode == "photo-cars-rear-track") {
+            // Crisp dark-studio rear-3/4 Charger R/T -> FULL Lancia Stratos Bertone wedge -> scarlet Lotus Seven!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            glm::vec3 p0(-2.4f, 0.92f, -4.8f), p1(-1.2f, 1.18f, 1.05f), p2(2.6f, 0.82f, 0.95f);
+            glm::vec3 t0(-5.6f, 0.72f, -1.6f), t1( 0.0f, 0.64f, -3.35f), t2(5.5f, 0.56f, -1.55f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(44.0f, 50.0f, std::sin(u * 3.14159265f));
+            camera.focusDistance = std::max(1.8f, glm::length(camera.orbitTarget - camera.position) - 0.85f);
+        } else if (camMotionMode == "photo-firearms-barrel") {
+            // Dramatic low diagonal 60mm macro: 2011 Pistol slide -> directly onto MK18 brass bolt, holo optic & FDE rail!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            glm::vec3 p0(-0.62f, 1.04f, 0.68f), p1(-0.18f, 1.09f, 1.06f), p2(0.48f, 1.06f, 0.78f);
+            glm::vec3 t0(-1.02f, 0.96f, 0.12f), t1( 0.02f, 1.00f, -0.04f), t2(0.18f, 0.99f, -0.04f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(58.0f, 64.0f, std::sin(u * 3.14159265f));
+            camera.focusDistance = std::max(0.45f, glm::length(camera.orbitTarget - camera.position));
+            scene.clearDynamicLights();
+            glm::vec3 keyP(glm::mix(-1.8f, 1.6f, s), 2.15f, 0.85f);
+            scene.addSpotLight(keyP, glm::normalize(camera.orbitTarget - keyP),
+                               glm::vec3(1.0f, 0.88f, 0.72f), 24000.0f, 14.0f, 34.0f, 0.06f, 10.0f);
+        } else if (camMotionMode == "photo-jungle-sunlit-rain") {
+            // Descending canopy-to-temple-steps sunlit tropical rain sweep!
+            f32 s = smooth01(u);
+            camera.position = glm::mix(glm::vec3(2.2f, 5.8f, 1.8f), glm::vec3(-9.8f, -0.6f, -10.5f), s)
+                            + glm::vec3(0.0f, 0.35f * std::sin(u * 3.14159265f), 0.0f);
+            camera.orbitTarget = glm::mix(glm::vec3(-20.0f, 2.4f, -22.0f), glm::vec3(-22.5f, 4.2f, -24.5f), s);
+            camera.focalLengthMm = glm::mix(32.0f, 38.0f, s);
+            camera.focusDistance = std::max(6.0f, glm::length(camera.orbitTarget - camera.position) - 4.0f);
+            f32 azR = glm::radians(148.0f + 34.0f * s), elR = glm::radians(28.0f + 6.0f * std::sin(u * 3.14159265f));
+            scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
         } else if (camMotionMode == "static") {
             camera.position = basePos;
             camera.orbitTarget = baseTarget;
@@ -2212,6 +2719,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().hgG = savedHgG;
         camera.exposureCompensation = savedExpComp;
         camera.focalLengthMm = savedFocalMm;
+        camera.fStop = savedFStop;
+        camera.shutterSpeedInv = savedShutterInv;
+        camera.focusDistance = savedFocusDist;
     }
     if (isCinemaMode || camMotionMode == "fast-light" || camMotionMode == "flashlight" || isNightFlash || camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "sunset-fire" || camMotionMode == "gameplay-night") {
         scene.clearDynamicLights();

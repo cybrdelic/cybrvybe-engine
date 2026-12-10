@@ -83,6 +83,13 @@ struct RendererSettings {
     f32 colorContrast = 1.04f;
     f32 colorSaturation = 1.06f;
 
+    // Next-Gen Visual Showcase FX (Wet Rain Puddles, Animated Water Caustics, GPU Fire/Ember Particles)
+    f32 rainWetness = 0.0f;
+    f32 puddleCoverage = 0.55f;
+    f32 rainIntensity = 0.0f;
+    f32 waterCausticsStrength = 0.0f;
+    bool fireParticlesEnabled = true;
+
     f32 fireflyClamp = 60.0f; // multiplier over Lmax (in physical white units)
     ToneMapperMode toneMapper = ToneMapperMode::AgX;
     DebugViewMode debugView = DebugViewMode::Beauty;
@@ -254,6 +261,11 @@ private:
     static constexpr u32 VOL_FROXEL_W = 160;
     static constexpr u32 VOL_FROXEL_H = 90;
     static constexpr u32 VOL_FROXEL_D = 64;
+    static constexpr u32 FLUID_W = 64;
+    static constexpr u32 FLUID_H = 96;
+    static constexpr u32 FLUID_D = 64;
+    static constexpr u32 GPU_PARTICLE_COUNT = 8192;
+    static constexpr u32 MAX_PARTICLE_EMITTERS = 16;
 
     bool createDescriptorsAndPipelines();
     void destroyPipelines();
@@ -304,6 +316,9 @@ private:
     f32 m_activeRenderScale = 1.0f;
     f32 m_drsAvgGpuMs = 16.0f;
     f32 m_lastFrameDtMs = 16.6f;
+    f32 m_lastSimTime = 0.0f;
+    bool m_lightingCutThisFrame = false;
+    bool m_fluidNeedsWarmup = true;
     u32 m_drsCooldown = 0;
     u32 m_frameIndex = 0;
     u32 m_accumFrameCount = 1;
@@ -328,6 +343,9 @@ private:
     GpuBuffer m_instanceSSBO{};
     GpuBuffer m_emissiveSSBO{};
     GpuBuffer m_dynamicLightSSBO{};
+    GpuBuffer m_particleSSBO{};
+    GpuBuffer m_projParticleSSBO{};
+    GpuBuffer m_particleEmitterSSBO{};
     GpuBuffer m_diReservoirCurr{};
     GpuBuffer m_diReservoirPrev{};
     GpuBuffer m_giReservoirCurr{};
@@ -378,6 +396,18 @@ private:
     GpuImage m_volFroxelPrev{};
     GpuImage m_volFroxelAccum{};
 
+    // Real-Time GPU 3D Navier-Stokes Fire & Smoke Fluid Grid (64x96x64)
+    GpuImage m_fluidVelA{};
+    GpuImage m_fluidVelB{};
+    GpuImage m_fluidFieldA{};
+    GpuImage m_fluidFieldB{};
+    GpuImage m_fluidPressA{};
+    GpuImage m_fluidPressB{};
+
+    // Pre-Tonemap Post-DLSS Linear HDR FX & Physical Bokeh DoF buffers (full output resolution)
+    GpuImage m_fxHDR{};
+    GpuImage m_dofHDR{};
+
     // NVIDIA DLSS 4.5 (SR + RR) prepared inputs & full-res HDR output
     GpuImage m_dlssColor{};
     GpuImage m_dlssMotion{};
@@ -395,11 +425,13 @@ private:
     VkDescriptorSetLayout m_set1Layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_set2Layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_dlssPrepSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_fluidSetLayout = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_set0{};
     std::array<VkDescriptorSet, 2> m_set1{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomDownSets{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomUpSets{};
     VkDescriptorSet m_dlssPrepSet = VK_NULL_HANDLE;
+    std::array<VkDescriptorSet, 2> m_fluidSet{};
 
     // Compute Pipelines
     VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
@@ -408,6 +440,7 @@ private:
     VkPipelineLayout m_atrousPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_bloomPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_dlssPrepPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout m_fluidPipeLayout = VK_NULL_HANDLE;
 
     struct RtRayGenPass {
         VkPipeline pipe = VK_NULL_HANDLE;
@@ -438,6 +471,11 @@ private:
     VkPipeline m_bloomUpPipe = VK_NULL_HANDLE;
     VkPipeline m_tonemapPipe = VK_NULL_HANDLE;
     VkPipeline m_dlssPrepPipe = VK_NULL_HANDLE;
+    VkPipeline m_particlesSimPipe = VK_NULL_HANDLE;
+    VkPipeline m_fireFluidPipe = VK_NULL_HANDLE;
+    VkPipeline m_sceneFxPrepPipe = VK_NULL_HANDLE;
+    VkPipeline m_dofBokehPipe = VK_NULL_HANDLE;
+    u32 m_activeParticleEmitterCount = 0;
     std::unordered_map<std::string, u64> m_loadedShaderHashes;
 
     VkCommandBuffer m_cmd = VK_NULL_HANDLE;

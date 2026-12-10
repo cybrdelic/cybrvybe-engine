@@ -16,6 +16,8 @@ layout(set = 1, binding = 16) uniform sampler2D uAlbedoSampler;
 layout(set = 1, binding = 21) uniform sampler2D uSpecPongSampler;
 layout(set = 1, binding = 30) uniform sampler2D uDlssOutputSampler;
 layout(set = 1, binding = 34) uniform sampler3D uVolFroxelAccumSampler;
+layout(set = 1, binding = 36) uniform sampler2D uFxHDRSampler;
+layout(set = 1, binding = 38) uniform sampler2D uDofHDRSampler;
 layout(set = 2, binding = 0)  uniform sampler2D uBloomSrc;
 layout(set = 2, binding = 1, rgba16f) uniform writeonly image2D uBloomDst;
 
@@ -31,6 +33,9 @@ vec3 karisPrefilter(vec3 c) {
 vec3 sampleSrc(vec2 uv, vec4 centerVol) {
     if (pc.mipLevel == 0) {
         float preLMax = preExposureLMax();
+        if ((uSettings.flags & (RF_POST_FX_HDR | RF_POST_DOF_HDR)) != 0u) {
+            return max(vec3(0.0), texture(uFxHDRSampler, uv).rgb) * preLMax;
+        }
         vec2 allocSz = vec2(max(ivec2(1), textureSize(uSpecPongSampler, 0)));
         vec2 subSz = vec2(uSettings.width, uSettings.height);
         vec2 suv = clamp(uv * (subSz / allocSz), vec2(0.5) / allocSz, (subSz - 0.5) / allocSz);
@@ -54,7 +59,7 @@ void main() {
     vec2 texel = 1.0 / vec2(max(1, pc.srcWidth), max(1, pc.srcHeight));
 
     vec4 centerVol = vec4(0.0, 0.0, 0.0, 1.0);
-    if (pc.mipLevel == 0 && (uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
+    if (pc.mipLevel == 0 && (uSettings.flags & (RF_POST_FX_HDR | RF_POST_DOF_HDR)) == 0u && (uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
         ivec2 gSize = ivec2(int(uSettings.width), int(uSettings.height));
         ivec2 gpx = clamp(ivec2(uv * vec2(gSize)), ivec2(0), gSize - 1);
         float rawD = imageLoad(uGPosDepth, gpx).w;

@@ -34,8 +34,13 @@ const uint RF_DLSS_RR              = 1u << 19;
 const uint RF_LIGHTING_CUT         = 1u << 20;
 const uint RF_CACHE_WARMING        = 1u << 21;
 const uint RF_CACHE_COLD           = 1u << 22;
+const uint RF_POST_FX_HDR          = 1u << 23;
+const uint RF_POST_DOF_HDR         = 1u << 24;
 
 const uint RADIANCE_CACHE_SIZE = 262144u;
+const uint GPU_PARTICLE_COUNT  = 8192u;
+const uint FIRE_SPARK_COUNT    = 1024u;
+const uint MAX_PARTICLE_EMITTERS = 16u;
 
 struct VertexGPU {
     vec3 position;
@@ -194,12 +199,34 @@ layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
     vec4 postFxB;
     vec4 colorGrade;
     vec4 envMapParams;
+    vec4 weatherFx; // x=rainWetness, y=puddleCoverage, z=rainIntensity, w=waterCaustics
 
     uint dynamicLightCount;
     uint prevWidth;
     uint prevHeight;
-    uint dynPad2;
+    uint particleEmitterCount;
 } uSettings;
+
+struct ParticleGPU {
+    vec4 posLife;
+    vec4 velMaxLife;
+    vec4 colorSize;
+    vec4 meta;
+};
+
+struct ProjectedParticleGPU {
+    vec4 screenRect;
+    vec4 colorAlpha;
+    vec4 velType;
+    vec4 lifeParams;
+};
+
+struct ParticleEmitterGPU {
+    vec4 posRadius;
+    vec4 colorPower;
+    vec4 params;
+    vec4 extra;
+};
 
 layout(set = 0, binding = 2, std430) readonly buffer MaterialBuf {
     MaterialGPU materials[];
@@ -243,6 +270,18 @@ layout(set = 0, binding = 13) uniform sampler2D uEnvMap;
 
 layout(set = 0, binding = 14, std430) readonly buffer DynamicLightBuf {
     DynamicLightGPU dynamicLights[];
+};
+
+layout(set = 0, binding = 15, std430) buffer ParticleBuf {
+    ParticleGPU gpuParticles[];
+};
+
+layout(set = 0, binding = 16, std430) buffer ProjectedParticleBuf {
+    ProjectedParticleGPU projParticles[];
+};
+
+layout(set = 0, binding = 17, std430) readonly buffer ParticleEmitterBuf {
+    ParticleEmitterGPU particleEmitters[];
 };
 
 // Dual-lobe physical spotlight / tactical flashlight beam profile (hotspot + reflector ring + wide spill)

@@ -129,9 +129,23 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     m_hasLastCamPose = true;
     m_lastCamPos = camera.position;
     m_lastCamFwd = camera.forward();
+    m_lastSimTime = totalTime;
+    m_lightingCutThisFrame = lightingCut;
     const bool volumetricActive = settings.volumetricEnabled && (env.fogDensity > 0.004f);
+
+    // Upload GPU fire/ember/spark particle emitters (0 cost when none active or disabled)
+    u32 emitterCount = 0u;
+    if (settings.fireParticlesEnabled && !settings.offlineReference && !scene.particleEmitters().empty()) {
+        emitterCount = static_cast<u32>(std::min<std::size_t>(scene.particleEmitters().size(), MAX_PARTICLE_EMITTERS));
+        std::memcpy(m_particleEmitterSSBO.mapped, scene.particleEmitters().data(), emitterCount * sizeof(ParticleEmitterGPU));
+        vmaFlushAllocation(m_ctx.allocator(), m_particleEmitterSSBO.allocation, 0, emitterCount * sizeof(ParticleEmitterGPU));
+    }
+    m_activeParticleEmitterCount = emitterCount;
+    const bool postDofActive = settings.dofEnabled && !settings.offlineReference && (m_dlssActiveThisFrame || settings.restirDIEnabled);
+    const bool fxPrepActive  = !settings.offlineReference && (postDofActive || emitterCount > 0u || settings.rainIntensity > 0.01f);
+
     sUbo.flags = (settings.denoiserEnabled ? RF_DENOISER : 0u)
-               | ((settings.dofEnabled && !m_dlssActiveThisFrame) ? RF_DOF : 0u)
+               | ((settings.dofEnabled && !postDofActive) ? RF_DOF : 0u)
                | (volumetricActive ? RF_VOLUMETRIC : 0u)
                | (settings.bloomEnabled ? RF_BLOOM : 0u)
                | (settings.vignetteEnabled ? RF_VIGNETTE : 0u)
@@ -152,7 +166,9 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
                | (dlssRRMode ? RF_DLSS_RR : 0u)
                | (lightingCut ? RF_LIGHTING_CUT : 0u)
                | ((m_radCacheAge < 14u) ? RF_CACHE_WARMING : 0u)
-               | ((m_radCacheAge < 3u) ? RF_CACHE_COLD : 0u);
+               | ((m_radCacheAge < 3u) ? RF_CACHE_COLD : 0u)
+               | ((fxPrepActive && !postDofActive) ? RF_POST_FX_HDR : 0u)
+               | (postDofActive ? RF_POST_DOF_HDR : 0u);
     if (m_radCacheAge < 1000000u) ++m_radCacheAge;
     sUbo.time = totalTime;
     sUbo.exposureEV100 = manualEV100;
@@ -174,6 +190,8 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
         static_cast<f32>(m_envMipLevels));
 
     sUbo.dynamicLightCount = static_cast<u32>(dynLights.size());
+    sUbo.particleEmitterCount = m_activeParticleEmitterCount;
+    sUbo.weatherFx = glm::vec4(settings.rainWetness, settings.puddleCoverage, settings.rainIntensity, settings.waterCausticsStrength);
     sUbo.prevWidth = (m_frameIndex > 0u && m_prevRenderWidth > 0u) ? m_prevRenderWidth : m_renderWidth;
     sUbo.prevHeight = (m_frameIndex > 0u && m_prevRenderHeight > 0u) ? m_prevRenderHeight : m_renderHeight;
     m_prevRenderWidth = m_renderWidth;
@@ -749,7 +767,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
             vkCmdDispatch(c, 1, 1, 1);
 
-            // Make m_exposureSSBO write visible to ToneMap compute pass (RenderGraph only emits image barriers)
+            // Make m_exposureSSBO write visible to ParticlesSim / ToneMap compute pass (RenderGraph only emits image barriers)
             VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
             mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
@@ -762,18 +780,143 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         });
     }
 
+    const bool postDofActive   = settings.dofEnabled && !settings.offlineReference && (m_dlssActiveThisFrame || settings.restirDIEnabled);
+    const bool hasFireFluid    = !settings.offlineReference && (m_activeParticleEmitterCount > 0u);
+    const bool particlesActive = !settings.offlineReference && (m_activeParticleEmitterCount > 0u || settings.rainIntensity > 0.01f);
+    const bool fxPrepActive    = !settings.offlineReference && (postDofActive || m_activeParticleEmitterCount > 0u || settings.rainIntensity > 0.01f);
+
+    if (hasFireFluid) {
+        const bool doFluidWarmup = m_fluidNeedsWarmup || m_lightingCutThisFrame;
+        m_fluidNeedsWarmup = false;
+        const f32 simTimeBase = m_lastSimTime;
+        const f32 frameDt = std::clamp(m_lastFrameDtMs * 0.001f, 0.010f, 0.035f);
+        m_renderGraph.addPass("FireFluidSim", {
+            {&m_fluidFieldA, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT}
+        }, [&, s0, doFluidWarmup, simTimeBase, frameDt](VkCommandBuffer c) {
+            const int substeps = doFluidWarmup ? 48 : 1;
+            const u32 gxF = FLUID_W / 8u;
+            const u32 gyF = FLUID_H / 8u;
+            const u32 gzF = FLUID_D / 8u;
+            struct FluidPC { i32 stage; i32 stepIdx; f32 dt; f32 simTime; };
+
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_fireFluidPipe);
+            auto fluidBarrier = [&]() {
+                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(c, &dep);
+            };
+            auto dispatchFluid = [&](u32 setIdx, i32 stage, i32 stepIdx, f32 subDt, f32 subT) {
+                VkDescriptorSet sets[2] = {s0, m_fluidSet[setIdx]};
+                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_fluidPipeLayout, 0, 2, sets, 0, nullptr);
+                FluidPC pc{stage, stepIdx, subDt, subT};
+                vkCmdPushConstants(c, m_fluidPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(c, gxF, gyF, gzF);
+                fluidBarrier();
+            };
+
+            for (int sub = 0; sub < substeps; ++sub) {
+                const f32 subDt = doFluidWarmup ? 0.032f : frameDt;
+                const f32 subT  = simTimeBase - static_cast<f32>(substeps - 1 - sub) * subDt;
+                const i32 resetFlag = (doFluidWarmup && sub == 0) ? 1 : 0;
+                dispatchFluid(0u, 0, resetFlag, subDt, subT);
+                dispatchFluid(1u, 1, 0, subDt, subT);
+                for (i32 it = 0; it < 8; ++it) {
+                    dispatchFluid(static_cast<u32>(it & 1), 2, it, subDt, subT);
+                }
+                dispatchFluid(0u, 3, 0, subDt, subT);
+                dispatchFluid(1u, 4, resetFlag, subDt, subT);
+            }
+        });
+    }
+
+    if (particlesActive) {
+        m_renderGraph.addPass("ParticlesSim", {}, [&, s0, s1](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_particlesSimPipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+            vkCmdDispatch(c, (GPU_PARTICLE_COUNT + 63u) / 64u, 1u, 1u);
+
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            dep.memoryBarrierCount = 1;
+            dep.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(c, &dep);
+        });
+    }
+
+    if (fxPrepActive) {
+        std::vector<PassResourceAccess> fxAccess = {
+            {&m_gPosDepth,      VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_volFroxelAccum, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+            {&m_fluidFieldA,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+            {&m_fxHDR,          VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        };
+        if (dlssActive) {
+            fxAccess.push_back({&m_dlssOutput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        } else {
+            fxAccess.push_back({&m_denoisePong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+            fxAccess.push_back({&m_albedo,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+            fxAccess.push_back({&m_specPong,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+        }
+        m_renderGraph.addPass("SceneFxPrep", fxAccess, [&, s0, s1](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_sceneFxPrepPipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+            vkCmdDispatch(c, (m_width + 15u) / 16u, (m_height + 15u) / 16u, 1u);
+        });
+    }
+
+    if (postDofActive) {
+        m_renderGraph.addPass("DofBokeh_Gather", {
+            {&m_fxHDR,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+            {&m_dofHDR, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&, s0, s1, outGx, outGy](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_dofBokehPipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
+            i32 passIdx = 0;
+            vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &passIdx);
+            vkCmdDispatch(c, outGx, outGy, 1u);
+        });
+        m_renderGraph.addPass("DofBokeh_Smooth", {
+            {&m_dofHDR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+            {&m_fxHDR,  VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&, s0, s1, outGx, outGy](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_dofBokehPipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_restirPipeLayout, 0, 2, sets, 0, nullptr);
+            i32 passIdx = 1;
+            vkCmdPushConstants(c, m_restirPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32), &passIdx);
+            vkCmdDispatch(c, outGx, outGy, 1u);
+        });
+    }
+
     if (settings.bloomEnabled) {
         for (u32 i = 0; i < BLOOM_MIPS; ++i) {
-            GpuImage* srcImg = (i == 0) ? (dlssActive ? &m_dlssOutput : &m_denoisePong) : &m_bloomMips[i - 1];
+            GpuImage* srcImg = (i == 0)
+                ? (fxPrepActive ? &m_fxHDR : (dlssActive ? &m_dlssOutput : &m_denoisePong))
+                : &m_bloomMips[i - 1];
             GpuImage* dstImg = &m_bloomMips[i];
-            i32 srcW = (i == 0 && !dlssActive) ? static_cast<i32>(m_renderWidth) : static_cast<i32>(srcImg->width);
-            i32 srcH = (i == 0 && !dlssActive) ? static_cast<i32>(m_renderHeight) : static_cast<i32>(srcImg->height);
+            const bool fullResSrc = (i == 0) && (postDofActive || fxPrepActive || dlssActive);
+            i32 srcW = (i == 0 && !fullResSrc) ? static_cast<i32>(m_renderWidth) : static_cast<i32>(srcImg->width);
+            i32 srcH = (i == 0 && !fullResSrc) ? static_cast<i32>(m_renderHeight) : static_cast<i32>(srcImg->height);
 
             std::vector<PassResourceAccess> bAccess = {
                 {srcImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
                 {dstImg, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
             };
-            if (i == 0) {
+            if (i == 0 && !fxPrepActive) {
                 bAccess.push_back({&m_specPong,        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
                 bAccess.push_back({&m_gPosDepth,       VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
                 bAccess.push_back({&m_volFroxelAccum,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
@@ -829,6 +972,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     };
     if (dlssActive) {
         tmAccess.push_back({&m_dlssOutput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+    }
+    if (fxPrepActive) {
+        tmAccess.push_back({&m_fxHDR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
     }
     m_renderGraph.addPass("ToneMap", tmAccess, [&](VkCommandBuffer c) {
         vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_tonemapPipe);

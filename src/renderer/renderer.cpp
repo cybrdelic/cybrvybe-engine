@@ -24,6 +24,7 @@ bool Renderer::runShaderCompileSelfTest() {
         "gbuffer.comp", "restir_di.comp", "pathtrace_spec.comp", "pathtrace.comp", "pathtrace_ref.comp",
         "volumetrics.comp", "vol_inject.comp", "vol_integrate.comp", "restir_gi.comp", "cache_resolve.comp",
         "temporal.comp", "atrous.comp", "auto_exposure.comp",
+        "particles_sim.comp", "fire_fluid.comp", "scene_fx_prep.comp", "dof_bokeh.comp",
         "bloom_down.comp", "bloom_up.comp", "tonemap.comp", "dlss_prep.comp"
     };
     bool allOk = true;
@@ -122,6 +123,46 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bo
     m_radianceCacheSSBO = createBuffer(m_ctx, RADIANCE_CACHE_SIZE * sizeof(RadianceCacheCellGPU),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
     m_exposureSSBO = createBuffer(m_ctx, sizeof(ExposureStateGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+    m_particleSSBO = createBuffer(m_ctx, GPU_PARTICLE_COUNT * sizeof(ParticleGPU),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
+    m_projParticleSSBO = createBuffer(m_ctx, GPU_PARTICLE_COUNT * sizeof(ProjectedParticleGPU),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
+    m_particleEmitterSSBO = createBuffer(m_ctx, MAX_PARTICLE_EMITTERS * sizeof(ParticleEmitterGPU),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+
+    {
+        const VkImageUsageFlags fluidUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        m_fluidVelA   = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidVelB   = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidFieldA = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidFieldB = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidPressA = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
+        m_fluidPressB = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
+        m_fluidNeedsWarmup = true;
+        m_ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+            const VkClearColorValue zeroColor = {{0.0f, 0.0f, 0.0f, 0.0f}};
+            const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            auto initFluid = [&](GpuImage* img, VkImageLayout finalLayout, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+                transitionImageLayout(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+                vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroColor, 1, &colorRange);
+                transitionImageLayout(cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, finalLayout,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    dstStage, dstAccess);
+                img->currentLayout = finalLayout;
+            };
+            const VkPipelineStageFlags2 rwStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            const VkAccessFlags2 rwAccess = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            initFluid(&m_fluidVelA,   VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidVelB,   VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidFieldB, VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidPressA, VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidPressB, VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidFieldA, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        });
+    }
+
     resetCacheAndExposure(13.5f);
 
     if (!createDescriptorsAndPipelines()) return false;
@@ -206,6 +247,8 @@ void Renderer::resetCacheAndExposure(f32 initialEV100) {
         if (m_diReservoirPrev.buffer)   vkCmdFillBuffer(cmd, m_diReservoirPrev.buffer, 0, m_diReservoirPrev.size, 0);
         if (m_giReservoirCurr.buffer)   vkCmdFillBuffer(cmd, m_giReservoirCurr.buffer, 0, m_giReservoirCurr.size, 0);
         if (m_giReservoirPrev.buffer)   vkCmdFillBuffer(cmd, m_giReservoirPrev.buffer, 0, m_giReservoirPrev.size, 0);
+        if (m_particleSSBO.buffer)      vkCmdFillBuffer(cmd, m_particleSSBO.buffer, 0, m_particleSSBO.size, 0);
+        if (m_projParticleSSBO.buffer)  vkCmdFillBuffer(cmd, m_projParticleSSBO.buffer, 0, m_projParticleSSBO.size, 0);
     });
     if (m_exposureSSBO.mapped) {
         ExposureStateGPU es{};
@@ -253,16 +296,19 @@ bool Renderer::createDescriptorsAndPipelines() {
         {11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s0Stage, nullptr},
-        {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr}
+        {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr}
     };
-    VkDescriptorBindingFlags s0Flags[15] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0, 0};
+    VkDescriptorBindingFlags s0Flags[18] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     VkDescriptorSetLayoutBindingFlagsCreateInfo s0FlagsCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    s0FlagsCI.bindingCount = 15;
+    s0FlagsCI.bindingCount = 18;
     s0FlagsCI.pBindingFlags = s0Flags;
 
     VkDescriptorSetLayoutCreateInfo s0CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s0CI.pNext = &s0FlagsCI;
-    s0CI.bindingCount = 15;
+    s0CI.bindingCount = 18;
     s0CI.pBindings = s0Bindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s0CI, nullptr, &m_set0Layout));
 
@@ -305,7 +351,12 @@ bool Renderer::createDescriptorsAndPipelines() {
         {31, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
         {32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
         {33, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
-        {34, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr}
+        {34, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {35, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {36, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {37, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {38, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {39, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo s1CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s1CI.bindingCount = static_cast<u32>(std::size(s1Bindings));
@@ -332,15 +383,29 @@ bool Renderer::createDescriptorsAndPipelines() {
     dlssPrepCI.pBindings = dlssPrepBindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &dlssPrepCI, nullptr, &m_dlssPrepSetLayout));
 
+    // Set 1 (Fluid Solver): 3D ping-pong samplers & storage images (uVelRead/Write, uFieldRead/Write, uPressRead/Write)
+    VkDescriptorSetLayoutBinding fluidBindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+    };
+    VkDescriptorSetLayoutCreateInfo fluidCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    fluidCI.bindingCount = static_cast<u32>(std::size(fluidBindings));
+    fluidCI.pBindings = fluidBindings;
+    AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &fluidCI, nullptr, &m_fluidSetLayout));
+
     VkDescriptorPoolSize poolSizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 8},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_maxBindlessTextures * 2u + 256u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 160}
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 220}
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 48;
+    dpci.maxSets = 56;
     dpci.poolSizeCount = static_cast<u32>(std::size(poolSizes));
     dpci.pPoolSizes = poolSizes;
     AETHER_CHECK_VK(vkCreateDescriptorPool(m_ctx.device(), &dpci, nullptr, &m_descPool));
@@ -355,6 +420,10 @@ bool Renderer::createDescriptorsAndPipelines() {
 
     dsai.pSetLayouts = s1Layouts;
     AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, m_set1.data()));
+
+    VkDescriptorSetLayout fluidLayouts[2] = {m_fluidSetLayout, m_fluidSetLayout};
+    dsai.pSetLayouts = fluidLayouts;
+    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, m_fluidSet.data()));
 
     dsai.descriptorSetCount = 1;
 
@@ -405,6 +474,15 @@ bool Renderer::createDescriptorsAndPipelines() {
     plDlssPrep.pushConstantRangeCount = 1;
     plDlssPrep.pPushConstantRanges = &pcDlssPrep;
     AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plDlssPrep, nullptr, &m_dlssPrepPipeLayout));
+
+    VkDescriptorSetLayout layoutsFluid[2] = {m_set0Layout, m_fluidSetLayout};
+    VkPushConstantRange pcFluid{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32) * 2 + sizeof(f32) * 2};
+    VkPipelineLayoutCreateInfo plFluid{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plFluid.setLayoutCount = 2;
+    plFluid.pSetLayouts = layoutsFluid;
+    plFluid.pushConstantRangeCount = 1;
+    plFluid.pPushConstantRanges = &pcFluid;
+    AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plFluid, nullptr, &m_fluidPipeLayout));
 
     // Load persistent Vulkan driver pipeline cache from disk
     {
@@ -562,6 +640,10 @@ bool Renderer::reloadShaders() {
     ok &= buildCompute("temporal.comp", m_mainPipeLayout, m_temporalPipe);
     ok &= buildCompute("atrous.comp", m_atrousPipeLayout, m_atrousPipe);
     ok &= buildCompute("auto_exposure.comp", m_mainPipeLayout, m_autoExposurePipe);
+    ok &= buildCompute("particles_sim.comp", m_mainPipeLayout, m_particlesSimPipe);
+    ok &= buildCompute("fire_fluid.comp", m_fluidPipeLayout, m_fireFluidPipe);
+    ok &= buildCompute("scene_fx_prep.comp", m_mainPipeLayout, m_sceneFxPrepPipe);
+    ok &= buildCompute("dof_bokeh.comp", m_restirPipeLayout, m_dofBokehPipe);
     ok &= buildCompute("bloom_down.comp", m_bloomPipeLayout, m_bloomDownPipe);
     ok &= buildCompute("bloom_up.comp", m_bloomPipeLayout, m_bloomUpPipe);
     ok &= buildCompute("tonemap.comp", m_mainPipeLayout, m_tonemapPipe);
@@ -616,6 +698,10 @@ void Renderer::destroyPipelines() {
     killPipe(m_temporalPipe);
     killPipe(m_atrousPipe);
     killPipe(m_autoExposurePipe);
+    killPipe(m_particlesSimPipe);
+    killPipe(m_fireFluidPipe);
+    killPipe(m_sceneFxPrepPipe);
+    killPipe(m_dofBokehPipe);
     killPipe(m_bloomDownPipe);
     killPipe(m_bloomUpPipe);
     killPipe(m_tonemapPipe);
@@ -672,6 +758,8 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_dlssSpecHitDist  = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16_SFLOAT, rwStorage);
     m_dlssOutput       = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssgInterp      = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_fxHDR            = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_dofHDR           = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
 
     // 3D Temporal Froxel Volumetric Fog volumes (160x90x64, rgba16f, ~22 MB total VRAM)
     m_volFroxelCurr    = createImage3D(m_ctx, VOL_FROXEL_W, VOL_FROXEL_H, VOL_FROXEL_D, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
@@ -704,7 +792,7 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
             &m_historyMoments, &m_historyMomentsPrev, &m_denoisePing, &m_denoisePong,
             &m_specPing, &m_specPong, &m_currMoments, &m_albedoHistory, &m_taaCurr, &m_dlssgInterp
         };
-        GpuImage* clearSampled[] = { &m_taaHistory, &m_dlssOutput };
+        GpuImage* clearSampled[] = { &m_taaHistory, &m_dlssOutput, &m_fxHDR, &m_dofHDR };
         const VkClearColorValue zeroColor = {{0.0f, 0.0f, 0.0f, 0.0f}};
         const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
 
@@ -797,6 +885,8 @@ void Renderer::destroyResolutionImages() {
     destroyImage(m_ctx, m_dlssSpecHitDist);
     destroyImage(m_ctx, m_dlssOutput);
     destroyImage(m_ctx, m_dlssgInterp);
+    destroyImage(m_ctx, m_fxHDR);
+    destroyImage(m_ctx, m_dofHDR);
     destroyImage(m_ctx, m_volFroxelCurr);
     destroyImage(m_ctx, m_volFroxelPrev);
     destroyImage(m_ctx, m_volFroxelAccum);
@@ -827,10 +917,11 @@ void Renderer::updateStaticDescriptorBindings() {
             {20, m_specPong.view},    {22, m_directSpec.view},   {23, m_albedoHistory.view},
             {25, m_taaCurr.view},     {26, histReadV},
             {27, specReadV},          {28, momReadV},
-            {29, ndWriteV},           {31, volWriteV},           {33, m_volFroxelAccum.view}
+            {29, ndWriteV},           {31, volWriteV},           {33, m_volFroxelAccum.view},
+            {35, m_fxHDR.view},       {37, m_dofHDR.view}
         };
-        VkDescriptorImageInfo imgInfos[48]{};
-        VkWriteDescriptorSet writes[48]{};
+        VkDescriptorImageInfo imgInfos[64]{};
+        VkWriteDescriptorSet writes[64]{};
         u32 wc = 0;
         for (const auto& sb : storageBinds) {
             imgInfos[wc] = {VK_NULL_HANDLE, sb.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -861,8 +952,40 @@ void Renderer::updateStaticDescriptorBindings() {
         addSampler(30, m_dlssOutput.view);
         addSampler(32, volPrevV);
         addSampler(34, m_volFroxelAccum.view);
+        addSampler(36, m_fxHDR.view);
+        addSampler(38, m_dofHDR.view);
+        addSampler(39, m_fluidFieldA.view);
 
         vkUpdateDescriptorSets(m_ctx.device(), wc, writes, 0, nullptr);
+    }
+
+    // Bind 3D Fire & Smoke Fluid Solver ping-pong sets (set 1 of fire_fluid.comp: all images permanently GENERAL during sim)
+    for (u32 f = 0; f < 2; ++f) {
+        VkImageView velR   = (f == 0) ? m_fluidVelA.view   : m_fluidVelB.view;
+        VkImageView velW   = (f == 0) ? m_fluidVelB.view   : m_fluidVelA.view;
+        VkImageView fldR   = (f == 0) ? m_fluidFieldA.view : m_fluidFieldB.view;
+        VkImageView fldW   = (f == 0) ? m_fluidFieldB.view : m_fluidFieldA.view;
+        VkImageView pressR = (f == 0) ? m_fluidPressA.view : m_fluidPressB.view;
+        VkImageView pressW = (f == 0) ? m_fluidPressB.view : m_fluidPressA.view;
+
+        VkDescriptorImageInfo fInfos[6] = {
+            {m_clampSampler, velR,   VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, velW,   VK_IMAGE_LAYOUT_GENERAL},
+            {m_clampSampler, fldR,   VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, fldW,   VK_IMAGE_LAYOUT_GENERAL},
+            {m_clampSampler, pressR, VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, pressW, VK_IMAGE_LAYOUT_GENERAL}
+        };
+        VkWriteDescriptorSet fWrites[6]{};
+        for (u32 b = 0; b < 6; ++b) {
+            fWrites[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            fWrites[b].dstSet = m_fluidSet[f];
+            fWrites[b].dstBinding = b;
+            fWrites[b].descriptorCount = 1;
+            fWrites[b].descriptorType = (b % 2u == 0u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            fWrites[b].pImageInfo = &fInfos[b];
+        }
+        vkUpdateDescriptorSets(m_ctx.device(), 6, fWrites, 0, nullptr);
     }
 
     // Bind DLSS Prep output images (set 2, bindings 0..6)
@@ -957,6 +1080,7 @@ void Renderer::syncSceneResources(Scene& scene) {
             vkDeviceWaitIdle(m_ctx.device());
             for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
             m_sceneTextures.clear();
+            m_fluidNeedsWarmup = true;
         }
 
         auto& mutTexs = scene.mutableTextures();
@@ -1179,6 +1303,7 @@ void Renderer::resetAccumulation() {
     m_accumFrameCount = 1;
     m_stillFrames = 0;
     m_dlssNeedsReset = true;
+    m_fluidNeedsWarmup = true;
 }
 
 
@@ -1199,7 +1324,7 @@ void Renderer::updateSet0Bindings() {
         const GpuBuffer& giCurr = (p == 0) ? m_giReservoirCurr : m_giReservoirPrev;
         const GpuBuffer& giPrev = (p == 0) ? m_giReservoirPrev : m_giReservoirCurr;
 
-        VkDescriptorBufferInfo bufInfos[12] = {
+        VkDescriptorBufferInfo bufInfos[15] = {
             {m_cameraUBO.buffer, 0, sizeof(CameraUBO)},
             {m_settingsUBO.buffer, 0, sizeof(RenderSettingsUBO)},
             {m_materialSSBO.buffer, 0, m_materialSSBO.size},
@@ -1211,10 +1336,13 @@ void Renderer::updateSet0Bindings() {
             {m_exposureSSBO.buffer, 0, m_exposureSSBO.size},
             {giCurr.buffer, 0, giCurr.size},
             {giPrev.buffer, 0, giPrev.size},
-            {m_dynamicLightSSBO.buffer, 0, m_dynamicLightSSBO.size}
+            {m_dynamicLightSSBO.buffer, 0, m_dynamicLightSSBO.size},
+            {m_particleSSBO.buffer, 0, m_particleSSBO.size},
+            {m_projParticleSSBO.buffer, 0, m_projParticleSSBO.size},
+            {m_particleEmitterSSBO.buffer, 0, m_particleEmitterSSBO.size}
         };
         VkDescriptorSet s0 = m_set0[p];
-        VkWriteDescriptorSet s0Writes[15]{};
+        VkWriteDescriptorSet s0Writes[18]{};
         u32 wc = 0;
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 0,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 1,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
@@ -1233,6 +1361,9 @@ void Renderer::updateSet0Bindings() {
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[10]};
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &envInfo};
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[11]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 15, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[12]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 16, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[13]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 17, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[14]};
 
         vkUpdateDescriptorSets(m_ctx.device(), wc, s0Writes, 0, nullptr);
     }
@@ -1271,13 +1402,21 @@ void Renderer::shutdown() {
     if (m_atrousPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_atrousPipeLayout, nullptr);
     if (m_bloomPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_bloomPipeLayout, nullptr);
     if (m_dlssPrepPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_dlssPrepPipeLayout, nullptr);
+    if (m_fluidPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_fluidPipeLayout, nullptr);
     if (m_descPool) vkDestroyDescriptorPool(m_ctx.device(), m_descPool, nullptr);
     if (m_set0Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set0Layout, nullptr);
     if (m_set1Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set1Layout, nullptr);
     if (m_set2Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set2Layout, nullptr);
     if (m_dlssPrepSetLayout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_dlssPrepSetLayout, nullptr);
+    if (m_fluidSetLayout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_fluidSetLayout, nullptr);
 
     destroyResolutionImages();
+    destroyImage(m_ctx, m_fluidVelA);
+    destroyImage(m_ctx, m_fluidVelB);
+    destroyImage(m_ctx, m_fluidFieldA);
+    destroyImage(m_ctx, m_fluidFieldB);
+    destroyImage(m_ctx, m_fluidPressA);
+    destroyImage(m_ctx, m_fluidPressB);
     destroyImage(m_ctx, m_envMap);
     destroyImage(m_ctx, m_defaultEnvMap);
     for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
@@ -1291,6 +1430,9 @@ void Renderer::shutdown() {
     destroyBuffer(m_ctx, m_dynamicLightSSBO);
     destroyBuffer(m_ctx, m_radianceCacheSSBO);
     destroyBuffer(m_ctx, m_exposureSSBO);
+    destroyBuffer(m_ctx, m_particleSSBO);
+    destroyBuffer(m_ctx, m_projParticleSSBO);
+    destroyBuffer(m_ctx, m_particleEmitterSSBO);
 
     if (m_linearSampler) vkDestroySampler(m_ctx.device(), m_linearSampler, nullptr);
     if (m_clampSampler) vkDestroySampler(m_ctx.device(), m_clampSampler, nullptr);

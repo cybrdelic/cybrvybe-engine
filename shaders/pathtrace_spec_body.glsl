@@ -58,6 +58,16 @@ void main() {
     {
         MaterialGPU mat = materials[matId];
         emissive = mat.emissive.rgb * mat.emissive.w;
+        if (mat.proceduralType == 8u) {
+            SurfaceSample sTmp;
+            sTmp.albedo = gAlb.rgb;
+            sTmp.roughness = roughness;
+            sTmp.metallic = metallic;
+            sTmp.normal = gnd.xyz;
+            sTmp.emissive = emissive;
+            evaluateProceduralSurface(mat, hitPos, vec2(0.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), sTmp);
+            emissive = sTmp.emissive;
+        }
         needsSpecularRay = needsDedicatedSpecularRay(mat, metallic, roughness);
         isCloth = isClothMaterial(mat);
         if (!needsSpecularRay) {
