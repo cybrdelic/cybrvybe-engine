@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -436,6 +437,7 @@ int main(int argc, char** argv) {
     ShowcaseSceneId sceneId = ShowcaseSceneId::Courtyard;
     std::string renderFramePath = "renders/frame.png";
     std::string recordRawPath;
+    std::string recordBatchPath;
     std::string camMotionMode = "default";
     std::string qualityPresetArg;
     std::string dlssArg;
@@ -481,7 +483,8 @@ int main(int argc, char** argv) {
         else if (arg == "--fstop" && i + 1 < argc) fstopOverride = std::clamp(std::stof(argv[++i]), 0.7f, 32.0f);
         else if (arg == "--scene" && i + 1 < argc) { sceneId = parseSceneArg(argv[++i]); sceneExplicit = true; }
         else if (arg == "--render-frame" && i + 1 < argc) renderFramePath = argv[++i];
-        else if (arg == "--record-raw" && i + 1 < argc) recordRawPath = argv[++i];
+        else if ((arg == "--record-raw" || arg == "--record-mp4") && i + 1 < argc) recordRawPath = argv[++i];
+        else if (arg == "--record-batch" && i + 1 < argc) recordBatchPath = argv[++i];
         else if (arg == "--cam-motion" && i + 1 < argc) camMotionMode = argv[++i];
         else if (arg == "--preset" && i + 1 < argc) qualityPresetArg = argv[++i];
         else if (arg == "--dlss" && i + 1 < argc) dlssArg = argv[++i];
@@ -511,7 +514,7 @@ int main(int argc, char** argv) {
             sceneExposureScale = std::stof(argv[++i]);
     }
 
-    const bool interactiveMode = (!benchmark && !headless && !verifyRtx && !daemonMode && recordRawPath.empty());
+    const bool interactiveMode = (!benchmark && !headless && !verifyRtx && !daemonMode && recordRawPath.empty() && recordBatchPath.empty());
     if ((!authoredHdrPath.empty() || lensShiftY != 0.0f) && !neutralGltf) return 2;
     if (!std::isfinite(hdrRotate) || !std::isfinite(hdrStrength) || hdrStrength <= 0.0f ||
         !std::isfinite(lensShiftY) || std::abs(lensShiftY) > 2.0f) return 2;
@@ -770,6 +773,97 @@ int main(int argc, char** argv) {
     };
 
     if (!interactiveMode) {
+        if (!recordBatchPath.empty()) {
+            struct BatchShot {
+                ShowcaseSceneId sc;
+                std::string camMotion;
+                u32 frames;
+                std::string outPath;
+            };
+            std::ifstream bf(recordBatchPath);
+            if (!bf.is_open()) {
+                AETHER_ERROR("Main", "Failed to open --record-batch manifest: %s", recordBatchPath.c_str());
+                return 1;
+            }
+            std::vector<BatchShot> batchShots;
+            std::string line;
+            while (std::getline(bf, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                auto firstNonWs = line.find_first_not_of(" \t");
+                if (firstNonWs == std::string::npos || line[firstNonWs] == '#') continue;
+                std::istringstream iss(line);
+                std::string scStr, motionStr, outStr;
+                u32 nFrames = 110;
+                if (iss >> scStr >> motionStr >> nFrames) {
+                    std::getline(iss >> std::ws, outStr);
+                    if (!outStr.empty()) {
+                        if (outStr.size() >= 2 && outStr.front() == '"' && outStr.back() == '"') {
+                            outStr = outStr.substr(1, outStr.size() - 2);
+                        }
+                        batchShots.push_back({parseSceneArg(scStr), motionStr, std::max(1u, nFrames), outStr});
+                    }
+                }
+            }
+            if (batchShots.empty()) {
+                AETHER_ERROR("Main", "No valid shots found in --record-batch manifest: %s", recordBatchPath.c_str());
+                return 1;
+            }
+
+            // Apply CLI preset / DLSS settings before init so needDlss reflects batch flags accurately
+            if (!qualityPresetArg.empty() && !forceReference) {
+                if (qualityPresetArg == "ultra")       settings.applyQualityPreset(QualityPreset::Ultra);
+                else if (qualityPresetArg == "high")   settings.applyQualityPreset(QualityPreset::High);
+                else if (qualityPresetArg == "medium") settings.applyQualityPreset(QualityPreset::Medium);
+                else if (qualityPresetArg == "low")    settings.applyQualityPreset(QualityPreset::Low);
+            }
+            if (!dlssArg.empty() && !forceReference) {
+                if (dlssArg == "sr" || dlssArg == "dlss" || dlssArg == "on") settings.upscalerMode = UpscalerMode::DLSS_SR;
+                else if (dlssArg == "rr" || dlssArg == "dlss-rr" || dlssArg == "dlssd") settings.upscalerMode = UpscalerMode::DLSS_RR;
+                else settings.upscalerMode = UpscalerMode::NativeTSR;
+            }
+            if (dlssFgOverride >= 0 && !forceReference) {
+                settings.dlssFrameGenEnabled = (dlssFgOverride == 1);
+            }
+            const bool needBatchDlss = !forceReference && ((settings.upscalerMode != UpscalerMode::NativeTSR) || settings.dlssFrameGenEnabled);
+
+            const auto batchT0 = std::chrono::steady_clock::now();
+            Renderer renderer;
+            if (!renderer.init(nullptr, width, height, true, needBatchDlss)) {
+                AETHER_ERROR("Main", "Batch video renderer initialization failed.");
+                return 1;
+            }
+
+            bool hasLoadedScene = false;
+            ShowcaseSceneId loadedSceneId = ShowcaseSceneId::Sponza;
+            bool allOk = true;
+            for (std::size_t si = 0; si < batchShots.size(); ++si) {
+                const auto& sh = batchShots[si];
+                if (!hasLoadedScene || sh.sc != loadedSceneId) {
+                    sceneId = sh.sc;
+                    populateScene();
+                    finalizeSceneCameraAndScale();
+                    for (int pi = 0; pi < 48; ++pi) {
+                        physics.step(scene, 1.0f / 60.0f, static_cast<f32>(pi) / 60.0f);
+                    }
+                    loadedSceneId = sh.sc;
+                    hasLoadedScene = true;
+                } else {
+                    camera.applySceneDefaults(scene.environment());
+                    camera.lensShiftUpNdc = lensShiftY;
+                }
+                AETHER_INFO("Batch", "[%zu/%zu] Recording %s (%u frames) -> %s",
+                    si + 1, batchShots.size(), sh.camMotion.c_str(), sh.frames, sh.outPath.c_str());
+                if (!renderer.recordRealtimeRaw(scene, camera, settings, sh.frames, sh.outPath, sh.camMotion)) {
+                    allOk = false;
+                    break;
+                }
+            }
+            renderer.shutdown();
+            const f64 batchWallSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - batchT0).count();
+            AETHER_INFO("Batch", "Completed %zu batch video shots in %.2f s total wall time!", batchShots.size(), batchWallSec);
+            return allOk ? 0 : 1;
+        }
+
         populateScene();
         finalizeSceneCameraAndScale();
 

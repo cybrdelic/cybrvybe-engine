@@ -18,6 +18,7 @@ layout(set = 1, binding = 21) uniform sampler2D uSpecPongSampler;
 layout(set = 1, binding = 24) uniform sampler2D uTaaHistory;
 layout(set = 1, binding = 25, rgba16f) uniform writeonly image2D uTaaOut;
 layout(set = 1, binding = 30) uniform sampler2D uDlssOutputSampler;
+layout(set = 1, binding = 34) uniform sampler3D uVolFroxelAccumSampler;
 
 vec3 rgbToYCoCg(vec3 c) {
     float y  = 0.25 * c.r + 0.50 * c.g + 0.25 * c.b;
@@ -173,22 +174,92 @@ vec3 linearNitsToPQ(vec3 rec709Linear, float paperWhiteNits) {
     return pow((c1 + c2 * Lm1) / (1.0 + c3 * Lm1), vec3(m2));
 }
 
+vec3 hash33Dust(vec3 p3) {
+    p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+    p3 += dot(p3, p3.yxz + 33.33);
+    return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+// World-anchored floating 3D dust motes that drift smoothly across frames (zero 1-frame popping flashes!)
+float evalLitDustMotes(vec2 sampleUv, float sceneDepth) {
+    if (sceneDepth < 1.80 || uSettings.fogParams.x <= 0.007) return 0.0;
+    vec2 ndc = sampleUv * 2.0 - 1.0;
+    vec4 vt = uCam.invProj * vec4(ndc, 1.0, 1.0);
+    vec3 rd = normalize(mat3(uCam.invView) * normalize(vt.xyz / max(1e-6, vt.w)));
+    vec3 ro = uCam.position.xyz;
+    vec3 drift = vec3(uSettings.time * 0.05, uSettings.time * 0.035, -uSettings.time * 0.04);
+
+    // Anchor depth slabs in world space along dominant camera forward so motes stay fixed in 3D space as camera dollies
+    vec3 camFwd = normalize(mat3(uCam.invView) * vec3(0.0, 0.0, -1.0));
+    float cosRay = max(0.35, dot(rd, camFwd));
+    float baseProj = dot(ro, camFwd);
+    const float slabStep = 1.65;
+    float k0 = floor((baseProj + 2.2) / slabStep);
+
+    float sparkle = 0.0;
+    for (int i = 0; i < 3; ++i) {
+        float zPlane = (k0 + float(i)) * slabStep;
+        float t = (zPlane - baseProj) / cosRay;
+        if (t < 1.85 || t > min(6.6, sceneDepth - 0.35)) continue;
+        float depthWin = smoothstep(1.85, 3.10, t) * smoothstep(6.60, 4.90, t);
+        if (depthWin <= 0.005) continue;
+        // 2D world-plane coordinates orthogonal to camFwd stay 100% locked across camera motion (zero depth-slice pops!)
+        vec3 wp = (ro + rd * t + drift) * 4.4;
+        vec3 cell = floor(wp);
+        vec3 fr = fract(wp);
+        vec3 rnd = hash33Dust(cell);
+        if (rnd.x > 0.89) {
+            vec3 pt = 0.22 + 0.56 * hash33Dust(cell + 17.3);
+            vec3 d = fr - pt;
+            // Perpendicular distance to ray (eliminates slicing through tiny 1.4cm spheres in 1 frame!)
+            vec3 dPerp = d - rd * dot(d, rd);
+            float r2 = dot(dPerp, dPerp);
+            float twinkle = 0.55 + 0.45 * sin(uSettings.time * (1.8 + rnd.y * 2.4) + rnd.z * 6.28318);
+            sparkle += exp(-r2 * 95.0) * twinkle * depthWin * 0.24;
+        }
+    }
+    return min(sparkle, 0.32);
+}
+
+vec3 applyFroxelVolumetrics(vec3 cPre, vec2 sampleUv, bool doDither) {
+    if ((uSettings.flags & RF_RESTIR_DI) == 0u || (uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 0.004) {
+        return cPre;
+    }
+    ivec2 gSize = ivec2(int(uSettings.width), int(uSettings.height));
+    ivec2 gpx = clamp(ivec2(sampleUv * vec2(gSize)), ivec2(0), gSize - 1);
+    float rawD = imageLoad(uGPosDepth, gpx).w;
+    float sceneDepth = (rawD <= 0.0) ? 500.0 : rawD;
+
+    float dither = 0.0;
+    if (doDither) {
+        vec2 outPx = sampleUv * vec2(imageSize(uOutputLDR));
+        float ign = fract(52.9829189 * fract(dot(outPx, vec2(0.06711056, 0.00583715))));
+        // Strictly in-front slice dither [-0.45, 0] prevents foreground silhouettes from bleeding into backlit fog behind them
+        dither = -fract(ign + float(uSettings.frameIndex & 63u) * 0.61803399) * 0.45;
+    }
+    float texW = volDepthToTexW(sceneDepth, dither);
+    vec4 vol = texture(uVolFroxelAccumSampler, vec3(sampleUv, texW));
+    vec3 inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
+    float trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
+
+    if (sceneDepth > VOL_FAR_DIST && sceneDepth < 400.0 && uSettings.skyExposure > 0.05) {
+        float farD = clamp(sceneDepth - VOL_FAR_DIST, 0.0, 120.0);
+        float farT = exp(-farD * uSettings.fogParams.x * 0.35);
+        inscatter += vec3(0.06, 0.085, 0.115) * ((1.0 - farT) * uSettings.fogParams.z * trans);
+        trans *= farT;
+    }
+    return cPre * trans + inscatter;
+}
+
 vec3 fetchModHDR(ivec2 ip) {
-    float preLMax = preExposureLMax();
-    return (texelFetch(uDenoisePongSampler, ip, 0).rgb * texelFetch(uAlbedoSampler, ip, 0).rgb
-          + texelFetch(uSpecPongSampler, ip, 0).rgb) * preLMax;
+    return texelFetch(uDenoisePongSampler, ip, 0).rgb * texelFetch(uAlbedoSampler, ip, 0).rgb
+         + texelFetch(uSpecPongSampler, ip, 0).rgb;
 }
 
 vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
+    float preLMax = preExposureLMax();
     if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
-        float preLMax = preExposureLMax();
         vec3 c = max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb);
-        if ((uSettings.flags & RF_DLSS_RR) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u) {
-            vec2 allocSz = vec2(max(ivec2(1), textureSize(uSpecPongSampler, 0)));
-            vec2 subSz = vec2(uSettings.width, uSettings.height);
-            vec2 subUv = clamp(sampleUv * (subSz / allocSz), vec2(0.5) / allocSz, (subSz - 0.5) / allocSz);
-            c += max(vec3(0.0), texture(uSpecPongSampler, subUv).rgb);
-        }
         return c * preLMax;
     }
     ivec2 iSize = ivec2(int(uSettings.width), int(uSettings.height));
@@ -200,7 +271,7 @@ vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
     vec3 c10 = fetchModHDR(ivec2(ip11.x, ip00.y));
     vec3 c01 = fetchModHDR(ivec2(ip00.x, ip11.y));
     vec3 c11 = fetchModHDR(ip11);
-    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y) * preLMax;
 }
 
 vec3 flareHotspot(vec2 fUv, float thresh, float cap) {
@@ -269,6 +340,12 @@ vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, v
         acc += sampleBaseHDR(clamp(sampleUv + vel * 0.5, vec2(0.001), vec2(0.999)), false);
         acc += sampleBaseHDR(clamp(sampleUv + vel,       vec2(0.001), vec2(0.999)), false);
         hdr = acc * 0.2;
+    }
+
+    // Apply 3D Froxel volumetric extinction + in-scattering ONCE per display sample (zero 9x bloat in CA/motionBlur!)
+    if ((uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
+        float preLMax = preExposureLMax();
+        hdr = applyFroxelVolumetrics(hdr / preLMax, sampleUv, isCenter) * preLMax;
     }
 
     if ((uSettings.flags & RF_BLOOM) != 0u) {
@@ -543,6 +620,19 @@ void main() {
             ? mix(0.32, 0.72, clamp((scaleRatio - 1.0) / 0.85, 0.0, 1.0))
             : 1.0);
     vec3 sharpened = max(vec3(0.0), taaClean + casDelta * (rcasScale * (1.0 - 0.55 * aaMask)));
+
+    // Subtle 3D parallax dust motes glinting ONLY inside bright lit volumetric beams (evaluated ONCE per pixel!)
+    if (!isHdrOut && uSettings.debugView == 0u && (uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.007) {
+        float rawD = imageLoad(uGPosDepth, internalPx).w;
+        float sceneDepth = (rawD <= 0.0) ? 500.0 : rawD;
+        vec4 vol = texture(uVolFroxelAccumSampler, vec3(sampleUv, volDepthToTexW(sceneDepth, 0.0)));
+        float vLum = isFiniteVec3(vol.rgb) ? luminance(max(vec3(0.0), vol.rgb)) : 0.0;
+        if (vLum > 0.025) {
+            float dust = evalLitDustMotes(sampleUv, sceneDepth);
+            vec3 tint = vol.rgb / max(1e-4, max(vol.r, max(vol.g, vol.b)));
+            sharpened = clamp(sharpened + tint * (dust * min(vLum * 1.4, 0.55)), vec3(0.0), vec3(1.0));
+        }
+    }
 
     if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
         float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);

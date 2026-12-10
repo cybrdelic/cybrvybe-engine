@@ -22,7 +22,7 @@ bool Renderer::runShaderCompileSelfTest() {
     ShaderCompiler compiler;
     const char* shaders[] = {
         "gbuffer.comp", "restir_di.comp", "pathtrace_spec.comp", "pathtrace.comp", "pathtrace_ref.comp",
-        "volumetrics.comp", "restir_gi.comp", "cache_resolve.comp",
+        "volumetrics.comp", "vol_inject.comp", "vol_integrate.comp", "restir_gi.comp", "cache_resolve.comp",
         "temporal.comp", "atrous.comp", "auto_exposure.comp",
         "bloom_down.comp", "bloom_up.comp", "tonemap.comp", "dlss_prep.comp"
     };
@@ -301,7 +301,11 @@ bool Renderer::createDescriptorsAndPipelines() {
         {27, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
         {28, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
         {29, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
-        {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr}
+        {30, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {31, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {32, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {33, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {34, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo s1CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s1CI.bindingCount = static_cast<u32>(std::size(s1Bindings));
@@ -333,7 +337,7 @@ bool Renderer::createDescriptorsAndPipelines() {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 8},
         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_maxBindlessTextures * 2u + 256u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128}
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 160}
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpci.maxSets = 48;
@@ -551,6 +555,8 @@ bool Renderer::reloadShaders() {
     if (!m_useRtGi   || m_pathtraceGiRt.pipe == VK_NULL_HANDLE)   ok &= buildCompute("pathtrace.comp", m_mainPipeLayout, m_pathtracePipe);
     ok &= buildCompute("pathtrace_ref.comp", m_mainPipeLayout, m_pathtraceRefPipe);
     ok &= buildCompute("volumetrics.comp", m_mainPipeLayout, m_volumetricsPipe);
+    ok &= buildCompute("vol_inject.comp", m_mainPipeLayout, m_volInjectPipe);
+    ok &= buildCompute("vol_integrate.comp", m_mainPipeLayout, m_volIntegratePipe);
     ok &= buildCompute("restir_gi.comp", m_restirPipeLayout, m_restirGIPipe);
     ok &= buildCompute("cache_resolve.comp", m_mainPipeLayout, m_cacheResolvePipe);
     ok &= buildCompute("temporal.comp", m_mainPipeLayout, m_temporalPipe);
@@ -603,6 +609,8 @@ void Renderer::destroyPipelines() {
     killPipe(m_pathtraceSpecRt.pipe);
     killPipe(m_pathtraceGiRt.pipe);
     killPipe(m_volumetricsPipe);
+    killPipe(m_volInjectPipe);
+    killPipe(m_volIntegratePipe);
     killPipe(m_restirGIPipe);
     killPipe(m_cacheResolvePipe);
     killPipe(m_temporalPipe);
@@ -664,6 +672,11 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_dlssSpecHitDist  = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16_SFLOAT, rwStorage);
     m_dlssOutput       = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssgInterp      = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+
+    // 3D Temporal Froxel Volumetric Fog volumes (160x90x64, rgba16f, ~22 MB total VRAM)
+    m_volFroxelCurr    = createImage3D(m_ctx, VOL_FROXEL_W, VOL_FROXEL_H, VOL_FROXEL_D, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_volFroxelPrev    = createImage3D(m_ctx, VOL_FROXEL_W, VOL_FROXEL_H, VOL_FROXEL_D, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_volFroxelAccum   = createImage3D(m_ctx, VOL_FROXEL_W, VOL_FROXEL_H, VOL_FROXEL_D, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssNeedsReset   = true;
     m_dlssFGFrameId    = 0;
     m_dlssFGHasValidInterp = false;
@@ -713,6 +726,22 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
         for (GpuImage* img : clearSampled) {
             clearAndTransition(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
+        // Clear 3D Froxel history to (0,0,0,0) and integrated volume to identity transmittance (0,0,0,1)
+        clearAndTransition(&m_volFroxelCurr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        clearAndTransition(&m_volFroxelPrev, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        {
+            const VkClearColorValue identityVol = {{0.0f, 0.0f, 0.0f, 1.0f}};
+            transitionImageLayout(cmd, m_volFroxelAccum.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(cmd, m_volFroxelAccum.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &identityVol, 1, &colorRange);
+            transitionImageLayout(cmd, m_volFroxelAccum.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            m_volFroxelAccum.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
     });
 
@@ -768,6 +797,9 @@ void Renderer::destroyResolutionImages() {
     destroyImage(m_ctx, m_dlssSpecHitDist);
     destroyImage(m_ctx, m_dlssOutput);
     destroyImage(m_ctx, m_dlssgInterp);
+    destroyImage(m_ctx, m_volFroxelCurr);
+    destroyImage(m_ctx, m_volFroxelPrev);
+    destroyImage(m_ctx, m_volFroxelAccum);
     for (auto& b : m_bloomMips) destroyImage(m_ctx, b);
 }
 
@@ -781,6 +813,8 @@ void Renderer::updateStaticDescriptorBindings() {
         VkImageView specReadV  = (p == 0) ? m_specHistoryPrev.view : m_specHistory.view;
         VkImageView ndWriteV   = (p == 0) ? m_currNormalDepthOut.view : m_prevNormalDepth.view;
         VkImageView ndReadV    = (p == 0) ? m_prevNormalDepth.view : m_currNormalDepthOut.view;
+        VkImageView volWriteV  = (p == 0) ? m_volFroxelCurr.view : m_volFroxelPrev.view;
+        VkImageView volPrevV   = (p == 0) ? m_volFroxelPrev.view : m_volFroxelCurr.view;
 
         struct ImgBind { u32 binding; VkImageView view; };
         ImgBind storageBinds[] = {
@@ -793,10 +827,10 @@ void Renderer::updateStaticDescriptorBindings() {
             {20, m_specPong.view},    {22, m_directSpec.view},   {23, m_albedoHistory.view},
             {25, m_taaCurr.view},     {26, histReadV},
             {27, specReadV},          {28, momReadV},
-            {29, ndWriteV}
+            {29, ndWriteV},           {31, volWriteV},           {33, m_volFroxelAccum.view}
         };
-        VkDescriptorImageInfo imgInfos[40]{};
-        VkWriteDescriptorSet writes[40]{};
+        VkDescriptorImageInfo imgInfos[48]{};
+        VkWriteDescriptorSet writes[48]{};
         u32 wc = 0;
         for (const auto& sb : storageBinds) {
             imgInfos[wc] = {VK_NULL_HANDLE, sb.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -825,6 +859,8 @@ void Renderer::updateStaticDescriptorBindings() {
         addSampler(21, m_specPong.view);
         addSampler(24, m_taaHistory.view);
         addSampler(30, m_dlssOutput.view);
+        addSampler(32, volPrevV);
+        addSampler(34, m_volFroxelAccum.view);
 
         vkUpdateDescriptorSets(m_ctx.device(), wc, writes, 0, nullptr);
     }

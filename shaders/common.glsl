@@ -484,7 +484,34 @@ float preExposureLMax() {
     || ((mat).flags <= 0.15 && (((met) > 0.35 && (rgh) < 0.42) || (rgh) < 0.18)) \
 )
 
+// --- Canonical 3D Temporal Froxel Volumetric Grid (160x90x64 exponential radial depth) ---
+const uvec3 VOL_FROXEL_DIM = uvec3(160u, 90u, 64u);
+const float VOL_NEAR_DIST  = 0.35;
+const float VOL_FAR_DIST   = 64.0;
+const float VOL_LOG_RATIO  = 5.2087093; // log(64.0 / 0.35)
+
+float volSliceToDepth(float sliceF) {
+    float u = clamp(sliceF / float(VOL_FROXEL_DIM.z), 0.0, 1.0);
+    return VOL_NEAR_DIST * exp(u * VOL_LOG_RATIO);
+}
+
+float volDepthToSliceF(float depth) {
+    float u = clamp(log(max(depth, VOL_NEAR_DIST) / VOL_NEAR_DIST) / VOL_LOG_RATIO, 0.0, 1.0);
+    return u * float(VOL_FROXEL_DIM.z);
+}
+
+float volDepthToTexW(float depth, float sliceDither) {
+    // Map radial ray distance to normalized 3D texture W coordinate where slice z covers [d(z), d(z+1)]
+    // and texel center (z + 0.5) / D holds cumulative integral at d(z + 1)
+    float sf = volDepthToSliceF(depth) + sliceDither;
+    return clamp((sf - 0.5) / float(VOL_FROXEL_DIM.z), 0.5 / float(VOL_FROXEL_DIM.z), 1.0 - 0.5 / float(VOL_FROXEL_DIM.z));
+}
+
 float computeFogTransmittance(vec3 ro, vec3 rd, float maxDist) {
+    // Real-time modes apply exact analytical Beer-Lambert transmittance via the 3D Froxel volume in tonemap/bloom
+    if ((uSettings.flags & RF_RESTIR_DI) != 0u) {
+        return 1.0;
+    }
     if ((uSettings.flags & RF_VOLUMETRIC) == 0u || uSettings.fogParams.x <= 0.018 || uSettings.fogParams.z <= 1e-5) {
         return 1.0;
     }

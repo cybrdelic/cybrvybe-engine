@@ -95,6 +95,40 @@ GpuImage createImage2D(const VkContext& ctx, u32 width, u32 height, VkFormat for
     return img;
 }
 
+GpuImage createImage3D(const VkContext& ctx, u32 width, u32 height, u32 depth, VkFormat format, VkImageUsageFlags usage) {
+    GpuImage img{};
+    img.width = std::max(1u, width);
+    img.height = std::max(1u, height);
+    img.depth = std::max(1u, depth);
+    img.mipLevels = 1;
+    img.format = format;
+    img.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_3D;
+    ici.format = format;
+    ici.extent = {img.width, img.height, img.depth};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    AETHER_CHECK_VK(vmaCreateImage(ctx.allocator(), &ici, &aci, &img.image, &img.allocation, nullptr));
+
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = img.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_3D;
+    vci.format = format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    AETHER_CHECK_VK(vkCreateImageView(ctx.device(), &vci, nullptr, &img.view));
+    return img;
+}
+
 void destroyImage(const VkContext& ctx, GpuImage& img) {
     if (img.view != VK_NULL_HANDLE) {
         vkDestroyImageView(ctx.device(), img.view, nullptr);

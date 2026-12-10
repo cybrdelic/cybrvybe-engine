@@ -282,6 +282,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     GpuImage* specWrite = (p == 0) ? &m_specHistory : &m_specHistoryPrev;
     GpuImage* momRead   = (p == 0) ? &m_historyMomentsPrev : &m_historyMoments;
     GpuImage* momWrite  = (p == 0) ? &m_historyMoments : &m_historyMomentsPrev;
+    GpuImage* volRead   = (p == 0) ? &m_volFroxelPrev : &m_volFroxelCurr;
+    GpuImage* volWrite  = (p == 0) ? &m_volFroxelCurr : &m_volFroxelPrev;
+    const bool volumetricActive = settings.restirDIEnabled && settings.volumetricEnabled && (m_lastFogDensity > 0.004f);
 
     f32 ev100 = camera.autoExposure ? readExposureState().adaptedEV100 : camera.computeManualEV100();
     f32 bloomThresholdNits = 3.2f * 1.2f * std::exp2(ev100);
@@ -362,7 +365,6 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
     const bool dlssSR = m_dlssActiveThisFrame && (m_dlss.activeMode() == UpscalerMode::DLSS_SR);
     const bool dlssRR = m_dlssActiveThisFrame && (m_dlss.activeMode() == UpscalerMode::DLSS_RR);
     const bool dlssActive = dlssSR || dlssRR;
-    const bool volumetricActive = settings.volumetricEnabled && (m_lastFogDensity > 0.004f);
 
     if (!settings.restirDIEnabled) {
         m_renderGraph.addPass("PathTrace_Ref", {
@@ -447,29 +449,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             }
         });
 
-        if (volumetricActive) {
-            std::vector<PassResourceAccess> volAccess = {
-                {&m_gPosDepth, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT}
-            };
-            if (dlssRR) {
-                volAccess.push_back({&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
-            } else {
-                volAccess.push_back({&m_rawRadiance, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
-                volAccess.push_back({&m_specRaw,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
-            }
-            m_renderGraph.addPass("Volumetrics", volAccess, [&, dlssRR, s0, s1, gx, gy](VkCommandBuffer c) {
-                vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_volumetricsPipe);
-                VkDescriptorSet sets[2] = {s0, s1};
-                vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
-                if (dlssRR) {
-                    u32 hgx = (((m_renderWidth + 1u) >> 1u) + 7u) / 8u;
-                    u32 hgy = (((m_renderHeight + 1u) >> 1u) + 7u) / 8u;
-                    vkCmdDispatch(c, hgx, hgy, 1);
-                } else {
-                    vkCmdDispatch(c, gx, gy, 1);
-                }
-            });
-        }
+        // Note: 3D Temporal Froxel Volumetric passes run right after CacheResolve so they sample fresh radCache GI!
     }
 
     const VkPipelineStageFlags2 giProducerStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
@@ -491,6 +471,41 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             VkDescriptorSet sets[2] = {s0, s1};
             vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
             vkCmdDispatch(c, RADIANCE_CACHE_SIZE / 64, 1, 1);
+        });
+    }
+
+    // 3D Temporal Froxel Volumetric Fog (160x90x64 exponential radial depth + multi-scatter + Beer-Powder + radCache GI)
+    if (volumetricActive) {
+        m_renderGraph.addPass("VolFroxelInject", {
+            {&m_gPosDepth, VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {volRead,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+            {volWrite,     VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&, s0, s1](VkCommandBuffer c) {
+            if (settings.radianceCacheEnabled) {
+                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                dep.memoryBarrierCount = 1;
+                dep.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(c, &dep);
+            }
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_volInjectPipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+            vkCmdDispatch(c, (VOL_FROXEL_W + 7u) / 8u, (VOL_FROXEL_H + 7u) / 8u, (VOL_FROXEL_D + 3u) / 4u);
+        });
+
+        m_renderGraph.addPass("VolFroxelInteg", {
+            {volWrite,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
+            {&m_volFroxelAccum, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
+        }, [&, s0, s1](VkCommandBuffer c) {
+            vkCmdBindPipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_volIntegratePipe);
+            VkDescriptorSet sets[2] = {s0, s1};
+            vkCmdBindDescriptorSets(c, VK_PIPELINE_BIND_POINT_COMPUTE, m_mainPipeLayout, 0, 2, sets, 0, nullptr);
+            vkCmdDispatch(c, (VOL_FROXEL_W + 7u) / 8u, (VOL_FROXEL_H + 7u) / 8u, 1u);
         });
     }
 
@@ -634,12 +649,8 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
             prepAccess.push_back({&m_denoisePong, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
             prepAccess.push_back({&m_specPong,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
         } else {
-            prepAccess.push_back({&m_denoisePong,     VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
             prepAccess.push_back({ndRead,             VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
             prepAccess.push_back({ndWrite,            VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
-            prepAccess.push_back({specRead,           VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
-            prepAccess.push_back({specWrite,          VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
-            prepAccess.push_back({&m_specPong,        VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
             prepAccess.push_back({&m_dlssDiffAlbedo,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
             prepAccess.push_back({&m_dlssSpecAlbedo,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
             prepAccess.push_back({&m_dlssNormalsRough,VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT});
@@ -763,7 +774,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
                 {dstImg, VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
             };
             if (i == 0) {
-                bAccess.push_back({&m_specPong, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+                bAccess.push_back({&m_specPong,        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
+                bAccess.push_back({&m_gPosDepth,       VK_IMAGE_LAYOUT_GENERAL,                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT});
+                bAccess.push_back({&m_volFroxelAccum,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
                 if (!dlssActive) {
                     bAccess.push_back({&m_albedo, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT});
                 }
@@ -808,8 +821,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         {&m_gPosDepth,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
         {&m_rawRadiance,  VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
         {&m_specRaw,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT},
-        {&m_bloomMips[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
-        {&m_taaHistory,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+        {&m_bloomMips[0],     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+        {&m_volFroxelAccum,   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
+        {&m_taaHistory,       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT},
         {&m_taaCurr,      VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT},
         {&m_outputLDR,    VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT}
     };

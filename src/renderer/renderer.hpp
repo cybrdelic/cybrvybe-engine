@@ -251,6 +251,9 @@ public:
 
 private:
     static constexpr u32 BLOOM_MIPS = 4;
+    static constexpr u32 VOL_FROXEL_W = 160;
+    static constexpr u32 VOL_FROXEL_H = 90;
+    static constexpr u32 VOL_FROXEL_D = 64;
 
     bool createDescriptorsAndPipelines();
     void destroyPipelines();
@@ -370,6 +373,11 @@ private:
     GpuImage m_taaHistory{}; // display-res previous frame for Halton-8 TAAU
     std::array<GpuImage, BLOOM_MIPS> m_bloomMips{};
 
+    // 3D Temporal Froxel Volumetric Fog (160x90x64 exponential radial depth)
+    GpuImage m_volFroxelCurr{};
+    GpuImage m_volFroxelPrev{};
+    GpuImage m_volFroxelAccum{};
+
     // NVIDIA DLSS 4.5 (SR + RR) prepared inputs & full-res HDR output
     GpuImage m_dlssColor{};
     GpuImage m_dlssMotion{};
@@ -419,6 +427,8 @@ private:
     bool m_useRtSpec = true;
     bool m_useRtGi   = true;
     VkPipeline m_volumetricsPipe = VK_NULL_HANDLE;
+    VkPipeline m_volInjectPipe = VK_NULL_HANDLE;
+    VkPipeline m_volIntegratePipe = VK_NULL_HANDLE;
     VkPipeline m_restirGIPipe = VK_NULL_HANDLE;
     VkPipeline m_cacheResolvePipe = VK_NULL_HANDLE;
     VkPipeline m_temporalPipe = VK_NULL_HANDLE;

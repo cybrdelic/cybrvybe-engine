@@ -11,9 +11,11 @@ layout(push_constant) uniform BloomPC {
     float threshold;
 } pc;
 
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 16) uniform sampler2D uAlbedoSampler;
 layout(set = 1, binding = 21) uniform sampler2D uSpecPongSampler;
 layout(set = 1, binding = 30) uniform sampler2D uDlssOutputSampler;
+layout(set = 1, binding = 34) uniform sampler3D uVolFroxelAccumSampler;
 layout(set = 2, binding = 0)  uniform sampler2D uBloomSrc;
 layout(set = 2, binding = 1, rgba16f) uniform writeonly image2D uBloomDst;
 
@@ -26,21 +28,19 @@ vec3 karisPrefilter(vec3 c) {
     return c * clamp(contrib, 0.0, 1.0);
 }
 
-vec3 sampleSrc(vec2 uv) {
+vec3 sampleSrc(vec2 uv, vec4 centerVol) {
     if (pc.mipLevel == 0) {
         float preLMax = preExposureLMax();
         vec2 allocSz = vec2(max(ivec2(1), textureSize(uSpecPongSampler, 0)));
         vec2 subSz = vec2(uSettings.width, uSettings.height);
         vec2 suv = clamp(uv * (subSz / allocSz), vec2(0.5) / allocSz, (subSz - 0.5) / allocSz);
+        vec3 cPre;
         if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
-            vec3 c = max(vec3(0.0), texture(uDlssOutputSampler, uv).rgb);
-            if ((uSettings.flags & RF_DLSS_RR) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u) {
-                c += max(vec3(0.0), texture(uSpecPongSampler, suv).rgb);
-            }
-            return c * preLMax;
+            cPre = max(vec3(0.0), texture(uDlssOutputSampler, uv).rgb);
+        } else {
+            cPre = texture(uBloomSrc, suv).rgb * texture(uAlbedoSampler, suv).rgb + texture(uSpecPongSampler, suv).rgb;
         }
-        vec3 col = texture(uBloomSrc, suv).rgb;
-        return (col * texture(uAlbedoSampler, suv).rgb + texture(uSpecPongSampler, suv).rgb) * preLMax;
+        return (cPre * centerVol.a + centerVol.rgb) * preLMax;
     }
     return texture(uBloomSrc, uv).rgb;
 }
@@ -53,19 +53,29 @@ void main() {
     vec2 uv = (vec2(px) + 0.5) / vec2(dstSize);
     vec2 texel = 1.0 / vec2(max(1, pc.srcWidth), max(1, pc.srcHeight));
 
-    vec3 a = sampleSrc(uv + texel * vec2(-2.0,  2.0));
-    vec3 b = sampleSrc(uv + texel * vec2( 0.0,  2.0));
-    vec3 c = sampleSrc(uv + texel * vec2( 2.0,  2.0));
-    vec3 d = sampleSrc(uv + texel * vec2(-1.0,  1.0));
-    vec3 e = sampleSrc(uv + texel * vec2( 1.0,  1.0));
-    vec3 f = sampleSrc(uv + texel * vec2(-2.0,  0.0));
-    vec3 g = sampleSrc(uv);
-    vec3 h = sampleSrc(uv + texel * vec2( 2.0,  0.0));
-    vec3 i = sampleSrc(uv + texel * vec2(-1.0, -1.0));
-    vec3 j = sampleSrc(uv + texel * vec2( 1.0, -1.0));
-    vec3 k = sampleSrc(uv + texel * vec2(-2.0, -2.0));
-    vec3 l = sampleSrc(uv + texel * vec2( 0.0, -2.0));
-    vec3 m = sampleSrc(uv + texel * vec2( 2.0, -2.0));
+    vec4 centerVol = vec4(0.0, 0.0, 0.0, 1.0);
+    if (pc.mipLevel == 0 && (uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
+        ivec2 gSize = ivec2(int(uSettings.width), int(uSettings.height));
+        ivec2 gpx = clamp(ivec2(uv * vec2(gSize)), ivec2(0), gSize - 1);
+        float rawD = imageLoad(uGPosDepth, gpx).w;
+        float sceneD = (rawD <= 0.0) ? 500.0 : rawD;
+        vec4 v = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(sceneD, 0.0)));
+        centerVol = vec4(max(vec3(0.0), v.rgb), clamp(v.a, 0.0, 1.0));
+    }
+
+    vec3 a = sampleSrc(uv + texel * vec2(-2.0,  2.0), centerVol);
+    vec3 b = sampleSrc(uv + texel * vec2( 0.0,  2.0), centerVol);
+    vec3 c = sampleSrc(uv + texel * vec2( 2.0,  2.0), centerVol);
+    vec3 d = sampleSrc(uv + texel * vec2(-1.0,  1.0), centerVol);
+    vec3 e = sampleSrc(uv + texel * vec2( 1.0,  1.0), centerVol);
+    vec3 f = sampleSrc(uv + texel * vec2(-2.0,  0.0), centerVol);
+    vec3 g = sampleSrc(uv, centerVol);
+    vec3 h = sampleSrc(uv + texel * vec2( 2.0,  0.0), centerVol);
+    vec3 i = sampleSrc(uv + texel * vec2(-1.0, -1.0), centerVol);
+    vec3 j = sampleSrc(uv + texel * vec2( 1.0, -1.0), centerVol);
+    vec3 k = sampleSrc(uv + texel * vec2(-2.0, -2.0), centerVol);
+    vec3 l = sampleSrc(uv + texel * vec2( 0.0, -2.0), centerVol);
+    vec3 m = sampleSrc(uv + texel * vec2( 2.0, -2.0), centerVol);
 
     vec3 outCol = g * 0.125
                 + (a + c + k + m) * 0.03125

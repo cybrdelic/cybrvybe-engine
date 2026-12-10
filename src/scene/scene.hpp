@@ -127,6 +127,7 @@ public:
     void spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emissiveNits = 32000.0f);
     LightFixture spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f32 emissiveNits = 28000.0f);
     void moveLanternFixture(const LightFixture& fx, glm::vec3 newPos);
+    void clearLightFixtures();
 
     Registry& registry() { return m_registry; }
     const Registry& registry() const { return m_registry; }
@@ -222,6 +223,7 @@ private:
     u32 m_sapphireGlassMat = 0;
     u32 m_amberGlassMat = 0;
     std::vector<Entity> m_projectiles;
+    std::vector<Entity> m_fixtureEntities;
 };
 
 } // namespace aether

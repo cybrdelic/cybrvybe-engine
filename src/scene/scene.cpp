@@ -18,6 +18,7 @@ void Scene::clear() {
     m_dynamicLights.clear();
     m_skeletons.clear();
     m_projectiles.clear();
+    m_fixtureEntities.clear();
     m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;
     m_env.envMapPath.clear();
@@ -564,6 +565,7 @@ void Scene::spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{tubeMesh, glowId, true, false});
+        m_fixtureEntities.push_back(e);
     }
 
     // Two anodized dark-metal end-cap sockets + mounting spine
@@ -576,6 +578,7 @@ void Scene::spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{capMesh, metalId, true, true});
+        m_fixtureEntities.push_back(e);
     }
     u32 railMesh = addMesh(procedural::createBeveledBox(glm::vec3(radius * 0.9f, length * 0.52f, radius * 0.85f), 0.008f, 2));
     {
@@ -588,6 +591,7 @@ void Scene::spawnNeonTubeFixture(glm::vec3 center, glm::vec3 axisDir, f32 length
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{railMesh, metalId, true, true});
+        m_fixtureEntities.push_back(e);
     }
 }
 
@@ -624,6 +628,7 @@ Scene::LightFixture Scene::spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir
         m_registry.emplace<Transform>(fx.body, tf);
         m_registry.emplace<PrevTransform>(fx.body, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.body, MeshRenderer{bodyMesh, metalId, true, true});
+        m_fixtureEntities.push_back(fx.body);
     }
 
     fx.lens = m_registry.create();
@@ -635,6 +640,7 @@ Scene::LightFixture Scene::spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir
         m_registry.emplace<Transform>(fx.lens, tf);
         m_registry.emplace<PrevTransform>(fx.lens, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.lens, MeshRenderer{lensMesh, lensId, true, false});
+        m_fixtureEntities.push_back(fx.lens);
     }
     return fx;
 }
@@ -679,6 +685,7 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{baseMesh, ironId, true, true});
+        m_fixtureEntities.push_back(e);
     }
     // 2. Iron pillar stem (y = 0.16 .. 0.94 m)
     u32 stemMesh = addMesh(procedural::createFlutedColumn(0.065f, 0.78f, 8, 24, 2));
@@ -689,6 +696,7 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{stemMesh, ironId, true, true});
+        m_fixtureEntities.push_back(e);
     }
     // 3. Wide wrought-iron fire bowl (y = 0.92 .. 1.18 m)
     u32 bowlMesh = addMesh(procedural::createSculptureStand(0.34f, 0.24f));
@@ -700,6 +708,7 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{bowlMesh, ironId, true, true});
+        m_fixtureEntities.push_back(e);
     }
     // 4. Glowing bed of molten coals & flame core sitting cleanly inside the iron bowl (castShadows=false)
     u32 emberMesh = addMesh(procedural::createUVSphere(0.24f, 24, 14));
@@ -711,6 +720,7 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{emberMesh, coalId, true, false});
+        m_fixtureEntities.push_back(e);
     }
 }
 
@@ -741,6 +751,7 @@ Scene::LightFixture Scene::spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f
         m_registry.emplace<Transform>(fx.body, tf);
         m_registry.emplace<PrevTransform>(fx.body, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.body, MeshRenderer{capMesh, ironId, true, true});
+        m_fixtureEntities.push_back(fx.body);
     }
     fx.lens = m_registry.create();
     {
@@ -749,8 +760,18 @@ Scene::LightFixture Scene::spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f
         m_registry.emplace<Transform>(fx.lens, tf);
         m_registry.emplace<PrevTransform>(fx.lens, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(fx.lens, MeshRenderer{coreMesh, glassId, true, false});
+        m_fixtureEntities.push_back(fx.lens);
     }
     return fx;
+}
+
+void Scene::clearLightFixtures() {
+    if (m_fixtureEntities.empty()) return;
+    for (Entity e : m_fixtureEntities) {
+        m_registry.destroy(e);
+    }
+    m_fixtureEntities.clear();
+    rebuildEmissiveLights();
 }
 
 void Scene::moveLanternFixture(const LightFixture& fx, glm::vec3 newPos) {
