@@ -3,9 +3,9 @@
 **Pure Vulkan 1.3 Real-Time Path Tracer & Interactive Game Engine** — zero rasterizer, 1-SPP hardware ray tracing, ReSTIR DI/GI + world-space radiance cache, Ada Hardware Opacity Micromaps, NVIDIA DLSS 4.5 Ray Reconstruction & DLSS 4 Frame Generation, NVIDIA Reflex, and a full playable character + physics loop in C++20.
 
 <p align="center">
-  <img src="docs/media/hero_sponza.jpg" alt="CYBRVYBE Engine — Intel New Sponza with Curtains & Ivy rendered in real time at 1 SPP" width="100%" />
+  <img src="docs/media/showcase_neon.jpg" alt="CYBRVYBE Engine — Cyberpunk Neon Midnight Sponza rendered in real time at 1 SPP" width="100%" />
   <br />
-  <sub><b>Full-Fledged Intel New Sponza (5.7M+ triangles, velvet curtains & ivy)</b> &middot; 1-SPP Real-Time Path Tracing on an RTX 4060 Laptop GPU</sub>
+  <sub><b>Cyberpunk Neon Midnight Sponza (10.8M+ triangles, volumetric spotlights, neon tubes &amp; velvet drapes)</b> &middot; 1-SPP Real-Time Path Tracing on an RTX 4060 Laptop GPU</sub>
 </p>
 
 ---
@@ -15,22 +15,42 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/media/sponza_fast_lighting.gif" alt="Fast dynamic lighting stress test in Sponza" width="100%" /><br />
-      <sub><b>Fast Lighting & GI Stress Test (Static Camera)</b><br />180&deg; sun whip &rarr; hard 1-frame sun cuts &rarr; high-speed dynamic lights (peak 102 FPS real)</sub>
+      <img src="docs/media/sponza_neon.gif" alt="Cyberpunk Neon Midnight Sponza low floor-skim" width="100%" /><br />
+      <sub><b>Cyberpunk Neon Midnight Sponza</b><br />Low floor-skim through crossing cyan/magenta volumetric spotlights &amp; specular tile reflections</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/media/sponza_gameplay.gif" alt="3rd-person playable character running through Sponza" width="100%" /><br />
-      <sub><b>Playable Character & Real-Time Gameplay</b><br />Skeletal animation, glass orb physics, hair OMM filter &amp; live cloth (82 avg / 143 peak FPS real)</sub>
+      <img src="docs/media/sponza_crane.gif" alt="Intel New Sponza golden-hour crane dive" width="100%" /><br />
+      <sub><b>Intel New Sponza &mdash; Golden-Hour Crane Dive</b><br />2nd-floor ivy arches, velvet drapes &amp; live rotating chiaroscuro sunbeams</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/media/cars_showroom.gif" alt="5-car automotive showroom 360 orbit" width="100%" /><br />
-      <sub><b>5-Car Automotive Showroom (Clearcoat Specular)</b><br />Stratified clearcoat + base GGX reflections &amp; power-heuristic MIS (83–105 FPS real)</sub>
+      <img src="docs/media/sponza_fast_lighting.gif" alt="Fast dynamic lighting and GI whip in Sponza" width="100%" /><br />
+      <sub><b>Fast Dynamic Lighting &amp; GI Whip</b><br />180&deg; sun whip &rarr; hard 1-frame midnight cut &rarr; high-speed cyan/amber lights (155 FPS w/ DLSS 4 FG)</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/media/jungle_ruins.gif" alt="Intel Jungle Ruins playable character and foliage" width="100%" /><br />
-      <sub><b>Intel Jungle Ruins (6M+ Tris + Ada OMM Foliage + Live DRS)</b><br />19 hardware 4-state Opacity Micromaps + dynamic resolution scaling (63–67 FPS real)</sub>
+      <img src="docs/media/sponza_glass_jewels.gif" alt="1,000 refractive dispersive crystal glass spheres in Sponza" width="100%" /><br />
+      <sub><b>1,000 Dispersive Crystal Jewels</b><br />Real-time rigid-body cascade of clear, emerald, sapphire &amp; amber refractive glass spheres</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/cars_showroom.gif" alt="5-Car Automotive Showroom low-angle tracking shot" width="100%" /><br />
+      <sub><b>5-Car Automotive Showroom (Clearcoat RT)</b><br />Low 46 mm tracking sweep past 1969 Dodge Charger R/T, Lancia Stratos &amp; Lotus Seven</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/firearms_macro.gif" alt="Dark Armory Macro Studio tracking shot" width="100%" /><br />
+      <sub><b>Dark Armory Macro Studio</b><br />52 mm telephoto glide across anodized metals, optics &amp; softbox reflections (116&ndash;187 FPS w/ DLSS 4 FG)</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/jungle_ruins.gif" alt="Intel Jungle Ruins rising canopy crane reveal" width="100%" /><br />
+      <sub><b>Intel Jungle Ruins (6M+ Tris + 19 Ada OMMs)</b><br />Rising canopy crane unveiling the mossy Mayan pyramid with live sunbeams (132 FPS w/ DLSS 4 FG)</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/sponza_gameplay.gif" alt="3rd-person playable character running through Sponza" width="100%" /><br />
+      <sub><b>Playable Character &amp; Real-Time Gameplay</b><br />Skeletal animation, glass orb physics, hair OMM filter &amp; live cloth (82 avg / 143 peak FPS real)</sub>
     </td>
   </tr>
 </table>
@@ -42,22 +62,32 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/media/showcase_cars.jpg" alt="5-Car Automotive Showroom" width="100%" /><br />
-      <sub><b>Automotive Showroom</b> &middot; OpenPBR clearcoat &amp; glossy floor reflections</sub>
+      <img src="docs/media/showcase_glass.jpg" alt="1,000 Refractive Crystal Spheres in Sponza" width="100%" /><br />
+      <sub><b>1,000 Dispersive Crystal Spheres</b> &middot; Multi-bounce refraction, internal reflections &amp; spectral dispersion</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/media/showcase_firearms.jpg" alt="Firearms Studio" width="100%" /><br />
-      <sub><b>Firearms Studio</b> &middot; Anodized metals, optics &amp; softbox reflections (94 avg / 152 peak FPS real)</sub>
+      <img src="docs/media/showcase_cars.jpg" alt="1969 Dodge Charger R/T and Lancia Stratos in Automotive Showroom" width="100%" /><br />
+      <sub><b>Automotive Showroom</b> &middot; OpenPBR clearcoat, chrome reflections &amp; satin floor</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/media/showcase_jungle.jpg" alt="Intel Jungle Ruins" width="100%" /><br />
-      <sub><b>Intel Jungle Ruins</b> &middot; Dense Mayan pyramid foliage &amp; playable character</sub>
+      <img src="docs/media/showcase_firearms.jpg" alt="Dark Armory Firearms Studio" width="100%" /><br />
+      <sub><b>Dark Armory Studio</b> &middot; Anodized metals, precision optics &amp; slate softbox reflections</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/media/hero_sponza.jpg" alt="Intel New Sponza Courtyard" width="100%" /><br />
-      <sub><b>Intel New Sponza</b> &middot; Multi-bounce GI across stone arches, velvet drapes &amp; ivy</sub>
+      <img src="docs/media/showcase_jungle.jpg" alt="Intel Jungle Ruins Mayan Pyramid" width="100%" /><br />
+      <sub><b>Intel Jungle Ruins</b> &middot; Towering mossy Mayan pyramid &amp; hardware OMM tropical canopy</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/hero_sponza.jpg" alt="Intel New Sponza Golden-Hour Crane Overlook" width="100%" /><br />
+      <sub><b>Intel New Sponza &mdash; 2nd-Floor Ivy Overlook</b> &middot; Chiaroscuro multi-bounce GI across arches &amp; velvet drapes</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/showcase_neon.jpg" alt="Cyberpunk Neon Midnight Sponza" width="100%" /><br />
+      <sub><b>Cyberpunk Neon Sponza</b> &middot; Crossing volumetric spotlights, neon light bars &amp; floor reflections</sub>
     </td>
   </tr>
 </table>
