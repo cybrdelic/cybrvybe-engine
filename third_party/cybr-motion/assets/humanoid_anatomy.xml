@@ -1,0 +1,916 @@
+<?xml version="1.0" ?>
+<mujoco model="humanoid_anatomy_cc0">
+  <compiler angle="radian" meshdir="meshes" inertiafromgeom="false" autolimits="true"/>
+  <option timestep="0.002" iterations="50" solver="Newton" tolerance="1e-8"/>
+  <size njmax="2000" nconmax="600" nkey="1"/>
+  <default>
+    <joint limited="true" armature="0.015" solimplimit="0.98 0.995 0.002" solreflimit="0.02 1"/>
+    <geom margin="0.001" condim="3"/>
+    <site size="0.008" rgba="0.95 0.25 0.2 0.8"/>
+    <tendon limited="false" width="0.004" rgba="0.88 0.2 0.18 0.85"/>
+    <default class="bone_vis">
+      <geom type="mesh" contype="0" conaffinity="0" group="0" rgba="0.92 0.89 0.82 1"/>
+    </default>
+    <default class="col_body">
+      <geom contype="1" conaffinity="3" group="3" friction="0.45 0.01 0.001" solref="0.012 1.0" rgba="0.3 0.7 0.9 0.25"/>
+    </default>
+    <default class="col_limb">
+      <geom contype="1" conaffinity="3" group="3" friction="0.45 0.01 0.001" solref="0.012 1.0" rgba="0.3 0.7 0.9 0.25"/>
+    </default>
+    <default class="col_foot">
+      <geom contype="1" conaffinity="3" group="3" friction="1.15 0.03 0.002" solref="0.012 1.0" solimp="0.95 0.99 0.002" rgba="0.2 0.9 0.4 0.3"/>
+    </default>
+    <default class="col_hand">
+      <geom contype="1" conaffinity="3" group="3" friction="0.65 0.02 0.002" solref="0.015 1.0" rgba="0.9 0.7 0.2 0.3"/>
+    </default>
+    <default class="wrap">
+      <geom contype="0" conaffinity="0" mass="0" group="4" rgba="0.4 0.5 0.95 0.25"/>
+    </default>
+    <default class="muscle">
+      <muscle ctrllimited="true" ctrlrange="0 1" range="0.80 1.08" timeconst="0.008 0.025" lmin="0.5" lmax="1.6" vmax="5.0" fpmax="0.12" fvmax="1.2"/>
+    </default>
+  </default>
+  <asset>
+    <texture name="texplane" type="2d" builtin="checker" rgb1="0.16 0.18 0.22" rgb2="0.11 0.13 0.16" width="512" height="512" mark="cross" markrgb="0.25 0.32 0.4"/>
+    <material name="matplane" texture="texplane" texrepeat="30 30" reflectance="0.15"/>
+    <mesh name="mesh_pelvis" file="pelvis.stl"/>
+    <mesh name="mesh_lumbar" file="lumbar.stl"/>
+    <mesh name="mesh_thorax" file="thorax.stl"/>
+    <mesh name="mesh_neck" file="neck.stl"/>
+    <mesh name="mesh_head" file="head.stl"/>
+    <mesh name="mesh_l_upper_arm" file="l_upper_arm.stl"/>
+    <mesh name="mesh_l_forearm" file="l_forearm.stl"/>
+    <mesh name="mesh_l_hand" file="l_hand.stl"/>
+    <mesh name="mesh_r_upper_arm" file="r_upper_arm.stl"/>
+    <mesh name="mesh_r_forearm" file="r_forearm.stl"/>
+    <mesh name="mesh_r_hand" file="r_hand.stl"/>
+    <mesh name="mesh_l_thigh" file="l_thigh.stl"/>
+    <mesh name="mesh_l_shin" file="l_shin.stl"/>
+    <mesh name="mesh_l_foot" file="l_foot.stl"/>
+    <mesh name="mesh_l_toes" file="l_toes.stl"/>
+    <mesh name="mesh_r_thigh" file="r_thigh.stl"/>
+    <mesh name="mesh_r_shin" file="r_shin.stl"/>
+    <mesh name="mesh_r_foot" file="r_foot.stl"/>
+    <mesh name="mesh_r_toes" file="r_toes.stl"/>
+  </asset>
+  <worldbody>
+    <light pos="2 -3 5" dir="-0.2 0.3 -1" diffuse="0.95 0.95 0.9" specular="0.3 0.3 0.3" castshadow="true"/>
+    <geom name="floor" type="plane" size="40 40 0.1" material="matplane" contype="2" conaffinity="1" friction="1.15 0.03 0.002"/>
+    <body name="pelvis" pos="0.0 0.0 0.9474999999999999">
+      <inertial pos="0.0003 0.0 0.0203" mass="11.4000" diaginertia="0.12510 0.06138 0.09652"/>
+      <freejoint name="root"/>
+      <geom name="vis_pelvis" mesh="mesh_pelvis" class="bone_vis"/>
+      <geom name="col_pelvis" type="capsule" fromto="0 -0.095 0.015 0 0.095 0.015" size="0.088" class="col_body"/>
+      <geom name="wrap_hip_ant_l" type="cylinder" pos="0.025 0.095 -0.005" quat="0.7071 0.7071 0 0" size="0.032 0.04" class="wrap"/>
+      <geom name="wrap_hip_ant_r" type="cylinder" pos="0.025 -0.095 -0.005" quat="0.7071 0.7071 0 0" size="0.032 0.04" class="wrap"/>
+      <geom name="wrap_hip_post_l" type="cylinder" pos="-0.045 0.095 -0.015" quat="0.7071 0.7071 0 0" size="0.038 0.04" class="wrap"/>
+      <geom name="wrap_hip_post_r" type="cylinder" pos="-0.045 -0.095 -0.015" quat="0.7071 0.7071 0 0" size="0.038 0.04" class="wrap"/>
+      <site name="s_iliopsoas_l_0" pos="0.035 0.075 0.07"/>
+      <site name="s_iliopsoas_l_1" pos="0.048 0.095 0.0"/>
+      <site name="s_iliopsoas_r_0" pos="0.035 -0.075 0.07"/>
+      <site name="s_iliopsoas_r_1" pos="0.048 -0.095 0.0"/>
+      <site name="s_gluteus_max_l_0" pos="-0.068 0.065 0.065"/>
+      <site name="s_gluteus_max_l_1" pos="-0.072 0.105 -0.03"/>
+      <site name="s_gluteus_max_r_0" pos="-0.068 -0.065 0.065"/>
+      <site name="s_gluteus_max_r_1" pos="-0.072 -0.105 -0.03"/>
+      <site name="s_gluteus_med_l_0" pos="-0.005 0.125 0.1"/>
+      <site name="s_gluteus_med_r_0" pos="-0.005 -0.125 0.1"/>
+      <site name="s_adductor_mag_l_0" pos="0.035 0.03 -0.045"/>
+      <site name="s_adductor_mag_r_0" pos="0.035 -0.03 -0.045"/>
+      <site name="s_tensor_fasciae_l_0" pos="0.055 0.125 0.07"/>
+      <site name="s_tensor_fasciae_r_0" pos="0.055 -0.125 0.07"/>
+      <site name="s_sartorius_l_0" pos="0.062 0.118 0.065"/>
+      <site name="s_sartorius_r_0" pos="0.062 -0.118 0.065"/>
+      <site name="s_piriformis_rot_l_0" pos="-0.058 0.04 0.0"/>
+      <site name="s_piriformis_rot_r_0" pos="-0.058 -0.04 0.0"/>
+      <site name="s_hip_int_rot_l_0" pos="0.045 0.115 0.04"/>
+      <site name="s_hip_int_rot_r_0" pos="0.045 -0.115 0.04"/>
+      <site name="s_rectus_femoris_l_0" pos="0.058 0.095 0.05"/>
+      <site name="s_rectus_femoris_r_0" pos="0.058 -0.095 0.05"/>
+      <site name="s_biceps_fem_long_l_0" pos="-0.052 0.072 -0.05"/>
+      <site name="s_biceps_fem_long_r_0" pos="-0.052 -0.072 -0.05"/>
+      <site name="s_semitendinosus_l_0" pos="-0.052 0.068 -0.05"/>
+      <site name="s_semitendinosus_r_0" pos="-0.052 -0.068 -0.05"/>
+      <site name="s_rectus_abd_l_0" pos="0.055 0.038 -0.04"/>
+      <site name="s_rectus_abd_r_0" pos="0.055 -0.038 -0.04"/>
+      <site name="s_erector_spinae_l_0" pos="-0.055 0.042 0.01"/>
+      <site name="s_erector_spinae_r_0" pos="-0.055 -0.042 0.01"/>
+      <site name="s_ext_oblique_l_0" pos="0.022 0.128 0.07"/>
+      <site name="s_ext_oblique_r_0" pos="0.022 -0.128 0.07"/>
+      <site name="s_lumbar_lat_l_0" pos="-0.02 0.088 0.075"/>
+      <site name="s_lumbar_lat_r_0" pos="-0.02 -0.088 0.075"/>
+      <body name="lumbar" pos="-0.027 0.0 0.04">
+        <inertial pos="-0.0045 -0.0001 0.0775" mass="7.4000" diaginertia="0.01650 0.01514 0.00916"/>
+        <joint name="lumbar_ext" type="hinge" axis="0 1 0" range="-0.55 0.95" damping="5.0" stiffness="22.0"/>
+        <joint name="lumbar_bend" type="hinge" axis="1 0 0" range="-0.45 0.45" damping="4.5" stiffness="18.0"/>
+        <joint name="lumbar_rot" type="hinge" axis="0 0 1" range="-0.55 0.55" damping="4.0" stiffness="15.0"/>
+        <geom name="vis_lumbar" mesh="mesh_lumbar" class="bone_vis"/>
+        <geom name="col_lumbar" type="capsule" fromto="0.02 0 0.02 0.02 0 0.12" size="0.085" class="col_body"/>
+        <site name="s_rectus_abd_l_1" pos="0.109 0.038 0.085"/>
+        <site name="s_rectus_abd_r_1" pos="0.109 -0.038 0.085"/>
+        <site name="s_erector_spinae_l_1" pos="-0.041 0.04 0.08"/>
+        <site name="s_erector_spinae_r_1" pos="-0.041 -0.04 0.08"/>
+        <site name="s_ext_oblique_l_1" pos="0.079 0.125 0.13"/>
+        <site name="s_ext_oblique_r_1" pos="0.079 -0.125 0.13"/>
+        <site name="s_lumbar_lat_l_1" pos="-0.001 0.055 0.125"/>
+        <site name="s_lumbar_lat_r_1" pos="-0.001 -0.055 0.125"/>
+        <site name="s_latissimus_l_0" pos="-0.028 0.065 0.125"/>
+        <site name="s_latissimus_r_0" pos="-0.028 -0.065 0.125"/>
+        <body name="thorax" pos="-0.001 0.0 0.147">
+          <inertial pos="0.0327 0.0 0.1565" mass="19.6000" diaginertia="0.43965 0.27847 0.32001"/>
+          <joint name="thorax_ext" type="hinge" axis="0 1 0" range="-0.35 0.55" damping="5.0" stiffness="24.0"/>
+          <joint name="thorax_bend" type="hinge" axis="1 0 0" range="-0.3 0.3" damping="4.5" stiffness="20.0"/>
+          <joint name="thorax_rot" type="hinge" axis="0 0 1" range="-0.45 0.45" damping="4.0" stiffness="16.0"/>
+          <geom name="vis_thorax" mesh="mesh_thorax" class="bone_vis"/>
+          <geom name="col_thorax_low" type="capsule" fromto="0.025 -0.04 0.08 0.025 0.04 0.08" size="0.105" class="col_body"/>
+          <geom name="col_thorax_hi" type="capsule" fromto="0.02 -0.09 0.24 0.02 0.09 0.24" size="0.095" class="col_body"/>
+          <site name="s_rectus_abd_l_2" pos="0.126 0.042 0.123"/>
+          <site name="s_rectus_abd_r_2" pos="0.126 -0.042 0.123"/>
+          <site name="s_erector_spinae_l_2" pos="-0.046 0.042 0.188"/>
+          <site name="s_erector_spinae_r_2" pos="-0.046 -0.042 0.188"/>
+          <site name="s_ext_oblique_l_2" pos="0.096 0.122 0.128"/>
+          <site name="s_ext_oblique_r_2" pos="0.096 -0.122 0.128"/>
+          <site name="s_scm_l_0" pos="0.1 0.028 0.283"/>
+          <site name="s_scm_r_0" pos="0.1 -0.028 0.283"/>
+          <site name="s_trapezius_neck_l_0" pos="-0.037 0.055 0.288"/>
+          <site name="s_trapezius_neck_r_0" pos="-0.037 -0.055 0.288"/>
+          <site name="s_pectoralis_l_0" pos="0.116 0.045 0.233"/>
+          <site name="s_pectoralis_r_0" pos="0.116 -0.045 0.233"/>
+          <site name="s_latissimus_l_1" pos="-0.04 0.135 0.148"/>
+          <site name="s_latissimus_r_1" pos="-0.04 -0.135 0.148"/>
+          <site name="s_deltoid_ant_l_0" pos="0.066 0.205 0.328"/>
+          <site name="s_deltoid_ant_r_0" pos="0.066 -0.205 0.328"/>
+          <site name="s_deltoid_mid_l_0" pos="0.028 0.242 0.332"/>
+          <site name="s_deltoid_mid_r_0" pos="0.028 -0.242 0.332"/>
+          <site name="s_deltoid_post_l_0" pos="-0.032 0.210 0.314"/>
+          <site name="s_deltoid_post_r_0" pos="-0.032 -0.210 0.314"/>
+          <site name="s_biceps_brachii_l_0" pos="0.05 0.195 0.288"/>
+          <site name="s_biceps_brachii_r_0" pos="0.05 -0.195 0.288"/>
+          <site name="s_triceps_brachii_l_0" pos="-0.004 0.185 0.248"/>
+          <site name="s_triceps_brachii_r_0" pos="-0.004 -0.185 0.248"/>
+          <body name="neck" pos="0.006 0.0 0.316">
+            <inertial pos="0.0289 -0.0001 0.055" mass="1.3000" diaginertia="0.00171 0.00287 0.00201"/>
+            <joint name="neck_pitch" type="hinge" axis="0 1 0" range="-0.6 0.65" damping="1.8" stiffness="6.0"/>
+            <joint name="neck_roll" type="hinge" axis="1 0 0" range="-0.45 0.45" damping="1.6" stiffness="5.0"/>
+            <joint name="neck_yaw" type="hinge" axis="0 0 1" range="-0.85 0.85" damping="1.4" stiffness="4.0"/>
+            <geom name="vis_neck" mesh="mesh_neck" class="bone_vis"/>
+            <geom name="col_neck" type="capsule" fromto="0.01 0 0.01 0.02 0 0.09" size="0.048" class="col_body"/>
+            <body name="head" pos="0.022 0.0 0.107">
+              <inertial pos="0.0085 -0.0001 0.0779" mass="4.8000" diaginertia="0.03095 0.03757 0.02450"/>
+              <joint name="head_pitch" type="hinge" axis="0 1 0" range="-0.45 0.45" damping="1.2" stiffness="4.0"/>
+              <joint name="head_yaw" type="hinge" axis="0 0 1" range="-0.45 0.45" damping="1.0" stiffness="3.0"/>
+              <geom name="vis_head" mesh="mesh_head" class="bone_vis"/>
+              <geom name="col_head" type="sphere" pos="0.005 0 0.10" size="0.098" class="col_body"/>
+              <site name="s_scm_l_1" pos="-0.03 0.058 0.035"/>
+              <site name="s_scm_r_1" pos="-0.03 -0.058 0.035"/>
+              <site name="s_trapezius_neck_l_1" pos="-0.075 0.035 0.04"/>
+              <site name="s_trapezius_neck_r_1" pos="-0.075 -0.035 0.04"/>
+            </body>
+          </body>
+          <body name="l_upper_arm" pos="0.028 0.195 0.278">
+            <inertial pos="0.0 0.0221 -0.149" mass="2.0500" diaginertia="0.02249 0.02159 0.00175"/>
+            <joint name="shoulder_flex_l" type="hinge" axis="0 1 0" range="-2.8 1.05" damping="1.2" stiffness="2.0"/>
+            <joint name="shoulder_abd_l" type="hinge" axis="1 0 0" range="-0.65 2.75" damping="1.2" stiffness="2.0"/>
+            <joint name="shoulder_rot_l" type="hinge" axis="0 0 1" range="-1.25 1.35" damping="0.9" stiffness="1.5"/>
+            <geom name="vis_l_upper_arm" mesh="mesh_l_upper_arm" class="bone_vis"/>
+            <geom name="col_uarm_l" type="capsule" fromto="0 0.012 -0.02 0 0.032 -0.30" size="0.042" class="col_limb"/>
+            <geom name="wrap_elbow_l" type="cylinder" pos="-0.002 0.036 -0.326" quat="0.7071 0.7071 0 0" size="0.020 0.035" class="wrap"/>
+            <site name="s_pectoralis_l_1" pos="0.028 0.02 -0.065"/>
+            <site name="s_latissimus_l_2" pos="-0.025 0.01 -0.065"/>
+            <site name="s_deltoid_ant_l_1" pos="0.032 0.033 -0.12"/>
+            <site name="s_deltoid_mid_l_1" pos="0.0 0.043 -0.125"/>
+            <site name="s_deltoid_post_l_1" pos="-0.028 0.033 -0.12"/>
+            <site name="s_biceps_brachii_l_1" pos="0.028 0.03 -0.19"/>
+            <site name="s_triceps_brachii_l_1" pos="-0.028 0.025 -0.23"/>
+            <site name="s_brachioradialis_l_0" pos="0.02 0.043 -0.27"/>
+            <site name="ss_elbow_l" pos="-0.055 0.036 -0.326" group="4" rgba="0.2 0.6 1 0.3"/>
+            <body name="l_forearm" pos="0.0 0.037 -0.326">
+              <inertial pos="-0.0037 0.0116 -0.1165" mass="1.2500" diaginertia="0.00925 0.00884 0.00093"/>
+              <joint name="elbow_flex_l" type="hinge" axis="0 1 0" range="-2.55 0.04" damping="0.8" stiffness="1.2"/>
+              <joint name="pronation_l" type="hinge" axis="0 0 1" range="-1.35 1.35" damping="0.5" stiffness="0.8"/>
+              <geom name="vis_l_forearm" mesh="mesh_l_forearm" class="bone_vis"/>
+              <geom name="col_farm_l" type="capsule" fromto="0 0.005 -0.02 0.005 0.015 -0.25" size="0.034" class="col_limb"/>
+              <site name="s_biceps_brachii_l_2" pos="0.022 0.004 -0.049"/>
+              <site name="s_triceps_brachii_l_2" pos="-0.026 -0.004 -0.029"/>
+              <site name="s_brachioradialis_l_1" pos="0.022 0.026 -0.209"/>
+              <site name="s_flex_carpi_l_0" pos="0.022 -0.01 -0.029"/>
+              <site name="s_ext_carpi_l_0" pos="-0.022 0.006 -0.029"/>
+              <body name="l_hand" pos="0.005 0.016 -0.266">
+                <inertial pos="0.0049 0.0117 -0.0906" mass="0.4500" diaginertia="0.00199 0.00152 0.00066"/>
+                <joint name="wrist_flex_l" type="hinge" axis="1 0 0" range="-1.2 1.2" damping="0.4" stiffness="1.0"/>
+                <joint name="wrist_dev_l" type="hinge" axis="0 1 0" range="-0.55 0.65" damping="0.4" stiffness="1.0"/>
+                <geom name="vis_l_hand" mesh="mesh_l_hand" class="bone_vis"/>
+                <geom name="col_hand_l" type="box" pos="0 0 -0.075" size="0.038 0.018 0.075" class="col_hand"/>
+                <site name="s_flex_carpi_l_1" pos="0.013 -0.006 -0.033"/>
+                <site name="s_ext_carpi_l_1" pos="-0.023 0.006 -0.033"/>
+                <site name="touch_hand_l" type="box" pos="0 0 -0.075" size="0.040 0.020 0.077" group="4" rgba="1 0.8 0 0.2"/>
+              </body>
+            </body>
+          </body>
+          <body name="r_upper_arm" pos="0.028 -0.195 0.278">
+            <inertial pos="0.0 -0.0221 -0.149" mass="2.0500" diaginertia="0.02249 0.02159 0.00175"/>
+            <joint name="shoulder_flex_r" type="hinge" axis="0 1 0" range="-2.8 1.05" damping="1.2" stiffness="2.0"/>
+            <joint name="shoulder_abd_r" type="hinge" axis="-1 0 0" range="-0.65 2.75" damping="1.2" stiffness="2.0"/>
+            <joint name="shoulder_rot_r" type="hinge" axis="0 0 -1" range="-1.25 1.35" damping="0.9" stiffness="1.5"/>
+            <geom name="vis_r_upper_arm" mesh="mesh_r_upper_arm" class="bone_vis"/>
+            <geom name="col_uarm_r" type="capsule" fromto="0 -0.012 -0.02 0 -0.032 -0.30" size="0.042" class="col_limb"/>
+            <geom name="wrap_elbow_r" type="cylinder" pos="-0.002 -0.036 -0.326" quat="0.7071 0.7071 0 0" size="0.020 0.035" class="wrap"/>
+            <site name="s_pectoralis_r_1" pos="0.028 -0.02 -0.065"/>
+            <site name="s_latissimus_r_2" pos="-0.025 -0.01 -0.065"/>
+            <site name="s_deltoid_ant_r_1" pos="0.032 -0.033 -0.12"/>
+            <site name="s_deltoid_mid_r_1" pos="0.0 -0.043 -0.125"/>
+            <site name="s_deltoid_post_r_1" pos="-0.028 -0.033 -0.12"/>
+            <site name="s_biceps_brachii_r_1" pos="0.028 -0.03 -0.19"/>
+            <site name="s_triceps_brachii_r_1" pos="-0.028 -0.025 -0.23"/>
+            <site name="s_brachioradialis_r_0" pos="0.02 -0.043 -0.27"/>
+            <site name="ss_elbow_r" pos="-0.055 -0.036 -0.326" group="4" rgba="0.2 0.6 1 0.3"/>
+            <body name="r_forearm" pos="0.0 -0.037 -0.326">
+              <inertial pos="-0.0037 -0.0116 -0.1165" mass="1.2500" diaginertia="0.00925 0.00884 0.00093"/>
+              <joint name="elbow_flex_r" type="hinge" axis="0 1 0" range="-2.55 0.04" damping="0.8" stiffness="1.2"/>
+              <joint name="pronation_r" type="hinge" axis="0 0 -1" range="-1.35 1.35" damping="0.5" stiffness="0.8"/>
+              <geom name="vis_r_forearm" mesh="mesh_r_forearm" class="bone_vis"/>
+              <geom name="col_farm_r" type="capsule" fromto="0 -0.005 -0.02 0.005 -0.015 -0.25" size="0.034" class="col_limb"/>
+              <site name="s_biceps_brachii_r_2" pos="0.022 -0.004 -0.049"/>
+              <site name="s_triceps_brachii_r_2" pos="-0.026 0.004 -0.029"/>
+              <site name="s_brachioradialis_r_1" pos="0.022 -0.026 -0.209"/>
+              <site name="s_flex_carpi_r_0" pos="0.022 0.01 -0.029"/>
+              <site name="s_ext_carpi_r_0" pos="-0.022 -0.006 -0.029"/>
+              <body name="r_hand" pos="0.005 -0.016 -0.266">
+                <inertial pos="0.0049 -0.0117 -0.0906" mass="0.4500" diaginertia="0.00199 0.00152 0.00066"/>
+                <joint name="wrist_flex_r" type="hinge" axis="-1 0 0" range="-1.2 1.2" damping="0.4" stiffness="1.0"/>
+                <joint name="wrist_dev_r" type="hinge" axis="0 1 0" range="-0.55 0.65" damping="0.4" stiffness="1.0"/>
+                <geom name="vis_r_hand" mesh="mesh_r_hand" class="bone_vis"/>
+                <geom name="col_hand_r" type="box" pos="0 0 -0.075" size="0.038 0.018 0.075" class="col_hand"/>
+                <site name="s_flex_carpi_r_1" pos="0.013 0.006 -0.033"/>
+                <site name="s_ext_carpi_r_1" pos="-0.023 -0.006 -0.033"/>
+                <site name="touch_hand_r" type="box" pos="0 0 -0.075" size="0.040 0.020 0.077" group="4" rgba="1 0.8 0 0.2"/>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="l_thigh" pos="0.0 0.095 -0.003">
+        <inertial pos="-0.0015 0.0111 -0.2003" mass="7.6500" diaginertia="0.14911 0.14552 0.00865"/>
+        <joint name="hip_flex_l" type="hinge" axis="0 1 0" range="-2.15 0.55" damping="3.5" stiffness="3.0"/>
+        <joint name="hip_abd_l" type="hinge" axis="1 0 0" range="-0.45 0.95" damping="3.5" stiffness="3.0"/>
+        <joint name="hip_rot_l" type="hinge" axis="0 0 1" range="-0.7 0.7" damping="1.5" stiffness="2.0"/>
+        <geom name="vis_l_thigh" mesh="mesh_l_thigh" class="bone_vis"/>
+        <geom name="col_thigh_l" type="capsule" fromto="0 0.008 -0.04 0 0.00 -0.41" size="0.062" class="col_limb"/>
+        <geom name="wrap_knee_ant_l" type="cylinder" pos="0.003 0.0 -0.439" quat="0.7071 0.7071 0 0" size="0.044 0.045" class="wrap"/>
+        <geom name="wrap_knee_post_l" type="cylinder" pos="-0.004 0.0 -0.439" quat="0.7071 0.7071 0 0" size="0.026 0.045" class="wrap"/>
+        <site name="s_iliopsoas_l_2" pos="0.018 -0.017 -0.087"/>
+        <site name="s_gluteus_max_l_2" pos="-0.035 0.02 -0.127"/>
+        <site name="s_gluteus_med_l_1" pos="0.0 0.053 -0.022"/>
+        <site name="s_adductor_mag_l_1" pos="-0.01 -0.023 -0.222"/>
+        <site name="s_tensor_fasciae_l_1" pos="0.01 0.047 -0.192"/>
+        <site name="s_sartorius_l_1" pos="0.025 -0.02 -0.232"/>
+        <site name="s_piriformis_rot_l_1" pos="-0.018 0.05 -0.002"/>
+        <site name="s_hip_int_rot_l_1" pos="0.025 0.045 -0.012"/>
+        <site name="s_rectus_femoris_l_1" pos="0.042 0.0 -0.292"/>
+        <site name="s_vastus_lat_l_0" pos="0.025 0.04 -0.122"/>
+        <site name="s_vastus_lat_l_1" pos="0.044 0.02 -0.372"/>
+        <site name="s_vastus_med_l_0" pos="0.022 -0.02 -0.162"/>
+        <site name="s_vastus_med_l_1" pos="0.042 -0.017 -0.382"/>
+        <site name="s_biceps_fem_long_l_1" pos="-0.042 0.02 -0.292"/>
+        <site name="s_semitendinosus_l_1" pos="-0.042 -0.02 -0.292"/>
+        <site name="s_biceps_fem_short_l_0" pos="-0.032 0.01 -0.222"/>
+        <site name="s_gastroc_med_l_0" pos="-0.016 -0.019 -0.397"/>
+        <site name="s_gastroc_lat_l_0" pos="-0.016 0.021 -0.397"/>
+        <site name="ss_knee_ant_l" pos="0.065 0.0 -0.439" group="4" rgba="0.2 0.6 1 0.3"/>
+        <site name="ss_knee_post_l" pos="-0.065 0.0 -0.439" group="4" rgba="0.2 0.6 1 0.3"/>
+        <body name="l_shin" pos="0.0 0.0 -0.439">
+          <inertial pos="0.0096 0.0057 -0.213" mass="3.4500" diaginertia="0.06641 0.06607 0.00330"/>
+          <joint name="knee_flex_l" type="hinge" axis="0 1 0" range="-0.03 2.4" damping="3.5" stiffness="1.5"/>
+          <geom name="vis_l_shin" mesh="mesh_l_shin" class="bone_vis"/>
+          <geom name="col_shin_l" type="capsule" fromto="0 0 -0.03 0 0 -0.41" size="0.045" class="col_limb"/>
+          <geom name="wrap_ankle_ant_l" type="cylinder" pos="0.008 0.0 -0.431" quat="0.7071 0.7071 0 0" size="0.018 0.04" class="wrap"/>
+          <geom name="wrap_ankle_post_l" type="cylinder" pos="-0.014 0.0 -0.431" quat="0.7071 0.7071 0 0" size="0.022 0.04" class="wrap"/>
+          <site name="s_tensor_fasciae_l_2" pos="0.015 0.033 -0.038"/>
+          <site name="s_sartorius_l_2" pos="0.018 -0.027 -0.053"/>
+          <site name="s_rectus_femoris_l_2" pos="0.046 0.0 -0.073"/>
+          <site name="s_vastus_lat_l_2" pos="0.046 0.003 -0.073"/>
+          <site name="s_vastus_med_l_2" pos="0.046 -0.005 -0.073"/>
+          <site name="s_biceps_fem_long_l_2" pos="-0.025 0.03 -0.078"/>
+          <site name="s_semitendinosus_l_2" pos="-0.018 -0.023 -0.078"/>
+          <site name="s_biceps_fem_short_l_1" pos="-0.025 0.03 -0.078"/>
+          <site name="s_gastroc_med_l_1" pos="-0.048 -0.01 -0.163"/>
+          <site name="s_gastroc_lat_l_1" pos="-0.048 0.015 -0.163"/>
+          <site name="s_soleus_l_0" pos="-0.03 0.001 -0.113"/>
+          <site name="s_tibialis_ant_l_0" pos="0.028 -0.013 -0.093"/>
+          <site name="s_tibialis_ant_l_1" pos="0.028 -0.015 -0.393"/>
+          <site name="s_peroneus_long_l_0" pos="-0.005 0.033 -0.103"/>
+          <site name="s_peroneus_long_l_1" pos="-0.005 0.031 -0.408"/>
+          <site name="s_tibialis_post_l_0" pos="-0.022 -0.015 -0.143"/>
+          <site name="s_tibialis_post_l_1" pos="-0.015 -0.023 -0.408"/>
+          <site name="s_ext_digitorum_l_0" pos="0.026 0.01 -0.183"/>
+          <site name="ss_ankle_ant_l" pos="0.055 0.0 -0.431" group="4" rgba="0.2 0.6 1 0.3"/>
+          <site name="ss_ankle_post_l" pos="-0.065 0.0 -0.431" group="4" rgba="0.2 0.6 1 0.3"/>
+          <body name="l_foot" pos="-0.006 0.001 -0.431">
+            <inertial pos="0.04 0.0068 -0.0275" mass="0.9500" diaginertia="0.00120 0.00439 0.00433"/>
+            <joint name="ankle_flex_l" type="hinge" axis="0 1 0" range="-0.85 0.95" damping="3.5" stiffness="2.0"/>
+            <joint name="ankle_inv_l" type="hinge" axis="1 0 0" range="-0.45 0.45" damping="0.7" stiffness="2.0"/>
+            <geom name="vis_l_foot" mesh="mesh_l_foot" class="bone_vis"/>
+            <geom name="col_heel_l" type="box" pos="-0.026 0.004 -0.056" size="0.042 0.036 0.016" class="col_foot"/>
+            <geom name="col_midfoot_l" type="box" pos="0.068 0.002 -0.056" size="0.065 0.042 0.016" class="col_foot"/>
+            <site name="s_gastroc_med_l_2" pos="-0.062 0.0 -0.03"/>
+            <site name="s_gastroc_lat_l_2" pos="-0.062 0.002 -0.03"/>
+            <site name="s_soleus_l_1" pos="-0.062 0.0 -0.032"/>
+            <site name="s_tibialis_ant_l_2" pos="0.091 -0.028 -0.04"/>
+            <site name="s_peroneus_long_l_2" pos="0.081 0.026 -0.048"/>
+            <site name="s_tibialis_post_l_2" pos="0.054 -0.026 -0.04"/>
+            <site name="s_flex_digitorum_l_0" pos="-0.004 -0.001 -0.052"/>
+            <site name="s_ext_digitorum_l_1" pos="0.091 0.009 -0.036"/>
+            <site name="touch_heel_l" type="box" pos="-0.026 0.004 -0.058" size="0.044 0.038 0.018" group="4" rgba="0 1 0 0.2"/>
+            <site name="touch_mid_l" type="box" pos="0.068 0.002 -0.058" size="0.067 0.044 0.018" group="4" rgba="0 1 0 0.2"/>
+            <body name="l_toes" pos="0.141 0.002 -0.054">
+              <inertial pos="0.0139 0.0045 -0.0029" mass="0.1750" diaginertia="0.00015 0.00011 0.00019"/>
+              <joint name="toe_flex_l" type="hinge" axis="0 1 0" range="-0.95 0.65" damping="0.3" stiffness="1.8"/>
+              <geom name="vis_l_toes" mesh="mesh_l_toes" class="bone_vis"/>
+              <geom name="col_toes_l" type="box" pos="0.025 0 -0.006" size="0.028 0.042 0.012" class="col_foot"/>
+              <site name="s_flex_digitorum_l_1" pos="0.025 -0.003 -0.006"/>
+              <site name="s_ext_digitorum_l_2" pos="0.03 0.002 0.002"/>
+              <site name="touch_toe_l" type="box" pos="0.025 0 -0.008" size="0.030 0.044 0.014" group="4" rgba="0 1 0 0.2"/>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="r_thigh" pos="0.0 -0.095 -0.003">
+        <inertial pos="-0.0015 -0.0111 -0.2003" mass="7.6500" diaginertia="0.14911 0.14552 0.00865"/>
+        <joint name="hip_flex_r" type="hinge" axis="0 1 0" range="-2.15 0.55" damping="3.5" stiffness="3.0"/>
+        <joint name="hip_abd_r" type="hinge" axis="-1 0 0" range="-0.45 0.95" damping="3.5" stiffness="3.0"/>
+        <joint name="hip_rot_r" type="hinge" axis="0 0 -1" range="-0.7 0.7" damping="1.5" stiffness="2.0"/>
+        <geom name="vis_r_thigh" mesh="mesh_r_thigh" class="bone_vis"/>
+        <geom name="col_thigh_r" type="capsule" fromto="0 -0.008 -0.04 0 0.00 -0.41" size="0.062" class="col_limb"/>
+        <geom name="wrap_knee_ant_r" type="cylinder" pos="0.003 0.0 -0.439" quat="0.7071 0.7071 0 0" size="0.044 0.045" class="wrap"/>
+        <geom name="wrap_knee_post_r" type="cylinder" pos="-0.004 0.0 -0.439" quat="0.7071 0.7071 0 0" size="0.026 0.045" class="wrap"/>
+        <site name="s_iliopsoas_r_2" pos="0.018 0.017 -0.087"/>
+        <site name="s_gluteus_max_r_2" pos="-0.035 -0.02 -0.127"/>
+        <site name="s_gluteus_med_r_1" pos="0.0 -0.053 -0.022"/>
+        <site name="s_adductor_mag_r_1" pos="-0.01 0.023 -0.222"/>
+        <site name="s_tensor_fasciae_r_1" pos="0.01 -0.047 -0.192"/>
+        <site name="s_sartorius_r_1" pos="0.025 0.02 -0.232"/>
+        <site name="s_piriformis_rot_r_1" pos="-0.018 -0.05 -0.002"/>
+        <site name="s_hip_int_rot_r_1" pos="0.025 -0.045 -0.012"/>
+        <site name="s_rectus_femoris_r_1" pos="0.042 0.0 -0.292"/>
+        <site name="s_vastus_lat_r_0" pos="0.025 -0.04 -0.122"/>
+        <site name="s_vastus_lat_r_1" pos="0.044 -0.02 -0.372"/>
+        <site name="s_vastus_med_r_0" pos="0.022 0.02 -0.162"/>
+        <site name="s_vastus_med_r_1" pos="0.042 0.017 -0.382"/>
+        <site name="s_biceps_fem_long_r_1" pos="-0.042 -0.02 -0.292"/>
+        <site name="s_semitendinosus_r_1" pos="-0.042 0.02 -0.292"/>
+        <site name="s_biceps_fem_short_r_0" pos="-0.032 -0.01 -0.222"/>
+        <site name="s_gastroc_med_r_0" pos="-0.016 0.019 -0.397"/>
+        <site name="s_gastroc_lat_r_0" pos="-0.016 -0.021 -0.397"/>
+        <site name="ss_knee_ant_r" pos="0.065 0.0 -0.439" group="4" rgba="0.2 0.6 1 0.3"/>
+        <site name="ss_knee_post_r" pos="-0.065 0.0 -0.439" group="4" rgba="0.2 0.6 1 0.3"/>
+        <body name="r_shin" pos="0.0 0.0 -0.439">
+          <inertial pos="0.0096 -0.0057 -0.213" mass="3.4500" diaginertia="0.06641 0.06607 0.00330"/>
+          <joint name="knee_flex_r" type="hinge" axis="0 1 0" range="-0.03 2.4" damping="3.5" stiffness="1.5"/>
+          <geom name="vis_r_shin" mesh="mesh_r_shin" class="bone_vis"/>
+          <geom name="col_shin_r" type="capsule" fromto="0 0 -0.03 0 0 -0.41" size="0.045" class="col_limb"/>
+          <geom name="wrap_ankle_ant_r" type="cylinder" pos="0.008 0.0 -0.431" quat="0.7071 0.7071 0 0" size="0.018 0.04" class="wrap"/>
+          <geom name="wrap_ankle_post_r" type="cylinder" pos="-0.014 0.0 -0.431" quat="0.7071 0.7071 0 0" size="0.022 0.04" class="wrap"/>
+          <site name="s_tensor_fasciae_r_2" pos="0.015 -0.033 -0.038"/>
+          <site name="s_sartorius_r_2" pos="0.018 0.027 -0.053"/>
+          <site name="s_rectus_femoris_r_2" pos="0.046 0.0 -0.073"/>
+          <site name="s_vastus_lat_r_2" pos="0.046 -0.003 -0.073"/>
+          <site name="s_vastus_med_r_2" pos="0.046 0.005 -0.073"/>
+          <site name="s_biceps_fem_long_r_2" pos="-0.025 -0.03 -0.078"/>
+          <site name="s_semitendinosus_r_2" pos="-0.018 0.023 -0.078"/>
+          <site name="s_biceps_fem_short_r_1" pos="-0.025 -0.03 -0.078"/>
+          <site name="s_gastroc_med_r_1" pos="-0.048 0.01 -0.163"/>
+          <site name="s_gastroc_lat_r_1" pos="-0.048 -0.015 -0.163"/>
+          <site name="s_soleus_r_0" pos="-0.03 -0.001 -0.113"/>
+          <site name="s_tibialis_ant_r_0" pos="0.028 0.013 -0.093"/>
+          <site name="s_tibialis_ant_r_1" pos="0.028 0.015 -0.393"/>
+          <site name="s_peroneus_long_r_0" pos="-0.005 -0.033 -0.103"/>
+          <site name="s_peroneus_long_r_1" pos="-0.005 -0.031 -0.408"/>
+          <site name="s_tibialis_post_r_0" pos="-0.022 0.015 -0.143"/>
+          <site name="s_tibialis_post_r_1" pos="-0.015 0.023 -0.408"/>
+          <site name="s_ext_digitorum_r_0" pos="0.026 -0.01 -0.183"/>
+          <site name="ss_ankle_ant_r" pos="0.055 0.0 -0.431" group="4" rgba="0.2 0.6 1 0.3"/>
+          <site name="ss_ankle_post_r" pos="-0.065 0.0 -0.431" group="4" rgba="0.2 0.6 1 0.3"/>
+          <body name="r_foot" pos="-0.006 -0.001 -0.431">
+            <inertial pos="0.04 -0.0068 -0.0275" mass="0.9500" diaginertia="0.00120 0.00439 0.00433"/>
+            <joint name="ankle_flex_r" type="hinge" axis="0 1 0" range="-0.85 0.95" damping="3.5" stiffness="2.0"/>
+            <joint name="ankle_inv_r" type="hinge" axis="-1 0 0" range="-0.45 0.45" damping="0.7" stiffness="2.0"/>
+            <geom name="vis_r_foot" mesh="mesh_r_foot" class="bone_vis"/>
+            <geom name="col_heel_r" type="box" pos="-0.026 -0.004 -0.056" size="0.042 0.036 0.016" class="col_foot"/>
+            <geom name="col_midfoot_r" type="box" pos="0.068 -0.002 -0.056" size="0.065 0.042 0.016" class="col_foot"/>
+            <site name="s_gastroc_med_r_2" pos="-0.062 0.0 -0.03"/>
+            <site name="s_gastroc_lat_r_2" pos="-0.062 -0.002 -0.03"/>
+            <site name="s_soleus_r_1" pos="-0.062 0.0 -0.032"/>
+            <site name="s_tibialis_ant_r_2" pos="0.091 0.028 -0.04"/>
+            <site name="s_peroneus_long_r_2" pos="0.081 -0.026 -0.048"/>
+            <site name="s_tibialis_post_r_2" pos="0.054 0.026 -0.04"/>
+            <site name="s_flex_digitorum_r_0" pos="-0.004 0.001 -0.052"/>
+            <site name="s_ext_digitorum_r_1" pos="0.091 -0.009 -0.036"/>
+            <site name="touch_heel_r" type="box" pos="-0.026 -0.004 -0.058" size="0.044 0.038 0.018" group="4" rgba="0 1 0 0.2"/>
+            <site name="touch_mid_r" type="box" pos="0.068 -0.002 -0.058" size="0.067 0.044 0.018" group="4" rgba="0 1 0 0.2"/>
+            <body name="r_toes" pos="0.141 -0.002 -0.054">
+              <inertial pos="0.0139 -0.0045 -0.0029" mass="0.1750" diaginertia="0.00015 0.00011 0.00019"/>
+              <joint name="toe_flex_r" type="hinge" axis="0 1 0" range="-0.95 0.65" damping="0.3" stiffness="1.8"/>
+              <geom name="vis_r_toes" mesh="mesh_r_toes" class="bone_vis"/>
+              <geom name="col_toes_r" type="box" pos="0.025 0 -0.006" size="0.028 0.042 0.012" class="col_foot"/>
+              <site name="s_flex_digitorum_r_1" pos="0.025 0.003 -0.006"/>
+              <site name="s_ext_digitorum_r_2" pos="0.03 -0.002 0.002"/>
+              <site name="touch_toe_r" type="box" pos="0.025 0 -0.008" size="0.030 0.044 0.014" group="4" rgba="0 1 0 0.2"/>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <spatial name="ten_iliopsoas_l">
+      <site site="s_iliopsoas_l_0"/>
+      <site site="s_iliopsoas_l_1"/>
+      <site site="s_iliopsoas_l_2"/>
+    </spatial>
+    <spatial name="ten_iliopsoas_r">
+      <site site="s_iliopsoas_r_0"/>
+      <site site="s_iliopsoas_r_1"/>
+      <site site="s_iliopsoas_r_2"/>
+    </spatial>
+    <spatial name="ten_gluteus_max_l">
+      <site site="s_gluteus_max_l_0"/>
+      <site site="s_gluteus_max_l_1"/>
+      <site site="s_gluteus_max_l_2"/>
+    </spatial>
+    <spatial name="ten_gluteus_max_r">
+      <site site="s_gluteus_max_r_0"/>
+      <site site="s_gluteus_max_r_1"/>
+      <site site="s_gluteus_max_r_2"/>
+    </spatial>
+    <spatial name="ten_gluteus_med_l">
+      <site site="s_gluteus_med_l_0"/>
+      <site site="s_gluteus_med_l_1"/>
+    </spatial>
+    <spatial name="ten_gluteus_med_r">
+      <site site="s_gluteus_med_r_0"/>
+      <site site="s_gluteus_med_r_1"/>
+    </spatial>
+    <spatial name="ten_adductor_mag_l">
+      <site site="s_adductor_mag_l_0"/>
+      <site site="s_adductor_mag_l_1"/>
+    </spatial>
+    <spatial name="ten_adductor_mag_r">
+      <site site="s_adductor_mag_r_0"/>
+      <site site="s_adductor_mag_r_1"/>
+    </spatial>
+    <spatial name="ten_tensor_fasciae_l">
+      <site site="s_tensor_fasciae_l_0"/>
+      <site site="s_tensor_fasciae_l_1"/>
+      <site site="s_tensor_fasciae_l_2"/>
+    </spatial>
+    <spatial name="ten_tensor_fasciae_r">
+      <site site="s_tensor_fasciae_r_0"/>
+      <site site="s_tensor_fasciae_r_1"/>
+      <site site="s_tensor_fasciae_r_2"/>
+    </spatial>
+    <spatial name="ten_sartorius_l">
+      <site site="s_sartorius_l_0"/>
+      <site site="s_sartorius_l_1"/>
+      <site site="s_sartorius_l_2"/>
+    </spatial>
+    <spatial name="ten_sartorius_r">
+      <site site="s_sartorius_r_0"/>
+      <site site="s_sartorius_r_1"/>
+      <site site="s_sartorius_r_2"/>
+    </spatial>
+    <spatial name="ten_piriformis_rot_l">
+      <site site="s_piriformis_rot_l_0"/>
+      <site site="s_piriformis_rot_l_1"/>
+    </spatial>
+    <spatial name="ten_piriformis_rot_r">
+      <site site="s_piriformis_rot_r_0"/>
+      <site site="s_piriformis_rot_r_1"/>
+    </spatial>
+    <spatial name="ten_hip_int_rot_l">
+      <site site="s_hip_int_rot_l_0"/>
+      <site site="s_hip_int_rot_l_1"/>
+    </spatial>
+    <spatial name="ten_hip_int_rot_r">
+      <site site="s_hip_int_rot_r_0"/>
+      <site site="s_hip_int_rot_r_1"/>
+    </spatial>
+    <spatial name="ten_rectus_femoris_l">
+      <site site="s_rectus_femoris_l_0"/>
+      <site site="s_rectus_femoris_l_1"/>
+      <geom geom="wrap_knee_ant_l" sidesite="ss_knee_ant_l"/>
+      <site site="s_rectus_femoris_l_2"/>
+    </spatial>
+    <spatial name="ten_rectus_femoris_r">
+      <site site="s_rectus_femoris_r_0"/>
+      <site site="s_rectus_femoris_r_1"/>
+      <geom geom="wrap_knee_ant_r" sidesite="ss_knee_ant_r"/>
+      <site site="s_rectus_femoris_r_2"/>
+    </spatial>
+    <spatial name="ten_vastus_lat_l">
+      <site site="s_vastus_lat_l_0"/>
+      <site site="s_vastus_lat_l_1"/>
+      <geom geom="wrap_knee_ant_l" sidesite="ss_knee_ant_l"/>
+      <site site="s_vastus_lat_l_2"/>
+    </spatial>
+    <spatial name="ten_vastus_lat_r">
+      <site site="s_vastus_lat_r_0"/>
+      <site site="s_vastus_lat_r_1"/>
+      <geom geom="wrap_knee_ant_r" sidesite="ss_knee_ant_r"/>
+      <site site="s_vastus_lat_r_2"/>
+    </spatial>
+    <spatial name="ten_vastus_med_l">
+      <site site="s_vastus_med_l_0"/>
+      <site site="s_vastus_med_l_1"/>
+      <geom geom="wrap_knee_ant_l" sidesite="ss_knee_ant_l"/>
+      <site site="s_vastus_med_l_2"/>
+    </spatial>
+    <spatial name="ten_vastus_med_r">
+      <site site="s_vastus_med_r_0"/>
+      <site site="s_vastus_med_r_1"/>
+      <geom geom="wrap_knee_ant_r" sidesite="ss_knee_ant_r"/>
+      <site site="s_vastus_med_r_2"/>
+    </spatial>
+    <spatial name="ten_biceps_fem_long_l">
+      <site site="s_biceps_fem_long_l_0"/>
+      <site site="s_biceps_fem_long_l_1"/>
+      <geom geom="wrap_knee_post_l" sidesite="ss_knee_post_l"/>
+      <site site="s_biceps_fem_long_l_2"/>
+    </spatial>
+    <spatial name="ten_biceps_fem_long_r">
+      <site site="s_biceps_fem_long_r_0"/>
+      <site site="s_biceps_fem_long_r_1"/>
+      <geom geom="wrap_knee_post_r" sidesite="ss_knee_post_r"/>
+      <site site="s_biceps_fem_long_r_2"/>
+    </spatial>
+    <spatial name="ten_semitendinosus_l">
+      <site site="s_semitendinosus_l_0"/>
+      <site site="s_semitendinosus_l_1"/>
+      <geom geom="wrap_knee_post_l" sidesite="ss_knee_post_l"/>
+      <site site="s_semitendinosus_l_2"/>
+    </spatial>
+    <spatial name="ten_semitendinosus_r">
+      <site site="s_semitendinosus_r_0"/>
+      <site site="s_semitendinosus_r_1"/>
+      <geom geom="wrap_knee_post_r" sidesite="ss_knee_post_r"/>
+      <site site="s_semitendinosus_r_2"/>
+    </spatial>
+    <spatial name="ten_biceps_fem_short_l">
+      <site site="s_biceps_fem_short_l_0"/>
+      <geom geom="wrap_knee_post_l" sidesite="ss_knee_post_l"/>
+      <site site="s_biceps_fem_short_l_1"/>
+    </spatial>
+    <spatial name="ten_biceps_fem_short_r">
+      <site site="s_biceps_fem_short_r_0"/>
+      <geom geom="wrap_knee_post_r" sidesite="ss_knee_post_r"/>
+      <site site="s_biceps_fem_short_r_1"/>
+    </spatial>
+    <spatial name="ten_gastroc_med_l">
+      <site site="s_gastroc_med_l_0"/>
+      <geom geom="wrap_knee_post_l" sidesite="ss_knee_post_l"/>
+      <site site="s_gastroc_med_l_1"/>
+      <geom geom="wrap_ankle_post_l" sidesite="ss_ankle_post_l"/>
+      <site site="s_gastroc_med_l_2"/>
+    </spatial>
+    <spatial name="ten_gastroc_med_r">
+      <site site="s_gastroc_med_r_0"/>
+      <geom geom="wrap_knee_post_r" sidesite="ss_knee_post_r"/>
+      <site site="s_gastroc_med_r_1"/>
+      <geom geom="wrap_ankle_post_r" sidesite="ss_ankle_post_r"/>
+      <site site="s_gastroc_med_r_2"/>
+    </spatial>
+    <spatial name="ten_gastroc_lat_l">
+      <site site="s_gastroc_lat_l_0"/>
+      <geom geom="wrap_knee_post_l" sidesite="ss_knee_post_l"/>
+      <site site="s_gastroc_lat_l_1"/>
+      <geom geom="wrap_ankle_post_l" sidesite="ss_ankle_post_l"/>
+      <site site="s_gastroc_lat_l_2"/>
+    </spatial>
+    <spatial name="ten_gastroc_lat_r">
+      <site site="s_gastroc_lat_r_0"/>
+      <geom geom="wrap_knee_post_r" sidesite="ss_knee_post_r"/>
+      <site site="s_gastroc_lat_r_1"/>
+      <geom geom="wrap_ankle_post_r" sidesite="ss_ankle_post_r"/>
+      <site site="s_gastroc_lat_r_2"/>
+    </spatial>
+    <spatial name="ten_soleus_l">
+      <site site="s_soleus_l_0"/>
+      <geom geom="wrap_ankle_post_l" sidesite="ss_ankle_post_l"/>
+      <site site="s_soleus_l_1"/>
+    </spatial>
+    <spatial name="ten_soleus_r">
+      <site site="s_soleus_r_0"/>
+      <geom geom="wrap_ankle_post_r" sidesite="ss_ankle_post_r"/>
+      <site site="s_soleus_r_1"/>
+    </spatial>
+    <spatial name="ten_tibialis_ant_l">
+      <site site="s_tibialis_ant_l_0"/>
+      <site site="s_tibialis_ant_l_1"/>
+      <geom geom="wrap_ankle_ant_l" sidesite="ss_ankle_ant_l"/>
+      <site site="s_tibialis_ant_l_2"/>
+    </spatial>
+    <spatial name="ten_tibialis_ant_r">
+      <site site="s_tibialis_ant_r_0"/>
+      <site site="s_tibialis_ant_r_1"/>
+      <geom geom="wrap_ankle_ant_r" sidesite="ss_ankle_ant_r"/>
+      <site site="s_tibialis_ant_r_2"/>
+    </spatial>
+    <spatial name="ten_peroneus_long_l">
+      <site site="s_peroneus_long_l_0"/>
+      <site site="s_peroneus_long_l_1"/>
+      <site site="s_peroneus_long_l_2"/>
+    </spatial>
+    <spatial name="ten_peroneus_long_r">
+      <site site="s_peroneus_long_r_0"/>
+      <site site="s_peroneus_long_r_1"/>
+      <site site="s_peroneus_long_r_2"/>
+    </spatial>
+    <spatial name="ten_tibialis_post_l">
+      <site site="s_tibialis_post_l_0"/>
+      <site site="s_tibialis_post_l_1"/>
+      <site site="s_tibialis_post_l_2"/>
+    </spatial>
+    <spatial name="ten_tibialis_post_r">
+      <site site="s_tibialis_post_r_0"/>
+      <site site="s_tibialis_post_r_1"/>
+      <site site="s_tibialis_post_r_2"/>
+    </spatial>
+    <spatial name="ten_flex_digitorum_l">
+      <site site="s_flex_digitorum_l_0"/>
+      <site site="s_flex_digitorum_l_1"/>
+    </spatial>
+    <spatial name="ten_flex_digitorum_r">
+      <site site="s_flex_digitorum_r_0"/>
+      <site site="s_flex_digitorum_r_1"/>
+    </spatial>
+    <spatial name="ten_ext_digitorum_l">
+      <site site="s_ext_digitorum_l_0"/>
+      <site site="s_ext_digitorum_l_1"/>
+      <site site="s_ext_digitorum_l_2"/>
+    </spatial>
+    <spatial name="ten_ext_digitorum_r">
+      <site site="s_ext_digitorum_r_0"/>
+      <site site="s_ext_digitorum_r_1"/>
+      <site site="s_ext_digitorum_r_2"/>
+    </spatial>
+    <spatial name="ten_rectus_abd_l">
+      <site site="s_rectus_abd_l_0"/>
+      <site site="s_rectus_abd_l_1"/>
+      <site site="s_rectus_abd_l_2"/>
+    </spatial>
+    <spatial name="ten_rectus_abd_r">
+      <site site="s_rectus_abd_r_0"/>
+      <site site="s_rectus_abd_r_1"/>
+      <site site="s_rectus_abd_r_2"/>
+    </spatial>
+    <spatial name="ten_erector_spinae_l">
+      <site site="s_erector_spinae_l_0"/>
+      <site site="s_erector_spinae_l_1"/>
+      <site site="s_erector_spinae_l_2"/>
+    </spatial>
+    <spatial name="ten_erector_spinae_r">
+      <site site="s_erector_spinae_r_0"/>
+      <site site="s_erector_spinae_r_1"/>
+      <site site="s_erector_spinae_r_2"/>
+    </spatial>
+    <spatial name="ten_ext_oblique_l">
+      <site site="s_ext_oblique_l_0"/>
+      <site site="s_ext_oblique_l_1"/>
+      <site site="s_ext_oblique_l_2"/>
+    </spatial>
+    <spatial name="ten_ext_oblique_r">
+      <site site="s_ext_oblique_r_0"/>
+      <site site="s_ext_oblique_r_1"/>
+      <site site="s_ext_oblique_r_2"/>
+    </spatial>
+    <spatial name="ten_lumbar_lat_l">
+      <site site="s_lumbar_lat_l_0"/>
+      <site site="s_lumbar_lat_l_1"/>
+    </spatial>
+    <spatial name="ten_lumbar_lat_r">
+      <site site="s_lumbar_lat_r_0"/>
+      <site site="s_lumbar_lat_r_1"/>
+    </spatial>
+    <spatial name="ten_scm_l">
+      <site site="s_scm_l_0"/>
+      <site site="s_scm_l_1"/>
+    </spatial>
+    <spatial name="ten_scm_r">
+      <site site="s_scm_r_0"/>
+      <site site="s_scm_r_1"/>
+    </spatial>
+    <spatial name="ten_trapezius_neck_l">
+      <site site="s_trapezius_neck_l_0"/>
+      <site site="s_trapezius_neck_l_1"/>
+    </spatial>
+    <spatial name="ten_trapezius_neck_r">
+      <site site="s_trapezius_neck_r_0"/>
+      <site site="s_trapezius_neck_r_1"/>
+    </spatial>
+    <spatial name="ten_pectoralis_l">
+      <site site="s_pectoralis_l_0"/>
+      <site site="s_pectoralis_l_1"/>
+    </spatial>
+    <spatial name="ten_pectoralis_r">
+      <site site="s_pectoralis_r_0"/>
+      <site site="s_pectoralis_r_1"/>
+    </spatial>
+    <spatial name="ten_latissimus_l">
+      <site site="s_latissimus_l_0"/>
+      <site site="s_latissimus_l_1"/>
+      <site site="s_latissimus_l_2"/>
+    </spatial>
+    <spatial name="ten_latissimus_r">
+      <site site="s_latissimus_r_0"/>
+      <site site="s_latissimus_r_1"/>
+      <site site="s_latissimus_r_2"/>
+    </spatial>
+    <spatial name="ten_deltoid_ant_l">
+      <site site="s_deltoid_ant_l_0"/>
+      <site site="s_deltoid_ant_l_1"/>
+    </spatial>
+    <spatial name="ten_deltoid_ant_r">
+      <site site="s_deltoid_ant_r_0"/>
+      <site site="s_deltoid_ant_r_1"/>
+    </spatial>
+    <spatial name="ten_deltoid_mid_l">
+      <site site="s_deltoid_mid_l_0"/>
+      <site site="s_deltoid_mid_l_1"/>
+    </spatial>
+    <spatial name="ten_deltoid_mid_r">
+      <site site="s_deltoid_mid_r_0"/>
+      <site site="s_deltoid_mid_r_1"/>
+    </spatial>
+    <spatial name="ten_deltoid_post_l">
+      <site site="s_deltoid_post_l_0"/>
+      <site site="s_deltoid_post_l_1"/>
+    </spatial>
+    <spatial name="ten_deltoid_post_r">
+      <site site="s_deltoid_post_r_0"/>
+      <site site="s_deltoid_post_r_1"/>
+    </spatial>
+    <spatial name="ten_biceps_brachii_l">
+      <site site="s_biceps_brachii_l_0"/>
+      <site site="s_biceps_brachii_l_1"/>
+      <site site="s_biceps_brachii_l_2"/>
+    </spatial>
+    <spatial name="ten_biceps_brachii_r">
+      <site site="s_biceps_brachii_r_0"/>
+      <site site="s_biceps_brachii_r_1"/>
+      <site site="s_biceps_brachii_r_2"/>
+    </spatial>
+    <spatial name="ten_triceps_brachii_l">
+      <site site="s_triceps_brachii_l_0"/>
+      <site site="s_triceps_brachii_l_1"/>
+      <geom geom="wrap_elbow_l" sidesite="ss_elbow_l"/>
+      <site site="s_triceps_brachii_l_2"/>
+    </spatial>
+    <spatial name="ten_triceps_brachii_r">
+      <site site="s_triceps_brachii_r_0"/>
+      <site site="s_triceps_brachii_r_1"/>
+      <geom geom="wrap_elbow_r" sidesite="ss_elbow_r"/>
+      <site site="s_triceps_brachii_r_2"/>
+    </spatial>
+    <spatial name="ten_brachioradialis_l">
+      <site site="s_brachioradialis_l_0"/>
+      <site site="s_brachioradialis_l_1"/>
+    </spatial>
+    <spatial name="ten_brachioradialis_r">
+      <site site="s_brachioradialis_r_0"/>
+      <site site="s_brachioradialis_r_1"/>
+    </spatial>
+    <spatial name="ten_flex_carpi_l">
+      <site site="s_flex_carpi_l_0"/>
+      <site site="s_flex_carpi_l_1"/>
+    </spatial>
+    <spatial name="ten_flex_carpi_r">
+      <site site="s_flex_carpi_r_0"/>
+      <site site="s_flex_carpi_r_1"/>
+    </spatial>
+    <spatial name="ten_ext_carpi_l">
+      <site site="s_ext_carpi_l_0"/>
+      <site site="s_ext_carpi_l_1"/>
+    </spatial>
+    <spatial name="ten_ext_carpi_r">
+      <site site="s_ext_carpi_r_0"/>
+      <site site="s_ext_carpi_r_1"/>
+    </spatial>
+  </tendon>
+  <actuator>
+    <muscle name="iliopsoas_l" tendon="ten_iliopsoas_l" force="1600" class="muscle" lengthrange="0.116313 0.197538"/>
+    <muscle name="iliopsoas_r" tendon="ten_iliopsoas_r" force="1600" class="muscle" lengthrange="0.116313 0.197538"/>
+    <muscle name="gluteus_max_l" tendon="ten_gluteus_max_l" force="3100" class="muscle" lengthrange="0.169048 0.313943"/>
+    <muscle name="gluteus_max_r" tendon="ten_gluteus_max_r" force="3100" class="muscle" lengthrange="0.169048 0.313943"/>
+    <muscle name="gluteus_med_l" tendon="ten_gluteus_med_l" force="1700" class="muscle" lengthrange="0.069757 0.153490"/>
+    <muscle name="gluteus_med_r" tendon="ten_gluteus_med_r" force="1700" class="muscle" lengthrange="0.069757 0.153490"/>
+    <muscle name="adductor_mag_l" tendon="ten_adductor_mag_l" force="1500" class="muscle" lengthrange="0.144819 0.277935"/>
+    <muscle name="adductor_mag_r" tendon="ten_adductor_mag_r" force="1500" class="muscle" lengthrange="0.144819 0.277935"/>
+    <muscle name="tensor_fasciae_l" tendon="ten_tensor_fasciae_l" force="750" class="muscle" lengthrange="0.337657 0.582276"/>
+    <muscle name="tensor_fasciae_r" tendon="ten_tensor_fasciae_r" force="750" class="muscle" lengthrange="0.337657 0.582276"/>
+    <muscle name="sartorius_l" tendon="ten_sartorius_l" force="520" class="muscle" lengthrange="0.335093 0.592133"/>
+    <muscle name="sartorius_r" tendon="ten_sartorius_r" force="520" class="muscle" lengthrange="0.335093 0.592133"/>
+    <muscle name="piriformis_rot_l" tendon="ten_piriformis_rot_l" force="700" class="muscle" lengthrange="0.078778 0.132420"/>
+    <muscle name="piriformis_rot_r" tendon="ten_piriformis_rot_r" force="700" class="muscle" lengthrange="0.078778 0.132420"/>
+    <muscle name="hip_int_rot_l" tendon="ten_hip_int_rot_l" force="700" class="muscle" lengthrange="0.012518 0.098587"/>
+    <muscle name="hip_int_rot_r" tendon="ten_hip_int_rot_r" force="700" class="muscle" lengthrange="0.012520 0.098587"/>
+    <muscle name="rectus_femoris_l" tendon="ten_rectus_femoris_l" force="1750" class="muscle" lengthrange="0.435130 0.696733"/>
+    <muscle name="rectus_femoris_r" tendon="ten_rectus_femoris_r" force="1750" class="muscle" lengthrange="0.435130 0.696733"/>
+    <muscle name="vastus_lat_l" tendon="ten_vastus_lat_l" force="3200" class="muscle" lengthrange="0.391214 0.499924"/>
+    <muscle name="vastus_lat_r" tendon="ten_vastus_lat_r" force="3200" class="muscle" lengthrange="0.391214 0.499924"/>
+    <muscle name="vastus_med_l" tendon="ten_vastus_med_l" force="2800" class="muscle" lengthrange="0.350300 0.459210"/>
+    <muscle name="vastus_med_r" tendon="ten_vastus_med_r" force="2800" class="muscle" lengthrange="0.350300 0.459210"/>
+    <muscle name="biceps_fem_long_l" tendon="ten_biceps_fem_long_l" force="1450" class="muscle" lengthrange="0.296226 0.594888"/>
+    <muscle name="biceps_fem_long_r" tendon="ten_biceps_fem_long_r" force="1450" class="muscle" lengthrange="0.296226 0.594888"/>
+    <muscle name="semitendinosus_l" tendon="ten_semitendinosus_l" force="1500" class="muscle" lengthrange="0.298576 0.595489"/>
+    <muscle name="semitendinosus_r" tendon="ten_semitendinosus_r" force="1500" class="muscle" lengthrange="0.298576 0.595489"/>
+    <muscle name="biceps_fem_short_l" tendon="ten_biceps_fem_short_l" force="850" class="muscle" lengthrange="0.143999 0.296749"/>
+    <muscle name="biceps_fem_short_r" tendon="ten_biceps_fem_short_r" force="850" class="muscle" lengthrange="0.143999 0.296749"/>
+    <muscle name="gastroc_med_l" tendon="ten_gastroc_med_l" force="1650" class="muscle" lengthrange="0.359385 0.545404"/>
+    <muscle name="gastroc_med_r" tendon="ten_gastroc_med_r" force="1650" class="muscle" lengthrange="0.359385 0.545404"/>
+    <muscle name="gastroc_lat_l" tendon="ten_gastroc_lat_l" force="1100" class="muscle" lengthrange="0.358646 0.545475"/>
+    <muscle name="gastroc_lat_r" tendon="ten_gastroc_lat_r" force="1100" class="muscle" lengthrange="0.358646 0.545475"/>
+    <muscle name="soleus_l" tendon="ten_soleus_l" force="3500" class="muscle" lengthrange="0.286865 0.387048"/>
+    <muscle name="soleus_r" tendon="ten_soleus_r" force="3500" class="muscle" lengthrange="0.286865 0.387048"/>
+    <muscle name="tibialis_ant_l" tendon="ten_tibialis_ant_l" force="1150" class="muscle" lengthrange="0.353439 0.441996"/>
+    <muscle name="tibialis_ant_r" tendon="ten_tibialis_ant_r" force="1150" class="muscle" lengthrange="0.353439 0.441996"/>
+    <muscle name="peroneus_long_l" tendon="ten_peroneus_long_l" force="900" class="muscle" lengthrange="0.384552 0.428716"/>
+    <muscle name="peroneus_long_r" tendon="ten_peroneus_long_r" force="900" class="muscle" lengthrange="0.384552 0.428716"/>
+    <muscle name="tibialis_post_l" tendon="ten_tibialis_post_l" force="1050" class="muscle" lengthrange="0.330620 0.363380"/>
+    <muscle name="tibialis_post_r" tendon="ten_tibialis_post_r" force="1050" class="muscle" lengthrange="0.330620 0.363380"/>
+    <muscle name="flex_digitorum_l" tendon="ten_flex_digitorum_l" force="550" class="muscle" lengthrange="0.162749 0.170724"/>
+    <muscle name="flex_digitorum_r" tendon="ten_flex_digitorum_r" force="550" class="muscle" lengthrange="0.162749 0.170724"/>
+    <muscle name="ext_digitorum_l" tendon="ten_ext_digitorum_l" force="420" class="muscle" lengthrange="0.271479 0.427236"/>
+    <muscle name="ext_digitorum_r" tendon="ten_ext_digitorum_r" force="420" class="muscle" lengthrange="0.271479 0.427236"/>
+    <muscle name="rectus_abd_l" tendon="ten_rectus_abd_l" force="1100" class="muscle" lengthrange="0.157638 0.464235"/>
+    <muscle name="rectus_abd_r" tendon="ten_rectus_abd_r" force="1100" class="muscle" lengthrange="0.157638 0.464235"/>
+    <muscle name="erector_spinae_l" tendon="ten_erector_spinae_l" force="1950" class="muscle" lengthrange="0.295497 0.430122"/>
+    <muscle name="erector_spinae_r" tendon="ten_erector_spinae_r" force="1950" class="muscle" lengthrange="0.295497 0.430122"/>
+    <muscle name="ext_oblique_l" tendon="ten_ext_oblique_l" force="950" class="muscle" lengthrange="0.124491 0.420810"/>
+    <muscle name="ext_oblique_r" tendon="ten_ext_oblique_r" force="950" class="muscle" lengthrange="0.124491 0.420810"/>
+    <muscle name="lumbar_lat_l" tendon="ten_lumbar_lat_l" force="850" class="muscle" lengthrange="0.055264 0.156140"/>
+    <muscle name="lumbar_lat_r" tendon="ten_lumbar_lat_r" force="850" class="muscle" lengthrange="0.055264 0.156140"/>
+    <muscle name="scm_l" tendon="ten_scm_l" force="420" class="muscle" lengthrange="0.102075 0.264918"/>
+    <muscle name="scm_r" tendon="ten_scm_r" force="420" class="muscle" lengthrange="0.102075 0.264918"/>
+    <muscle name="trapezius_neck_l" tendon="ten_trapezius_neck_l" force="580" class="muscle" lengthrange="0.082017 0.252699"/>
+    <muscle name="trapezius_neck_r" tendon="ten_trapezius_neck_r" force="580" class="muscle" lengthrange="0.082017 0.252699"/>
+    <muscle name="pectoralis_l" tendon="ten_pectoralis_l" force="1250" class="muscle" lengthrange="0.107192 0.250902"/>
+    <muscle name="pectoralis_r" tendon="ten_pectoralis_r" force="1250" class="muscle" lengthrange="0.107192 0.250902"/>
+    <muscle name="latissimus_l" tendon="ten_latissimus_l" force="1400" class="muscle" lengthrange="0.243298 0.448209"/>
+    <muscle name="latissimus_r" tendon="ten_latissimus_r" force="1400" class="muscle" lengthrange="0.243298 0.448209"/>
+    <muscle name="deltoid_ant_l" tendon="ten_deltoid_ant_l" force="950" class="muscle" lengthrange="0.064911 0.192095"/>
+    <muscle name="deltoid_ant_r" tendon="ten_deltoid_ant_r" force="950" class="muscle" lengthrange="0.064911 0.192095"/>
+    <muscle name="deltoid_mid_l" tendon="ten_deltoid_mid_l" force="1050" class="muscle" lengthrange="0.060600 0.203072"/>
+    <muscle name="deltoid_mid_r" tendon="ten_deltoid_mid_r" force="1050" class="muscle" lengthrange="0.060600 0.203072"/>
+    <muscle name="deltoid_post_l" tendon="ten_deltoid_post_l" force="950" class="muscle" lengthrange="0.084604 0.199126"/>
+    <muscle name="deltoid_post_r" tendon="ten_deltoid_post_r" force="950" class="muscle" lengthrange="0.084604 0.199127"/>
+    <muscle name="biceps_brachii_l" tendon="ten_biceps_brachii_l" force="920" class="muscle" lengthrange="0.255383 0.408097"/>
+    <muscle name="biceps_brachii_r" tendon="ten_biceps_brachii_r" force="920" class="muscle" lengthrange="0.255383 0.408097"/>
+    <muscle name="triceps_brachii_l" tendon="ten_triceps_brachii_l" force="1180" class="muscle" lengthrange="0.312093 0.460357"/>
+    <muscle name="triceps_brachii_r" tendon="ten_triceps_brachii_r" force="1180" class="muscle" lengthrange="0.312093 0.460357"/>
+    <muscle name="brachioradialis_l" tendon="ten_brachioradialis_l" force="520" class="muscle" lengthrange="0.152457 0.269334"/>
+    <muscle name="brachioradialis_r" tendon="ten_brachioradialis_r" force="520" class="muscle" lengthrange="0.152457 0.269334"/>
+    <muscle name="flex_carpi_l" tendon="ten_flex_carpi_l" force="450" class="muscle" lengthrange="0.239437 0.274999"/>
+    <muscle name="flex_carpi_r" tendon="ten_flex_carpi_r" force="450" class="muscle" lengthrange="0.239437 0.274999"/>
+    <muscle name="ext_carpi_l" tendon="ten_ext_carpi_l" force="420" class="muscle" lengthrange="0.237334 0.278903"/>
+    <muscle name="ext_carpi_r" tendon="ten_ext_carpi_r" force="420" class="muscle" lengthrange="0.237334 0.278903"/>
+  </actuator>
+  <sensor>
+    <touch name="sens_heel_l" site="touch_heel_l"/>
+    <touch name="sens_mid_l" site="touch_mid_l"/>
+    <touch name="sens_toe_l" site="touch_toe_l"/>
+    <touch name="sens_hand_l" site="touch_hand_l"/>
+    <touch name="sens_heel_r" site="touch_heel_r"/>
+    <touch name="sens_mid_r" site="touch_mid_r"/>
+    <touch name="sens_toe_r" site="touch_toe_r"/>
+    <touch name="sens_hand_r" site="touch_hand_r"/>
+    <subtreecom name="com_pos" body="pelvis"/>
+    <subtreelinvel name="com_vel" body="pelvis"/>
+  </sensor>
+  <contact>
+    <exclude body1="pelvis" body2="lumbar"/>
+    <exclude body1="lumbar" body2="thorax"/>
+    <exclude body1="pelvis" body2="thorax"/>
+    <exclude body1="thorax" body2="neck"/>
+    <exclude body1="neck" body2="head"/>
+    <exclude body1="thorax" body2="head"/>
+    <exclude body1="thorax" body2="l_upper_arm"/>
+    <exclude body1="thorax" body2="r_upper_arm"/>
+    <exclude body1="neck" body2="l_upper_arm"/>
+    <exclude body1="neck" body2="r_upper_arm"/>
+    <exclude body1="l_upper_arm" body2="l_forearm"/>
+    <exclude body1="l_forearm" body2="l_hand"/>
+    <exclude body1="r_upper_arm" body2="r_forearm"/>
+    <exclude body1="r_forearm" body2="r_hand"/>
+    <exclude body1="pelvis" body2="l_thigh"/>
+    <exclude body1="pelvis" body2="r_thigh"/>
+    <exclude body1="lumbar" body2="l_thigh"/>
+    <exclude body1="lumbar" body2="r_thigh"/>
+    <exclude body1="l_thigh" body2="l_shin"/>
+    <exclude body1="l_shin" body2="l_foot"/>
+    <exclude body1="l_foot" body2="l_toes"/>
+    <exclude body1="l_shin" body2="l_toes"/>
+    <exclude body1="r_thigh" body2="r_shin"/>
+    <exclude body1="r_shin" body2="r_foot"/>
+    <exclude body1="r_foot" body2="r_toes"/>
+    <exclude body1="r_shin" body2="r_toes"/>
+  </contact>
+</mujoco>

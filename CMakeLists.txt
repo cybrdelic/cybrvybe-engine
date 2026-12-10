@@ -177,7 +177,11 @@ target_compile_definitions(aether_deps INTERFACE
 )
 
 # 7. CYBR MOTION (Zero-Python Pure C++20 76-Muscle Active Ragdoll & Zero-Root RL)
-set(CYBR_MOTION_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../cybr-motion" CACHE PATH "Path to cybr-motion library")
+set(_default_cybr_motion "${CMAKE_CURRENT_SOURCE_DIR}/third_party/cybr-motion")
+if(NOT EXISTS "${_default_cybr_motion}/CMakeLists.txt")
+    set(_default_cybr_motion "${CMAKE_CURRENT_SOURCE_DIR}/../cybr-motion")
+endif()
+set(CYBR_MOTION_DIR "${_default_cybr_motion}" CACHE PATH "Path to cybr-motion library")
 if(NOT EXISTS "${CYBR_MOTION_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "cybr-motion not found at ${CYBR_MOTION_DIR}. Set -DCYBR_MOTION_DIR=<path>.")
 endif()

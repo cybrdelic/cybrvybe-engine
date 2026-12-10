@@ -1,0 +1,153 @@
+#include "physics/active_ragdoll_bridge.hpp"
+#include "core/log.hpp"
+
+#include <algorithm>
+#include <glm/gtc/matrix_transform.hpp>
+
+namespace aether {
+
+bool ActiveRagdollBridge::start(glm::vec3 spawnPosAether, f32 spawnYawRad) {
+    if (!m_session.start(spawnPosAether, spawnYawRad)) {
+        AETHER_WARN("ActiveRagdoll", "CYBR MOTION worker unavailable (%s) — falling back to clips.",
+                    m_session.lastError().c_str());
+        return false;
+    }
+    AETHER_INFO("ActiveRagdoll", "Connected CYBR MOTION 76-Muscle Full-Gravity worker (PID %u)",
+                m_session.workerPid());
+    return true;
+}
+
+void ActiveRagdollBridge::shutdown() {
+    m_session.shutdown();
+}
+
+void ActiveRagdollBridge::bindSkeleton(const SkeletonData& skeleton) {
+    std::vector<cybr::motion::SkeletonJointDesc> descs;
+    descs.reserve(skeleton.joints.size());
+    for (const Joint& j : skeleton.joints) {
+        cybr::motion::SkeletonJointDesc d{};
+        d.name            = j.name;
+        d.parentIndex     = j.parentIndex;
+        d.bindTranslation = j.bindTranslation;
+        d.bindRotation    = j.bindRotation;
+        d.bindScale       = j.bindScale;
+        descs.push_back(std::move(d));
+    }
+    m_session.bindSkeleton(skeleton.name, descs);
+    AETHER_INFO("ActiveRagdoll", "Bound skeleton '%s' via cybr::motion (%zu joints, %d bodies mapped, legScale=%.3f)",
+                skeleton.name.c_str(), skeleton.joints.size(),
+                m_session.mappedBodyCount(), m_session.hipsLegScale());
+}
+
+void ActiveRagdollBridge::resetPose(glm::vec3 posAether, f32 yawRad) {
+    m_session.resetPose(posAether, yawRad);
+}
+
+void ActiveRagdollBridge::queueImpulse(i32 bodyIdx, glm::vec3 forceAether, bool isKoHit, f32 durationSec) {
+    m_session.queueImpulse(bodyIdx, forceAether, isKoHit, durationSec);
+}
+
+void ActiveRagdollBridge::testAetherProjectiles(Scene& scene) {
+    for (Entity e : scene.registry().view<RigidBody>()) {
+        if (!scene.registry().has<Transform>(e)) continue;
+        auto& rb = scene.registry().get<RigidBody>(e);
+        if (rb.isStatic) continue;
+        if (glm::length(rb.velocity) < 2.2f) continue;
+
+        auto& tf = scene.registry().get<Transform>(e);
+        f32 colRad = 0.25f;
+        if (scene.registry().has<Collider>(e)) {
+            const auto& col = scene.registry().get<Collider>(e);
+            colRad = (col.shape == ColliderShape::Sphere) ? col.radius : glm::length(col.halfExtents) * 0.6f;
+        }
+        cybr::motion::ProjectileSphere orb{};
+        orb.position = tf.position;
+        orb.velocity = rb.velocity;
+        orb.radius   = colRad;
+        orb.massKg   = (rb.invMass > 1e-4f) ? (1.0f / rb.invMass) : 2.2f;
+
+        cybr::motion::ProjectileImpact hit = m_session.testProjectileImpact(orb);
+        if (hit.hit) {
+            rb.velocity = hit.bounceVelocity;
+            tf.position = hit.separatedPosition;
+            AETHER_INFO("ActiveRagdoll", "Projectile hit body %d (%.0f N, ko=%d)",
+                        hit.bodyIdx, hit.impulseN, hit.triggersKo ? 1 : 0);
+            return;
+        }
+    }
+}
+
+bool ActiveRagdollBridge::stepAndApplyPose(
+    Scene& scene,
+    u32 skeletonId,
+    const PhysicsWorld& physics,
+    f32 vTgt,
+    f32 wzTgt,
+    bool jumpPressed,
+    f32 dt,
+    glm::vec3& outPelvisPosAether,
+    glm::vec3& outHeadPosAether,
+    f32& outYawRad,
+    bool& outFirstPose,
+    const glm::vec3* optLookDirWorld,
+    f32 vyTgt,
+    const cybr::motion::WeaponCommand* optWeaponCmd)
+{
+    if (!m_session.isRunning() || skeletonId >= scene.skeletons().size()) return false;
+    SkeletonData& skel = scene.skeletons()[skeletonId];
+    if (!m_session.isSkeletonBound()) bindSkeleton(skel);
+    if (!m_session.isSkeletonBound()) return false;
+
+    testAetherProjectiles(scene);
+
+    cybr::motion::MotionCommand cmd{};
+    cmd.forwardSpeedMps = vTgt;
+    cmd.lateralSpeedMps = vyTgt;
+    cmd.yawRateRadSec   = wzTgt;
+    cmd.jumpPressed     = jumpPressed;
+    cmd.allowKo         = true;
+    cmd.enableParkour   = true;
+    if (optLookDirWorld != nullptr && glm::length(*optLookDirWorld) > 1e-4f) {
+        cmd.enableLookAt = true;
+        cmd.lookDirWorld = glm::normalize(*optLookDirWorld);
+        cmd.lookAtWeight = 0.60f;
+    }
+    if (optWeaponCmd != nullptr) {
+        cmd.weapon = *optWeaponCmd;
+    }
+
+    cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {
+        PhysicsRayHit h = physics.raycast(scene, origin, dir, maxDist, true);
+        cybr::motion::RayHit out{};
+        out.hit      = h.hit;
+        out.distance = h.distance;
+        out.point    = h.point;
+        out.normal   = h.normal;
+        return out;
+    };
+
+    if (!m_session.update(dt, cmd, rayFn, m_poseScratch)) {
+        AETHER_WARN("ActiveRagdoll", "CYBR MOTION update failed: %s", m_session.lastError().c_str());
+        return false;
+    }
+
+    const std::size_t n = std::min(skel.joints.size(), m_poseScratch.joints.size());
+    for (std::size_t i = 0; i < n; ++i) {
+        skel.joints[i].localTranslation = m_poseScratch.joints[i].localTranslation;
+        skel.joints[i].localRotation    = m_poseScratch.joints[i].localRotation;
+        skel.joints[i].localScale       = m_poseScratch.joints[i].localScale;
+    }
+
+    outPelvisPosAether = m_poseScratch.pelvisWorld;
+    outHeadPosAether   = m_poseScratch.headWorld;
+    outYawRad          = m_poseScratch.pelvisYawRad;
+
+    skel.externalPoseMode = true;
+    glm::mat4 rootM = glm::translate(glm::mat4(1.0f), m_poseScratch.rootOriginWorld);
+    scene.setCharacterRootTransform(skeletonId, rootM, !outFirstPose);
+    scene.markCharacterSkeletonDirty(skeletonId);
+    outFirstPose = false;
+    return true;
+}
+
+} // namespace aether

@@ -1,0 +1,116 @@
+{
+  "cybr_mk18": {
+    "stl": "cybr_mk18.stl",
+    "source_glb": "cybr_mk18_carbine/cybr_mk18_game_lod0.glb",
+    "mass_kg": 3.1,
+    "grip_type": "two_handed",
+    "recoil_impulse_ns": 4.2,
+    "rpm": 750,
+    "grip_local_mj": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "forend_local_mj": [
+      0.28,
+      0.0,
+      0.065
+    ],
+    "stock_local_mj": [
+      -0.305,
+      0.0,
+      0.06
+    ],
+    "muzzle_local_mj": [
+      0.476,
+      0.0,
+      0.085
+    ],
+    "bounds_min_mj": [
+      -0.3055,
+      -0.0531,
+      -0.119
+    ],
+    "bounds_max_mj": [
+      0.476,
+      0.03,
+      0.1751
+    ]
+  },
+  "cybr_m4": {
+    "stl": "cybr_m4.stl",
+    "source_glb": "cybr_m4_shotgun/cybr_m4_game_lod0.glb",
+    "mass_kg": 3.82,
+    "grip_type": "two_handed",
+    "recoil_impulse_ns": 11.5,
+    "rpm": 240,
+    "grip_local_mj": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "forend_local_mj": [
+      0.295,
+      0.0,
+      0.055
+    ],
+    "stock_local_mj": [
+      -0.315,
+      0.0,
+      0.035
+    ],
+    "muzzle_local_mj": [
+      0.767,
+      0.0,
+      0.08
+    ],
+    "bounds_min_mj": [
+      -0.3181,
+      -0.042,
+      -0.0652
+    ],
+    "bounds_max_mj": [
+      0.767,
+      0.0438,
+      0.1355
+    ]
+  },
+  "cybr_2011": {
+    "stl": "cybr_2011.stl",
+    "source_glb": "cybr_2011_pistol/cybr_2011_game_lod0.glb",
+    "mass_kg": 1.12,
+    "grip_type": "one_handed",
+    "recoil_impulse_ns": 1.85,
+    "rpm": 420,
+    "grip_local_mj": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "forend_local_mj": [
+      0.008,
+      0.0,
+      -0.005
+    ],
+    "stock_local_mj": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "muzzle_local_mj": [
+      0.181,
+      0.0,
+      0.07
+    ],
+    "bounds_min_mj": [
+      -0.035,
+      -0.0186,
+      -0.0651
+    ],
+    "bounds_max_mj": [
+      0.181,
+      0.0186,
+      0.1082
+    ]
+  }
+}

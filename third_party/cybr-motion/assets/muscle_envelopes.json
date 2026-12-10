@@ -1,0 +1,243 @@
+{
+  "source_xml": "mujoco_model/humanoid_anatomy.xml",
+  "nu_muscles": 76,
+  "tau_act_s": 0.008,
+  "tau_deact_s": 0.025,
+  "hill_vmax_rad_s": 11.0,
+  "joints": {
+    "lumbar_ext": {
+      "tau_min": -102.16,
+      "tau_max": 185.0,
+      "raw_pos_p60": 252.0,
+      "raw_neg_p40": -102.16
+    },
+    "lumbar_bend": {
+      "tau_min": -185.0,
+      "tau_max": 185.0,
+      "raw_pos_p60": 273.65,
+      "raw_neg_p40": -273.9
+    },
+    "lumbar_rot": {
+      "tau_min": -60.43,
+      "tau_max": 55.0,
+      "raw_pos_p60": 52.29,
+      "raw_neg_p40": -60.43
+    },
+    "thorax_ext": {
+      "tau_min": -185.0,
+      "tau_max": 185.0,
+      "raw_pos_p60": 357.68,
+      "raw_neg_p40": -197.29
+    },
+    "thorax_bend": {
+      "tau_min": -185.0,
+      "tau_max": 185.0,
+      "raw_pos_p60": 286.81,
+      "raw_neg_p40": -287.59
+    },
+    "thorax_rot": {
+      "tau_min": -55.0,
+      "tau_max": 55.0,
+      "raw_pos_p60": 21.21,
+      "raw_neg_p40": -22.58
+    },
+    "neck_pitch": {
+      "tau_min": -38.0,
+      "tau_max": 38.0,
+      "raw_pos_p60": 48.09,
+      "raw_neg_p40": -46.55
+    },
+    "neck_roll": {
+      "tau_min": -37.67,
+      "tau_max": 37.67,
+      "raw_pos_p60": 37.67,
+      "raw_neg_p40": -37.67
+    },
+    "neck_yaw": {
+      "tau_min": -14.37,
+      "tau_max": 14.43,
+      "raw_pos_p60": 14.43,
+      "raw_neg_p40": -14.37
+    },
+    "head_pitch": {
+      "tau_min": -38.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 0.0,
+      "raw_neg_p40": -81.14
+    },
+    "head_yaw": {
+      "tau_min": -14.6,
+      "tau_max": 14.6,
+      "raw_pos_p60": 14.6,
+      "raw_neg_p40": -14.6
+    },
+    "shoulder_flex_l": {
+      "tau_min": -80.22,
+      "tau_max": 87.79,
+      "raw_pos_p60": 87.79,
+      "raw_neg_p40": -80.22
+    },
+    "shoulder_abd_l": {
+      "tau_min": -110.0,
+      "tau_max": 94.74,
+      "raw_pos_p60": 94.74,
+      "raw_neg_p40": -137.32
+    },
+    "shoulder_rot_l": {
+      "tau_min": -46.78,
+      "tau_max": 39.76,
+      "raw_pos_p60": 39.76,
+      "raw_neg_p40": -46.78
+    },
+    "elbow_flex_l": {
+      "tau_min": -66.81,
+      "tau_max": 32.0,
+      "raw_pos_p60": 21.08,
+      "raw_neg_p40": -66.81
+    },
+    "pronation_l": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 2.0,
+      "raw_neg_p40": -6.75
+    },
+    "wrist_flex_l": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 1.52,
+      "raw_neg_p40": -3.37
+    },
+    "wrist_dev_l": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 8.84,
+      "raw_neg_p40": -5.38
+    },
+    "shoulder_flex_r": {
+      "tau_min": -79.25,
+      "tau_max": 92.76,
+      "raw_pos_p60": 92.76,
+      "raw_neg_p40": -79.25
+    },
+    "shoulder_abd_r": {
+      "tau_min": -110.0,
+      "tau_max": 94.63,
+      "raw_pos_p60": 94.63,
+      "raw_neg_p40": -136.93
+    },
+    "shoulder_rot_r": {
+      "tau_min": -47.01,
+      "tau_max": 39.79,
+      "raw_pos_p60": 39.79,
+      "raw_neg_p40": -47.01
+    },
+    "elbow_flex_r": {
+      "tau_min": -65.24,
+      "tau_max": 32.0,
+      "raw_pos_p60": 20.91,
+      "raw_neg_p40": -65.24
+    },
+    "pronation_r": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 2.01,
+      "raw_neg_p40": -6.78
+    },
+    "wrist_flex_r": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 1.52,
+      "raw_neg_p40": -3.37
+    },
+    "wrist_dev_r": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 8.84,
+      "raw_neg_p40": -5.38
+    },
+    "hip_flex_l": {
+      "tau_min": -284.16,
+      "tau_max": 320.0,
+      "raw_pos_p60": 354.71,
+      "raw_neg_p40": -284.16
+    },
+    "hip_abd_l": {
+      "tau_min": -170.6,
+      "tau_max": 150.09,
+      "raw_pos_p60": 150.09,
+      "raw_neg_p40": -170.6
+    },
+    "hip_rot_l": {
+      "tau_min": -71.22,
+      "tau_max": 81.56,
+      "raw_pos_p60": 81.56,
+      "raw_neg_p40": -71.22
+    },
+    "knee_flex_l": {
+      "tau_min": -298.66,
+      "tau_max": 320.0,
+      "raw_pos_p60": 342.44,
+      "raw_neg_p40": -298.66
+    },
+    "ankle_flex_l": {
+      "tau_min": -109.19,
+      "tau_max": 260.0,
+      "raw_pos_p60": 307.78,
+      "raw_neg_p40": -109.19
+    },
+    "ankle_inv_l": {
+      "tau_min": -45.0,
+      "tau_max": 45.0,
+      "raw_pos_p60": 21.94,
+      "raw_neg_p40": -35.57
+    },
+    "toe_flex_l": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 2.34,
+      "raw_neg_p40": -3.22
+    },
+    "hip_flex_r": {
+      "tau_min": -284.16,
+      "tau_max": 320.0,
+      "raw_pos_p60": 356.05,
+      "raw_neg_p40": -284.16
+    },
+    "hip_abd_r": {
+      "tau_min": -171.59,
+      "tau_max": 150.17,
+      "raw_pos_p60": 150.17,
+      "raw_neg_p40": -171.59
+    },
+    "hip_rot_r": {
+      "tau_min": -71.52,
+      "tau_max": 81.36,
+      "raw_pos_p60": 81.36,
+      "raw_neg_p40": -71.52
+    },
+    "knee_flex_r": {
+      "tau_min": -296.96,
+      "tau_max": 320.0,
+      "raw_pos_p60": 336.8,
+      "raw_neg_p40": -296.96
+    },
+    "ankle_flex_r": {
+      "tau_min": -109.19,
+      "tau_max": 260.0,
+      "raw_pos_p60": 312.32,
+      "raw_neg_p40": -109.19
+    },
+    "ankle_inv_r": {
+      "tau_min": -45.0,
+      "tau_max": 45.0,
+      "raw_pos_p60": 21.94,
+      "raw_neg_p40": -35.54
+    },
+    "toe_flex_r": {
+      "tau_min": -14.0,
+      "tau_max": 14.0,
+      "raw_pos_p60": 2.34,
+      "raw_neg_p40": -3.22
+    }
+  }
+}

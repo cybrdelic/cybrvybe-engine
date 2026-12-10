@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cybr-motion"
+version = "0.2.0"
+requires-python = ">=3.11"
+description = "100% commercial-legal 76-muscle full-gravity humanoid active-ragdoll, parkour, weapons & skeletal retargeting engine"
+readme = "README.md"
+dependencies = [
+    "mujoco>=3.3.0,<4.0.0",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+render = ["imageio>=2.34", "imageio-ffmpeg>=0.5", "pillow>=10.0"]
+train = ["torch>=2.1"]
+
+[tool.setuptools]
+package-dir = {"" = "python", "cybr_motion.assets" = "assets"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["python"]
+include = ["cybr_motion*"]
+
+[tool.setuptools.package-data]
+"cybr_motion.assets" = [
+    "*.xml",
+    "*.npz",
+    "*.json",
+    "*.md",
+    "meshes/*.stl",
+    "weapons/*.stl",
+    "weapons/*.json",
+]

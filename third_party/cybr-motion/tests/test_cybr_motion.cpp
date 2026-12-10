@@ -1,0 +1,391 @@
+#include "cybr_motion/session.hpp"
+
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtx/quaternion.hpp>
+#include <vector>
+
+using namespace cybr::motion;
+
+#define REQUIRE(cond, msg)                                                                  \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "[FAIL] %s (line %d): %s\n", __func__, __LINE__, (msg));   \
+            std::exit(1);                                                                   \
+        }                                                                                   \
+    } while (0)
+
+static void testAbiAndAxes() {
+    static_assert(sizeof(RagdollShmPacket) == 852, "IPC packet must be 852 bytes");
+    glm::vec3 pYUp(1.25f, 0.94f, -3.50f);
+    glm::vec3 pMj = yUpToMjPos(pYUp);
+    float raw[3] = {pMj.x, pMj.y, pMj.z};
+    glm::vec3 back = mjToYUpPos(raw);
+    REQUIRE(glm::length(back - pYUp) < 1e-5f, "Axis round-trip mismatch");
+
+    // Verify yaw = -pi/2 maps MuJoCo +X forward to Y-up -X (-Z_rot -> -Y_rot)
+    float yaw = -glm::half_pi<float>();
+    float qMj[4] = {std::cos(0.5f * yaw), 0.0f, 0.0f, std::sin(0.5f * yaw)};
+    glm::quat qYUp = mjToYUpQuat(qMj);
+    glm::vec3 fwd = qYUp * glm::vec3(0.0f, 0.0f, 1.0f);
+    REQUIRE(std::abs(fwd.x + 1.0f) < 1e-4f && std::abs(fwd.z) < 1e-4f, "Yaw -pi/2 should face -X in Y-up");
+    std::printf("[PASS] testAbiAndAxes (852 B packet + axis round-trip)\n");
+}
+
+static void testTwoBoneFootLockIK() {
+    glm::vec3 hip(0.10f, 0.96f, 0.0f);
+    glm::vec3 knee(0.10f, 0.52f, 0.06f);
+    glm::vec3 ankle(0.10f, 0.085f, 0.0f);
+
+    // 1. Uneven step: raise foot target by +11 cm
+    glm::vec3 target(0.10f, 0.195f, 0.0f);
+    glm::quat qUp, qLo;
+    HumanoidRetargeter::solveTwoBoneLimbIK(hip, knee, ankle, target, 1.0f, qUp, qLo);
+    glm::vec3 newKnee  = hip + qUp * (knee - hip);
+    glm::vec3 newAnkle = newKnee + qLo * (ankle - knee);
+    float err = glm::length(newAnkle - target);
+    REQUIRE(err < 1e-4f, "2-bone IK must reach raised step target to < 0.1 mm");
+    REQUIRE(newKnee.z > hip.z, "Knee must bend naturally forward (+Z), never backward!");
+
+    // 2. Out-of-reach stretch guard: must stay finite and smoothly clamped
+    glm::vec3 farTarget(0.10f, -0.50f, 0.0f);
+    HumanoidRetargeter::solveTwoBoneLimbIK(hip, knee, ankle, farTarget, 1.0f, qUp, qLo);
+    glm::vec3 stretched = hip + qUp * (knee - hip) + qLo * (ankle - knee);
+    REQUIRE(std::isfinite(stretched.x) && std::isfinite(stretched.y) && std::isfinite(stretched.z),
+            "Out-of-reach IK must remain finite");
+    std::printf("[PASS] testTwoBoneFootLockIK (err=%.6f m, kneeZ=%.3f m)\n", err, newKnee.z);
+}
+
+static std::vector<SkeletonJointDesc> buildTestAPoseSkeleton() {
+    std::vector<SkeletonJointDesc> j;
+    auto add = [&](const char* name, int32_t parent, glm::vec3 t, glm::quat r = glm::quat(1, 0, 0, 0)) {
+        SkeletonJointDesc d{};
+        d.name = name;
+        d.parentIndex = parent;
+        d.bindTranslation = t;
+        d.bindRotation = r;
+        d.bindScale = glm::vec3(1.0f);
+        j.push_back(d);
+        return static_cast<int32_t>(j.size() - 1);
+    };
+    int32_t hips   = add("Hips", -1, {0.0f, 0.996f, 0.0f});
+    int32_t spine  = add("Spine", hips, {0.0f, 0.12f, 0.0f});
+    int32_t spine1 = add("Spine1", spine, {0.0f, 0.14f, 0.0f});
+    int32_t spine2 = add("Spine2", spine1, {0.0f, 0.15f, 0.0f});
+    int32_t neck   = add("Neck", spine2, {0.0f, 0.16f, 0.0f});
+    add("Head", neck, {0.0f, 0.11f, 0.0f});
+
+    int32_t lClav = add("LeftShoulder", spine2, {0.06f, 0.12f, 0.0f});
+    int32_t lArm  = add("LeftArm", lClav, {0.11f, 0.0f, 0.0f});
+    int32_t lFore = add("LeftForeArm", lArm, {0.18f, -0.22f, 0.0f});
+    add("LeftHand", lFore, {0.17f, -0.19f, 0.0f});
+
+    int32_t rClav = add("RightShoulder", spine2, {-0.06f, 0.12f, 0.0f});
+    int32_t rArm  = add("RightArm", rClav, {-0.11f, 0.0f, 0.0f});
+    int32_t rFore = add("RightForeArm", rArm, {-0.18f, -0.22f, 0.0f});
+    add("RightHand", rFore, {-0.17f, -0.19f, 0.0f});
+
+    int32_t lUp = add("LeftUpLeg", hips, {0.10f, -0.05f, 0.0f});
+    int32_t lLg = add("LeftLeg", lUp, {0.0f, -0.44f, 0.0f});
+    int32_t lFt = add("LeftFoot", lLg, {0.0f, -0.42f, 0.0f});
+    add("LeftToeBase", lFt, {0.0f, -0.06f, 0.14f});
+
+    int32_t rUp = add("RightUpLeg", hips, {-0.10f, -0.05f, 0.0f});
+    int32_t rLg = add("RightLeg", rUp, {0.0f, -0.44f, 0.0f});
+    int32_t rFt = add("RightFoot", rLg, {0.0f, -0.42f, 0.0f});
+    add("RightToeBase", rFt, {0.0f, -0.06f, 0.14f});
+    return j;
+}
+
+struct BackendBenchResult {
+    double startupMs = 0.0;
+    double avgStepMs = 0.0;
+    double simFps    = 0.0;
+    float  walkSpd   = 0.0f;
+    float  meanGrfN  = 0.0f;
+    double meanExtFz = 0.0;
+};
+
+static BackendBenchResult runFullBackendSuite(BackendMode mode, const char* tag) {
+    MotionSession session;
+    auto skel = buildTestAPoseSkeleton();
+    session.bindSkeleton("test_vitruvian", skel);
+    REQUIRE(session.isSkeletonBound(), "Retargeter should bind test skeleton");
+    REQUIRE(session.mappedBodyCount() == 19, "All 19 MuJoCo bodies should map cleanly");
+    REQUIRE(std::abs(session.hipsLegScale() - (0.996f / 0.9475f)) < 1e-3f, "Leg scale mismatch");
+
+    glm::vec3 spawnPos(5.2f, 0.0f, 0.0f);
+    float spawnYaw = -glm::half_pi<float>();
+    WorkerLaunchConfig cfg{};
+    cfg.backendMode = mode;
+
+    const auto tStart0 = std::chrono::steady_clock::now();
+    REQUIRE(session.start(spawnPos, spawnYaw, cfg), ("Failed to start " + std::string(tag) + ": " + session.lastError()).c_str());
+    const auto tStart1 = std::chrono::steady_clock::now();
+    const double startupMs = std::chrono::duration<double, std::milli>(tStart1 - tStart0).count();
+    REQUIRE(session.activeBackend() == mode, "Active backend mode mismatch");
+
+    StaticRaycastFn flatWorld = [](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> RayHit {
+        RayHit h{};
+        if (dir.y < -0.5f && origin.y >= 0.0f && origin.y <= maxDist) {
+            h.hit = true;
+            h.distance = origin.y / (-dir.y);
+            h.point = glm::vec3(origin.x, 0.0f, origin.z);
+            h.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+        }
+        return h;
+    };
+
+    RetargetedPose outPose{};
+    MotionCommand cmd{};
+    cmd.forwardSpeedMps = 1.55f;
+    cmd.enableLookAt = true;
+    cmd.lookDirWorld = glm::normalize(glm::vec3(-0.92f, 0.08f, 0.38f));
+
+    // Benchmark 150 fixed 50Hz simulation steps (60 walk + 45 strafe + 45 backpedal)
+    double totalStepMs = 0.0;
+    double grfSum = 0.0, extFzSum = 0.0;
+    int stepCount = 0;
+
+    auto runStep = [&](const MotionCommand& c) {
+        const auto ts0 = std::chrono::steady_clock::now();
+        REQUIRE(session.update(0.02f, c, flatWorld, outPose), "Backend step failed");
+        const auto ts1 = std::chrono::steady_clock::now();
+        totalStepMs += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+        grfSum      += session.telemetry().totalGrfN;
+        extFzSum    += session.lastExtFzN();
+        ++stepCount;
+    };
+
+    double walkSpdSum = 0.0;
+    int walkSpdCnt = 0;
+    for (int f = 0; f < 100; ++f) {
+        runStep(cmd);
+        if (f >= 60) {
+            walkSpdSum += session.telemetry().speed;
+            ++walkSpdCnt;
+        }
+    }
+    const auto telWalk = session.telemetry();
+    const float steadyWalkSpd = static_cast<float>(walkSpdSum / std::max(walkSpdCnt, 1));
+    REQUIRE(telWalk.connected, "Telemetry must report connected");
+    REQUIRE(steadyWalkSpd > 1.0f, "Expected live steady-state walking speed > 1.0 m/s");
+    REQUIRE(grfSum / stepCount > 450.0, "Expected real full-gravity foot GRF (>450 N)");
+    REQUIRE(telWalk.fractureCount == 0, "Expected zero fractures during walk");
+    REQUIRE(outPose.pelvisWorld.x < 4.0f, "Character should advance along -X down aisle");
+    REQUIRE(outPose.joints.size() == skel.size(), "Retargeted joint count mismatch");
+    if (mode == BackendMode::NativeCpp) {
+        REQUIRE((extFzSum / stepCount) < 5.0, "Native C++ backend must hold True Full Gravity (ext_Fz ~ 0 N)");
+    }
+
+    float zBeforeStrafe = outPose.pelvisWorld.z;
+    cmd.forwardSpeedMps = 0.0f;
+    cmd.lateralSpeedMps = 1.25f;
+    for (int f = 0; f < 75; ++f) runStep(cmd);
+    REQUIRE(std::abs(outPose.pelvisWorld.z - zBeforeStrafe) > 0.45f, "Expected real lateral strafe displacement");
+    REQUIRE(session.telemetry().fractureCount == 0, "Expected zero fractures during strafe");
+
+    float xBeforeBack = outPose.pelvisWorld.x;
+    cmd.forwardSpeedMps = -1.15f;
+    cmd.lateralSpeedMps = 0.0f;
+    for (int f = 0; f < 75; ++f) runStep(cmd);
+    REQUIRE(outPose.pelvisWorld.x > xBeforeBack + 0.40f, "Expected real backward backpedal displacement");
+    REQUIRE(session.telemetry().fractureCount == 0, "Expected zero fractures during backpedal");
+
+    // Test projectile KO impact
+    ProjectileSphere orb{};
+    orb.position = session.latestBodyPose().pos[static_cast<int>(BodyId::Thorax)] + glm::vec3(0.15f, 0.0f, 0.0f);
+    orb.velocity = glm::vec3(-12.0f, 0.0f, 0.0f);
+    orb.radius = 0.21f;
+    orb.massKg = 2.4f;
+    ProjectileImpact hit = session.testProjectileImpact(orb);
+    REQUIRE(hit.hit && hit.impulseN >= 380.0f && hit.triggersKo, "Heavy orb should trigger KO impact");
+
+    cmd.forwardSpeedMps = 0.0f;
+    for (int f = 0; f < 4; ++f) {
+        REQUIRE(session.update(0.02f, cmd, flatWorld, outPose), "Post-impact step failed");
+    }
+    REQUIRE(session.telemetry().isKo, "Expected active ragdoll KO state after heavy orb hit");
+
+    BackendBenchResult res{};
+    res.startupMs = startupMs;
+    res.avgStepMs = totalStepMs / static_cast<double>(stepCount);
+    res.simFps    = 1000.0 / std::max(res.avgStepMs, 1e-6);
+    res.walkSpd   = telWalk.speed;
+    res.meanGrfN  = static_cast<float>(grfSum / stepCount);
+    res.meanExtFz = extFzSum / stepCount;
+
+    std::printf(
+        "[PASS] %s (mj=%d, startup=%.1f ms, step=%.3f ms/50Hz-frame [%.0f sim FPS], walk=%.2f m/s, meanGRF=%.0f N, extFz=%.2f N, orbKO=%.0f N)\n",
+        tag, session.mujocoVersion(), res.startupMs, res.avgStepMs, res.simFps,
+        res.walkSpd, res.meanGrfN, res.meanExtFz, hit.impulseN);
+    session.shutdown();
+    return res;
+}
+
+static void testScaledSkeletonAndRetargeterFixes() {
+    // 1. Test 0.01 cm-to-m Mixamo/FBX Armature root scale compensation!
+    auto skel = buildTestAPoseSkeleton();
+    std::vector<SkeletonJointDesc> scaled;
+    SkeletonJointDesc arm{};
+    arm.name = "Armature";
+    arm.parentIndex = -1;
+    arm.bindTranslation = glm::vec3(0.0f);
+    arm.bindRotation = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    arm.bindScale = glm::vec3(0.01f); // Mixamo/FBX 100x centimeter scale!
+    scaled.push_back(arm);
+    for (auto d : skel) {
+        d.parentIndex = (d.parentIndex < 0) ? 0 : (d.parentIndex + 1);
+        d.bindTranslation *= 100.0f; // centimeter local translations
+        scaled.push_back(d);
+    }
+
+    HumanoidRetargeter ret;
+    ret.bindSkeleton("mixamo_cm", scaled);
+    REQUIRE(ret.isBound(), "0.01-scaled Mixamo skeleton should bind cleanly");
+    REQUIRE(std::abs(ret.hipsLegScale() - (0.996f / 0.9475f)) < 1e-2f, "Scaled leg ratio must remain ~1.05");
+
+    BodyPoseSnapshot snap{};
+    snap.valid = true;
+    snap.floorY = 0.0f;
+    snap.leftGroundY = 0.0f;
+    snap.rightGroundY = 0.0f;
+    for (int i = 0; i < kNumBodies; ++i) {
+        snap.pos[i] = glm::vec3(0.0f, 0.95f, 0.0f);
+        snap.rot[i] = glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+    }
+    Telemetry tel{};
+    tel.connected = true;
+    tel.balanceIntegrity = 1.0f;
+    tel.leftFootGrfN = 370.0f;
+    tel.rightFootGrfN = 370.0f;
+    tel.totalGrfN = 740.0f;
+    MotionCommand cmd{};
+    cmd.enableLookAt = true;
+    cmd.lookDirWorld = glm::normalize(glm::vec3(0.4f, 0.05f, 0.9f));
+    RetargetConfig cfg{};
+    RetargetedPose out{};
+    REQUIRE(ret.retarget(snap, tel, cmd, cfg, out, 0.02f), "Retarget on 0.01-scaled skeleton failed");
+    // Hips localTranslation.y in cm-space must be ~95 cm (NOT 0.95 cm!)
+    REQUIRE(out.joints[1].localTranslation.y > 70.0f && out.joints[1].localTranslation.y < 130.0f,
+            "0.01-scaled skeleton Hips localTranslation.y must be divided by parent scale (~95 cm)");
+
+    // 2. Verify frame-rate-independent smoothing (1x 20ms step ~= 4x 5ms steps)
+    HumanoidRetargeter r60, r240;
+    r60.bindSkeleton("s1", skel);
+    r240.bindSkeleton("s2", skel);
+    RetargetedPose p60{}, p240{};
+    r60.retarget(snap, tel, cmd, cfg, p60, 0.02f);
+    for (int k = 0; k < 4; ++k) r240.retarget(snap, tel, cmd, cfg, p240, 0.005f);
+    float headDot = std::abs(glm::dot(p60.joints[5].localRotation, p240.joints[5].localRotation));
+    REQUIRE(headDot > 0.9995f, "Head Look-At smoothing must be frame-rate independent (dt-invariant)");
+    std::printf("[PASS] testScaledSkeletonAndRetargeterFixes (0.01-scale hipsY=%.1f cm, dt-invariant dot=%.6f)\n",
+                out.joints[1].localTranslation.y, headDot);
+}
+
+static void testNativeCppParityAndRobustness() {
+    MotionSession session;
+    auto skel = buildTestAPoseSkeleton();
+    session.bindSkeleton("parity_rig", skel);
+    WorkerLaunchConfig cfg{};
+    cfg.backendMode = BackendMode::NativeCpp;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(session.start(glm::vec3(0.0f), 0.0f, cfg), ("NativeCpp start failed: " + session.lastError()).c_str());
+    const double bootMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    // Pre-baked FK LUT + baked muscle lengthrange must eliminate the old 1,502 ms startup freeze!
+    REQUIRE(bootMs < 500.0, "NativeCpp startup with pre-baked FK LUT should be < 500 ms");
+
+    TerrainSample flat{};
+    flat.floorNormal = glm::vec3(0.0f, 1.0f, 0.0f);
+    RetargetedPose out{};
+
+    // 1. NaN / Inf command safety!
+    MotionCommand nanCmd{};
+    nanCmd.forwardSpeedMps = std::numeric_limits<float>::quiet_NaN();
+    nanCmd.lateralSpeedMps = std::numeric_limits<float>::infinity();
+    nanCmd.yawRateRadSec   = -std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(session.updateWithTerrain(0.02f, nanCmd, flat, out), "NaN command must not fail step");
+    REQUIRE(std::isfinite(out.pelvisWorld.x) && std::isfinite(out.pelvisWorld.y) && std::isfinite(out.pelvisWorld.z),
+            "NaN input must never poison simulation state");
+
+    // 2. Multi-height per-foot stair stance (left foot +17 cm higher than right foot!)
+    TerrainSample stairTs = flat;
+    stairTs.groundY    = 0.085f;
+    stairTs.leftFootY  = 0.17f;
+    stairTs.rightFootY = 0.00f;
+    stairTs.aheadNearY = 0.34f;
+    stairTs.aheadFarY  = 0.51f;
+    MotionCommand stairCmd{};
+    stairCmd.forwardSpeedMps = 1.40f;
+    for (int k = 0; k < 25; ++k) {
+        REQUIRE(session.updateWithTerrain(0.02f, stairCmd, stairTs, out), "Multi-foot stair step failed");
+    }
+    REQUIRE(session.telemetry().fractureCount == 0 && !session.telemetry().isKo, "Multi-foot stair stance must stay upright & unfractured");
+
+    // 3. C++20 Native Weapons + Parkour + 19-body Capsule Shin Hit + KO Weapon Drop!
+    session.resetPose(glm::vec3(0.0f), 0.0f);
+    MotionCommand wpCmd{};
+    wpCmd.forwardSpeedMps = 0.8f;
+    wpCmd.weapon.weaponType = WeaponType::Carbine;
+    wpCmd.weapon.stance     = WeaponStance::Ads;
+    wpCmd.weapon.fire       = true;
+    for (int k = 0; k < 25; ++k) {
+        REQUIRE(session.updateWithTerrain(0.02f, wpCmd, flat, out), "NativeCpp weapon step failed");
+    }
+    REQUIRE(session.telemetry().weaponShotsFired >= 3, "NativeCpp Carbine must fire ballistic bursts");
+    const int savedShots = session.telemetry().weaponShotsFired;
+    const float savedMusShare = session.telemetry().muscleTorqueShare;
+    REQUIRE(savedMusShare > 0.25f, "Telemetry must report live 76-muscle torque share");
+
+    // Capsule hit on LShin (missed by old 7-sphere hit test!)
+    ProjectileSphere shinOrb{};
+    shinOrb.position = session.latestBodyPose().pos[static_cast<int>(BodyId::LShin)] + glm::vec3(0.08f, 0.0f, 0.0f);
+    shinOrb.velocity = glm::vec3(-12.0f, 0.0f, 0.0f);
+    shinOrb.radius   = 0.15f;
+    shinOrb.massKg   = 2.4f;
+    ProjectileImpact shinHit = session.testProjectileImpact(shinOrb);
+    REQUIRE(shinHit.hit && shinHit.triggersKo, "19-body capsule solver must detect shin hits!");
+    wpCmd.weapon.fire = false;
+    for (int k = 0; k < 4; ++k) REQUIRE(session.updateWithTerrain(0.02f, wpCmd, flat, out), "Post-KO step failed");
+    REQUIRE(session.telemetry().isKo && session.telemetry().weaponDropped, "KO knockdown must drop equipped weapon in NativeCpp");
+
+    // 4. Phase 2 Zero-Root-Force (0.0 N / 0.0 Nm) Strict-CC0 Neural Policy in Pure C++20!
+    session.resetPose(glm::vec3(0.0f), 0.0f);
+    MotionCommand zrCmd{};
+    zrCmd.forwardSpeedMps   = 1.55f;
+    zrCmd.useZeroRootPolicy = true;
+    zrCmd.allowKo           = false;
+    for (int k = 0; k < 75; ++k) {
+        REQUIRE(session.updateWithTerrain(0.02f, zrCmd, flat, out), "Zero-root RL step failed");
+    }
+    if (session.telemetry().phaseLabel.find("ZERO-ROOT") != std::string::npos) {
+        REQUIRE(out.pelvisWorld.y > 0.65f, "Zero-root CC0 RL policy must stay upright in pure C++20");
+        REQUIRE(session.telemetry().fractureCount == 0, "Zero-root CC0 RL policy must have 0 fractures");
+        std::printf("[PASS] Phase 2 NativeCpp Zero-Root CC0 RL (0.0 N / 0.0 Nm): pelvisY=%.2f m, spd=%.2f m/s, musShare=%.1f%%, frac=%d\n",
+                    out.pelvisWorld.y, session.telemetry().speed, 100.0f * session.telemetry().muscleTorqueShare, session.telemetry().fractureCount);
+    }
+
+    std::printf("[PASS] testNativeCppParityAndRobustness (boot=%.1f ms, NaN=safe, multiFootStair=OK, shots=%d, musShare=%.1f%%, shinCapKO=OK, wpDrop=OK)\n",
+                bootMs, savedShots, 100.0f * session.telemetry().muscleTorqueShare);
+    session.shutdown();
+}
+
+int main() {
+    testAbiAndAxes();
+    testTwoBoneFootLockIK();
+    testScaledSkeletonAndRetargeterFixes();
+    testNativeCppParityAndRobustness();
+    const auto nativeRes = runFullBackendSuite(BackendMode::NativeCpp, "NativeCpp (Zero-Python MuJoCo 3.3.7)");
+    const auto ipcRes    = runFullBackendSuite(BackendMode::PythonIpc, "PythonIpc (Win32 Shm Worker)");
+    std::printf(
+        "=== BENCHMARK SUMMARY: NativeCpp vs PythonIpc -> Startup %.1fx faster (%.1f ms vs %.1f ms), Step %.1fx faster (%.3f ms vs %.3f ms) ===\n",
+        ipcRes.startupMs / std::max(nativeRes.startupMs, 0.1), nativeRes.startupMs, ipcRes.startupMs,
+        ipcRes.avgStepMs / std::max(nativeRes.avgStepMs, 1e-4), nativeRes.avgStepMs, ipcRes.avgStepMs);
+    std::printf("=== ALL CYBR MOTION C++ TESTS PASSED ===\n");
+    return 0;
+}
