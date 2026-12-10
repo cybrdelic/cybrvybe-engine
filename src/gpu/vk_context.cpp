@@ -25,7 +25,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugCallback(
     return VK_FALSE;
 }
 
-bool VkContext::init(GLFWwindow* window, bool headless) {
+bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
     m_headless = headless;
     VkResult vr = volkInitialize();
     if (vr != VK_SUCCESS) {
@@ -34,9 +34,9 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     }
 
     VkApplicationInfo appInfo{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-    appInfo.pApplicationName = "Aether Engine";
+    appInfo.pApplicationName = "CYBRVYBE Engine";
     appInfo.applicationVersion = VK_MAKE_VERSION(0, 1, 0);
-    appInfo.pEngineName = "Aether";
+    appInfo.pEngineName = "CYBRVYBE";
     appInfo.engineVersion = VK_MAKE_VERSION(0, 1, 0);
     appInfo.apiVersion = VK_API_VERSION_1_3;
 
@@ -90,7 +90,7 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
 #endif
 
     // Append optional NVIDIA NGX / DLSS required instance extensions if supported
-    std::vector<std::string> ngxInstExtStorage = DlssContext::queryRequiredInstanceExtensions();
+    std::vector<std::string> ngxInstExtStorage = enableDlss ? DlssContext::queryRequiredInstanceExtensions() : std::vector<std::string>{};
     if (!ngxInstExtStorage.empty()) {
         uint32_t extCount = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &extCount, nullptr);
@@ -216,9 +216,10 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
         return false;
     };
 
-    // Query AS + optional Ada Hardware Opacity Micromap + VK_KHR_ray_tracing_pipeline properties
+    // Query AS + optional Ada Hardware Opacity Micromap + VK_KHR_ray_tracing_pipeline + VK_NV_low_latency2 properties
     const bool hasOmmExt = hasChosenDevExt(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
     const bool hasRtPipeExt = hasChosenDevExt(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    const bool hasLowLatency2Ext = !headless && hasChosenDevExt(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 
     VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT};
     VkPhysicalDeviceRayTracingPipelinePropertiesKHR rtPipeProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR};
@@ -232,6 +233,12 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     }
     vkGetPhysicalDeviceProperties2(m_physicalDevice, &props2);
     m_minScratchAlignment = std::max(128u, asProps.minAccelerationStructureScratchOffsetAlignment);
+    {
+        const u32 maxSamplerLim = std::min(
+            props2.properties.limits.maxPerStageDescriptorSampledImages,
+            props2.properties.limits.maxDescriptorSetSampledImages);
+        m_maxBindlessTextures = std::clamp(maxSamplerLim > 128u ? (maxSamplerLim - 128u) : 512u, 512u, 4096u);
+    }
 
     // Check optional Hardware Opacity Micromap + RT Pipeline feature support
     VkPhysicalDeviceOpacityMicromapFeaturesEXT ommFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_FEATURES_EXT};
@@ -262,6 +269,65 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
         }
     }
 
+    // Append optional NVIDIA NGX / DLSS required device extensions if supported by the chosen GPU
+    std::vector<const char*> deviceExts = {
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
+        VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
+    };
+    if (!headless) {
+        deviceExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }
+    if (m_supportsOpacityMicromap) {
+        deviceExts.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
+    }
+    if (m_supportsRayTracingPipeline) {
+        deviceExts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+    }
+    if (hasLowLatency2Ext) {
+        deviceExts.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
+    }
+
+    std::vector<std::string> ngxDevExtStorage = enableDlss ? DlssContext::queryRequiredDeviceExtensions(m_instance, m_physicalDevice) : std::vector<std::string>{};
+    if (!ngxDevExtStorage.empty()) {
+        for (const auto& req : ngxDevExtStorage) {
+            bool already = false;
+            for (const char* e : deviceExts) {
+                if (std::strcmp(e, req.c_str()) == 0) { already = true; break; }
+            }
+            if (already) continue;
+            if (hasChosenDevExt(req.c_str())) {
+                deviceExts.push_back(req.c_str());
+            }
+        }
+    }
+
+    auto hasEnabledDevExt = [&](const char* name) {
+        for (const char* e : deviceExts) {
+            if (std::strcmp(e, name) == 0) return true;
+        }
+        return false;
+    };
+
+    // Query supported Vulkan 1.1 / 1.2 / NGX extension features so NGX-requested extensions have matching feature structs enabled
+    VkPhysicalDeviceVulkan11Features availVk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features availVk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 availFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+#ifdef VK_NV_OPTICAL_FLOW_EXTENSION_NAME
+    const bool enableOpticalFlowExt = hasEnabledDevExt(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
+    VkPhysicalDeviceOpticalFlowFeaturesNV availOptFlow{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV};
+    VkPhysicalDeviceOpticalFlowFeaturesNV optFlowFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPTICAL_FLOW_FEATURES_NV};
+#endif
+    {
+        void** tail = &availFeat2.pNext;
+        *tail = &availVk11; tail = &availVk11.pNext;
+        *tail = &availVk12; tail = &availVk12.pNext;
+#ifdef VK_NV_OPTICAL_FLOW_EXTENSION_NAME
+        if (enableOpticalFlowExt) { *tail = &availOptFlow; tail = &availOptFlow.pNext; }
+#endif
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &availFeat2);
+    }
+
     // Feature chain
     VkPhysicalDeviceRayQueryFeaturesKHR rayQueryFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
     rayQueryFeat.rayQuery = VK_TRUE;
@@ -269,6 +335,12 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
         void** tail = &rayQueryFeat.pNext;
         if (m_supportsOpacityMicromap) { *tail = &ommFeat; tail = &ommFeat.pNext; }
         if (m_supportsRayTracingPipeline) { *tail = &rtPipeFeat; tail = &rtPipeFeat.pNext; }
+#ifdef VK_NV_OPTICAL_FLOW_EXTENSION_NAME
+        if (enableOpticalFlowExt && availOptFlow.opticalFlow == VK_TRUE) {
+            optFlowFeat.opticalFlow = VK_TRUE;
+            *tail = &optFlowFeat; tail = &optFlowFeat.pNext;
+        }
+#endif
     }
 
     VkPhysicalDeviceAccelerationStructureFeaturesKHR asFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
@@ -288,53 +360,32 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     vk12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     vk12.descriptorBindingPartiallyBound = VK_TRUE;
     vk12.hostQueryReset = VK_TRUE;
+    vk12.timelineSemaphore = VK_TRUE;
+    vk12.shaderFloat16 = availVk12.shaderFloat16;
+    vk12.shaderInt8 = availVk12.shaderInt8;
+    vk12.storageBuffer8BitAccess = availVk12.storageBuffer8BitAccess;
+    vk12.uniformAndStorageBuffer8BitAccess = availVk12.uniformAndStorageBuffer8BitAccess;
+    vk12.shaderBufferInt64Atomics = availVk12.shaderBufferInt64Atomics;
     vk12.pNext = &vk13;
 
-    VkPhysicalDeviceFeatures availFeatures{};
-    vkGetPhysicalDeviceFeatures(m_physicalDevice, &availFeatures);
-    m_supportsBC = (availFeatures.textureCompressionBC == VK_TRUE);
+    VkPhysicalDeviceVulkan11Features vk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    vk11.storageBuffer16BitAccess = availVk11.storageBuffer16BitAccess;
+    vk11.uniformAndStorageBuffer16BitAccess = availVk11.uniformAndStorageBuffer16BitAccess;
+    vk11.pNext = &vk12;
+
+    m_supportsBC = (availFeat2.features.textureCompressionBC == VK_TRUE);
 
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feat2.features.shaderInt64 = VK_TRUE;
     feat2.features.samplerAnisotropy = VK_TRUE;
     feat2.features.textureCompressionBC = m_supportsBC ? VK_TRUE : VK_FALSE;
-    feat2.pNext = &vk12;
+    feat2.pNext = &vk11;
 
     f32 queuePriority = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = m_graphicsFamily;
     qci.queueCount = 1;
     qci.pQueuePriorities = &queuePriority;
-
-    std::vector<const char*> deviceExts = {
-        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-        VK_KHR_RAY_QUERY_EXTENSION_NAME,
-        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME
-    };
-    if (!headless) {
-        deviceExts.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
-    }
-    if (m_supportsOpacityMicromap) {
-        deviceExts.push_back(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
-    }
-    if (m_supportsRayTracingPipeline) {
-        deviceExts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
-    }
-
-    // Append optional NVIDIA NGX / DLSS required device extensions if supported by the chosen GPU
-    std::vector<std::string> ngxDevExtStorage = DlssContext::queryRequiredDeviceExtensions(m_instance, m_physicalDevice);
-    if (!ngxDevExtStorage.empty()) {
-        for (const auto& req : ngxDevExtStorage) {
-            bool already = false;
-            for (const char* e : deviceExts) {
-                if (std::strcmp(e, req.c_str()) == 0) { already = true; break; }
-            }
-            if (already) continue;
-            if (hasChosenDevExt(req.c_str())) {
-                deviceExts.push_back(req.c_str());
-            }
-        }
-    }
 
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &feat2;
@@ -357,6 +408,10 @@ bool VkContext::init(GLFWwindow* window, bool headless) {
     if (m_supportsRayTracingPipeline) {
         AETHER_INFO("Vulkan", "Hardware RT Pipeline (VK_KHR_ray_tracing_pipeline) enabled (handle=%u align=%u base=%u)",
             m_rtShaderGroupHandleSize, m_rtShaderGroupHandleAlignment, m_rtShaderGroupBaseAlignment);
+    }
+    if (hasLowLatency2Ext && vkSetLatencySleepModeNV && vkLatencySleepNV && vkSetLatencyMarkerNV) {
+        m_supportsLowLatency2 = true;
+        AETHER_INFO("Vulkan", "NVIDIA Reflex Low Latency (VK_NV_low_latency2) enabled");
     }
     vkGetDeviceQueue(m_device, m_graphicsFamily, 0, &m_graphicsQueue);
 

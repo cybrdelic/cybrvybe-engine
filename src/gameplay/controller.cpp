@@ -133,6 +133,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
     }
     if (clearProjectilesRequested) {
         clearProjectilesRequested = false;
+        physics.grabbedEntity = INVALID_ENTITY;
         scene.clearDynamicProjectiles();
         actions.sceneMutated = true;
     }

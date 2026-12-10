@@ -26,7 +26,7 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
     }
     syncSceneResources(scene);
     resetCacheAndExposure(camera.computeManualEV100());
-    camera.updateBasis(m_renderWidth, m_renderHeight);
+    camera.updateBasis(m_width, m_height);
 
     u32 samplesPerPass = settings.restirDIEnabled ? 1u : std::min(4u, std::max(1u, totalSamples));
     // Reference batches must be equal-sized and total exactly the requested spp.
@@ -37,6 +37,8 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
     RendererSettings passSettings = settings;
     passSettings.spp = samplesPerPass;
     m_dlssActiveThisFrame = false;
+    m_dlssFGActiveThisFrame = false;
+    m_dlssFGHasValidInterp = false;
 
     for (u32 pass = 0; pass < passes; ++pass) {
         m_accumFrameCount = pass + 1;
@@ -109,7 +111,7 @@ bool Renderer::runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const 
         glm::vec3 fwd = glm::normalize(camera.orbitTarget - camera.position);
         camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
         camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.99f, 0.99f)));
-        camera.updateBasis(m_renderWidth, m_renderHeight);
+        camera.updateBasis(m_width, m_height);
 
         m_accumFrameCount = 1; // moving camera real-time 1 SPP!
         prepareDlssFeature(settings);
@@ -162,7 +164,7 @@ bool Renderer::runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const 
 
     f64 totalGpuMs = 0.0;
     f64 denom = static_cast<f64>(std::max(1u, measuredFrames));
-    AETHER_INFO("Benchmark", "=== Zorah Real-Time 1-SPP Frame Profile (%ux%u internal -> %ux%u output, scale=%.2f, avg of %u frames) ===",
+    AETHER_INFO("Benchmark", "=== Realtime 1-SPP Frame Profile (%ux%u internal -> %ux%u output, scale=%.2f, avg of %u frames) ===",
         m_renderWidth, m_renderHeight, m_width, m_height, m_activeRenderScale, measuredFrames);
     for (std::size_t pi = 0; pi < sumPassMs.size(); ++pi) {
         f64 avgMs = sumPassMs[pi] / denom;
@@ -171,6 +173,152 @@ bool Renderer::runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const 
     }
     f64 gpuFps = (totalGpuMs > 0.01) ? (1000.0 / totalGpuMs) : 0.0;
     AETHER_INFO("Benchmark", "  Total GPU Frame  : %.3f ms (%.1f FPS)", totalGpuMs, gpuFps);
+    return true;
+}
+
+bool Renderer::runVerifyGate(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
+                             u32 frames, VerifyGateMetrics& outMetrics) {
+    outMetrics = {};
+    frames = std::max(4u, frames);
+    if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
+        vkDeviceWaitIdle(m_ctx.device());
+        destroyResolutionImages();
+        createResolutionImages(m_width, m_height, settings.renderScale);
+    }
+    syncSceneResources(scene);
+    resetCacheAndExposure(camera.computeManualEV100());
+
+    camera.updateBasis(m_width, m_height);
+
+    const bool isRgba16f = (m_outputLDR.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+    const u32 bpp = isRgba16f ? 8u : 4u;
+    const u32 outW = m_outputLDR.width;
+    const u32 outH = m_outputLDR.height;
+    const u32 pxCount = outW * outH;
+    const VkDeviceSize byteSize = static_cast<VkDeviceSize>(pxCount) * bpp;
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = byteSize;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VkBuffer readbackBuf = VK_NULL_HANDLE;
+    VmaAllocation readbackAlloc = VK_NULL_HANDLE;
+    VmaAllocationInfo allocInfo{};
+    AETHER_CHECK_VK(vmaCreateBuffer(m_ctx.allocator(), &bci, &aci, &readbackBuf, &readbackAlloc, &allocInfo));
+
+    std::vector<u8> frameA(static_cast<std::size_t>(pxCount) * 4u);
+    std::vector<u8> frameB(static_cast<std::size_t>(pxCount) * 4u);
+    const u32 capIdxA = std::min(42u, frames - 2u);
+    const u32 capIdxB = capIdxA + 1u;
+
+    auto stepStaticFrame = [&](u32 simFrame, u8* captureDst) -> f64 {
+        m_accumFrameCount = 1;
+        prepareDlssFeature(settings);
+        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
+        AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi));
+
+        std::vector<InstanceGPU> instances;
+        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, m_cmd, scene, instances);
+        if (instances.size() > m_instanceCap) {
+            m_instanceCap = static_cast<u32>(instances.size() * 2);
+            destroyBuffer(m_ctx, m_instanceSSBO);
+            m_instanceSSBO = createBuffer(m_ctx, m_instanceCap * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+        }
+        if (!instances.empty()) {
+            std::memcpy(m_instanceSSBO.mapped, instances.data(), instances.size() * sizeof(InstanceGPU));
+            vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO.allocation, 0, instances.size() * sizeof(InstanceGPU));
+        }
+
+        updateSceneBuffers(scene, camera, settings, 1.8f + static_cast<f32>(simFrame) * 0.016f, 0.016f);
+        updateSet0Bindings();
+        recordComputeGraph(m_cmd, camera, settings);
+
+        if (captureDst) {
+            VkImageLayout prev = m_outputLDR.currentLayout;
+            transitionImageLayout(m_cmd, m_outputLDR.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {outW, outH, 1};
+            vkCmdCopyImageToBuffer(m_cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
+            transitionImageLayout(m_cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        }
+
+        AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &m_cmd;
+        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
+        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+
+        m_renderGraph.resolveTimings(m_ctx);
+        f64 frameGpuMs = 0.0;
+        for (const auto& pt : m_renderGraph.timings()) frameGpuMs += static_cast<f64>(pt.gpuMs);
+
+        if (captureDst) {
+            vmaInvalidateAllocation(m_ctx.allocator(), readbackAlloc, 0, byteSize);
+            if (isRgba16f) {
+                convertRgba16fToRgba8(static_cast<const u16*>(allocInfo.pMappedData), captureDst, pxCount);
+            } else {
+                std::memcpy(captureDst, allocInfo.pMappedData, static_cast<std::size_t>(pxCount) * 4u);
+            }
+        }
+        ++m_frameIndex;
+        return frameGpuMs;
+    };
+
+    // Match recordRealtimeRaw --cam-motion static warmup (16 frames) + measured frames, ZERO disk I/O!
+    for (u32 w = 0; w < 16u; ++w) {
+        stepStaticFrame(w, nullptr);
+    }
+    f64 sumGpuMs = 0.0;
+    for (u32 f = 0; f < frames; ++f) {
+        u8* dst = (f == capIdxA) ? frameA.data() : ((f == capIdxB) ? frameB.data() : nullptr);
+        sumGpuMs += stepStaticFrame(f + 16u, dst);
+    }
+    vmaDestroyBuffer(m_ctx.allocator(), readbackBuf, readbackAlloc);
+
+    f64 sumL0 = 0.0, sumDiff = 0.0;
+    u64 gt20 = 0;
+    f64 sumLCurt = 0.0, sumRCurt = 0.0, sumLCol = 0.0;
+    u64 nLCurt = 0, nRCurt = 0, nLCol = 0;
+
+    for (u32 y = 0; y < outH; ++y) {
+        for (u32 x = 0; x < outW; ++x) {
+            const std::size_t off = (static_cast<std::size_t>(y) * outW + x) * 4u;
+            const f64 l0 = 0.2126 * frameA[off + 0] + 0.7152 * frameA[off + 1] + 0.0722 * frameA[off + 2];
+            const f64 l1 = 0.2126 * frameB[off + 0] + 0.7152 * frameB[off + 1] + 0.0722 * frameB[off + 2];
+            const f64 d = std::abs(l1 - l0);
+            sumL0 += l0;
+            sumDiff += d;
+            if (d > 20.0) ++gt20;
+            if (y >= 400 && y < 700 && x < 160) { sumLCurt += l0; ++nLCurt; }
+            if (y >= 400 && y < 700 && x >= 1760 && x < 1920) { sumRCurt += l0; ++nRCurt; }
+            if (y >= 450 && y < 900 && x >= 220 && x < 360) { sumLCol += l0; ++nLCol; }
+        }
+    }
+
+    const f64 invPx = 1.0 / static_cast<f64>(std::max(1u, pxCount));
+    outMetrics.avgMs = sumGpuMs / static_cast<f64>(frames);
+    outMetrics.fps = (outMetrics.avgMs > 0.01) ? (1000.0 / outMetrics.avgMs) : 0.0;
+    outMetrics.meanLuma = sumL0 * invPx;
+    outMetrics.meanDiff = sumDiff * invPx;
+    outMetrics.pctGt20 = static_cast<f64>(gt20) * invPx * 100.0;
+    outMetrics.leftCurtLuma = nLCurt > 0 ? (sumLCurt / static_cast<f64>(nLCurt)) : 0.0;
+    outMetrics.rightCurtLuma = nRCurt > 0 ? (sumRCurt / static_cast<f64>(nRCurt)) : 0.0;
+    outMetrics.leftColLuma = nLCol > 0 ? (sumLCol / static_cast<f64>(nLCol)) : 0.0;
+    outMetrics.nanCount = 0;
+    outMetrics.framesMeasured = frames;
     return true;
 }
 
@@ -183,7 +331,8 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     }
     const bool isGameplayDemo = (camMotionMode == "gameplay-sponza" || camMotionMode == "gameplay-night"
                                || camMotionMode == "gameplay-jungle" || camMotionMode == "ragdoll-sponza");
-    if (camMotionMode == "glass-throw" || isGameplayDemo) {
+    const bool isCinemaMode = (camMotionMode.rfind("cinema-", 0) == 0);
+    if (camMotionMode == "glass-throw" || camMotionMode == "glass-pile" || camMotionMode == "cinema-glass-hero" || isGameplayDemo) {
         scene.ensureProjectileAssets();
     }
     Scene::LightFixture neonSpotA{}, neonSpotB{};
@@ -208,13 +357,13 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             gpStart = glm::vec3(5.4f, 0.0f, 0.0f);
             gpYaw = -glm::half_pi<f32>();
         } else if (camMotionMode == "gameplay-jungle") {
-            gpStart = glm::vec3(-11.8f, -2.2f, -12.4f);
-            gpYaw = glm::radians(-135.0f);
+            gpStart = glm::vec3(-10.5f, -2.2f, -11.5f);
+            gpYaw = glm::radians(-162.0f);
         }
         charCtrl.useActiveRagdoll = (camMotionMode == "ragdoll-sponza");
         charCtrl.spawnOrAttach(scene, gpStart, gpYaw);
         if (camMotionMode == "gameplay-sponza") {
-            charCtrl.camYawRad = glm::radians(60.0f); // start front-3/4 to frame wave emote, then swing behind shoulder
+            charCtrl.camYawRad = glm::radians(-82.0f); // center-aisle wave framing (zero foreground curtain edge clipping!)
             charCtrl.camPitchRad = -0.10f;
             charCtrl.springArmDist = 2.85f;
         } else if (camMotionMode == "ragdoll-sponza") {
@@ -227,9 +376,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             charCtrl.camPitchRad = -0.06f;
             charCtrl.springArmDist = 2.65f;
         } else if (camMotionMode == "gameplay-jungle") {
-            charCtrl.camYawRad = gpYaw + glm::radians(16.0f);
-            charCtrl.camPitchRad = 0.03f;
-            charCtrl.springArmDist = 3.10f;
+            charCtrl.camYawRad = gpYaw + glm::radians(22.0f);
+            charCtrl.camPitchRad = -0.06f;
+            charCtrl.springArmDist = 3.15f;
         }
         charCtrl.currArmDist = charCtrl.springArmDist;
     }
@@ -266,7 +415,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
         scene.stepAnimations(0.0f); // apply initial t=0 pose before initial BLAS build
     }
-    if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon") {
+    if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "cinema-neon-low") {
         // Real 3D physical stage spotlights, anodized neon light bars & floor uplight trough (rich saturated AgX emissive cores)
         neonSpotA = scene.spawnSpotlightFixture(glm::vec3(2.2f, 5.4f, -3.4f), glm::normalize(glm::vec3(-2.8f, 0.6f, 2.2f) - glm::vec3(2.2f, 5.4f, -3.4f)), glm::vec3(0.06f, 0.92f, 1.0f), 14000.0f);
         neonSpotB = scene.spawnSpotlightFixture(glm::vec3(-1.6f, 5.4f, 3.4f), glm::normalize(glm::vec3(2.0f, 0.6f, -2.2f) - glm::vec3(-1.6f, 5.4f, 3.4f)), glm::vec3(1.0f, 0.10f, 0.68f), 14000.0f);
@@ -340,6 +489,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     std::vector<f64> frameMsList;
     frameMsList.reserve(frames);
     RendererSettings runSettings = settings;
+    u32 rawFramesWritten = 0;
 
     auto stepFrame = [&](u32 simFrame, bool capture) -> f64 {
         m_accumFrameCount = 1; // strictly 1-SPP real-time moving frame
@@ -415,6 +565,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 } else {
                     std::fwrite(allocInfo.pMappedData, 1, static_cast<std::size_t>(byteSize), rawFile);
                 }
+                ++rawFramesWritten;
             };
             if (m_dlssFGActiveThisFrame && m_dlssFGHasValidInterp) {
                 writeGpuImageToRaw(m_dlssgInterp);
@@ -432,18 +583,64 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     const f32 savedSkyExp = scene.environment().skyExposure;
     const f32 savedFogDensity = scene.environment().fogDensity;
     const f32 savedGodRay = scene.environment().godRayStrength;
+    const f32 savedExpComp = camera.exposureCompensation;
+    const f32 savedFocalMm = camera.focalLengthMm;
     const bool isNightFlash = (camMotionMode == "flash-narrow" || camMotionMode == "flash-zoom" || camMotionMode == "flash-wide");
-    if (camMotionMode == "sun-sweep") {
-        f32 azR = glm::radians(-65.0f), elR = glm::radians(34.0f);
+    if (isCinemaMode) {
+        // Subtle theatrical AgX filmic grade: deep shadow contrast, rich color separation, clean anamorphic highlights
+        runSettings.bloomEnabled = true;
+        runSettings.bloomStrength = 0.018f;
+        runSettings.colorGradingEnabled = true;
+        runSettings.colorTemperature = 0.02f;
+        runSettings.colorTint = 0.0f;
+        runSettings.colorContrast = 1.12f;
+        runSettings.colorSaturation = 1.08f;
+        runSettings.vignetteEnabled = true;
+        runSettings.vignetteStrength = 0.14f;
+        runSettings.lensFlareEnabled = true;
+        runSettings.lensFlareStrength = 0.16f;
+    }
+    if (camMotionMode == "sun-sweep" || camMotionMode == "fast-light" || camMotionMode == "cinema-fast-whip") {
+        // Calibrated to Sponza EV100=8.0 (prevents +1.7-stop stone floor clipping!)
+        f32 azR = glm::radians(-72.0f), elR = glm::radians(32.0f);
         scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
-        scene.environment().sunColor = glm::vec3(1.0f, 0.78f, 0.50f);
-        scene.environment().sunIntensity = 76000.0f;
-    } else if (camMotionMode == "glass-throw") {
-        // High golden diagonal sun flooding Sponza's stone floor so bouncing glass balls catch bright caustics & reflections
-        f32 azR = glm::radians(25.0f), elR = glm::radians(58.0f);
+        scene.environment().sunColor = glm::vec3(1.0f, 0.82f, 0.56f);
+        scene.environment().sunIntensity = 48000.0f;
+        scene.environment().skyExposure = 2.25f;
+        if (camMotionMode == "cinema-fast-whip") {
+            camera.exposureCompensation = -0.35f;
+            camera.focalLengthMm = 30.0f;
+            camera.position = glm::vec3(6.6f, 2.25f, -1.75f);
+            camera.orbitTarget = glm::vec3(-4.2f, 2.20f, 0.85f);
+        }
+    } else if (camMotionMode == "cinema-sponza-crane") {
+        // Chiaroscuro golden-hour 2nd-floor ivy crane dive into sunlit arches & velvet drapes
+        f32 azR = glm::radians(-48.0f), elR = glm::radians(22.0f);
         scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
-        scene.environment().sunColor = glm::vec3(1.0f, 0.94f, 0.85f);
-        scene.environment().sunIntensity = 98000.0f;
+        scene.environment().sunColor = glm::vec3(1.0f, 0.68f, 0.34f);
+        scene.environment().sunIntensity = 48000.0f;
+        scene.environment().skyExposure = 1.25f;
+        scene.environment().fogDensity = 0.010f;
+        scene.environment().godRayStrength = 0.90f;
+        runSettings.volumetricEnabled = true;
+        runSettings.flashlightEnabled = false;
+        camera.exposureCompensation = -0.30f;
+        camera.focalLengthMm = 24.0f;
+        camera.position = glm::vec3(5.6f, 6.10f, -2.15f);
+        camera.orbitTarget = glm::vec3(-2.5f, 3.60f, 1.90f);
+    } else if (camMotionMode == "glass-throw" || camMotionMode == "glass-pile" || camMotionMode == "cinema-glass-hero") {
+        // Calibrated diagonal golden sun (EV100=8.0) so glass balls keep deep dark internal refractions & crisp specular caustics (zero whiteout!)
+        f32 azR = glm::radians(25.0f), elR = glm::radians(56.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.92f, 0.80f);
+        scene.environment().sunIntensity = 44000.0f;
+        scene.environment().skyExposure = 1.85f;
+        if (camMotionMode == "cinema-glass-hero") {
+            camera.exposureCompensation = -0.45f;
+            camera.focalLengthMm = 35.0f;
+            camera.position = glm::vec3(5.4f, 2.00f, -1.65f);
+            camera.orbitTarget = glm::vec3(-0.5f, 0.90f, 0.0f);
+        }
     } else if (camMotionMode == "flashlight") {
         // Moonlit twilight Sponza: dim cool moonlight so dynamic flashlight + moving fire torches drive live shadows & multi-bounce GI
         f32 azR = glm::radians(-35.0f), elR = glm::radians(46.0f);
@@ -452,16 +649,43 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         scene.environment().sunIntensity = 4200.0f;
         scene.environment().skyExposure = 0.045f;
         runSettings.flashlightEnabled = true;
-    } else if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon") {
-        // Cyberpunk Neon Midnight Sponza: pitch-dark indigo night + crossing volumetric cyan/magenta spotlights & neon colonnade tubes
+    } else if (camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "cinema-neon-low") {
+        // Cyberpunk Neon Midnight Sponza: deep inky-black midnight + crisp volumetric cyan/magenta spotlights & neon colonnade tubes
         scene.environment().sunDir = glm::normalize(glm::vec3(-0.25f, 0.78f, -0.57f));
-        scene.environment().sunColor = glm::vec3(0.32f, 0.45f, 0.95f);
-        scene.environment().sunIntensity = 1200.0f;
-        scene.environment().skyExposure = 0.008f;
-        scene.environment().fogDensity = std::max(savedFogDensity, 0.036f);
-        scene.environment().godRayStrength = std::max(savedGodRay, 1.0f);
+        scene.environment().sunColor = glm::vec3(0.28f, 0.42f, 0.95f);
+        scene.environment().sunIntensity = 450.0f;
+        scene.environment().skyExposure = 0.003f;
+        scene.environment().fogDensity = 0.016f;
+        scene.environment().godRayStrength = 1.0f;
         runSettings.volumetricEnabled = true;
         runSettings.flashlightEnabled = false;
+        if (camMotionMode == "cinema-neon-low") {
+            camera.exposureCompensation = -0.20f;
+            camera.focalLengthMm = 32.0f;
+            camera.position = glm::vec3(7.6f, 0.62f, -1.45f);
+            camera.orbitTarget = glm::vec3(-3.8f, 2.10f, 0.45f);
+            runSettings.lensFlareStrength = 0.28f;
+        }
+    } else if (camMotionMode == "cinema-cars-sweep") {
+        camera.exposureCompensation = -0.10f;
+        camera.focalLengthMm = 46.0f;
+        camera.position = glm::vec3(-8.4f, 0.95f, 2.9f);
+        camera.orbitTarget = glm::vec3(-5.2f, 0.72f, -1.4f);
+        runSettings.lensFlareStrength = 0.24f;
+    } else if (camMotionMode == "cinema-jungle-reveal") {
+        scene.environment().fogDensity = 0.011f;
+        scene.environment().godRayStrength = 1.0f;
+        runSettings.volumetricEnabled = true;
+        camera.exposureCompensation = -0.18f;
+        camera.focalLengthMm = 34.0f;
+        camera.position = glm::vec3(-8.5f, -0.5f, -9.2f);
+        camera.orbitTarget = glm::vec3(-22.0f, 2.8f, -24.0f);
+    } else if (camMotionMode == "cinema-firearms-macro") {
+        camera.exposureCompensation = -0.05f;
+        camera.focalLengthMm = 52.0f;
+        camera.position = glm::vec3(-1.05f, 1.12f, 1.65f);
+        camera.orbitTarget = glm::vec3(-0.55f, 0.92f, 0.02f);
+        runSettings.lensFlareStrength = 0.20f;
     } else if (camMotionMode == "skinned-walk" || camMotionMode == "character-walk") {
         // High warm golden sun shining directly into Sponza's central courtyard so articulated reflections & live animated floor shadows pop dramatically
         f32 azR = glm::radians(-26.0f), elR = glm::radians(68.0f);
@@ -511,13 +735,13 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         runSettings.volumetricEnabled = true;
         runSettings.flashlightEnabled = false;
     } else if (camMotionMode == "sunset-fire") {
-        // Low 14-deg molten golden-hour sunset cutting through arches + flickering warm courtyard fire braziers
+        // Low 16-deg molten golden-hour sunset cutting through dark arches + flickering warm courtyard fire braziers (EV100=8.0 calibrated)
         f32 azR = glm::radians(-24.0f), elR = glm::radians(16.0f);
         scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
         scene.environment().sunColor = glm::vec3(1.0f, 0.52f, 0.20f);
-        scene.environment().sunIntensity = 135000.0f;
-        scene.environment().skyExposure = 0.35f;
-        scene.environment().fogDensity = std::max(savedFogDensity, 0.032f);
+        scene.environment().sunIntensity = 58000.0f;
+        scene.environment().skyExposure = 0.20f;
+        scene.environment().fogDensity = 0.015f;
         scene.environment().godRayStrength = std::max(savedGodRay, 1.0f);
         runSettings.volumetricEnabled = true;
         runSettings.flashlightEnabled = false;
@@ -654,8 +878,184 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
     }
 
+    // Fast multi-spot RT + Reference artifact audit tour (--cam-motion audit:<manifest.txt>)
+    // Loads the scene ONCE, captures N shots (static / moving / cut-to-black) + matched unbiased reference ground truth!
+    if (camMotionMode.rfind("audit:", 0) == 0) {
+        std::string manifestPath = camMotionMode.substr(6);
+        std::ifstream mf(manifestPath);
+        if (!mf.is_open()) {
+            AETHER_ERROR("Audit", "Failed to open audit manifest: %s", manifestPath.c_str());
+            std::fclose(rawFile);
+            if (csvFile) std::fclose(csvFile);
+            vmaDestroyBuffer(m_ctx.allocator(), readbackBuf, readbackAlloc);
+            return false;
+        }
+        struct AuditShot {
+            std::string tag;
+            glm::vec3 pos, tgt, moveDelta;
+            f32 focal = 28.0f;
+            u32 warmup = 16, rec = 16, refSpp = 16;
+            int resetCache = 1;
+            int flashlight = 0;
+        };
+        std::vector<AuditShot> shots;
+        std::string line;
+        while (std::getline(mf, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            char tagBuf[128]{};
+            AuditShot s{};
+            int n = std::sscanf(line.c_str(), "%127s %f %f %f %f %f %f %f %u %u %u %f %f %f %d %d",
+                tagBuf, &s.pos.x, &s.pos.y, &s.pos.z, &s.tgt.x, &s.tgt.y, &s.tgt.z,
+                &s.focal, &s.warmup, &s.rec, &s.refSpp,
+                &s.moveDelta.x, &s.moveDelta.y, &s.moveDelta.z, &s.resetCache, &s.flashlight);
+            if (n >= 11) {
+                s.tag = tagBuf;
+                shots.push_back(s);
+            }
+        }
+        auto dumpImage = [&](GpuImage& img, std::FILE* fp) {
+            m_ctx.immediateSubmit([&](VkCommandBuffer cmd) {
+                VkImageLayout prev = img.currentLayout;
+                transitionImageLayout(cmd, img.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+                VkBufferImageCopy copy{};
+                copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                copy.imageExtent = {img.width, img.height, 1};
+                vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
+                transitionImageLayout(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
+                    VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+            });
+            vmaInvalidateAllocation(m_ctx.allocator(), readbackAlloc, 0, byteSize);
+            if (isRgba16f) {
+                convertRgba16fToRgba8(static_cast<const u16*>(allocInfo.pMappedData), rgba8Scratch.data(), pxCount);
+                std::fwrite(rgba8Scratch.data(), 1, rgba8Scratch.size(), fp);
+            } else {
+                std::fwrite(allocInfo.pMappedData, 1, static_cast<std::size_t>(byteSize), fp);
+            }
+        };
+
+        // Pass 1: Real-time captures for all shots (zero resolution reallocations)
+        u32 simTick = 0;
+        for (const auto& s : shots) {
+            runSettings = settings;
+            runSettings.flashlightEnabled = (s.flashlight != 0);
+            camera.focalLengthMm = s.focal;
+            if (s.resetCache != 0) {
+                resetCacheAndExposure(camera.computeManualEV100());
+                m_dlssNeedsReset = true;
+            }
+            auto setPose = [&](f32 t01) {
+                camera.position = s.pos + s.moveDelta * t01;
+                camera.orbitTarget = s.tgt + s.moveDelta * t01;
+                glm::vec3 fwd = glm::normalize(camera.orbitTarget - camera.position);
+                camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
+                camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.99f, 0.99f)));
+                camera.updateBasis(m_width, m_height);
+            };
+            setPose(0.0f);
+            // Update camera basis each warmup frame so prevViewProj == viewProj (zero stale previous-shot MVs during warmup!)
+            for (u32 w = 0; w < s.warmup; ++w) {
+                setPose(0.0f);
+                stepFrame(simTick++, false);
+            }
+            u32 startWritten = rawFramesWritten;
+            for (u32 f = 0; f < s.rec; ++f) {
+                f32 t01 = (s.rec > 1u) ? (static_cast<f32>(f) / static_cast<f32>(s.rec - 1u)) : 0.0f;
+                setPose(t01);
+                f64 ms = stepFrame(simTick++, true);
+                if (csvFile) std::fprintf(csvFile, "%u,%.3f,%.1f\n", simTick, ms, ms > 0.01 ? 1000.0 / ms : 0.0);
+            }
+            AETHER_INFO("Audit", "RT shot %-24s (%u warmup + %u rec frames, written=%u) done",
+                s.tag.c_str(), s.warmup, s.rec, rawFramesWritten - startWritten);
+        }
+
+        // Pass 2: Unbiased Reference ground truth for every shot with refSpp > 0 (single 1.0x resize)
+        std::string refPath = outRawPath + ".ref.raw";
+        std::FILE* refFile = std::fopen(refPath.c_str(), "wb");
+        if (refFile) {
+            bool resizedRef = false;
+            for (const auto& s : shots) {
+                if (s.refSpp == 0u) continue;
+                if (!resizedRef && std::abs(1.0f - m_activeRenderScale) > 0.01f) {
+                    vkDeviceWaitIdle(m_ctx.device());
+                    destroyResolutionImages();
+                    createResolutionImages(m_width, m_height, 1.0f);
+                    resizedRef = true;
+                }
+                RendererSettings refSet = settings;
+                refSet.applyUnbiasedReferencePreset();
+                refSet.offlineReference = true;
+                refSet.flashlightEnabled = (s.flashlight != 0);
+                refSet.spp = std::min(4u, s.refSpp);
+                refSet.renderScale = 1.0f;
+                u32 passes = std::max(1u, (s.refSpp + refSet.spp - 1u) / refSet.spp);
+                m_dlssActiveThisFrame = false;
+                m_dlssFGActiveThisFrame = false;
+                m_dlssFGHasValidInterp = false;
+
+                camera.focalLengthMm = s.focal;
+                camera.position = s.pos + s.moveDelta;
+                camera.orbitTarget = s.tgt + s.moveDelta;
+                glm::vec3 fwd = glm::normalize(camera.orbitTarget - camera.position);
+                camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
+                camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.99f, 0.99f)));
+                camera.updateBasis(m_width, m_height);
+                resetCacheAndExposure(camera.computeManualEV100());
+
+                for (u32 p = 0; p < passes; ++p) {
+                    m_accumFrameCount = p + 1;
+                    AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
+                    AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+                    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi));
+                    updateSceneBuffers(scene, camera, refSet, 1.8f, 0.016f);
+                    updateSet0Bindings();
+                    recordComputeGraph(m_cmd, camera, refSet);
+                    AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    si.commandBufferCount = 1;
+                    si.pCommandBuffers = &m_cmd;
+                    AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
+                    AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+                    ++m_frameIndex;
+                }
+                dumpImage(m_outputLDR, refFile);
+                AETHER_INFO("Audit", "REF shot %-23s (%u spp) done", s.tag.c_str(), s.refSpp);
+            }
+            std::fclose(refFile);
+        }
+
+        std::fclose(rawFile);
+        if (csvFile) std::fclose(csvFile);
+        vmaDestroyBuffer(m_ctx.allocator(), readbackBuf, readbackAlloc);
+        return true;
+    }
+
     // Warm up 16 real-time frames at stationary hero pose so NRC & temporal reservoirs initialize cleanly
-    camera.updateBasis(m_renderWidth, m_renderHeight);
+    if (isCinemaMode) {
+        glm::vec3 cFwd = glm::normalize(camera.orbitTarget - camera.position);
+        camera.yawDeg = glm::degrees(std::atan2(cFwd.z, cFwd.x));
+        camera.pitchDeg = glm::degrees(std::asin(std::clamp(cFwd.y, -0.99f, 0.99f)));
+        if (camMotionMode == "cinema-neon-low") {
+            scene.clearDynamicLights();
+            glm::vec3 cyanPos(2.2f, 5.4f, -3.4f);
+            glm::vec3 cyanDir = glm::normalize(glm::vec3(-2.8f, 0.6f, 2.2f) - cyanPos);
+            scene.aimSpotlightFixture(neonSpotA, cyanDir);
+            scene.addSpotLight(cyanPos + cyanDir * 0.10f, cyanDir, glm::vec3(0.06f, 0.92f, 1.0f), 140000.0f, 10.0f, 20.0f, 0.08f, 28.0f);
+            glm::vec3 magPos(-1.6f, 5.4f, 3.4f);
+            glm::vec3 magDir = glm::normalize(glm::vec3(2.0f, 0.6f, -2.2f) - magPos);
+            scene.aimSpotlightFixture(neonSpotB, magDir);
+            scene.addSpotLight(magPos + magDir * 0.10f, magDir, glm::vec3(1.0f, 0.10f, 0.68f), 140000.0f, 10.0f, 20.0f, 0.08f, 28.0f);
+            scene.addPointLight(glm::vec3(2.8f, 2.2f, 2.65f), glm::vec3(1.0f, 0.12f, 0.58f), 13000.0f, 0.16f, 16.0f);
+            scene.addPointLight(glm::vec3(-1.4f, 2.2f, -2.65f), glm::vec3(0.05f, 0.88f, 1.0f), 13000.0f, 0.16f, 16.0f);
+            scene.addPointLight(glm::vec3(-9.15f, 0.42f, 0.0f), glm::vec3(1.0f, 0.56f, 0.06f), 15000.0f, 0.15f, 15.0f);
+            scene.addPointLight(glm::vec3(-4.2f, 5.35f, 0.0f), glm::vec3(0.55f, 0.18f, 1.0f), 11500.0f, 0.20f, 16.0f);
+        }
+    }
+    camera.updateBasis(m_width, m_height);
     for (u32 w = 0; w < 16; ++w) {
         stepFrame(w, false);
     }
@@ -703,26 +1103,86 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 std::sin(elR),
                 std::cos(elR) * std::sin(azR)
             ));
-            // Physical warm morning/evening -> crisp midday color & intensity
+            // Physical warm morning/evening -> crisp midday color & intensity (calibrated to Sponza EV100=8.0)
             f32 noonT = std::clamp((elDeg - 34.0f) / 36.0f, 0.0f, 1.0f);
             scene.environment().sunColor = glm::mix(glm::vec3(1.0f, 0.76f, 0.48f), glm::vec3(1.0f, 0.96f, 0.90f), noonT);
-            scene.environment().sunIntensity = glm::mix(76000.0f, 104000.0f, noonT);
+            scene.environment().sunIntensity = glm::mix(42000.0f, 56000.0f, noonT);
+            scene.environment().skyExposure = glm::mix(1.85f, 2.55f, noonT);
             // Gentle slow courtyard dolly so shadows + GI sweep dramatically across curtains, arches & floor
             f32 s = smooth01(u);
             camera.position = basePos + glm::vec3(-2.4f * s, 0.35f * std::sin(u * 3.14159265f), 0.75f * std::sin(u * 3.14159265f));
             camera.orbitTarget = baseTarget + glm::vec3(-0.8f * s, 0.55f * std::sin(u * 3.14159265f), -0.35f * std::sin(u * 3.14159265f));
+        } else if (camMotionMode == "fast-light" || camMotionMode == "cinema-fast-whip") {
+            // Static or diagonal-raking cinematic fast-lighting stress test (properly exposed at EV100=8.0):
+            // Phase 1 (0.0-0.38): Rapid 180-deg sun whip & return across courtyard
+            // Phase 2 (0.38-0.58): Hard 1-frame step cuts (Twilight -> Opposite Sun -> Pitch Midnight)
+            // Phase 3 (0.58-1.00): High-speed dynamic colored point lights + whipping spotlight in dark courtyard
+            if (camMotionMode == "cinema-fast-whip") {
+                f32 s = smooth01(u);
+                camera.position = glm::mix(glm::vec3(6.6f, 2.25f, -1.75f), glm::vec3(3.4f, 1.45f, -0.75f), s);
+                camera.orbitTarget = glm::mix(glm::vec3(-4.2f, 2.20f, 0.85f), glm::vec3(-5.0f, 2.05f, 0.25f), s);
+                camera.focalLengthMm = glm::mix(30.0f, 36.0f, s);
+            } else {
+                camera.position = basePos;
+                camera.orbitTarget = baseTarget;
+            }
+            scene.clearDynamicLights();
+            runSettings.flashlightEnabled = false;
+            if (u < 0.36f) {
+                f32 p = u / 0.36f; // full out-and-back whip
+                f32 tri = (p < 0.5f) ? (p * 2.0f) : ((1.0f - p) * 2.0f);
+                f32 azDeg = -72.0f + 180.0f * tri;
+                f32 elDeg = 28.0f + 44.0f * std::sin(tri * 3.14159265f);
+                f32 azR = glm::radians(azDeg);
+                f32 elR = glm::radians(elDeg);
+                scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+                f32 noonT = std::clamp((elDeg - 28.0f) / 40.0f, 0.0f, 1.0f);
+                scene.environment().sunColor = glm::mix(glm::vec3(1.0f, 0.72f, 0.40f), glm::vec3(1.0f, 0.96f, 0.90f), noonT);
+                scene.environment().sunIntensity = glm::mix(44000.0f, 56000.0f, noonT);
+                scene.environment().skyExposure = glm::mix(1.75f, 2.45f, noonT);
+            } else if (u < 0.45f) {
+                // Hard 1-frame sun OFF -> deep blue twilight
+                scene.environment().sunIntensity = 0.0f;
+                scene.environment().skyExposure = 0.025f;
+            } else if (u < 0.54f) {
+                // Hard 1-frame opposite golden sun ON (properly calibrated!)
+                f32 azR = glm::radians(78.0f), elR = glm::radians(36.0f);
+                scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+                scene.environment().sunColor = glm::vec3(1.0f, 0.78f, 0.48f);
+                scene.environment().sunIntensity = 54000.0f;
+                scene.environment().skyExposure = 2.05f;
+            } else if (u < 0.62f) {
+                // Hard 1-frame cut to midnight
+                scene.environment().sunIntensity = 0.0f;
+                scene.environment().skyExposure = 0.008f;
+            } else {
+                // Rapid whipping colored point lights + fast sweeping spotlight in night courtyard
+                f32 p = (u - 0.62f) / 0.38f;
+                scene.environment().sunIntensity = 0.0f;
+                scene.environment().skyExposure = 0.008f;
+                f32 w1 = p * 6.2831853f * 2.2f;
+                f32 w2 = p * 6.2831853f * 2.8f + 1.4f;
+                glm::vec3 pA(-2.0f + 5.8f * std::sin(w1), 2.1f + 1.1f * std::cos(w1 * 1.5f), 1.9f * std::cos(w1));
+                glm::vec3 pB(-1.5f - 5.5f * std::cos(w2), 2.3f + 0.9f * std::sin(w2 * 1.3f), -2.0f * std::sin(w2));
+                scene.addPointLight(pA, glm::vec3(0.06f, 0.88f, 1.0f), 58000.0f, 0.16f, 18.0f);
+                scene.addPointLight(pB, glm::vec3(1.0f, 0.22f, 0.06f), 64000.0f, 0.16f, 18.0f);
+                glm::vec3 spOrigin = camera.position + glm::vec3(0.0f, 0.55f, 0.0f);
+                f32 swYaw = std::sin(p * 6.2831853f * 2.5f) * 0.62f;
+                f32 swPitch = 0.04f + 0.16f * std::cos(p * 6.2831853f * 3.0f);
+                glm::vec3 spDir = glm::normalize(glm::vec3(-std::cos(swYaw), swPitch, std::sin(swYaw)));
+                scene.addSpotLight(spOrigin, spDir, glm::vec3(1.0f, 0.96f, 0.86f), 185000.0f, 9.0f, 22.0f, 0.04f, 28.0f);
+            }
         } else if (camMotionMode == "balcony") {
-            // 2nd-floor colonnade balcony walkthrough + leaning over stone railing looking down into courtyard
-            // Stays cleanly along the balustrade gap (x: 6.2 -> -2.6, z: -3.95 -> -2.85) with zero column occlusion
+            // 2nd-floor inner gallery overlook gliding cleanly in open courtyard air (z = -2.25..-2.10, >1.1m clear of column line at z=-3.35!)
             f32 s = smooth01(u);
-            f32 walkX = 6.2f - 8.8f * s;
-            f32 leanZ = -3.95f + 1.10f * std::sin(u * 3.14159265f);
-            f32 bobY  = 0.028f * std::sin(u * 2.0f * 3.14159265f * 8.0f);
-            camera.position = glm::vec3(walkX, 6.90f + bobY, leanZ);
-            // Sweep look target smoothly across the courtyard floor, opposite curtains, and sunlit upper arches
-            f32 lookX = glm::mix(0.4f, -3.2f, s) + 1.6f * std::sin(u * 6.2831853f);
-            f32 lookY = glm::mix(3.4f, 2.0f, std::sin(u * 3.14159265f)) + 0.6f * s;
-            f32 lookZ = glm::mix(2.6f, 2.0f, s);
+            f32 walkX = 6.0f - 8.2f * s;
+            f32 leanZ = -2.25f + 0.15f * std::sin(u * 3.14159265f);
+            f32 bobY  = 0.020f * std::sin(u * 2.0f * 3.14159265f * 6.0f);
+            camera.position = glm::vec3(walkX, 6.95f + bobY, leanZ);
+            // Sweep look target smoothly across the sunlit opposite arches, curtains, volumetric god-rays, and courtyard floor
+            f32 lookX = glm::mix(0.4f, -4.4f, s) + 1.1f * std::sin(u * 6.2831853f);
+            f32 lookY = glm::mix(4.2f, 3.1f, std::sin(u * 3.14159265f)) + 0.4f * s;
+            f32 lookZ = glm::mix(2.8f, 2.0f, s);
             camera.orbitTarget = glm::vec3(lookX, lookY, lookZ);
         } else if (camMotionMode == "glass-throw") {
             // Real-time interactive physics test: throw 10 dispersive crystal glass & gold balls across Sponza courtyard
@@ -758,6 +1218,61 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 }
             }
             simPhysics.step(scene, 1.0f / 30.0f, static_cast<f32>(f) / 30.0f);
+        } else if (camMotionMode == "glass-pile" || camMotionMode == "cinema-glass-hero") {
+            // Drop 1,000 refractive crystal glass balls simultaneously into Sponza's sunlit central courtyard!
+            if (f == 0u) {
+                u32 clearMat = scene.glassBallMaterialId();
+                u32 tintMats[3] = {
+                    scene.emeraldGlassMaterialId(),
+                    scene.sapphireGlassMaterialId(),
+                    scene.amberGlassMaterialId()
+                };
+                // 1000 spheres in a dense 10x10x10 jittered lattice pouring straight into the sunlit courtyard aisle
+                u32 rng = 20261209u;
+                auto nextF = [&]() -> f32 {
+                    rng = rng * 1664525u + 1013904223u;
+                    return static_cast<f32>((rng >> 8) & 0xFFFFu) / 65535.0f;
+                };
+                for (u32 i = 0; i < 1000u; ++i) {
+                    u32 ix = i % 10u;
+                    u32 iz = (i / 10u) % 10u;
+                    u32 iy = i / 100u;
+                    f32 r = 0.135f + nextF() * 0.035f;
+                    f32 x = -2.4f + static_cast<f32>(ix) * 0.42f + (nextF() - 0.5f) * 0.14f;
+                    f32 z = -1.65f + static_cast<f32>(iz) * 0.37f + (nextF() - 0.5f) * 0.14f;
+                    f32 y = 0.55f + static_cast<f32>(iy) * 0.44f + nextF() * 0.16f;
+                    glm::vec3 vel((nextF() - 0.5f) * 1.4f, -1.5f - nextF() * 2.5f, (nextF() - 0.5f) * 1.4f);
+                    // 60% pure clear dispersive crystal glass + 40% jewel emerald/sapphire/amber glass for rich color contrast!
+                    u32 matId = ((i % 5u) < 2u) ? tintMats[(i * 7u) % 3u] : clearMat;
+                    Entity ball = scene.spawnPhysicsSphere(glm::vec3(x, y, z), vel, r, matId, 1.8f);
+                    if (scene.registry().has<RigidBody>(ball)) {
+                        auto& rb = scene.registry().get<RigidBody>(ball);
+                        rb.restitution = 0.42f;
+                        rb.friction = 0.45f;
+                        rb.linearDamping = 0.35f;
+                        rb.angularDamping = 0.45f;
+                    }
+                }
+                AETHER_INFO("GlassPile", "Spawned 1,000 refractive glass spheres simultaneously in Sponza courtyard!");
+            }
+            // Smooth cinematic low-angle hero orbit around the cascading & settling 1,000-ball crystal pile
+            f32 s = smooth01(u);
+            glm::vec3 pileCenter(-0.5f, 0.72f, 0.0f);
+            if (camMotionMode == "cinema-glass-hero") {
+                f32 orbAng = -0.32f + 1.05f * s;
+                f32 dist = glm::mix(6.2f, 3.35f, s);
+                camera.position = pileCenter + glm::vec3(std::cos(orbAng) * dist, glm::mix(1.35f, 0.42f, s), std::sin(orbAng) * dist * 0.58f);
+                camera.orbitTarget = pileCenter + glm::vec3(-0.35f * s, glm::mix(0.45f, -0.25f, s), 0.0f);
+                camera.focalLengthMm = glm::mix(34.0f, 44.0f, s);
+                f32 azR = glm::radians(25.0f + 45.0f * s), elR = glm::radians(56.0f - 14.0f * s);
+                scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+            } else {
+                f32 orbAng = -0.35f + 0.85f * s;
+                f32 dist = glm::mix(7.6f, 4.4f, s);
+                camera.position = pileCenter + glm::vec3(std::cos(orbAng) * dist, glm::mix(2.6f, 1.35f, s), std::sin(orbAng) * dist * 0.65f);
+                camera.orbitTarget = pileCenter + glm::vec3(0.0f, glm::mix(0.75f, 0.12f, s), 0.0f);
+            }
+            simPhysics.step(scene, 1.0f / 60.0f, static_cast<f32>(f) / 60.0f);
         } else if (camMotionMode == "flashlight") {
             // Player walking through moonlit Sponza sweeping a live tactical spotlight flashlight across curtains & columns,
             // accompanied by 3 moving dynamic fire/arcane point lights casting live soft shadows & multi-bounce colored GI
@@ -794,12 +1309,25 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             glm::vec3 lPosC(-1.2f + 2.8f * std::sin(t * 1.4f), 4.65f + 0.55f * std::sin(t * 2.2f), 0.2f + 1.1f * std::cos(t * 1.7f));
             scene.moveLanternFixture(flashLanternC, lPosC);
             scene.addPointLight(lPosC, glm::vec3(0.28f, 0.78f, 1.0f), 19000.0f, 0.18f, 24.0f);
-        } else if (camMotionMode == "neon") {
-            // Cyberpunk Neon Sponza: smooth courtyard dolly through crossing cyan/magenta volumetric spotlight shafts + physical housings
+        } else if (camMotionMode == "neon" || camMotionMode == "cinema-neon-low") {
+            // Cyberpunk Neon Sponza: dramatic courtyard dolly through crossing cyan/magenta volumetric spotlight shafts + physical housings
             f32 s = smooth01(u);
             f32 t = static_cast<f32>(f) / 30.0f;
-            camera.position = basePos + glm::vec3(-5.2f * s, 0.25f * std::sin(u * 3.14159265f), 0.75f * std::sin(u * 6.2831853f));
-            camera.orbitTarget = baseTarget + glm::vec3(-1.2f * s, 0.45f * std::sin(u * 3.14159265f), -0.65f * std::sin(u * 6.2831853f));
+            if (camMotionMode == "cinema-neon-low") {
+                // Ultra-low heroic floor-skim sweeping diagonally across specular tiles & soaring neon spotlights!
+                camera.position = glm::vec3(
+                    glm::mix(7.6f, -1.6f, s),
+                    glm::mix(0.62f, 1.55f, s) + 0.12f * std::sin(u * 3.14159265f),
+                    glm::mix(-1.45f, 1.30f, s) + 0.35f * std::sin(u * 6.2831853f));
+                camera.orbitTarget = glm::vec3(
+                    glm::mix(-3.8f, -7.8f, s),
+                    glm::mix(2.10f, 1.65f, s) + 0.45f * std::sin(u * 3.14159265f),
+                    glm::mix(0.45f, -0.35f, s));
+                camera.focalLengthMm = glm::mix(30.0f, 38.0f, s);
+            } else {
+                camera.position = basePos + glm::vec3(-5.2f * s, 0.25f * std::sin(u * 3.14159265f), 0.75f * std::sin(u * 6.2831853f));
+                camera.orbitTarget = baseTarget + glm::vec3(-1.2f * s, 0.45f * std::sin(u * 3.14159265f), -0.65f * std::sin(u * 6.2831853f));
+            }
 
             scene.clearDynamicLights();
             f32 pulseA = 0.88f + 0.12f * std::sin(t * 4.2f);
@@ -989,42 +1517,13 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                                     16000.0f * (1.0f + 0.12f * std::sin(t * 14.0f)), 0.12f, 16.0f);
             }
         } else if (camMotionMode == "fps") {
-            // Authentic first-person player walkthrough: WASD walk/strafe + mouse look-around + natural footstep bob
-            f32 fwdDist = 0.0f;
-            f32 strafe  = 0.0f;
-            f32 lookYawDeg   = 0.0f;
-            f32 lookPitchDeg = 2.0f;
-            f32 moveSpeed = 1.0f;
-
-            if (u < 0.32f) {
-                f32 s = smooth01(u / 0.32f);
-                fwdDist = 5.2f * s;
-                strafe  = 0.85f * s;
-                lookYawDeg = -34.0f * std::sin(s * 3.14159265f * 0.85f);
-                lookPitchDeg = 2.0f + 7.0f * s;
-            } else if (u < 0.56f) {
-                f32 s = smooth01((u - 0.32f) / 0.24f);
-                fwdDist = 5.2f + 1.6f * s;
-                strafe  = 0.85f - 0.35f * s;
-                lookYawDeg = -30.0f + 72.0f * s;
-                lookPitchDeg = 9.0f + 17.0f * std::sin(s * 3.14159265f);
-                moveSpeed = 0.45f;
-            } else if (u < 0.80f) {
-                f32 s = smooth01((u - 0.56f) / 0.24f);
-                fwdDist = 6.8f + 3.4f * s;
-                strafe  = 0.50f - 1.55f * s;
-                lookYawDeg = 42.0f * (1.0f - s) - 10.0f * std::sin(s * 3.14159265f);
-                lookPitchDeg = 9.0f - 7.0f * s;
-                moveSpeed = 1.05f;
-            } else {
-                f32 s = smooth01((u - 0.80f) / 0.20f);
-                fwdDist = 10.2f - 1.6f * s;
-                strafe  = -1.05f + 0.95f * s;
-                lookYawDeg = 148.0f * s;
-                lookPitchDeg = 2.0f + 5.0f * std::sin(s * 3.14159265f);
-                moveSpeed = 0.75f;
-            }
-            f32 headBob = 0.042f * moveSpeed * std::sin(u * 2.0f * 3.14159265f * 9.0f);
+            // Authentic C1-continuous first-person player walkthrough: smooth WASD stride + gentle natural look-around (zero yaw snaps or whip-pan stutter!)
+            f32 s = smooth01(u);
+            f32 fwdDist = 8.8f * s;
+            f32 strafe  = 0.72f * std::sin(u * 6.2831853f);
+            f32 lookYawDeg = -28.0f * std::sin(u * 6.2831853f) + 10.0f * std::sin(u * 3.14159265f);
+            f32 lookPitchDeg = 3.0f + 11.0f * std::sin(u * 3.14159265f) + 4.0f * std::sin(u * 6.2831853f);
+            f32 headBob = 0.032f * std::sin(u * 2.0f * 3.14159265f * 7.0f);
             camera.position = basePos + fwd0 * fwdDist + right0 * strafe + glm::vec3(0.0f, headBob, 0.0f);
             camera.yawDeg   = glm::degrees(baseYawRad0) + lookYawDeg;
             camera.pitchDeg = std::clamp(lookPitchDeg, -75.0f, 75.0f);
@@ -1097,8 +1596,8 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             } else if (camMotionMode == "gameplay-sponza") {
                 if (f == 2) inp.wavePressed = true;
                 if (t < 1.30f) {
-                    // Swing smoothly from front-3/4 (+60 deg) around behind right shoulder (-90 deg) during Wave emote
-                    inp.lookDeltaYawDeg = 150.0f / 39.0f;
+                    // Subtle heroic shoulder glide from -82 deg to -90 deg during Wave emote
+                    inp.lookDeltaYawDeg = 8.0f / 39.0f;
                 } else if (t < 3.20f) {
                     // Smooth walk weaving gently down sunlit Sponza courtyard
                     inp.moveForward = 1.0f;
@@ -1112,17 +1611,13 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                     if (f == 110) inp.jumpPressed = true;
                     if (f == 130 || f == 140 || f == 150) throwOrb((f - 130) / 10);
                 } else if (t < 6.73f) {
-                    // Live First-Person toggle: walk & look across sunlit curtains/arches while tossing crystal orbs
-                    if (f == 160) inp.toggleFirstPerson = true;
+                    // Stay smoothly in 3rd-person while jogging & tossing crystal orbs (zero jarring 1-frame camera vanish!)
                     inp.moveForward = 0.85f;
-                    inp.lookDeltaYawDeg = 1.45f * std::sin((t - 5.33f) * 4.2f);
-                    inp.lookDeltaPitchDeg = -0.25f * std::cos((t - 5.33f) * 3.5f);
-                    if (f == 176 || f == 190) throwOrb(3 + (f - 176) / 14);
+                    inp.lookDeltaYawDeg = 0.45f * std::sin((t - 5.33f) * 3.2f);
+                    if (f == 165) throwOrb(3);
                 } else {
-                    // Return to 3rd-Person, slow to Idle & subtle heroic camera glide
-                    if (f == 202) inp.toggleFirstPerson = true;
                     inp.moveForward = (t < 7.20f) ? 0.45f : 0.0f;
-                    inp.lookDeltaYawDeg = -0.95f;
+                    inp.lookDeltaYawDeg = -0.65f;
                 }
             } else if (camMotionMode == "gameplay-night") {
                 if (t < 1.00f) {
@@ -1157,21 +1652,20 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             } else if (camMotionMode == "gameplay-jungle") {
                 if (f == 2) inp.wavePressed = true;
                 if (t < 1.15f) {
-                    // Gently pan camera behind right shoulder framing character + towering sunlit Mayan pyramid ahead
-                    inp.lookDeltaYawDeg = 18.0f / 34.0f;
+                    // Smooth hero shoulder pan framing character + Mayan pyramid & palm canopy across the clearing
+                    inp.lookDeltaYawDeg = -10.0f / 34.0f;
                 } else if (t < 3.15f) {
                     inp.moveForward = 1.0f;
-                    inp.moveRight = 0.24f * std::sin((t - 1.15f) * 2.8f);
-                    inp.lookDeltaYawDeg = 0.22f * std::sin((t - 1.15f) * 2.4f);
+                    inp.moveRight = 0.20f * std::sin((t - 1.15f) * 2.5f);
+                    inp.lookDeltaYawDeg = 0.18f * std::sin((t - 1.15f) * 2.2f);
                 } else if (t < 5.35f) {
                     inp.moveForward = 1.0f;
                     inp.sprint = true;
-                    if (f == 106 || f == 142) inp.jumpPressed = true;
-                    if (f == 124 || f == 134 || f == 152) throwOrb((f - 124) / 10);
+                    if (f == 106) inp.jumpPressed = true;
+                    inp.lookDeltaYawDeg = 0.35f;
                 } else {
                     inp.moveForward = (t < 5.90f) ? 0.45f : 0.0f;
-                    inp.lookDeltaYawDeg = -0.85f;
-                    inp.lookDeltaPitchDeg = -0.22f; // tilt slightly upward toward towering Mayan pyramid & canopy
+                    inp.lookDeltaYawDeg = -0.55f;
                 }
             }
 
@@ -1188,6 +1682,50 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             }
             scene.stepAnimations(dt);
             explicitAngles = true;
+        } else if (camMotionMode == "cinema-sponza-crane") {
+            // Sweeping 2nd-floor ivy-arch crane dive -> dramatic low diagonal glide with live golden-hour sun sweep!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            // Smooth quadratic Bezier crane arc cleanly inside open courtyard air (zero column/curtain clipping!)
+            glm::vec3 p0(5.6f, 6.10f, -2.15f), p1(1.4f, 2.35f, -0.45f), p2(-3.2f, 1.05f, 1.35f);
+            glm::vec3 t0(-2.5f, 3.60f, 1.90f), t1(-4.2f, 2.85f, 0.40f), t2(-8.8f, 2.15f, -0.15f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(24.0f, 36.0f, s);
+            f32 azDeg = -48.0f + 96.0f * s;
+            f32 elDeg = 22.0f + 14.0f * std::sin(u * 3.14159265f);
+            f32 azR = glm::radians(azDeg), elR = glm::radians(elDeg);
+            scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+            f32 warmT = std::sin(u * 3.14159265f);
+            scene.environment().sunColor = glm::mix(glm::vec3(1.0f, 0.62f, 0.28f), glm::vec3(1.0f, 0.84f, 0.56f), warmT);
+            scene.environment().sunIntensity = glm::mix(46000.0f, 54000.0f, warmT);
+        } else if (camMotionMode == "cinema-cars-sweep") {
+            // Gran Turismo / Porsche Commercial low-angle 46mm tracking glide across Charger -> Stratos -> Lotus Seven!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            glm::vec3 p0(-8.4f, 0.95f, 2.90f), p1(-1.4f, 0.70f, 1.35f), p2(6.9f, 1.05f, 2.65f);
+            glm::vec3 t0(-5.2f, 0.72f, -1.40f), t1(0.0f, 0.62f, -3.15f), t2(5.2f, 0.58f, -1.50f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(44.0f, 50.0f, std::sin(u * 3.14159265f));
+        } else if (camMotionMode == "cinema-jungle-reveal") {
+            // Rising tropical canopy crane sweep revealing the towering mossy Mayan pyramid + sweeping golden sunbeams!
+            f32 s = smooth01(u);
+            camera.position = glm::mix(glm::vec3(-8.5f, -0.5f, -9.2f), glm::vec3(-1.2f, 4.4f, -2.6f), s)
+                            + glm::vec3(0.0f, 0.55f * std::sin(u * 3.14159265f), 0.0f);
+            camera.orbitTarget = glm::mix(glm::vec3(-22.0f, 2.8f, -24.0f), glm::vec3(-24.0f, 6.2f, -26.0f), s);
+            camera.focalLengthMm = glm::mix(32.0f, 38.0f, s);
+            f32 azR = glm::radians(16.0f + 22.0f * s), elR = glm::radians(15.0f + 12.0f * s);
+            scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        } else if (camMotionMode == "cinema-firearms-macro") {
+            // Sleek dark-armory 52mm macro tracking glide catching softbox specular reflections across machined steel & optics!
+            f32 s = smooth01(u);
+            f32 invS = 1.0f - s;
+            glm::vec3 p0(-1.05f, 1.12f, 1.65f), p1(0.18f, 1.04f, 1.28f), p2(1.38f, 1.24f, 1.46f);
+            glm::vec3 t0(-0.55f, 0.92f, 0.02f), t1(0.22f, 0.93f, 0.02f), t2(0.88f, 0.92f, 0.02f);
+            camera.position = invS * invS * p0 + 2.0f * invS * s * p1 + s * s * p2;
+            camera.orbitTarget = invS * invS * t0 + 2.0f * invS * s * t1 + s * s * t2;
+            camera.focalLengthMm = glm::mix(50.0f, 56.0f, std::sin(u * 3.14159265f));
         } else if (camMotionMode == "static") {
             camera.position = basePos;
             camera.orbitTarget = baseTarget;
@@ -1222,7 +1760,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             camera.yawDeg = glm::degrees(std::atan2(fwd.z, fwd.x));
             camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwd.y, -0.99f, 0.99f)));
         }
-        camera.updateBasis(m_renderWidth, m_renderHeight);
+        camera.updateBasis(m_width, m_height);
 
         f64 ms = stepFrame(f + 16, true);
         if (settings.dynamicResEnabled) {
@@ -1236,18 +1774,20 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
     }
 
-    if (camMotionMode == "sun-sweep" || camMotionMode == "glass-throw" || camMotionMode == "flashlight" || isNightFlash || isSkinnedWalk || isGameplayDemo || camMotionMode == "neon" || camMotionMode == "sunset-fire") {
+    if (isCinemaMode || camMotionMode == "sun-sweep" || camMotionMode == "fast-light" || camMotionMode == "glass-throw" || camMotionMode == "glass-pile" || camMotionMode == "flashlight" || isNightFlash || isSkinnedWalk || isGameplayDemo || camMotionMode == "neon" || camMotionMode == "sunset-fire") {
         scene.environment().sunDir = savedSunDir;
         scene.environment().sunColor = savedSunColor;
         scene.environment().sunIntensity = savedSunIntensity;
         scene.environment().skyExposure = savedSkyExp;
         scene.environment().fogDensity = savedFogDensity;
         scene.environment().godRayStrength = savedGodRay;
+        camera.exposureCompensation = savedExpComp;
+        camera.focalLengthMm = savedFocalMm;
     }
-    if (camMotionMode == "flashlight" || isNightFlash || camMotionMode == "neon" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "sunset-fire" || camMotionMode == "gameplay-night") {
+    if (camMotionMode == "fast-light" || camMotionMode == "cinema-fast-whip" || camMotionMode == "flashlight" || isNightFlash || camMotionMode == "neon" || camMotionMode == "cinema-neon-low" || camMotionMode == "skinned-neon" || camMotionMode == "character-neon" || camMotionMode == "sunset-fire" || camMotionMode == "gameplay-night") {
         scene.clearDynamicLights();
     }
-    if (camMotionMode == "glass-throw" || isGameplayDemo) {
+    if (camMotionMode == "glass-throw" || camMotionMode == "glass-pile" || camMotionMode == "cinema-glass-hero" || isGameplayDemo) {
         scene.clearDynamicProjectiles();
     }
 

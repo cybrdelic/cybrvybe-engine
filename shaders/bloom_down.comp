@@ -29,15 +29,18 @@ vec3 karisPrefilter(vec3 c) {
 vec3 sampleSrc(vec2 uv) {
     if (pc.mipLevel == 0) {
         float preLMax = preExposureLMax();
+        vec2 allocSz = vec2(max(ivec2(1), textureSize(uSpecPongSampler, 0)));
+        vec2 subSz = vec2(uSettings.width, uSettings.height);
+        vec2 suv = clamp(uv * (subSz / allocSz), vec2(0.5) / allocSz, (subSz - 0.5) / allocSz);
         if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
             vec3 c = max(vec3(0.0), texture(uDlssOutputSampler, uv).rgb);
             if ((uSettings.flags & RF_DLSS_RR) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u) {
-                c += max(vec3(0.0), texture(uSpecPongSampler, uv).rgb);
+                c += max(vec3(0.0), texture(uSpecPongSampler, suv).rgb);
             }
             return c * preLMax;
         }
-        vec3 col = texture(uBloomSrc, uv).rgb;
-        return (col * texture(uAlbedoSampler, uv).rgb + texture(uSpecPongSampler, uv).rgb) * preLMax;
+        vec3 col = texture(uBloomSrc, suv).rgb;
+        return (col * texture(uAlbedoSampler, suv).rgb + texture(uSpecPongSampler, suv).rgb) * preLMax;
     }
     return texture(uBloomSrc, uv).rgb;
 }

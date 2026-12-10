@@ -1,4 +1,4 @@
-# Intel New Sponza: Aether Reference
+# Intel New Sponza: CYBRVYBE Reference
 
 This reproduces the camera, lighting and display settings of the archived 1920×1080, 256-sample offline frame. The source rig is a calibrated recreation of Intel's composition, not Intel's Arnold/V-Ray output. The HDR dome contributes the sunlight: do not add an analytic sun. The default renderer and showcase entry points are not switched to this recipe.
 
@@ -12,7 +12,7 @@ Inputs are intentionally not vendored. Use the staged [Intel New Sponza base and
 From a checkout with the shaders available, pass the staged asset and fitted dome paths:
 
 ```powershell
-& $Aether --headless --reference --gltf $Scene --neutral-gltf `
+& $Cybrvybe --headless --reference --gltf $Scene --neutral-gltf `
   --authored-hdr $Dome --hdr-rotation-deg -105.8154714 --hdr-strength 1 `
   --hdr-peak-dir '0.14774684,0.96437476,0.21943607' --lens-shift-up-ndc 0.35362795 `
   --cam-pos '-8.80743,1.59221947,-0.85825783' `
@@ -21,4 +21,4 @@ From a checkout with the shaders available, pass the staged asset and fitted dom
   --render-frame sponza-reference.png
 ```
 
-Neutral glTF mode applies its own manual exposure. Do not add the old f/32 override. The fitted dome repositions the sun within the environment rather than relighting the scene with an extra emitter. `--hdr-peak-dir` is optional: when omitted, the renderer automatically computes the rotated HDRI peak centroid. The archived image was rendered on an RTX 4060 Laptop GPU. Aether keeps the stock RNG seed, so individual grain pixels are not expected to match that archived image byte for byte.
+Neutral glTF mode applies its own manual exposure. Do not add the old f/32 override. The fitted dome repositions the sun within the environment rather than relighting the scene with an extra emitter. `--hdr-peak-dir` is optional: when omitted, the renderer automatically computes the rotated HDRI peak centroid. The archived image was rendered on an RTX 4060 Laptop GPU. CYBRVYBE Engine keeps the stock RNG seed, so individual grain pixels are not expected to match that archived image byte for byte.

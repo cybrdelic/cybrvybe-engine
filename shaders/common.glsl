@@ -31,6 +31,9 @@ const uint RF_HDR_SCRGB            = 1u << 16;
 const uint RF_OFFLINE_REFERENCE    = 1u << 17;
 const uint RF_DLSS_ACTIVE          = 1u << 18;
 const uint RF_DLSS_RR              = 1u << 19;
+const uint RF_LIGHTING_CUT         = 1u << 20;
+const uint RF_CACHE_WARMING        = 1u << 21;
+const uint RF_CACHE_COLD           = 1u << 22;
 
 const uint RADIANCE_CACHE_SIZE = 262144u;
 
@@ -193,8 +196,8 @@ layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
     vec4 envMapParams;
 
     uint dynamicLightCount;
-    uint dynPad0;
-    uint dynPad1;
+    uint prevWidth;
+    uint prevHeight;
     uint dynPad2;
 } uSettings;
 
@@ -307,6 +310,24 @@ bool evalDynamicLightSample(DynamicLightGPU dl, vec3 P, vec2 xi,
     return (dot(outIrradiance, outIrradiance) > 1e-10);
 }
 
+// High-quality xxhash32 pixel+frame seed (recommended by NVIDIA DLSS-RR Guide 3.5: zero spatial/temporal correlation!)
+uint xxhash32Seed(uvec4 v) {
+    uint h = v.w * 374761393u + 374761393u;
+    h = ((h + v.x * 3266489917u) << 17u | (h + v.x * 3266489917u) >> 15u) * 668265263u;
+    h = ((h + v.y * 3266489917u) << 17u | (h + v.y * 3266489917u) >> 15u) * 668265263u;
+    h = ((h + v.z * 3266489917u) << 17u | (h + v.z * 3266489917u) >> 15u) * 668265263u;
+    h ^= h >> 15u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    h *= 3266489917u;
+    h ^= h >> 16u;
+    return h;
+}
+
+uint seedPixel(ivec2 px, uint frameIdx, uint salt) {
+    return xxhash32Seed(uvec4(uint(px.x), uint(px.y), frameIdx, salt));
+}
+
 // PCG32 RNG
 uint pcgHash(inout uint state) {
     state = state * 747796405u + 2891336453u;
@@ -404,6 +425,11 @@ bool isFiniteVec3(vec3 v) {
     return !any(isnan(v)) && !any(isinf(v));
 }
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    float l2 = dot(v, v);
+    return (l2 > 1e-12 && !isinf(l2)) ? (v * inversesqrt(l2)) : fallback;
+}
+
 // Camera-invariant world-space spatial hash + collision checksum tag for Radiance Cache (zero LOD-snap flashing when orbiting)
 uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
     const float cellSize = 0.25;
@@ -432,9 +458,9 @@ uint hashRadianceCell(vec3 worldPos, vec3 N, vec3 camPos) {
 
 // --- Canonical Cross-Shader Constants & Classification Helpers (Single Source of Truth) ---
 
-// Pre-exposed diffuse irradiance cache E/(pi*Lmax) range & quantization (12-bit shadow precision, overflow-proof >52K hits/cell/frame)
-const float RAD_CACHE_QUANT = 4096.0;
-const float RAD_CACHE_MAX   = 20.0;
+// Pre-exposed diffuse irradiance cache E/(pi*Lmax) range & quantization (0..256*Lmax covers bright daylight sky/sun with zero clipping, overflow-proof >32K hits/cell/frame)
+const float RAD_CACHE_QUANT = 512.0;
+const float RAD_CACHE_MAX   = 256.0;
 
 float preExposureLMax() {
     return max(1.0, 1.2 * exp2(uSettings.exposureEV100));

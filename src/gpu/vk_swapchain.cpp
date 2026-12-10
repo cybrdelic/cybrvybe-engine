@@ -68,7 +68,13 @@ bool VkSwapchain::init(const VkContext& ctx, u32 width, u32 height, bool preferH
         imgCount = caps.maxImageCount;
     }
 
+    VkSwapchainLatencyCreateInfoNV latencyCI{VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
+    latencyCI.latencyModeEnable = VK_TRUE;
+
     VkSwapchainCreateInfoKHR sci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+    if (ctx.supportsLowLatency2()) {
+        sci.pNext = &latencyCI;
+    }
     sci.surface = ctx.surface();
     sci.minImageCount = imgCount;
     sci.imageFormat = chosen.format;

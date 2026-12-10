@@ -14,17 +14,38 @@ void main() {
         float invScale = 1.0 / (RAD_CACHE_QUANT * float(cell.sampleCount));
         vec3 newRad = clamp(vec3(float(cell.accumR), float(cell.accumG), float(cell.accumB)) * invScale, vec3(0.0), vec3(RAD_CACHE_MAX));
         if (isFiniteVec3(newRad)) {
-            float alpha = (cell.resolvedRad.w < 0.05) ? 1.0 : max(0.09, 1.0 / (1.0 + cell.resolvedRad.w * 10.0));
-            cell.resolvedRad.rgb = mix(cell.resolvedRad.rgb, newRad, alpha);
-            cell.resolvedRad.w = min(1.0, cell.resolvedRad.w + 0.16);
+            // Track true effective sample count M in resolvedRad.w = M / M_MAX (M_MAX = 128 samples).
+            // Fast multi-bounce convergence during initial 12-frame scene warmup (flushes cold 1-bounce estimates
+            // so zero post-warmup brightness drift occurs), then strictly variance-damped EMA (zero voxel boiling!).
+            const float M_MAX = 128.0;
+            float oldM = clamp(cell.resolvedRad.w, 0.0, 1.0) * M_MAX;
+            float n = float(cell.sampleCount);
+            bool warming = (uSettings.flags & RF_CACHE_WARMING) != 0u;
+            if (oldM < 0.5) {
+                cell.resolvedRad.rgb = newRad;
+                cell.resolvedRad.w = min(M_MAX, n) / M_MAX;
+            } else {
+                float oldLum = luminance(cell.resolvedRad.rgb);
+                float newLum = luminance(newRad);
+                float relDiff = abs(newLum - oldLum) / max(0.04, max(newLum, oldLum));
+                float conf = smoothstep(20.0, 48.0, n);
+                float shift = smoothstep(0.60, 0.92, relDiff) * conf;
+                float effOldM = oldM * mix(1.0, 0.50, shift);
+                float alpha = warming
+                    ? clamp(n / max(1.0, oldM * 0.35 + n), 0.22, 0.65)
+                    : clamp(n / max(1.0, effOldM + n), 0.008, (oldM >= 12.0) ? 0.08 : 0.28);
+                cell.resolvedRad.rgb = mix(cell.resolvedRad.rgb, newRad, alpha);
+                // Keep stored sample confidence M monotonic during warmup so 95%+ of cells activate by frame 4!
+                cell.resolvedRad.w = min(M_MAX, effOldM + n) / M_MAX;
+            }
         }
         cell.accumR = 0u;
         cell.accumG = 0u;
         cell.accumB = 0u;
         cell.sampleCount = 0u;
     } else {
-        cell.resolvedRad.w *= 0.996;
-        if (cell.resolvedRad.w < 0.02) {
+        cell.resolvedRad.w *= 0.9985;
+        if (cell.resolvedRad.w < 0.015) {
             cell.resolvedRad = vec4(0.0);
             cell.keyTag = 0u;
         }

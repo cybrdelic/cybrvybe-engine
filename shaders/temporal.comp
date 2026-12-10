@@ -47,7 +47,7 @@ vec3 clipToAABB(vec3 h, vec3 mu, vec3 sigma) {
 }
 
 bool tapValid(vec3 matchN, float expectedPrevDist, bool isCloth, ivec2 p, out vec4 prevND) {
-    if (p.x < 0 || p.y < 0 || p.x >= int(uSettings.width) || p.y >= int(uSettings.height)) return false;
+    if (p.x < 0 || p.y < 0 || p.x >= int(uSettings.prevWidth) || p.y >= int(uSettings.prevHeight)) return false;
     prevND = imageLoad(uPrevNormalDepth, p);
     float nDot = dot(matchN, normalize(prevND.xyz));
     float depthDiff = abs(expectedPrevDist - prevND.w) / max(0.20, expectedPrevDist);
@@ -273,7 +273,7 @@ void main() {
         vec3 prevAlb   = max(vec3(0.002), imageLoad(uAlbedoHistory, px).rgb);
         vec3 prevMod   = prevDemod * prevAlb;
         // Do NOT pre-clamp against noisy 1-frame 3x3 diffPreCap during progressive accumulation (would crush rare sunlit-bounce rays!).
-        // Only suppress extreme unphysical outliers (>12x Lmax) so progressive Zorah converges unbiased to Reference.
+        // Only suppress extreme unphysical outliers (>12x Lmax) so progressive Realtime converges unbiased to Reference.
         vec3 currMod   = curr * currAlb;
         if (clipSpatial) {
             float capLum = max(lMax * 12.0, max(fireflyMetric(prevMod), fireflyMetric(mean * currAlb)) * 10.0);
@@ -315,8 +315,8 @@ void main() {
         return;
     }
 
-    // 2. Denoiser off or Frame 0 (seed cleanly with geometry-guided spatial pre-fill + physical variance!)
-    if ((uSettings.flags & RF_DENOISER) == 0u || uSettings.frameIndex == 0u) {
+    // 2. Denoiser off, Frame 0, or Hard Lighting Cut (seed cleanly with geometry-guided spatial pre-fill + physical variance!)
+    if ((uSettings.flags & RF_DENOISER) == 0u || uSettings.frameIndex == 0u || (uSettings.flags & RF_LIGHTING_CUT) != 0u) {
         bool denoiseOn = (uSettings.flags & RF_DENOISER) != 0u;
         vec3 initDiff = denoiseOn ? spatialDiff : curr;
         vec3 initSpec = (denoiseOn && rough >= 0.08) ? spatialSpec : currSpec;
@@ -335,11 +335,13 @@ void main() {
         return;
     }
 
-    // 3. Real-Time 1-SPP Bilinear Diffuse Temporal Reprojection (race-free + jitter- & parallax-compensated)
+    // 3. Real-Time 1-SPP Bilinear Diffuse Temporal Reprojection (race-free + jitter-, DRS-, & parallax-compensated)
     bool hasHalton = ((uSettings.flags & RF_RESTIR_DI) != 0u);
+    vec2 currJit = hasHalton ? cameraJitter(uSettings.frameIndex) : vec2(0.5);
     vec2 prevJit = hasHalton ? cameraJitter(uSettings.frameIndex - 1u) : vec2(0.5);
-    vec2 jitDiff = hasHalton ? (cameraJitter(uSettings.frameIndex) - prevJit) : vec2(0.0);
-    vec2 prevBase = vec2(px) + jitDiff - mot.xy * vec2(uSettings.width, uSettings.height);
+    vec2 prevSize = vec2(uSettings.prevWidth, uSettings.prevHeight);
+    vec2 prevUv = (vec2(px) + currJit) / vec2(uSettings.width, uSettings.height) - mot.xy;
+    vec2 prevBase = prevUv * prevSize - prevJit;
     ivec2 p00 = ivec2(floor(prevBase));
     vec2 frac = clamp(prevBase - vec2(p00), vec2(0.0), vec2(1.0));
     bool isDynMovingObj = (mot.z < 0.0);
@@ -366,20 +368,23 @@ void main() {
     vec3 hist      = validDiff ? (histSum / wSum) : spatialDiff;
     vec4 histMom   = validDiff ? (momSum / wSum)  : vec4(currLum, currLum * currLum, 0.0, 0.0);
 
+    float motPx = length(mot.xy * vec2(uSettings.width, uSettings.height));
+    float motFactor = clamp(motPx / 6.0, 0.0, 1.0);
     if (validDiff) {
-        vec3 yMargin = 2.65 * yStd + vec3(lMax * 0.030, lMax * 0.018, lMax * 0.018);
+        // Wide variance box when stationary prevents 1-SPP ReSTIR-GI spikes from clamping converged history into
+        // pulsing leopard-spot boiling clouds, while staying tight during motion for crisp ghost-free disocclusions!
+        float boxScale = mix(6.5, 2.5, motFactor);
+        vec3 yMargin = boxScale * yStd + vec3(lMax * 0.055, lMax * 0.030, lMax * 0.030);
         hist = max(vec3(0.0), ycocgToRgb(clipToAABB(rgbToYCoCg(hist), yMean, yMargin)));
     }
 
-    float motPx = length(mot.xy * vec2(uSettings.width, uSettings.height));
-    float motFactor = clamp(motPx / 6.0, 0.0, 1.0);
-    float maxDiffHist = mix(24.0, 14.0, motFactor);
+    float maxDiffHist = mix(44.0, 12.0, motFactor);
     float histLen = validDiff ? min(maxDiffHist, histMom.z + 1.0) : 1.0;
-    float alpha   = max(mix(0.05, 0.10, motFactor), 1.0 / histLen);
+    float alpha   = max(mix(0.024, 0.11, motFactor), 1.0 / histLen);
     vec3 useCurrRaw = clipSpatial ? cCenterClamp : curr;
-    vec3 useCurr    = validDiff ? useCurrRaw : mix(useCurrRaw, spatialDiff, 0.70);
+    vec3 useCurr    = validDiff ? useCurrRaw : spatialDiff;
     if (clipSpatial && validDiff && histLen >= 3.0) {
-        float tCap = max(fireflyMetric(hist) * 4.2 + lMax * 0.06, lMax * 3.0);
+        float tCap = max(fireflyMetric(hist) * 3.2 + lMax * 0.06, lMax * 2.5);
         float ul = fireflyMetric(useCurr);
         if (ul > tCap) useCurr *= (tCap / ul);
     }
@@ -400,7 +405,7 @@ void main() {
         vec4 prevVirtClip = uCam.prevViewProj * vec4(virtualPos, 1.0);
         if (prevVirtClip.w > 1e-4) {
             vec2 prevVirtUV = (prevVirtClip.xy / prevVirtClip.w) * 0.5 + 0.5;
-            vec2 virtBase = prevVirtUV * vec2(uSettings.width, uSettings.height) - prevJit;
+            vec2 virtBase = prevVirtUV * prevSize - prevJit;
             float virtBlend = (1.0 - smoothstep(0.04, 0.18, rough)) * 0.85;
             specBase = mix(specBase, virtBase, virtBlend);
         }
@@ -413,7 +418,7 @@ void main() {
     for (int j = 0; j <= 1; ++j) {
         for (int i = 0; i <= 1; ++i) {
             ivec2 stp = sp00 + ivec2(i, j);
-            if (stp.x < 0 || stp.y < 0 || stp.x >= int(uSettings.width) || stp.y >= int(uSettings.height)) continue;
+            if (stp.x < 0 || stp.y < 0 || stp.x >= int(uSettings.prevWidth) || stp.y >= int(uSettings.prevHeight)) continue;
             vec4 sPrevND = imageLoad(uPrevNormalDepth, stp);
             float snDot = dot(matchN, normalize(sPrevND.xyz));
             float sDepth = abs(expectedPrevDist - sPrevND.w) / max(0.35, expectedPrevDist);

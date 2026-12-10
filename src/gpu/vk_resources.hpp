@@ -2,6 +2,7 @@
 
 #include "gpu/vk_context.hpp"
 #include <string>
+#include <vector>
 
 namespace aether {
 
@@ -37,6 +38,8 @@ struct TextureData;
 
 GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u8* pixels, bool srgb);
 GpuImage uploadTexture(const VkContext& ctx, const TextureData& td);
+void uploadTexturesBatched(const VkContext& ctx, const std::vector<TextureData>& srcTextures,
+                           std::size_t startIndex, std::vector<GpuImage>& outImages);
 GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels);
 u16 floatToHalfBits(f32 f);
 

@@ -195,7 +195,7 @@ bool ActiveRagdollBridge::start(glm::vec3 spawnPosAether, f32 spawnYawRad) {
         return false;
     }
 
-    // Bind child worker to a Win32 Job Object so it ALWAYS exits cleanly when Aether Studio closes
+    // Bind child worker to a Win32 Job Object so it ALWAYS exits cleanly when CYBRVYBE Studio closes
     HANDLE hJob = CreateJobObjectW(nullptr, nullptr);
     if (hJob) {
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli{};

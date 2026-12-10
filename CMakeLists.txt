@@ -1,13 +1,28 @@
 cmake_minimum_required(VERSION 3.24)
-project(aether_engine VERSION 0.1.0 LANGUAGES C CXX)
+project(cybrvybe_engine VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Optional shared external dependency cache (survives deleting build/, avoids re-cloning 400 MB DLSS SDK + glslang!)
+set(AETHER_DEPS_DIR "" CACHE PATH "Shared directory for FetchContent third-party dependencies")
+if(NOT AETHER_DEPS_DIR AND DEFINED ENV{AETHER_DEPS_DIR} AND NOT "$ENV{AETHER_DEPS_DIR}" STREQUAL "")
+    set(AETHER_DEPS_DIR "$ENV{AETHER_DEPS_DIR}")
+elseif(NOT AETHER_DEPS_DIR AND DEFINED ENV{USERPROFILE} AND EXISTS "$ENV{USERPROFILE}/.cache/aether_deps/stb-src/stb_image.h")
+    file(TO_CMAKE_PATH "$ENV{USERPROFILE}/.cache/aether_deps" AETHER_DEPS_DIR)
+endif()
+if(AETHER_DEPS_DIR)
+    set(FETCHCONTENT_BASE_DIR "${AETHER_DEPS_DIR}" CACHE PATH "" FORCE)
+endif()
+
 include(FetchContent)
 set(FETCHCONTENT_QUIET OFF)
-if(EXISTS "${CMAKE_BINARY_DIR}/_deps/stb-src/stb_image.h")
+set(_AETHER_FC_DIR "${CMAKE_BINARY_DIR}/_deps")
+if(FETCHCONTENT_BASE_DIR)
+    set(_AETHER_FC_DIR "${FETCHCONTENT_BASE_DIR}")
+endif()
+if(EXISTS "${_AETHER_FC_DIR}/stb-src/stb_image.h")
     set(FETCHCONTENT_FULLY_DISCONNECTED ON CACHE BOOL "" FORCE)
 else()
     set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "" FORCE)
@@ -161,7 +176,7 @@ target_compile_definitions(aether_deps INTERFACE
     VMA_DYNAMIC_VULKAN_FUNCTIONS=1
 )
 
-# Core static library shared between CLI (aether_engine) and GUI (aether_studio)
+# Core static library shared between CLI (cybrvybe_engine) and GUI (cybrvybe_studio)
 set(AETHER_CORE_SOURCES
     src/core/log.cpp
     src/core/job_system.cpp
@@ -185,10 +200,27 @@ set(AETHER_CORE_SOURCES
     src/gameplay/camera.cpp
     src/gameplay/character_controller.cpp
     src/gameplay/controller.cpp
+    src/editor/scene_modifiers.cpp
     src/editor/ui.cpp
 )
 
 add_library(aether_core STATIC ${AETHER_CORE_SOURCES})
+
+# Precompiled header for fast incremental C++ compiles (leaves VMA/stb/cgltf impl macros conflict-free)
+target_precompile_headers(aether_core PRIVATE
+    <volk.h>
+    <glm/glm.hpp>
+    <glm/gtc/matrix_transform.hpp>
+    <glm/gtc/quaternion.hpp>
+    <algorithm>
+    <chrono>
+    <cmath>
+    <filesystem>
+    <memory>
+    <string>
+    <unordered_map>
+    <vector>
+)
 
 target_include_directories(aether_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -214,7 +246,9 @@ target_compile_definitions(aether_core PUBLIC
 option(AETHER_ENABLE_DLSS "Enable NVIDIA DLSS 4.5 SR/RR via official NGX Vulkan SDK" ON)
 set(AETHER_DLSS_SDK_DIR "")
 if (AETHER_ENABLE_DLSS AND WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-    if (EXISTS "${CMAKE_BINARY_DIR}/_deps/dlss_sdk/include/nvsdk_ngx_vk.h")
+    if (EXISTS "${_AETHER_FC_DIR}/dlss_sdk-src/include/nvsdk_ngx_vk.h")
+        set(AETHER_DLSS_SDK_DIR "${_AETHER_FC_DIR}/dlss_sdk-src")
+    elseif (EXISTS "${CMAKE_BINARY_DIR}/_deps/dlss_sdk/include/nvsdk_ngx_vk.h")
         set(AETHER_DLSS_SDK_DIR "${CMAKE_BINARY_DIR}/_deps/dlss_sdk")
     else()
         FetchContent_Declare(
@@ -231,7 +265,7 @@ if (AETHER_ENABLE_DLSS AND WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
 endif()
 
 if (AETHER_DLSS_SDK_DIR)
-    message(STATUS "Aether: NVIDIA DLSS 4.5 SDK enabled from ${AETHER_DLSS_SDK_DIR}")
+    message(STATUS "CYBRVYBE Engine: NVIDIA DLSS 4.5 SDK enabled from ${AETHER_DLSS_SDK_DIR}")
     target_include_directories(aether_core PRIVATE "${AETHER_DLSS_SDK_DIR}/include")
     target_compile_definitions(aether_core PUBLIC AETHER_HAS_DLSS=1)
     target_link_libraries(aether_core PUBLIC
@@ -254,48 +288,33 @@ if (WIN32)
 endif()
 
 # Console executable (benchmarks, headless renders, --self-test)
-add_executable(aether_engine src/main.cpp ${AETHER_WIN32_RC})
-target_link_libraries(aether_engine PRIVATE aether_core)
+add_executable(cybrvybe_engine src/main.cpp ${AETHER_WIN32_RC})
+target_link_libraries(cybrvybe_engine PRIVATE aether_core)
 
 # Windows GUI executable (interactive desktop studio without console window)
-add_executable(aether_studio WIN32 src/main.cpp ${AETHER_WIN32_RC})
-target_link_libraries(aether_studio PRIVATE aether_core)
+add_executable(cybrvybe_studio WIN32 src/main.cpp ${AETHER_WIN32_RC})
+target_link_libraries(cybrvybe_studio PRIVATE aether_core)
 if (MSVC)
-    set_target_properties(aether_studio PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
+    set_target_properties(cybrvybe_studio PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
 endif()
 
-# Copy shaders (and optional DLSS runtime DLLs) next to executables after build
-add_custom_command(TARGET aether_engine POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-        "$<TARGET_FILE_DIR:aether_engine>/shaders"
-)
-add_custom_command(TARGET aether_studio POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/shaders"
-        "$<TARGET_FILE_DIR:aether_studio>/shaders"
-)
+# Single race-free runtime asset sync target (eliminates parallel MSB3073 copy collisions between engine & studio!)
+set(_AETHER_OUT_DIR "${CMAKE_BINARY_DIR}/$<IF:$<BOOL:${CMAKE_CONFIGURATION_TYPES}>,$<CONFIG>,.>")
 if (AETHER_DLSS_SDK_DIR)
-    add_custom_command(TARGET aether_engine POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
-            "$<TARGET_FILE_DIR:aether_engine>/nvngx_dlss.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll"
-            "$<TARGET_FILE_DIR:aether_engine>/nvngx_dlssd.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
-            "$<TARGET_FILE_DIR:aether_engine>/nvngx_dlssg.dll"
+    add_custom_target(aether_runtime_assets
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_AETHER_OUT_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${_AETHER_OUT_DIR}/shaders"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll" "${_AETHER_OUT_DIR}/nvngx_dlss.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll" "${_AETHER_OUT_DIR}/nvngx_dlssd.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll" "${_AETHER_OUT_DIR}/nvngx_dlssg.dll"
+        COMMENT "Syncing shaders and DLSS runtime DLLs"
     )
-    add_custom_command(TARGET aether_studio POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
-            "$<TARGET_FILE_DIR:aether_studio>/nvngx_dlss.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll"
-            "$<TARGET_FILE_DIR:aether_studio>/nvngx_dlssd.dll"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll"
-            "$<TARGET_FILE_DIR:aether_studio>/nvngx_dlssg.dll"
+else()
+    add_custom_target(aether_runtime_assets
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${_AETHER_OUT_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${_AETHER_OUT_DIR}/shaders"
+        COMMENT "Syncing shaders"
     )
 endif()
+add_dependencies(cybrvybe_engine aether_runtime_assets)
+add_dependencies(cybrvybe_studio aether_runtime_assets)

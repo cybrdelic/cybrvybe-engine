@@ -12,7 +12,7 @@ namespace aether {
 
 class VkContext {
 public:
-    bool init(GLFWwindow* window, bool headless);
+    bool init(GLFWwindow* window, bool headless, bool enableDlss = true);
     void shutdown();
 
     VkInstance instance() const { return m_instance; }
@@ -33,9 +33,11 @@ public:
     bool supportsOpacityMicromap() const { return m_supportsOpacityMicromap; }
     u32 maxOmm4StateSubdiv() const { return m_maxOmm4StateSubdiv; }
     bool supportsRayTracingPipeline() const { return m_supportsRayTracingPipeline; }
+    bool supportsLowLatency2() const { return m_supportsLowLatency2; }
     u32 rtShaderGroupHandleSize() const { return m_rtShaderGroupHandleSize; }
     u32 rtShaderGroupHandleAlignment() const { return m_rtShaderGroupHandleAlignment; }
     u32 rtShaderGroupBaseAlignment() const { return m_rtShaderGroupBaseAlignment; }
+    u32 maxBindlessTextures() const { return m_maxBindlessTextures; }
 
     void immediateSubmit(const std::function<void(VkCommandBuffer)>& fn) const;
 
@@ -45,6 +47,7 @@ private:
     bool m_supportsOpacityMicromap = false;
     u32 m_maxOmm4StateSubdiv = 0;
     bool m_supportsRayTracingPipeline = false;
+    bool m_supportsLowLatency2 = false;
     u32 m_rtShaderGroupHandleSize = 32;
     u32 m_rtShaderGroupHandleAlignment = 32;
     u32 m_rtShaderGroupBaseAlignment = 64;
@@ -61,6 +64,7 @@ private:
 
     f32 m_timestampPeriodNs = 1.0f;
     u32 m_minScratchAlignment = 256;
+    u32 m_maxBindlessTextures = 4096;
     std::string m_deviceName = "Unknown GPU";
 };
 

@@ -13,6 +13,7 @@
 #include <array>
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace aether {
@@ -39,7 +40,7 @@ struct RendererSettings {
     bool progressiveAccum = true;
     bool offlineReference = false;
 
-    // Zorah / RTX Kit real-time techniques & Dynamic Resolution Scaling (DRS)
+    // Realtime path-tracing techniques & Dynamic Resolution Scaling (DRS)
     bool restirDIEnabled = true;
     bool restirGIEnabled = true;
     bool radianceCacheEnabled = true;
@@ -64,6 +65,9 @@ struct RendererSettings {
     bool colorGradingEnabled = false;
     bool hdrOutputEnabled = true;
     bool dlssFrameGenEnabled = false;
+    bool reflexEnabled = true;
+    bool reflexBoost = true;
+    u32 maxFps = 0; // 0 = uncapped (Reflex minimumIntervalUs = 0)
 
     f32 bloomStrength = 0.014f;
     f32 chromaticAberration = 0.0022f;
@@ -137,7 +141,7 @@ struct RendererSettings {
         }
     }
 
-    void applyZorahRealtimePreset() {
+    void applyRealtimePreset() {
         applyQualityPreset(QualityPreset::Ultra);
         renderScale = 1.0f;
     }
@@ -179,9 +183,22 @@ struct RendererSettings {
     }
 };
 
+struct VerifyGateMetrics {
+    f64 avgMs = 0.0;
+    f64 fps = 0.0;
+    f64 meanLuma = 0.0;
+    f64 meanDiff = 0.0;
+    f64 pctGt20 = 0.0;
+    f64 leftCurtLuma = 0.0;
+    f64 rightCurtLuma = 0.0;
+    f64 leftColLuma = 0.0;
+    u64 nanCount = 0;
+    u32 framesMeasured = 0;
+};
+
 class Renderer {
 public:
-    bool init(GLFWwindow* window, u32 width, u32 height, bool headless);
+    bool init(GLFWwindow* window, u32 width, u32 height, bool headless, bool enableDlss = true);
     void shutdown();
 
     void resize(u32 width, u32 height);
@@ -193,6 +210,7 @@ public:
     void resetCacheAndExposure(f32 initialEV100);
     u32 accumFrameCount() const { return m_accumFrameCount; }
 
+    void beginInteractiveFrame(const RendererSettings& settings);
     void renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                                 f32 totalTime, f32 dt, bool sceneSimulating,
                                 const std::function<void(VkCommandBuffer)>& drawImGuiOverlay);
@@ -203,6 +221,8 @@ public:
                              u32 totalSamples, const std::string& outPngPath);
 
     bool runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings, u32 frames);
+    bool runVerifyGate(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings, u32 frames,
+                       VerifyGateMetrics& outMetrics);
     bool recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                            u32 frames, const std::string& outRawPath,
                            const std::string& camMotionMode = "default");
@@ -217,6 +237,9 @@ public:
     u32 height() const { return m_height; }
     u32 renderWidth() const { return m_renderWidth; }
     u32 renderHeight() const { return m_renderHeight; }
+    f32 activeRenderScale() const { return m_activeRenderScale; }
+    bool supportsReflex() const { return !m_headless && m_ctx.supportsLowLatency2() && m_reflexSleepSem != VK_NULL_HANDLE; }
+    f32 reflexPcLatencyMs() const { return m_reflexPcLatencyMs; }
     bool isDlssSRAvailable() const { return m_dlss.isSRAvailable(); }
     bool isDlssRRAvailable() const { return m_dlss.isRRAvailable(); }
     bool isDlssFGAvailable() const { return m_dlss.isFGAvailable(); }
@@ -233,6 +256,7 @@ private:
     void destroyPipelines();
     void createResolutionImages(u32 outW, u32 outH, f32 renderScale);
     void destroyResolutionImages();
+    void recreateSwapchainSemaphores();
     void updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt);
     void updateSet0Bindings();
     void updateStaticDescriptorBindings();
@@ -253,12 +277,27 @@ private:
     u64 m_dlssFGFrameId = 0;
     CameraUBO m_lastCamUbo{};
     f32 m_lastFogDensity = 0.0f;
+    bool m_hasLastLighting = false;
+    glm::vec3 m_lastSunDir{0.0f, 1.0f, 0.0f};
+    f32 m_lastSunIntensity = 0.0f;
+    f32 m_lastSkyExposure = 0.0f;
+    f32 m_lastEnvIntensity = 0.0f;
+    f32 m_lastDynLightPower = 0.0f;
+    bool m_radCacheNeedsClear = false;
+    u32 m_radCacheAge = 0;
+    bool m_hasLastCamPose = false;
+    glm::vec3 m_lastCamPos{0.0f};
+    glm::vec3 m_lastCamFwd{0.0f, 0.0f, -1.0f};
 
     bool m_headless = false;
     u32 m_width = 1280;
     u32 m_height = 720;
     u32 m_renderWidth = 1280;
     u32 m_renderHeight = 720;
+    u32 m_prevRenderWidth = 1280;
+    u32 m_prevRenderHeight = 720;
+    u32 m_allocRenderWidth = 1280;
+    u32 m_allocRenderHeight = 720;
     f32 m_activeRenderScale = 1.0f;
     f32 m_drsAvgGpuMs = 16.0f;
     f32 m_lastFrameDtMs = 16.6f;
@@ -297,6 +336,8 @@ private:
     u32 m_emissiveCap = 0;
 
     std::vector<GpuImage> m_sceneTextures;
+    u32 m_maxBindlessTextures = 4096;
+    u32 m_syncedClearVersion = 0;
     u32 m_syncedTexCount = 0;
     u32 m_syncedTexVersion = 0;
 
@@ -387,11 +428,22 @@ private:
     VkPipeline m_bloomUpPipe = VK_NULL_HANDLE;
     VkPipeline m_tonemapPipe = VK_NULL_HANDLE;
     VkPipeline m_dlssPrepPipe = VK_NULL_HANDLE;
+    std::unordered_map<std::string, u64> m_loadedShaderHashes;
 
     VkCommandBuffer m_cmd = VK_NULL_HANDLE;
     VkSemaphore m_imgAvailSem = VK_NULL_HANDLE;
-    VkSemaphore m_renderDoneSem = VK_NULL_HANDLE;
+    std::vector<VkSemaphore> m_renderDoneSems;
     VkFence m_inFlightFence = VK_NULL_HANDLE;
+
+    // NVIDIA Reflex Low Latency (VK_NV_low_latency2)
+    VkSemaphore m_reflexSleepSem = VK_NULL_HANDLE;
+    u64 m_reflexSleepVal = 0;
+    u64 m_reflexPresentId = 1;
+    bool m_reflexModeDirty = true;
+    bool m_lastReflexEnabled = false;
+    bool m_lastReflexBoost = false;
+    u32 m_lastMaxFps = 0;
+    f32 m_reflexPcLatencyMs = 0.0f;
 
     VkDescriptorPool m_imguiPool = VK_NULL_HANDLE;
     bool m_imguiInitialized = false;

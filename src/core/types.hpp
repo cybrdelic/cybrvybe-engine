@@ -219,8 +219,8 @@ struct alignas(16) RenderSettingsUBO {
     glm::vec4 envMapParams{0.0f, 0.0f, 0.0f, 0.0f};    // x=envScale (>0 active), y=rotRad, z=pad, w=mipCount
 
     u32 dynamicLightCount = 0;
-    u32 dynPad0 = 0;
-    u32 dynPad1 = 0;
+    u32 prevWidth = 1280;
+    u32 prevHeight = 720;
     u32 dynPad2 = 0;
 };
 static_assert(sizeof(RenderSettingsUBO) == 208, "RenderSettingsUBO must be 208 bytes");
@@ -245,7 +245,10 @@ enum RenderFlags : u32 {
     RF_HDR_SCRGB            = 1u << 16,
     RF_OFFLINE_REFERENCE    = 1u << 17,
     RF_DLSS_ACTIVE          = 1u << 18,
-    RF_DLSS_RR              = 1u << 19
+    RF_DLSS_RR              = 1u << 19,
+    RF_LIGHTING_CUT         = 1u << 20,
+    RF_CACHE_WARMING        = 1u << 21,
+    RF_CACHE_COLD           = 1u << 22
 };
 
 } // namespace aether

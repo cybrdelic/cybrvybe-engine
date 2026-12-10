@@ -76,6 +76,7 @@ struct DlssFGInputs {
     f32 jitterOffsetY = 0.0f;
     u64 frameId = 0;
     bool reset = false;
+    bool isHdr = false;
 };
 
 class DlssContext {
@@ -100,10 +101,18 @@ public:
     bool isSRAvailable() const { return m_srAvailable; }
     bool isRRAvailable() const { return m_rrAvailable; }
     bool isFGAvailable() const { return m_fgAvailable; }
-    bool isFeatureReady(UpscalerMode mode) const {
-        return m_featureHandle != nullptr && m_activeMode == mode;
+    bool isFeatureReady(UpscalerMode mode, u32 renderW, u32 renderH, u32 outputW, u32 outputH) const {
+        return m_featureHandle != nullptr && m_activeMode == mode &&
+               m_renderW == renderW && m_renderH == renderH &&
+               m_outputW == outputW && m_outputH == outputH;
     }
     bool isFGReady() const { return m_fgHandle != nullptr; }
+    bool isFGReady(u32 renderW, u32 renderH, u32 outputW, u32 outputH, VkFormat fmt) const {
+        return m_fgHandle != nullptr &&
+               m_fgRenderW == renderW && m_fgRenderH == renderH &&
+               m_fgOutputW == outputW && m_fgOutputH == outputH &&
+               m_fgFormat == fmt;
+    }
     UpscalerMode activeMode() const { return m_activeMode; }
 
 private:
@@ -123,6 +132,8 @@ private:
     u32 m_renderH = 0;
     u32 m_outputW = 0;
     u32 m_outputH = 0;
+    u32 m_fgRenderW = 0;
+    u32 m_fgRenderH = 0;
     u32 m_fgOutputW = 0;
     u32 m_fgOutputH = 0;
     VkFormat m_fgFormat = VK_FORMAT_UNDEFINED;

@@ -32,7 +32,7 @@ void unpackPrimaryHitMeta(float packedVal, out uint matId, out bool frontFace) {
     frontFace = (bits & 0x80000000u) != 0u;
 }
 
-bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bool skipBlend, inout uint rng) {
+bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bool skipBlend, float alphaLod, inout uint rng) {
     uint matId = instances[instIdx].materialId;
     if (isShadow && materials[matId].transmission > 0.5) return false;
     uint alphaMode = materials[matId].gltfAlphaMode;
@@ -52,7 +52,7 @@ bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bo
             vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
                     + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
                     + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
-            alpha *= textureLod(uTextures[nonuniformEXT(aTex)], uv, 0.0).a;
+            alpha *= textureLod(uTextures[nonuniformEXT(aTex)], uv, alphaLod).a;
         }
         if (alphaMode == 2u) return alpha >= materials[matId].gltfAlphaCutoff;
         if (isShadow) return false; // authored BLEND stays a non-shadowing decal in this backend
@@ -74,7 +74,7 @@ bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bo
             vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
                     + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
                     + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
-            texA = textureLod(uTextures[nonuniformEXT(aTex)], uv, 0.0).a;
+            texA = textureLod(uTextures[nonuniformEXT(aTex)], uv, alphaLod).a;
         }
         float effA = clamp(texA * (-baseA), 0.0, 0.99);
         if (rng == 0u) return effA > 0.01;
@@ -92,7 +92,7 @@ bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bo
     vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
             + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
             + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
-    float alpha = textureLod(uTextures[nonuniformEXT(aTex)], uv, 0.0).a;
+    float alpha = textureLod(uTextures[nonuniformEXT(aTex)], uv, alphaLod).a;
     return alpha >= baseA;
 }
 
@@ -100,18 +100,23 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
     HitSurface res;
     res.hit = false;
     res.t = tMax;
+    if (!(tMin >= 0.0) || !(tMax > tMin) || isinf(tMax) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
+        return res;
+    }
 
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, uTLAS, 0u, cullMask, origin, tMin, dir, tMax);
+    uint rqIter = 0u;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
             uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
             vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-            if (passesCandidateHit(ci, pi, cb, false, skipBlend, rng)) {
+            if (passesCandidateHit(ci, pi, cb, false, skipBlend, 0.0, rng)) {
                 rayQueryConfirmIntersectionEXT(rq);
             }
         }
+        if (++rqIter >= 128u) break;
     }
 
     if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
@@ -154,8 +159,8 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
             prevLocalPos = pvb.v[i0].position * b.x + pvb.v[i1].position * b.y + pvb.v[i2].position * b.z;
         }
         res.prevWorldPos = (inst.prevModel * vec4(prevLocalPos, 1.0)).xyz;
-        res.geomN = normalize(normMat * localGeomN);
-        res.normal = normalize(normMat * localN);
+        res.geomN = safeNormalize(normMat * localGeomN, vec3(0.0, 1.0, 0.0));
+        res.normal = safeNormalize(normMat * localN, res.geomN);
         res.uv = uv;
         res.color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
         res.materialId = inst.materialId;
@@ -203,6 +208,9 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
     HitSurface res;
     res.hit = false;
     res.t = tMax;
+    if (!(tMin >= 0.0) || !(tMax > tMin) || isinf(tMax) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
+        return res;
+    }
 
     rayQueryEXT rq;
     uint rFlags = forceOpaque ? gl_RayFlagsOpaqueEXT : 0u;
@@ -211,15 +219,17 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         rayQueryProceedEXT(rq);
     } else {
         uint zeroRng = 0u;
+        uint rqIter = 0u;
         while (rayQueryProceedEXT(rq)) {
             if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
                 uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
                 uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
                 vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-                if (passesCandidateHit(ci, pi, cb, false, true, zeroRng)) {
+                if (passesCandidateHit(ci, pi, cb, false, true, 0.0, zeroRng)) {
                     rayQueryConfirmIntersectionEXT(rq);
                 }
             }
+            if (++rqIter >= 128u) break;
         }
     }
 
@@ -256,8 +266,8 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
         res.prevWorldPos = res.pos;
-        res.geomN = normalize(normMat * localGeomN);
-        res.normal = normalize(normMat * localN);
+        res.geomN = safeNormalize(normMat * localGeomN, vec3(0.0, 1.0, 0.0));
+        res.normal = safeNormalize(normMat * localN, res.geomN);
         res.uv = uv;
         res.color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
         res.materialId = inst.materialId;
@@ -278,6 +288,9 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
 }
 
 bool traceShadowOpaque(vec3 origin, vec3 dir, float maxDist) {
+    if (!(maxDist > 0.0016) || isinf(maxDist) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
+        return true;
+    }
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
                           0x02u, origin, 0.0015, dir, maxDist);
@@ -286,24 +299,165 @@ bool traceShadowOpaque(vec3 origin, vec3 dir, float maxDist) {
 }
 
 bool traceShadow(vec3 origin, vec3 dir, float maxDist) {
+    if (!(maxDist > 0.0016) || isinf(maxDist) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
+        return true;
+    }
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT,
                           0x02u, origin, 0.0015, dir, maxDist);
     uint zeroRng = 0u;
+    uint rqIter = 0u;
     while (rayQueryProceedEXT(rq)) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
             uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
             vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
-            if (passesCandidateHit(ci, pi, cb, true, true, zeroRng)) {
+            if (passesCandidateHit(ci, pi, cb, true, true, 0.0, zeroRng)) {
                 rayQueryConfirmIntersectionEXT(rq);
             }
         }
+        if (++rqIter >= 128u) break;
     }
     return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
-SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
+// Primary-ray exact ray-differential helper: computes world-space UV partial derivatives (dUVdx, dUVdy)
+// at OUTPUT display resolution for exact hardware 16x anisotropic textureGrad() filtering + NVIDIA DLSS-RR mip bias!
+void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, float tMax, uint cullMask, bool skipBlend,
+                                  out HitSurface res, out vec2 outDUVdx, out vec2 outDUVdy, out bool outHasGrad) {
+    res.hit = false;
+    res.t = tMax;
+    outDUVdx = vec2(0.0);
+    outDUVdy = vec2(0.0);
+    outHasGrad = false;
+    if (!(tMin >= 0.0) || !(tMax > tMin) || isinf(tMax) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
+        return;
+    }
+
+    uint zeroRng = 0u;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, 0u, cullMask, origin, tMin, dir, tMax);
+    uint rqIter = 0u;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            vec2 cb = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            float candT = rayQueryGetIntersectionTEXT(rq, false);
+            float aLod = (candT > 4.0) ? clamp(log2(candT * 0.22), 0.0, 1.5) : 0.0;
+            if (passesCandidateHit(ci, pi, cb, false, skipBlend, aLod, zeroRng)) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+        if (++rqIter >= 128u) break;
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        res.hit = true;
+        res.t = rayQueryGetIntersectionTEXT(rq, true);
+
+        uint instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint primIdx = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
+
+        InstanceGPU inst = instances[instIdx];
+        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+        IndexBuffer ib = IndexBuffer(inst.indexAddress);
+
+        uint i0 = ib.i[primIdx * 3u + 0u];
+        uint i1 = ib.i[primIdx * 3u + 1u];
+        uint i2 = ib.i[primIdx * 3u + 2u];
+
+        VertexGPU v0 = vb.v[i0];
+        VertexGPU v1 = vb.v[i1];
+        VertexGPU v2 = vb.v[i2];
+
+        vec3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
+        vec3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
+        vec3 rawT = v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z;
+        vec2 hitUv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
+        float tanSign = (abs(v0.tangent.w) > 0.5) ? sign(v0.tangent.w) : 1.0;
+
+        vec3 edgeCross = cross(v1.position - v0.position, v2.position - v0.position);
+        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-12) ? normalize(edgeCross) : vec3(0.0, 1.0, 0.0);
+        vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
+
+        mat3 m3 = mat3(inst.model);
+        mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
+        res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+        vec3 prevLocalPos = localPos;
+        if (inst.prevVertexAddress != uint64_t(0)) {
+            VertexBuffer pvb = VertexBuffer(inst.prevVertexAddress);
+            prevLocalPos = pvb.v[i0].position * b.x + pvb.v[i1].position * b.y + pvb.v[i2].position * b.z;
+        }
+        res.prevWorldPos = (inst.prevModel * vec4(prevLocalPos, 1.0)).xyz;
+        res.geomN = safeNormalize(normMat * localGeomN, vec3(0.0, 1.0, 0.0));
+        res.normal = safeNormalize(normMat * localN, res.geomN);
+        res.uv = hitUv;
+        res.color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
+        res.materialId = inst.materialId;
+        res.entityId = inst.entityId;
+        res.isDynamic = (inst.flags & 2u) != 0u;
+
+        res.frontFace = (dot(res.geomN, dir) < 0.0);
+        if (!res.frontFace) {
+            res.geomN = -res.geomN;
+            res.normal = -res.normal;
+        }
+        if (dot(res.normal, res.geomN) < 0.0) {
+            res.normal = -res.normal;
+        }
+        vec3 worldT = m3 * rawT;
+        worldT -= res.normal * dot(res.normal, worldT);
+        if (dot(worldT, worldT) > 1e-8) {
+            res.tangent = normalize(worldT);
+            res.bitangent = normalize(cross(res.normal, res.tangent)) * tanSign;
+        } else {
+            buildONB(res.normal, res.tangent, res.bitangent);
+        }
+
+        // Exact world-space barycentric UV gradients for hardware 16x anisotropic textureGrad()
+        vec3 e1 = m3 * (v1.position - v0.position);
+        vec3 e2 = m3 * (v2.position - v0.position);
+        vec3 nC = cross(e1, e2);
+        float nSq = dot(nC, nC);
+        if (nSq > 1e-12) {
+            float invNSq = 1.0 / nSq;
+            vec3 dB1 = cross(e2, nC) * invNSq;
+            vec3 dB2 = cross(nC, e1) * invNSq;
+            vec2 duv1 = vec2(v1.u - v0.u, v1.v - v0.v);
+            vec2 duv2 = vec2(v2.u - v0.u, v2.v - v0.v);
+            vec3 dUdP = dB1 * duv1.x + dB2 * duv2.x;
+            vec3 dVdP = dB1 * duv1.y + dB2 * duv2.y;
+
+            // Step by 1 OUTPUT display pixel (automatically applies exact DLSS-RR log2(renderScale) mip bias!)
+            float effScale = ((uSettings.flags & RF_DLSS_ACTIVE) != 0u || uSettings.renderScale < 0.99)
+                           ? max(0.35, uSettings.renderScale) : 1.0;
+            vec2 outRes = vec2(uSettings.width, uSettings.height) / effScale;
+            vec2 duvStep = 1.0 / max(vec2(64.0), outRes);
+            vec2 ndcX = (uv + vec2(duvStep.x, 0.0)) * 2.0 - 1.0;
+            vec2 ndcY = (uv + vec2(0.0, duvStep.y)) * 2.0 - 1.0;
+            vec4 vtX = uCam.invProj * vec4(ndcX, 1.0, 1.0);
+            vec4 vtY = uCam.invProj * vec4(ndcY, 1.0, 1.0);
+            vec3 rdX = normalize((uCam.invView * vec4(normalize(vtX.xyz / vtX.w), 0.0)).xyz);
+            vec3 rdY = normalize((uCam.invView * vec4(normalize(vtY.xyz / vtY.w), 0.0)).xyz);
+
+            float dN = dot(res.pos - origin, res.geomN);
+            float denX = dot(rdX, res.geomN);
+            float denY = dot(rdY, res.geomN);
+            if (abs(denX) > 1e-4 && abs(denY) > 1e-4) {
+                vec3 dPosX = origin + rdX * clamp(dN / denX, 0.0, res.t * 4.0) - res.pos;
+                vec3 dPosY = origin + rdY * clamp(dN / denY, 0.0, res.t * 4.0) - res.pos;
+                outDUVdx = clamp(vec2(dot(dUdP, dPosX), dot(dVdP, dPosX)), vec2(-0.25), vec2(0.25));
+                outDUVdy = clamp(vec2(dot(dUdP, dPosY), dot(dVdP, dPosY)), vec2(-0.25), vec2(0.25));
+                outHasGrad = true;
+            }
+        }
+    }
+}
+
+SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2 dUVdx, vec2 dUVdy, bool hasGrad) {
     SurfaceSample surf;
     surf.albedo = mat.baseColor.rgb * h.color.rgb;
     surf.roughness = mat.roughness;
@@ -311,32 +465,61 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
     surf.normal = h.normal;
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
 
-    float incidence = max(0.25, abs(dot(h.geomN, V)));
-    float baseLod = log2(max(1.0, (h.t * 52.0) / (max(240.0, float(uSettings.height)) * incidence)));
     bool staticAccum = (uSettings.accumFrameCount > 1u);
-    float mipLod     = staticAccum ? clamp(baseLod - 0.90, 0.0, 0.65) : clamp(baseLod - 0.20, 0.0, 2.2);
-    float normBias   = (uSettings.renderScale < 0.75) ? 0.15 : -0.15;
-    float normMipLod = staticAccum ? clamp(baseLod - 0.70, 0.0, 0.85) : clamp(baseLod + normBias, 0.0, 2.4);
-    if (mat.albedoTex >= 0) {
-        surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
-    }
-    if (mat.mrTex >= 0) {
-        vec4 mr = textureLod(uTextures[nonuniformEXT(mat.mrTex)], h.uv, normMipLod);
-        surf.roughness *= mr.g;
-        surf.metallic *= mr.b;
-    }
-    if (mat.normalTex >= 0) {
-        vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, normMipLod).xyz * 2.0 - 1.0;
-        nTex.xy *= mat.normalStrength;
-        surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
-        // Geometric specular anti-aliasing: widen roughness where high-freq normal map deviates from vertex normal
-        float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
-        if (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u) {
-            surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.24, normDev * 0.38)));
+    if (hasGrad) {
+        // Hardware 16x anisotropic mipmap filtering using exact ray differentials!
+        // Slight +0.20 mip filter on normal/roughness maps eliminates grazing 4K normal aliasing under Halton jitter
+        // while keeping diffuse albedo razor-sharp at native output display resolution.
+        float albScale  = staticAccum ? 0.72 : 1.0;
+        float normScale = staticAccum ? 0.85 : ((uSettings.renderScale < 0.75) ? 1.25 : 1.08);
+        vec2 adx = dUVdx * albScale,  ady = dUVdy * albScale;
+        vec2 ndx = dUVdx * normScale, ndy = dUVdy * normScale;
+        if (mat.albedoTex >= 0) {
+            surf.albedo *= textureGrad(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, adx, ady).rgb;
         }
-    }
-    if (mat.emissiveTex >= 0) {
-        surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, mipLod).rgb;
+        if (mat.mrTex >= 0) {
+            vec4 mr = textureGrad(uTextures[nonuniformEXT(mat.mrTex)], h.uv, ndx, ndy);
+            surf.roughness *= mr.g;
+            surf.metallic *= mr.b;
+        }
+        if (mat.normalTex >= 0) {
+            vec3 nTex = textureGrad(uTextures[nonuniformEXT(mat.normalTex)], h.uv, ndx, ndy).xyz * 2.0 - 1.0;
+            nTex.xy *= mat.normalStrength;
+            surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
+            float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
+            if (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u) {
+                surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.24, normDev * 0.38)));
+            }
+        }
+        if (mat.emissiveTex >= 0) {
+            surf.emissive *= textureGrad(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, adx, ady).rgb;
+        }
+    } else {
+        float incidence = max(0.25, abs(dot(h.geomN, V)));
+        float baseLod = log2(max(1.0, (h.t * 160.0) / (max(240.0, float(uSettings.height)) * incidence)));
+        float mipLod     = staticAccum ? clamp(baseLod - 0.90, 0.0, 1.0) : clamp(baseLod - 0.20, 0.0, 3.0);
+        float normBias   = (uSettings.renderScale < 0.75) ? 0.25 : 0.0;
+        float normMipLod = staticAccum ? clamp(baseLod - 0.70, 0.0, 1.2) : clamp(baseLod + normBias, 0.0, 3.2);
+        if (mat.albedoTex >= 0) {
+            surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
+        }
+        if (mat.mrTex >= 0) {
+            vec4 mr = textureLod(uTextures[nonuniformEXT(mat.mrTex)], h.uv, normMipLod);
+            surf.roughness *= mr.g;
+            surf.metallic *= mr.b;
+        }
+        if (mat.normalTex >= 0) {
+            vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, normMipLod).xyz * 2.0 - 1.0;
+            nTex.xy *= mat.normalStrength;
+            surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
+            float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
+            if (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u) {
+                surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.24, normDev * 0.38)));
+            }
+        }
+        if (mat.emissiveTex >= 0) {
+            surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, mipLod).rgb;
+        }
     }
 
     evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
@@ -348,6 +531,10 @@ SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
         surf.normal = normalize(mix(surf.normal, V, 0.22));
     }
     return surf;
+}
+
+SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
+    return resolveSurfaceWithGrad(mat, h, V, vec2(0.0), vec2(0.0), false);
 }
 
 // Fast secondary-bounce surface resolve by materialId (avoids passing 192B MaterialGPU by value across calls!)
@@ -452,13 +639,13 @@ uint sampleEmissiveCDF(float u) {
 }
 
 void generatePrimaryCameraRay(ivec2 px, uint sampleIdx, inout uint rng, out vec3 ro, out vec3 rd, out vec2 uv) {
-    bool isZorah = (uSettings.flags & RF_RESTIR_DI) != 0u;
+    bool isRealtime = (uSettings.flags & RF_RESTIR_DI) != 0u;
     // Per NVIDIA DLSS-RR Guide 3.1: stochastic primary-ray DoF must not run before DLSS (noises G-Buffer guides)
     bool dofActive = (uSettings.flags & RF_DOF) != 0u && (uSettings.flags & RF_DLSS_ACTIVE) == 0u && uCam.forward.w < 32.0;
     vec2 cpShift = vec2(hash21(vec2(px) + 0.13), hash21(vec2(px) + 7.91));
-    // Use Halton-8 subpixel jitter for Zorah TAAU/ReBLUR real-time super-resolution, R2 when statically accumulating
+    // Use Halton-32 subpixel jitter for Realtime TAAU/DLSS super-resolution, R2 when statically accumulating
     vec2 jitter;
-    if (!isZorah) {
+    if (!isRealtime) {
         jitter = fract(r2Sequence(sampleIdx) + cpShift);
     } else if (uSettings.accumFrameCount > 1u) {
         vec2 u = fract(r2Sequence(uSettings.accumFrameCount - 1u) + cpShift);
@@ -486,7 +673,7 @@ void generatePrimaryCameraRay(ivec2 px, uint sampleIdx, inout uint rng, out vec3
         float focusDist = max(0.3, uCam.right.w);
         float apertureRadius = (focalLengthM / fStop) * 0.5;
 
-        vec2 dofXi = isZorah ? fract(r2Sequence(uSettings.frameIndex * 7u + 3u) + cpShift) : rand02(rng);
+        vec2 dofXi = isRealtime ? fract(r2Sequence(uSettings.frameIndex * 7u + 3u) + cpShift) : rand02(rng);
         vec2 disk = concentricDiskSample(dofXi) * apertureRadius;
         float tFocus = focusDist / max(0.05, dot(rd, uCam.forward.xyz));
         vec3 focusPt = ro + rd * tFocus;

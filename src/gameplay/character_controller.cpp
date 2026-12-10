@@ -344,13 +344,26 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
         f32 idealLen = glm::length(toCam);
         f32 targetDist = idealLen;
         if (idealLen > 0.1f) {
-            PhysicsRayHit wallHit = physics.raycast(scene, headAnchor, toCam / idealLen, idealLen, true);
-            if (wallHit.hit && wallHit.distance < idealLen) {
-                targetDist = std::max(0.55f, wallHit.distance - 0.24f);
+            glm::vec3 armDir = toCam / idealLen;
+            // 3-ray whisker fan (center + left/right near-plane offsets) prevents camera edge clipping into pillars
+            const glm::vec3 offsets[3] = {
+                glm::vec3(0.0f),
+                camRight * 0.22f,
+                -camRight * 0.22f
+            };
+            for (const glm::vec3& off : offsets) {
+                PhysicsRayHit wallHit = physics.raycast(scene, headAnchor + off, armDir, idealLen, true);
+                if (wallHit.hit && wallHit.distance < idealLen) {
+                    targetDist = std::min(targetDist, std::max(0.55f, wallHit.distance - 0.28f));
+                }
             }
         }
-        f32 armRate = (targetDist < currArmDist) ? 26.0f : 7.0f;
-        currArmDist += (targetDist - currArmDist) * (1.0f - std::exp(-armRate * safeDt));
+        // Pull-in is instant so fast camera swings never clip inside walls/pillars; pull-out eases smoothly
+        if (targetDist < currArmDist) {
+            currArmDist = targetDist;
+        } else {
+            currArmDist += (targetDist - currArmDist) * (1.0f - std::exp(-7.0f * safeDt));
+        }
         glm::vec3 finalCamPos = headAnchor + (toCam / std::max(0.01f, idealLen)) * currArmDist;
 
         camera.position = finalCamPos;

@@ -23,7 +23,10 @@ void main() {
     uint sampleIdx = (uSettings.accumFrameCount - 1u) * max(1u, uSettings.spp);
     generatePrimaryCameraRay(px, sampleIdx, seed, ro, rd, uv);
 
-    HitSurface hit = traceRayQuery(ro, rd, 0.0012, 500.0, 0x01u);
+    HitSurface hit;
+    vec2 hitDUVdx, hitDUVdy;
+    bool hitHasGrad;
+    tracePrimaryRayQueryWithGrad(ro, rd, uv, 0.0012, 500.0, 0x01u, false, hit, hitDUVdx, hitDUVdy, hitHasGrad);
 
     if (!hit.hit) {
         vec4 prevClip = uCam.prevViewProj * vec4(uCam.prevPosition.xyz + rd * 1000.0, 1.0);
@@ -43,22 +46,31 @@ void main() {
     vec3 V = -rd;
     SurfaceSample surf;
     if (mat.gltfAlphaMode == 3u || (mat.gltfAlphaMode == 0u && mat.baseColor.a < -0.001)) {
-        vec4 dTex = (mat.albedoTex >= 0) ? textureLod(uTextures[nonuniformEXT(mat.albedoTex)], hit.uv, 0.0) : vec4(1.0);
+        vec4 dTex = (mat.albedoTex >= 0)
+            ? (hitHasGrad ? textureGrad(uTextures[nonuniformEXT(mat.albedoTex)], hit.uv, hitDUVdx, hitDUVdy)
+                          : textureLod(uTextures[nonuniformEXT(mat.albedoTex)], hit.uv, 0.0))
+            : vec4(1.0);
         float decalAlpha = mat.gltfAlphaMode == 3u
             ? clamp(dTex.a * mat.gltfAlphaFactor * hit.color.a, 0.0, 1.0)
             : clamp(dTex.a * min(1.0, (-mat.baseColor.a) * 1.85), 0.0, 0.92);
         vec3 decalColor = mat.baseColor.rgb * dTex.rgb * hit.color.rgb;
-        HitSurface behind = traceRayQueryNoBlend(ro, rd, hit.t + 0.0005, 500.0, 0x01u);
+        HitSurface behind;
+        behind.hit = false;
+        vec2 bDUVdx = vec2(0.0), bDUVdy = vec2(0.0);
+        bool bHasGrad = false;
+        if (hit.t < 499.99) {
+            tracePrimaryRayQueryWithGrad(ro, rd, uv, hit.t + 0.0005, 500.0, 0x01u, true, behind, bDUVdx, bDUVdy, bHasGrad);
+        }
         if (behind.hit) {
             hit = behind;
             mat = materials[hit.materialId];
-            surf = resolveSurface(mat, hit, V);
+            surf = resolveSurfaceWithGrad(mat, hit, V, bDUVdx, bDUVdy, bHasGrad);
             surf.albedo = mix(surf.albedo, decalColor, decalAlpha);
         } else {
-            surf = resolveSurface(mat, hit, V);
+            surf = resolveSurfaceWithGrad(mat, hit, V, hitDUVdx, hitDUVdy, hitHasGrad);
         }
     } else {
-        surf = resolveSurface(mat, hit, V);
+        surf = resolveSurfaceWithGrad(mat, hit, V, hitDUVdx, hitDUVdy, hitHasGrad);
     }
 
     bool isSpecularLike = isSpecularLikeMaterial(mat, surf.metallic, surf.roughness, surf.albedo, surf.emissive);

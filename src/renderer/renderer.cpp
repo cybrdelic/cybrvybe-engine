@@ -53,13 +53,14 @@ bool Renderer::runShaderCompileSelfTest() {
     return allOk;
 }
 
-bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
+bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bool enableDlss) {
     m_window = window;
     m_headless = headless;
     m_width = std::max(64u, width);
     m_height = std::max(64u, height);
 
-    if (!m_ctx.init(window, headless)) return false;
+    if (!m_ctx.init(window, headless, enableDlss)) return false;
+    m_maxBindlessTextures = m_ctx.maxBindlessTextures();
     auto envOff = [](const char* k) -> bool {
         const char* v = std::getenv(k);
         return v && v[0] == '1';
@@ -67,7 +68,9 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
     if (envOff("AETHER_DISABLE_RT_GBUF")) m_useRtGbuf = false;
     if (envOff("AETHER_DISABLE_RT_SPEC")) m_useRtSpec = false;
     if (envOff("AETHER_DISABLE_RT_GI"))   m_useRtGi   = false;
-    m_dlss.init(m_ctx);
+    if (enableDlss) {
+        m_dlss.init(m_ctx);
+    }
 
     if (!headless) {
         if (!m_swapchain.init(m_ctx, m_width, m_height)) return false;
@@ -83,7 +86,7 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
     sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
     sci.maxLod = 12.0f;
-    sci.maxAnisotropy = 8.0f;
+    sci.maxAnisotropy = 16.0f;
     sci.anisotropyEnable = VK_TRUE;
     AETHER_CHECK_VK(vkCreateSampler(m_ctx.device(), &sci, nullptr, &m_linearSampler));
 
@@ -132,7 +135,17 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless) {
 
     VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     AETHER_CHECK_VK(vkCreateSemaphore(m_ctx.device(), &semInfo, nullptr, &m_imgAvailSem));
-    AETHER_CHECK_VK(vkCreateSemaphore(m_ctx.device(), &semInfo, nullptr, &m_renderDoneSem));
+    recreateSwapchainSemaphores();
+
+    if (!headless && m_ctx.supportsLowLatency2()) {
+        VkSemaphoreTypeCreateInfo tlInfo{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+        tlInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+        tlInfo.initialValue = 0;
+        VkSemaphoreCreateInfo tlSemInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        tlSemInfo.pNext = &tlInfo;
+        AETHER_CHECK_VK(vkCreateSemaphore(m_ctx.device(), &tlSemInfo, nullptr, &m_reflexSleepSem));
+        m_reflexModeDirty = true;
+    }
 
     VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     fenceInfo.flags = VK_FENCE_CREATE_SIGNALED_BIT;
@@ -206,6 +219,9 @@ void Renderer::resetCacheAndExposure(f32 initialEV100) {
     m_accumFrameCount = 1;
     m_stillFrames = 0;
     m_dlssNeedsReset = true;
+    m_hasLastLighting = false;
+    m_radCacheNeedsClear = false;
+    m_radCacheAge = 0;
 }
 
 ExposureStateGPU Renderer::readExposureState() const {
@@ -218,7 +234,7 @@ ExposureStateGPU Renderer::readExposureState() const {
 }
 
 bool Renderer::createDescriptorsAndPipelines() {
-    // Set 0: Global scene & Zorah persistent buffers
+    // Set 0: Global scene & Realtime persistent buffers
     const VkShaderStageFlags s0Stage = m_ctx.supportsRayTracingPipeline()
         ? (VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR)
         : VK_SHADER_STAGE_COMPUTE_BIT;
@@ -229,7 +245,7 @@ bool Renderer::createDescriptorsAndPipelines() {
         {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {5, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, s0Stage, nullptr},
-        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 512, s0Stage, nullptr},
+        {6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_maxBindlessTextures, s0Stage, nullptr},
         {7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
@@ -316,7 +332,7 @@ bool Renderer::createDescriptorsAndPipelines() {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 64},
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 8},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2048},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_maxBindlessTextures * 2u + 256u},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128}
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
@@ -413,8 +429,19 @@ bool Renderer::createDescriptorsAndPipelines() {
 bool Renderer::reloadShaders() {
     vkDeviceWaitIdle(m_ctx.device());
     auto t0 = std::chrono::steady_clock::now();
+    u32 rebuiltCount = 0;
+    u32 totalChecked = 0;
 
     auto buildCompute = [&](const char* file, VkPipelineLayout layout, VkPipeline& target) -> bool {
+        ++totalChecked;
+        const std::string key = std::string("C:") + file;
+        const u64 h = m_shaderCompiler.computeShaderHash(file, VK_SHADER_STAGE_COMPUTE_BIT);
+        if (target != VK_NULL_HANDLE) {
+            auto it = m_loadedShaderHashes.find(key);
+            if (it != m_loadedShaderHashes.end() && it->second == h) {
+                return true; // unchanged — skip recompile & pipeline recreation!
+            }
+        }
         VkShaderModule mod = m_shaderCompiler.createComputeShaderModule(m_ctx.device(), file);
         if (!mod) return false;
 
@@ -432,6 +459,8 @@ bool Renderer::reloadShaders() {
 
         if (target) vkDestroyPipeline(m_ctx.device(), target, nullptr);
         target = newPipe;
+        m_loadedShaderHashes[key] = h;
+        ++rebuiltCount;
         return true;
     };
 
@@ -439,6 +468,15 @@ bool Renderer::reloadShaders() {
     // Build Hardware RT RayGen pipelines first when supported (skips duplicate Compute compiles for active RT passes!)
     if (m_ctx.supportsRayTracingPipeline()) {
         auto buildRayGen = [&](const char* file, VkPipelineLayout layout, RtRayGenPass& target) {
+            ++totalChecked;
+            const std::string key = std::string("R:") + file;
+            const u64 h = m_shaderCompiler.computeShaderHash(file, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
+            if (target.pipe != VK_NULL_HANDLE) {
+                auto it = m_loadedShaderHashes.find(key);
+                if (it != m_loadedShaderHashes.end() && it->second == h) {
+                    return; // unchanged
+                }
+            }
             VkShaderModule rgenMod = m_shaderCompiler.createShaderModule(m_ctx.device(), file, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
             if (!rgenMod) return;
 
@@ -490,16 +528,21 @@ bool Renderer::reloadShaders() {
                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false, bAlign);
             uploadBufferStaged(m_ctx, target.sbt, sbtBytes.data(), sbtSz);
             target.rgen = {target.sbt.address, sbtSz, sbtSz};
+            m_loadedShaderHashes[key] = h;
+            ++rebuiltCount;
         };
 
+        const u32 beforeRt = rebuiltCount;
         if (m_useRtGbuf) buildRayGen("gbuffer.rgen",        m_mainPipeLayout, m_gbufferRt);
         if (m_useRtSpec) buildRayGen("pathtrace_spec.rgen", m_mainPipeLayout, m_pathtraceSpecRt);
         if (m_useRtGi)   buildRayGen("pathtrace_gi.rgen",   m_mainPipeLayout, m_pathtraceGiRt);
-        AETHER_INFO("Renderer", "Built Hardware RT RayGen pipelines (GBuf=%d Spec=%d GI=%d, OMM=%s)",
-            m_gbufferRt.pipe != VK_NULL_HANDLE ? 1 : 0,
-            m_pathtraceSpecRt.pipe != VK_NULL_HANDLE ? 1 : 0,
-            m_pathtraceGiRt.pipe != VK_NULL_HANDLE ? 1 : 0,
-            m_ctx.supportsOpacityMicromap() ? "ON" : "OFF");
+        if (rebuiltCount > beforeRt) {
+            AETHER_INFO("Renderer", "Built Hardware RT RayGen pipelines (GBuf=%d Spec=%d GI=%d, OMM=%s)",
+                m_gbufferRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+                m_pathtraceSpecRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+                m_pathtraceGiRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+                m_ctx.supportsOpacityMicromap() ? "ON" : "OFF");
+        }
     }
 
     if (!m_useRtGbuf || m_gbufferRt.pipe == VK_NULL_HANDLE)       ok &= buildCompute("gbuffer.comp", m_mainPipeLayout, m_gbufferPipe);
@@ -519,8 +562,8 @@ bool Renderer::reloadShaders() {
     ok &= buildCompute("dlss_prep.comp", m_dlssPrepPipeLayout, m_dlssPrepPipe);
 
     if (ok) {
-        // Persist updated driver pipeline cache back to disk
-        if (m_pipelineCache) {
+        // Persist updated driver pipeline cache back to disk only when at least one pipeline changed
+        if (m_pipelineCache && rebuiltCount > 0) {
             std::size_t dataSize = 0;
             if (vkGetPipelineCacheData(m_ctx.device(), m_pipelineCache, &dataSize, nullptr) == VK_SUCCESS && dataSize > 0) {
                 std::vector<u8> data(dataSize);
@@ -541,14 +584,15 @@ bool Renderer::reloadShaders() {
             }
         }
         f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        AETHER_INFO("Renderer", "All 11 Zorah/RT compute pipelines loaded in %.1f ms from %s",
-            ms, m_shaderCompiler.shaderDir().string().c_str());
-        resetAccumulation();
+        AETHER_INFO("Renderer", "Reloaded %u/%u pipelines in %.1f ms from %s",
+            rebuiltCount, totalChecked, ms, m_shaderCompiler.shaderDir().string().c_str());
+        if (rebuiltCount > 0) resetAccumulation();
     }
     return ok;
 }
 
 void Renderer::destroyPipelines() {
+    m_loadedShaderHashes.clear();
     auto killPipe = [&](VkPipeline& p) { if (p) { vkDestroyPipeline(m_ctx.device(), p, nullptr); p = VK_NULL_HANDLE; } };
     killPipe(m_gbufferPipe);
     killPipe(m_restirDIPipe);
@@ -572,8 +616,12 @@ void Renderer::destroyPipelines() {
 
 void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_activeRenderScale = std::clamp(renderScale, 0.5f, 1.0f);
-    m_renderWidth  = std::max(64u, static_cast<u32>(std::round(outW * m_activeRenderScale)));
-    m_renderHeight = std::max(64u, static_cast<u32>(std::round(outH * m_activeRenderScale)));
+    m_renderWidth  = std::max(64u, static_cast<u32>(std::round(outW * m_activeRenderScale)) & ~1u);
+    m_renderHeight = std::max(64u, static_cast<u32>(std::round(outH * m_activeRenderScale)) & ~1u);
+    m_allocRenderWidth  = m_renderWidth;
+    m_allocRenderHeight = m_renderHeight;
+    m_prevRenderWidth   = m_renderWidth;
+    m_prevRenderHeight  = m_renderHeight;
 
     u32 rw = m_renderWidth;
     u32 rh = m_renderHeight;
@@ -635,14 +683,37 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
         vkCmdFillBuffer(cmd, m_diReservoirPrev.buffer, 0, resBufSz, 0);
         vkCmdFillBuffer(cmd, m_giReservoirCurr.buffer, 0, giBufSz, 0);
         vkCmdFillBuffer(cmd, m_giReservoirPrev.buffer, 0, giBufSz, 0);
-        transitionImageLayout(cmd, m_taaHistory.image, m_taaHistory.currentLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        m_taaHistory.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        transitionImageLayout(cmd, m_dlssOutput.image, m_dlssOutput.currentLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
-            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
-        m_dlssOutput.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        // Clear all persistent history/denoiser/output targets so recycled VRAM NaNs/garbage are never sampled on frame 0
+        GpuImage* clearGeneral[] = {
+            &m_rawRadiance, &m_specRaw, &m_prevNormalDepth, &m_currNormalDepthOut,
+            &m_historyRadiance, &m_historyRadiancePrev, &m_specHistory, &m_specHistoryPrev,
+            &m_historyMoments, &m_historyMomentsPrev, &m_denoisePing, &m_denoisePong,
+            &m_specPing, &m_specPong, &m_currMoments, &m_albedoHistory, &m_taaCurr, &m_dlssgInterp
+        };
+        GpuImage* clearSampled[] = { &m_taaHistory, &m_dlssOutput };
+        const VkClearColorValue zeroColor = {{0.0f, 0.0f, 0.0f, 0.0f}};
+        const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        auto clearAndTransition = [&](GpuImage* img, VkImageLayout finalLayout, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
+            transitionImageLayout(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zeroColor, 1, &colorRange);
+            transitionImageLayout(cmd, img->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, finalLayout,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                dstStage, dstAccess);
+            img->currentLayout = finalLayout;
+        };
+
+        for (GpuImage* img : clearGeneral) {
+            clearAndTransition(img, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        }
+        for (GpuImage* img : clearSampled) {
+            clearAndTransition(img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        }
     });
 
     u32 bw = std::max(2u, rw / 2);
@@ -804,13 +875,28 @@ void Renderer::updateStaticDescriptorBindings() {
     }
 }
 
+void Renderer::recreateSwapchainSemaphores() {
+    for (VkSemaphore sem : m_renderDoneSems) {
+        if (sem) vkDestroySemaphore(m_ctx.device(), sem, nullptr);
+    }
+    m_renderDoneSems.clear();
+    const u32 count = m_headless ? 1u : std::max(1u, m_swapchain.imageCount());
+    m_renderDoneSems.resize(count, VK_NULL_HANDLE);
+    VkSemaphoreCreateInfo semInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (u32 i = 0; i < count; ++i) {
+        AETHER_CHECK_VK(vkCreateSemaphore(m_ctx.device(), &semInfo, nullptr, &m_renderDoneSems[i]));
+    }
+}
+
 void Renderer::resize(u32 width, u32 height) {
     if (width < 16 || height < 16) return;
     vkDeviceWaitIdle(m_ctx.device());
     if (!m_headless) {
         m_swapchain.recreate(m_ctx, width, height);
+        recreateSwapchainSemaphores();
         m_width = m_swapchain.extent().width;
         m_height = m_swapchain.extent().height;
+        m_reflexModeDirty = true;
     } else {
         m_width = width;
         m_height = height;
@@ -822,25 +908,51 @@ void Renderer::resize(u32 width, u32 height) {
 void Renderer::syncSceneResources(Scene& scene) {
     m_accel.syncSceneMeshes(m_ctx, scene);
 
-    if (m_syncedTexVersion != scene.textureVersion() || m_syncedTexCount != scene.textures().size() || m_sceneTextures.empty()) {
+    if (m_syncedClearVersion != scene.clearVersion() || m_syncedTexVersion != scene.textureVersion() ||
+        m_syncedTexCount != scene.textures().size() || m_sceneTextures.empty()) {
         auto texT0 = std::chrono::steady_clock::now();
-        vkDeviceWaitIdle(m_ctx.device());
-        for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
-        m_sceneTextures.clear();
+        const bool incremental = (m_syncedClearVersion == scene.clearVersion())
+                              && !m_sceneTextures.empty()
+                              && (scene.textures().size() >= m_sceneTextures.size());
+        std::size_t uploadStart = 0;
+        if (incremental) {
+            uploadStart = m_sceneTextures.size();
+        } else {
+            vkDeviceWaitIdle(m_ctx.device());
+            for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
+            m_sceneTextures.clear();
+        }
 
+        auto& mutTexs = scene.mutableTextures();
         u64 totalVramBytes = 0;
         u32 bc1Count = 0, bc3Count = 0;
-        for (const auto& td : scene.textures()) {
-            m_sceneTextures.push_back(uploadTexture(m_ctx, td));
-            totalVramBytes += td.pixels.size();
-            if (td.format == TextureFormat::BC1) ++bc1Count;
-            else if (td.format == TextureFormat::BC3) ++bc3Count;
+        for (std::size_t i = uploadStart; i < mutTexs.size(); ++i) {
+            totalVramBytes += mutTexs[i].pixels.size();
+            if (mutTexs[i].format == TextureFormat::BC1) ++bc1Count;
+            else if (mutTexs[i].format == TextureFormat::BC3) ++bc3Count;
         }
+        uploadTexturesBatched(m_ctx, mutTexs, uploadStart, m_sceneTextures);
+
+        // Release CPU texture pixel buffers immediately after batched GPU upload (reclaims ~769 MB RAM on large scenes)
+        u64 freedCpuBytes = 0;
+        for (std::size_t i = std::max<std::size_t>(1u, uploadStart); i < mutTexs.size(); ++i) {
+            freedCpuBytes += mutTexs[i].pixels.size();
+            std::vector<u8>().swap(mutTexs[i].pixels);
+        }
+
+        m_syncedClearVersion = scene.clearVersion();
         m_syncedTexCount = static_cast<u32>(m_sceneTextures.size());
         m_syncedTexVersion = scene.textureVersion();
         f64 texMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - texT0).count();
-        AETHER_INFO("Renderer", "Uploaded %u textures (BC1=%u, BC3=%u, %.1f MB VRAM) in %.1f ms",
-            m_syncedTexCount, bc1Count, bc3Count, static_cast<f64>(totalVramBytes) / (1024.0 * 1024.0), texMs);
+        AETHER_INFO("Renderer", "Uploaded %zu textures (%s, total=%u, BC1=%u, BC3=%u, %.1f MB VRAM, freed %.1f MB CPU RAM) in %.1f ms",
+            m_sceneTextures.size() - uploadStart, incremental ? "incremental" : "batched",
+            m_syncedTexCount, bc1Count, bc3Count,
+            static_cast<f64>(totalVramBytes) / (1024.0 * 1024.0),
+            static_cast<f64>(freedCpuBytes) / (1024.0 * 1024.0), texMs);
+        if (m_syncedTexCount > m_maxBindlessTextures) {
+            AETHER_WARN("Renderer", "Scene has %u textures exceeding bindless cap (%u); extra textures will clamp safely to untextured fallback",
+                m_syncedTexCount, m_maxBindlessTextures);
+        }
     }
 
     namespace fs = std::filesystem;
@@ -1027,8 +1139,10 @@ void Renderer::syncSceneResources(Scene& scene) {
 }
 
 void Renderer::resetAccumulation() {
+    m_frameIndex = 0;
     m_accumFrameCount = 1;
     m_stillFrames = 0;
+    m_dlssNeedsReset = true;
 }
 
 
@@ -1039,7 +1153,7 @@ void Renderer::updateSet0Bindings() {
     asWrite.pAccelerationStructures = &tlasHandle;
 
     std::vector<VkDescriptorImageInfo> texInfos;
-    u32 texCount = std::min<u32>(512, static_cast<u32>(m_sceneTextures.size()));
+    u32 texCount = std::min<u32>(m_maxBindlessTextures, static_cast<u32>(m_sceneTextures.size()));
     for (u32 i = 0; i < texCount; ++i) {
         texInfos.push_back({m_linearSampler, m_sceneTextures[i].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
     }
@@ -1065,23 +1179,26 @@ void Renderer::updateSet0Bindings() {
         };
         VkDescriptorSet s0 = m_set0[p];
         VkWriteDescriptorSet s0Writes[15]{};
-        s0Writes[0]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 0,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
-        s0Writes[1]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 1,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
-        s0Writes[2]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 2,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[2]};
-        s0Writes[3]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 3,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[3]};
-        s0Writes[4]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 4,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[4]};
-        s0Writes[5]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, s0, 5, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
-        s0Writes[6]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 6,  0, texCount, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texInfos.data()};
-        s0Writes[7]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 7,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[5]};
-        s0Writes[8]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 8,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[6]};
-        s0Writes[9]  = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 9,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[7]};
-        s0Writes[10] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[8]};
-        s0Writes[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[9]};
-        s0Writes[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[10]};
-        s0Writes[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &envInfo};
-        s0Writes[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[11]};
+        u32 wc = 0;
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 0,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 1,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 2,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[2]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 3,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[3]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 4,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[4]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, &asWrite, s0, 5, 0, 1, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
+        if (texCount > 0) {
+            s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 6, 0, texCount, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, texInfos.data()};
+        }
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 7,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[5]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 8,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[6]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 9,  0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[7]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 10, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[8]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 11, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[9]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 12, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[10]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &envInfo};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[11]};
 
-        vkUpdateDescriptorSets(m_ctx.device(), 15, s0Writes, 0, nullptr);
+        vkUpdateDescriptorSets(m_ctx.device(), wc, s0Writes, 0, nullptr);
     }
 }
 
@@ -1100,7 +1217,11 @@ void Renderer::shutdown() {
 
     if (m_inFlightFence) vkDestroyFence(m_ctx.device(), m_inFlightFence, nullptr);
     if (m_imgAvailSem) vkDestroySemaphore(m_ctx.device(), m_imgAvailSem, nullptr);
-    if (m_renderDoneSem) vkDestroySemaphore(m_ctx.device(), m_renderDoneSem, nullptr);
+    for (VkSemaphore sem : m_renderDoneSems) {
+        if (sem) vkDestroySemaphore(m_ctx.device(), sem, nullptr);
+    }
+    m_renderDoneSems.clear();
+    if (m_reflexSleepSem) { vkDestroySemaphore(m_ctx.device(), m_reflexSleepSem, nullptr); m_reflexSleepSem = VK_NULL_HANDLE; }
 
     m_dlss.shutdown(m_ctx);
 

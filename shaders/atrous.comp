@@ -156,7 +156,7 @@ void main() {
                 }
             }
         }
-        var = max(var, (var + nbVarSum) / (1.0 + nbDiffW));
+        var = max(var, nbVarSum / (1.0 + nbDiffW));
         if (nbDiffW > 1.8) {
             float nbMean = nbDiffSum / nbDiffW;
             float dMax2Ref = (nbDiffW > 2.5) ? nbDiffMax2 : nbDiffMax1;
@@ -198,7 +198,7 @@ void main() {
                                  : (isFoliage ? 0.12 : ((uSettings.accumFrameCount > 1u) ? 0.15 : 0.21));
     float disoccBoost = (uSettings.accumFrameCount <= 1u) ? mix(1.45, 1.0, clamp((pixHistLen - 1.0) / 2.5, 0.0, 1.0)) : 1.0;
     float phiDiff   = (3.20 * sqrt(var) + max(lMax * 0.005, centerLum * relDiffFloor)) * sampleTaper * hitScale * disoccBoost;
-    float phiSpec   = max(lMax * 0.004, specRefLum * (0.38 + centerRough * 0.72)) * sampleTaper * passTaper;
+    float phiSpec   = max(lMax * 0.006, specRefLum * (0.46 + centerRough * 0.85)) * sampleTaper * passTaper;
 
     const float kernel[2] = float[2](1.0, 0.5);
 

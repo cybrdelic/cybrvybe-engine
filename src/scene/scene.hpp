@@ -138,6 +138,7 @@ public:
     const std::vector<MaterialEntry>& materials() const { return m_materials; }
 
     const std::vector<TextureData>& textures() const { return m_textures; }
+    std::vector<TextureData>& mutableTextures() { return m_textures; }
     const std::vector<EmissiveTriGPU>& emissiveTris() const { return m_emissiveTris; }
     f32 totalEmissivePower() const { return m_totalEmissivePower; }
 
@@ -168,6 +169,7 @@ public:
     const SceneEnvironment& environment() const { return m_env; }
 
     ShowcaseSceneId activeShowcase() const { return m_activeShowcase; }
+    u32 clearVersion() const { return m_clearVersion; }
     u32 topologyVersion() const { return m_topologyVersion; }
     u32 textureVersion() const { return m_textureVersion; }
     void bumpTopologyVersion() { ++m_topologyVersion; }
@@ -205,6 +207,7 @@ private:
     f32 m_totalEmissivePower = 0.0f;
     SceneEnvironment m_env{};
     ShowcaseSceneId m_activeShowcase = ShowcaseSceneId::Courtyard;
+    u32 m_clearVersion = 1;
     u32 m_topologyVersion = 1;
     u32 m_textureVersion = 1;
     bool m_materialsDirty = true;

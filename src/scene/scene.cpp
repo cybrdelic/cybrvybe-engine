@@ -33,6 +33,7 @@ void Scene::clear() {
     m_textures.push_back(std::move(white));
 
     m_materialsDirty = true;
+    ++m_clearVersion;
     ++m_topologyVersion;
     ++m_textureVersion;
 }
@@ -321,6 +322,11 @@ void Scene::rebuildEmissiveLights() {
 
     m_registry.each<MeshRenderer>([&](Entity e, const MeshRenderer& mr) {
         if (!mr.visible || mr.meshId >= m_meshes.size() || mr.materialId >= m_materials.size()) return;
+        // Never bake fast-moving dynamic RigidBody emissive orbs into static world-space emissive triangle CDF
+        if (m_registry.has<RigidBody>(e)) {
+            const auto& rb = m_registry.get<RigidBody>(e);
+            if (!rb.isStatic && glm::length(rb.velocity) > 0.25f) return;
+        }
         const auto& mat = m_materials[mr.materialId].gpu;
         f32 powerScalar = mat.emissive.w * (mat.emissive.x + mat.emissive.y + mat.emissive.z);
         if (powerScalar <= 1e-4f) return;
@@ -361,10 +367,10 @@ void Scene::ensureProjectileAssets() {
     m_sphereMeshId = addMesh(procedural::createUVSphere(0.35f, 40, 28));
     m_boxMeshId = addMesh(procedural::createBeveledBox({0.35f, 0.35f, 0.35f}, 0.03f, 3));
 
-    m_glassBallMat     = addMaterial(materials::makeGlass("CrystalProjectile",  {0.96f, 0.99f, 0.98f}, 0.01f, 1.54f, {0.06f, 0.02f, 0.04f}, 0.035f));
-    m_emeraldGlassMat  = addMaterial(materials::makeGlass("EmeraldGlassBall",   {0.82f, 0.99f, 0.88f}, 0.015f, 1.56f, {0.55f, 0.06f, 0.38f}, 0.035f));
-    m_sapphireGlassMat = addMaterial(materials::makeGlass("SapphireGlassBall",  {0.82f, 0.91f, 0.99f}, 0.015f, 1.58f, {0.52f, 0.20f, 0.04f}, 0.040f));
-    m_amberGlassMat    = addMaterial(materials::makeGlass("AmberGlassBall",     {0.99f, 0.91f, 0.78f}, 0.02f, 1.52f, {0.05f, 0.28f, 0.65f}, 0.030f));
+    m_glassBallMat     = addMaterial(materials::makeGlass("CrystalProjectile",  {0.99f, 0.995f, 0.995f}, 0.008f, 1.50f, {0.015f, 0.006f, 0.010f}, 0.028f));
+    m_emeraldGlassMat  = addMaterial(materials::makeGlass("EmeraldGlassBall",   {0.88f, 0.995f, 0.92f},  0.010f, 1.52f, {0.28f,  0.03f,  0.20f},  0.030f));
+    m_sapphireGlassMat = addMaterial(materials::makeGlass("SapphireGlassBall",  {0.88f, 0.94f,  0.995f}, 0.010f, 1.54f, {0.26f,  0.10f,  0.02f},  0.032f));
+    m_amberGlassMat    = addMaterial(materials::makeGlass("AmberGlassBall",     {0.995f, 0.94f, 0.84f},  0.012f, 1.50f, {0.02f,  0.14f,  0.34f},  0.028f));
     m_goldBallMat      = addMaterial(materials::makeMetal("BrushedGoldOrb",     {0.95f, 0.77f, 0.36f}, 0.14f, ProceduralMaterialType::BrushedMetal, 4.0f, 0.35f));
     m_emissiveBallMat  = addMaterial(materials::makeEmissive("WarmTungstenOrb", {1.0f, 0.65f, 0.28f}, 4500.0f));
     m_projectileAssetsReady = true;
@@ -404,7 +410,7 @@ void Scene::clearDynamicProjectiles() {
     }
     m_projectiles.clear();
     rebuildEmissiveLights();
-    bumpTopologyVersion();
+    // Do NOT bumpTopologyVersion(): sphere/box BLASes stay intact; TLAS updates in 0.05 ms automatically.
 }
 
 Entity Scene::spawnPhysicsBox(glm::vec3 pos, glm::vec3 halfExtents, u32 materialId, f32 mass) {

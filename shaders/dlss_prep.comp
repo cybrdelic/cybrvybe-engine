@@ -18,9 +18,9 @@ layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
 layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth;
 layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
-layout(set = 1, binding = 18, rgba16f) uniform writeonly image2D uVolHistoryWrite;
+layout(set = 1, binding = 18, rgba32f) uniform writeonly image2D uVolHistoryWrite;
 layout(set = 1, binding = 20, rgba16f) uniform image2D uSpecPong;
-layout(set = 1, binding = 27, rgba16f) uniform readonly image2D uVolHistoryRead;
+layout(set = 1, binding = 27, rgba32f) uniform readonly image2D uVolHistoryRead;
 layout(set = 1, binding = 29, rgba32f) uniform writeonly image2D uCurrNormalDepthOut;
 
 // Set 2: Packed DLSS inputs
@@ -85,9 +85,10 @@ void main() {
             vec3 cSpec = rawS.rgb * invLMax;
             float cRough = clamp(gnd.w, 0.02, 1.0);
             uint cMatId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
-            bool preserveSharpSpec = (materials[cMatId].transmission > 0.25)
+            bool isGlassSpec = (materials[cMatId].transmission > 0.25);
+            bool preserveSharpSpec = isGlassSpec
                                   || (length(materials[cMatId].emissive.rgb) * materials[cMatId].emissive.w > 1.0)
-                                  || (alb4.a > 0.75 && cRough < 0.12)
+                                  || (alb4.a > 0.35 && cRough < 0.42)
                                   || (cRough < 0.26)
                                   || (materials[cMatId].clearcoat > 0.20);
 
@@ -119,19 +120,35 @@ void main() {
                 }
             }
             if (nbW >= 3.0) {
-                // Unbiased extreme-firefly guard: leaves legitimate [0, 0.85*Lmax] indirect shadow bounce 100% untouched
-                // while clipping isolated >10x path-tracing spikes before DLSS-RR
+                // Unbiased sky-aware firefly guard for 1-SPP uncorrelated GI:
+                // Smooth overhead daylight sky & pure sun+sky courtyard bounces pass unclipped (zero shadow energy bias vs REF!),
+                // while local emissive/point-light 1/dist^2 interior fireflies are suppressed before DLSS-RR!
                 float dTrim = (dSum - dMax1) / max(1.0, nbW - 1.0);
-                float dFloor = 0.85 + 0.25 * dTrim;
+                bool hasLocalLights = (uSettings.emissiveCount > 0u) || (uSettings.dynamicLightCount > 0u);
+                float dFloor = (!hasLocalLights || rawD.w >= 490.0) ? (44.0 + 0.50 * dTrim) : (6.5 + 0.25 * dTrim);
                 float dCap = max(dTrim * 10.0 + dFloor, dMax2 * 2.5 + dFloor);
                 float cdL = fireflyMetric(cDiff);
                 if (cdL > dCap) cDiff *= (dCap / cdL);
 
-                if (!preserveSharpSpec) {
+                if (isGlassSpec) {
+                    // High-ceiling outlier guard for refractive glass: preserves sparkling highlights & prism fringes
+                    // while preventing 1-pixel outlier explosions from blooming into chromatic blobs inside DLSS-RR
                     float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
-                    // Luminance-proportional specular firefly clamp kills 1-px GGX/skin/cloth blotches even in dark shadows
-                    float sFloor = 0.002 + 0.14 * dTrim;
-                    float sCap = max(sTrim * 2.0 + sFloor, min(sMax2 * 1.15 + sFloor, sTrim * 3.0 + sFloor * 1.5));
+                    float gCap = max(sTrim * 6.0 + 3.0, sMax2 * 2.5 + 3.0);
+                    float csL = fireflyMetric(cSpec);
+                    if (csL > gCap) cSpec *= (gCap / csL);
+                } else if (preserveSharpSpec) {
+                    // High-ceiling outlier guard for metallic/clearcoat specular: preserves softbox & chrome reflections
+                    // without ever crushing legitimate grazing hits to zero (fixes violent flickering on anodized stands!)
+                    float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
+                    float pCap = max(sTrim * 6.0 + 3.0, sMax2 * 2.5 + 3.0);
+                    float csL = fireflyMetric(cSpec);
+                    if (csL > pCap) cSpec *= (pCap / csL);
+                } else {
+                    float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
+                    // Non-zero floor prevents dark metallic/matte-black surfaces (dTrim==0) from chaotic on/off clipping
+                    float sFloor = max(0.06, 0.14 * dTrim);
+                    float sCap = max(sTrim * 2.2 + sFloor, min(sMax2 * 1.25 + sFloor, sTrim * 3.5 + sFloor * 1.8));
                     float csL = fireflyMetric(cSpec);
                     if (csL > sCap) cSpec *= (sCap / csL);
                 }
@@ -187,8 +204,8 @@ void main() {
             uint matId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
             MaterialGPU mat = materials[matId];
             bool isGlass = (mat.transmission > 0.25);
-            bool isUntexturedMetal = (mat.albedoTex < 0 && metallic > 0.7 && rough < 0.22);
-            vec3 baseAlb = clamp(isUntexturedMetal ? mat.baseColor.rgb : alb4.rgb, vec3(0.0), vec3(1.0));
+            bool isSpecLike = isSpecularLikeMaterial(mat, metallic, rough, mat.baseColor.rgb, mat.emissive.rgb * mat.emissive.w);
+            vec3 baseAlb = clamp(isSpecLike ? mat.baseColor.rgb : alb4.rgb, vec3(0.0), vec3(1.0));
             vec3 diffAlb = isGlass ? vec3(0.0) : (baseAlb * (1.0 - metallic));
             float f0Diel = pow((mat.ior - 1.0) / max(1.01, mat.ior + 1.0), 2.0);
             vec3 f0      = isGlass ? vec3(0.95) : mix(vec3(f0Diel), baseAlb, metallic);
@@ -215,6 +232,8 @@ void main() {
             int halfH = (int(uSettings.height) + 1) >> 1;
             ivec2 hCenter = px >> 1;
             vec3 volSum = vec3(0.0);
+            vec3 volMin = vec3(1e9);
+            vec3 volMax = vec3(0.0);
             float wSum = 0.0;
             for (int dy = -2; dy <= 2; ++dy) {
                 for (int dx = -2; dx <= 2; ++dx) {
@@ -228,13 +247,20 @@ void main() {
                     if (isFiniteVec3(qSample.rgb)) {
                         volSum += qSample.rgb * w;
                         wSum += w;
+                        if (abs(dx) <= 1 && abs(dy) <= 1 && wd > 0.25) {
+                            volMin = min(volMin, qSample.rgb);
+                            volMax = max(volMax, qSample.rgb);
+                        }
                     }
                 }
             }
             vec3 curVol = (wSum > 1e-5) ? (volSum / wSum) : vec3(0.0);
+            if (volMin.r > 1e8) { volMin = curVol; volMax = curVol; }
             vec3 outVol = curVol;
-            if (uSettings.frameIndex > 0u) {
-                vec2 prevF = vec2(px) + mvPx;
+            if (uSettings.frameIndex > 0u && (uSettings.flags & RF_LIGHTING_CUT) == 0u) {
+                vec2 prevSize = vec2(float(max(1u, uSettings.prevWidth)), float(max(1u, uSettings.prevHeight)));
+                vec2 prevUv = (vec2(px) + 0.5) / vec2(float(uSettings.width), float(uSettings.height)) - mot.xy;
+                vec2 prevF = prevUv * prevSize - 0.5;
                 ivec2 p0 = ivec2(floor(prevF));
                 vec2 fr = prevF - vec2(p0);
                 float expPrevD = isSky ? 1000.0 : ((abs(mot.z) > 1e-4) ? abs(mot.z) : length(gpos.xyz - uCam.prevPosition.xyz));
@@ -243,7 +269,7 @@ void main() {
                 for (int by = 0; by <= 1; ++by) {
                     for (int bx = 0; bx <= 1; ++bx) {
                         ivec2 hp = p0 + ivec2(bx, by);
-                        if (hp.x < 0 || hp.y < 0 || hp.x >= int(uSettings.width) || hp.y >= int(uSettings.height)) continue;
+                        if (hp.x < 0 || hp.y < 0 || hp.x >= int(uSettings.prevWidth) || hp.y >= int(uSettings.prevHeight)) continue;
                         float prevD = imageLoad(uPrevNormalDepth, hp).w;
                         float dDiff = abs(prevD - expPrevD) / max(0.75, min(prevD, expPrevD));
                         if (dDiff < 0.14 || (isSky && prevD > 900.0)) {
@@ -258,9 +284,10 @@ void main() {
                 }
                 if (hW > 1e-4) {
                     vec3 histVol = hSum / hW;
-                    vec3 vMax = max(curVol * 1.65 + vec3(0.012), vec3(0.025));
-                    histVol = clamp(histVol, vec3(0.0), vMax);
-                    outVol = mix(histVol, curVol, 0.12);
+                    vec3 vMin = max(vec3(0.0), volMin * 0.70 - vec3(0.008));
+                    vec3 vMax = max(volMax * 1.45 + vec3(0.015), curVol * 1.55 + vec3(0.015));
+                    histVol = clamp(histVol, vMin, vMax);
+                    outVol = mix(histVol, curVol, 0.14);
                 }
             }
             outVol = isFiniteVec3(outVol) ? max(vec3(0.0), outVol) : vec3(0.0);
