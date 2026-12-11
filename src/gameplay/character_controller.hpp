@@ -44,6 +44,23 @@ struct CharacterInput {
     f32  aimYawOverrideRad = 0.0f;
     bool launchChargerCar = false;  // Trigger live moving 1969 Dodge Charger boulevard run!
     bool resetChargerCar = false;   // Reset Dodge Charger back to staging position
+    // Tactical & Open-World actions (Cover, Draw/Holster, Reload, Loot Pickup, Inspect, Melee, Terminal, Car Enter/Drive/Exit!)
+    cybr::motion::CoverMode      coverMode         = cybr::motion::CoverMode::None;
+    cybr::motion::TacticalAction tacticalAction    = cybr::motion::TacticalAction::None;
+    f32                          actionPhase01     = 0.0f;
+    bool                         hasInteractTarget = false;
+    glm::vec3                    interactTargetW{0.0f};
+    f32                          interactYawRad    = 0.0f;
+    f32                          steerWheelRad     = 0.0f;
+    bool                         carStageCourtyard = false; // Stage articulated 1969 Charger at South Courtyard facing East (+X) for Enter/Drive/Exit!
+    f32                          carDoorOpen01     = 0.0f;  // 0=closed, 1=wide open (-62 deg around A-pillar hinge)
+    f32                          carDriveSpeedMps  = 0.0f;  // Driven forward speed while SeatedDrive
+    bool                         consoleActivated  = false; // Cyber Security Terminal screen amber -> electric cyan
+    bool                         showBackSlingRifle= false; // Mount real 3D MK18 diagonally across Spine2 when holstered
+    u8                           pistolMode        = 0;     // 0=Hidden, 1=OnLootCrate, 2=InHand, 3=Inspect, 4=HipHolster
+    bool                         meleeSmashPulse   = false; // Apply physical push-kick impulse to nearby dynamic crates!
+    bool                         suppressAutoParkour = false; // Suppress autonomous mantle/vault when interacting with consoles/crates/cover!
+    f32                          camZoomBias       = 0.0f;  // Optional per-stage camera distance adjustment (e.g. tight inspect / wide driving)
     f32 lookDeltaYawDeg = 0.0f;
     f32 lookDeltaPitchDeg = 0.0f;
 };
@@ -107,13 +124,28 @@ public:
     bool isActionCarHitDone() const { return m_carHitDone; }
     bool isActionCarActive() const  { return m_carActive; }
     glm::vec3 actionCarPos() const  { return m_carPos; }
+    glm::vec3 chargerDriverSeatWorld() const;
 
     const char* stateLabel() const;
 
 private:
+    enum class HandFingerPreset : u8 {
+        Relaxed = 0,
+        Athletic = 1,
+        PistolGrip = 2,
+        ForegripWrap = 3,
+        TightGrasp = 4,
+        PointTap = 5,
+    };
+
     void updateCameraRig(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera, f32 safeDt);
     void updateActionProps(Scene& scene, f32 safeDt);
     void cacheHandJointIndices(const Scene& scene);
+    void solveTwoBoneArmIK(SkeletonData& skel, const glm::mat4& charRootM,
+                           i32 iArm, i32 iFore, i32 iHand, i32 iMid,
+                           const glm::vec3& targetPalmW, const glm::vec3& poleDirW);
+    void applyProceduralHandFingers(SkeletonData& skel, bool isLeft, HandFingerPreset preset, f32 triggerPull01 = 0.0f);
+    void updateChargerArticulated(Scene& scene, const glm::mat4& carRootM, f32 doorOpenRad, f32 wheelSpinRad, bool updatePrev);
 
     f32 m_leanPitchRad = 0.0f;
     bool m_firstPose = true;
@@ -135,27 +167,53 @@ private:
     bool m_hasLookDir = false;
     glm::vec3 m_cmdLookDir{0.0f, 0.0f, 1.0f};
     cybr::motion::WeaponCommand m_cmdWeapon{};
+    TacticalBridgeCommand m_cmdTactical{};
+    bool m_cmdCarStageCourtyard = false;
+    f32  m_cmdCarDoorOpen01     = 0.0f;
+    f32  m_cmdCarDriveSpeedMps  = 0.0f;
+    bool m_cmdConsoleActivated  = false;
+    bool m_cmdShowBackSlingRifle = false;
+    u8   m_cmdPistolMode        = 0;
+    bool m_cmdMeleeSmashPulse   = false;
+    bool m_cmdSuppressParkour   = false;
+    f32  m_cmdCamZoomBias       = 0.0f;
 
-    // Live 3D MK18 Carbine attachment + muzzle flash + tracer state
-    i32 m_rHandJoint = -1;
-    i32 m_rMidJoint  = -1;
-    i32 m_lHandJoint = -1;
-    i32 m_lMidJoint  = -1;
-    bool m_rifleWasVisible = false;
+    // Live 3D Weapon / Arm-IK / 30-Bone Finger Curl cached Mixamo joint indices
+    i32 m_hipsJoint   = -1;
+    i32 m_spine2Joint = -1;
+    i32 m_neckJoint   = -1;
+    i32 m_rArmJoint   = -1;
+    i32 m_rForeJoint  = -1;
+    i32 m_rHandJoint  = -1;
+    i32 m_rMidJoint   = -1;
+    i32 m_lArmJoint   = -1;
+    i32 m_lForeJoint  = -1;
+    i32 m_lHandJoint  = -1;
+    i32 m_lMidJoint   = -1;
+    // 5 fingers (Thumb, Index, Middle, Ring, Pinky) x 3 phalanges per hand = 30 finger bones!
+    i32 m_lFingerJoints[5][3]{};
+    i32 m_rFingerJoints[5][3]{};
+    bool m_rifleWasVisible  = false;
+    bool m_pistolWasVisible = false;
     i32 m_prevShotsFired = 0;
     f32 m_muzzleFlashTimer = 0.0f;
     f32 m_recoilKickM = 0.0f;
     f32 m_tracerTimer = 0.0f;
+    f32 m_triggerPullSmooth = 0.0f;
     glm::vec3 m_tracerOrigin{0.0f};
     glm::vec3 m_tracerDir{1.0f, 0.0f, 0.0f};
 
-    // Live Moving 1969 Dodge Charger boulevard simulation state
+    // Live Moving & Drivable Articulated 1969 Dodge Charger R/T state
     bool m_carActive = false;
     bool m_carBraking = false;
     bool m_carHitDone = false;
+    bool m_carCourtyardInited = false;
     glm::vec3 m_carPos{54.5f, 0.0f, 14.05f};
+    f32 m_carYawRad = 0.0f;
     f32 m_carSpeed = 0.0f;
     f32 m_carPitchRad = 0.0f;
+    f32 m_carDoorRad = 0.0f;
+    f32 m_carWheelSpinRad = 0.0f;
 
     std::unique_ptr<ActiveRagdollBridge> m_ragdoll;
     mutable std::string m_stateLabelCache;

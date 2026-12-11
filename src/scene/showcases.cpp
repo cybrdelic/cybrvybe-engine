@@ -1603,14 +1603,57 @@ void Scene::buildMotionSandbox() {
         setDynamicPropTransform(dst, initRoot, initVisible, false);
     };
 
-    // 7A. Tactical Firing Bay (x in [0.0, 14.8], z in [3.4, 8.0]) — Obsidian Shooting Pad + 3 Armored Cyber-Target Silhouettes + Parked Lancia Stratos
-    placeBoxBottom("RangePad",      trackCyanMat,  { 7.2f, 0.0f, 5.4f},  {14.8f, 0.006f, 4.4f});
-    placeBoxBottom("RangeLedN",     orangeGlowMat, { 7.2f, 0.0f, 3.22f}, {14.6f, 0.014f, 0.06f}, false);
-    placeBoxBottom("RangeLedS",     cyanBeaconMat, { 7.2f, 0.0f, 7.58f}, {14.6f, 0.014f, 0.06f}, false);
+    // 7A. Tactical Open-World Courtyard & Firing Bay (x in [-8.6, 14.8], z in [3.2, 8.0])
+    // Extended West for Cyber Security Terminal, Glowing Tactical Loot Crate, Low Cover Barrier, High Cover Pillar + 3 Armored Cyber-Targets + Parked Lancia Stratos!
+    placeBoxBottom("RangePad",      trackCyanMat,  { 3.0f, 0.0f, 5.4f},  {23.2f, 0.006f, 4.4f});
+    placeBoxBottom("RangeLedN",     orangeGlowMat, { 3.0f, 0.0f, 3.22f}, {23.0f, 0.014f, 0.06f}, false);
+    placeBoxBottom("RangeLedS",     cyanBeaconMat, { 3.0f, 0.0f, 7.58f}, {23.0f, 0.014f, 0.06f}, false);
     placeBoxBottom("RangeLine5m",   laneLineMat,   { 6.2f, 0.0f, 5.4f},  { 0.08f, 0.010f, 4.1f}, false);
     placeBoxBottom("RangeLine10m",  laneLineMat,   {10.4f, 0.0f, 5.4f},  { 0.08f, 0.010f, 4.1f}, false);
     placeBoxBottom("RangeBackstop", darkMat,       {14.85f,0.0f, 5.4f},  { 0.45f, 2.35f, 4.6f});
     placeBoxBottom("RangeBackLed",  orangeGlowMat, {14.60f,2.24f,5.4f},  { 0.05f, 0.08f, 4.3f}, false);
+
+    // 7A-1. Interactive Cyber Security Terminal at (-7.4, 0, 5.4) facing East (+X) — flashes amber -> electric cyan on 6-DOF palm tap!
+    m_consoleAmberMat = addMaterial(materials::makeEmissive("CyberConsoleScreen", {1.00f, 0.56f, 0.12f}, 26000.0f));
+    m_consoleCyanMat  = cyanBeaconMat;
+    m_consoleActivated = false;
+    placeBoxBottom("CyberTermBase",  darkMat,          {-7.45f, 0.0f,  5.4f}, {0.58f, 0.92f, 0.86f});
+    placeBoxBottom("CyberTermHood",  metalTrimMat,     {-7.48f, 0.92f, 5.4f}, {0.48f, 0.62f, 0.82f});
+    {
+        u32 scrMesh = addMesh(procedural::createBox({0.025f, 0.22f, 0.34f}));
+        m_meshes[scrMesh].name = "CyberTermScreen";
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = {-7.22f, 1.24f, 5.4f};
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{scrMesh, m_consoleAmberMat, true, false});
+        RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+        m_registry.emplace<RigidBody>(e, rb);
+        m_consoleScreenEntity = e;
+    }
+
+    // 7A-2. Glowing Cyber Tactical Loot Crate at (-4.6, 0, 5.4) (h = 0.56m, top holds the gleaming 3D CYBR-2011 Competition Pistol!)
+    placeBoxBottom("LootCrateBody",  darkMat,       {-4.60f, 0.0f,  5.4f}, {0.82f, 0.52f, 0.62f});
+    placeBoxBottom("LootCrateLid",   metalTrimMat,  {-4.60f, 0.52f, 5.4f}, {0.86f, 0.04f, 0.66f});
+    placeBoxBottom("LootCrateLedN",  orangeGlowMat, {-4.60f, 0.54f, 5.06f},{0.80f, 0.03f, 0.03f}, false);
+    placeBoxBottom("LootCrateLedS",  orangeGlowMat, {-4.60f, 0.54f, 5.74f},{0.80f, 0.03f, 0.03f}, false);
+
+    // 7A-3. Tactical Low Cover Barrier (x = 5.2, h = 1.08m — concealed hide + pop-up peek-fire!) & 2.35m High Cover Pillar (x = 6.2, z = 3.40 — right-corner lean peek!)
+    placeBoxBottom("LowCoverWall",   darkMat,       { 5.20f, 0.0f,  5.4f}, {0.38f, 1.05f, 2.20f});
+    placeBoxBottom("LowCoverCap",    metalTrimMat,  { 5.20f, 1.05f, 5.4f}, {0.42f, 0.03f, 2.24f});
+    placeBoxBottom("LowCoverLedW",   cyanBeaconMat, { 4.99f, 1.04f, 5.4f}, {0.03f, 0.04f, 2.16f}, false);
+    placeBoxBottom("HighCoverPillar",darkMat,       { 6.20f, 0.0f,  3.40f},{0.85f, 2.35f, 0.90f});
+    placeBoxBottom("HighCoverStrip", orangeGlowMat, { 5.76f, 0.15f, 3.84f},{0.04f, 2.05f, 0.05f}, false);
+
+    // 7A-4. Smashable Dynamic Physics Crate Stack at (0.4, 0, 10.6) ready for Tactical Melee Push-Kick! (100% clear of all other courses!)
+    {
+        const f32 mSz = 0.54f;
+        spawnPhysicsBox({0.40f, mSz * 0.5f + 0.01f, 10.30f}, glm::vec3(mSz * 0.5f), orangeMat, 1.35f);
+        spawnPhysicsBox({0.40f, mSz * 0.5f + 0.01f, 10.90f}, glm::vec3(mSz * 0.5f), cyanMat,   1.35f);
+        spawnPhysicsBox({0.40f, mSz * 1.5f + 0.02f, 10.30f}, glm::vec3(mSz * 0.5f), cyanMat,   1.25f);
+        spawnPhysicsBox({0.40f, mSz * 1.5f + 0.02f, 10.90f}, glm::vec3(mSz * 0.5f), orangeMat, 1.25f);
+    }
 
     // 3 Tactical Armored Cyber-Target Silhouettes downrange at x = 13.85m (z = 4.2, 5.4, 6.6)
     const f32 tgtZs[3] = {4.2f, 5.4f, 6.6f};
@@ -1637,10 +1680,46 @@ void Scene::buildMotionSandbox() {
         }
     }
 
-    // Attachable High-Poly CYBR-MK18 Carbine (0.782m long along +X, pistol grip at (+0.022, -0.072, 0), foregrip at (+0.276, -0.044, 0), muzzle at (+0.501, 0, 0))
-    captureDynamicGltfProp(
-        resolveActionFirearm("cybr_mk18_game_lod0.glb", "cybr_mk18_carbine/cybr_mk18_game_lod0.glb"),
-        m_actionRifleProp, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f)), false);
+    // Attachable High-Poly CYBR-MK18 Carbine + Separate Detachable 3D FDE PMAG for live Tactical Magazine Reload!
+    // (MK18 local geometry: pistol_grip=(+0.022,-0.072,0), angled_foregrip=(+0.276,-0.042,0), PMAG center x in [0.10, 0.21] & y < -0.05, muzzle=(+0.501,0,0))
+    {
+        const glm::mat4 hideM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f));
+        captureDynamicGltfProp(
+            resolveActionFirearm("cybr_mk18_game_lod0.glb", "cybr_mk18_carbine/cybr_mk18_game_lod0.glb"),
+            m_actionRifleProp, hideM, false);
+        std::vector<DynamicPropGroup::Entry> mainEntries;
+        m_actionRifleMagProp.entries.clear();
+        for (const auto& entry : m_actionRifleProp.entries) {
+            bool isMag = false;
+            if (m_registry.has<MeshRenderer>(entry.entity)) {
+                u32 mid = m_registry.get<MeshRenderer>(entry.entity).meshId;
+                if (mid < m_meshes.size() && !m_meshes[mid].vertices.empty()) {
+                    glm::vec3 bmin( 1e9f), bmax(-1e9f);
+                    for (const auto& v : m_meshes[mid].vertices) {
+                        glm::vec3 p = glm::vec3(entry.localMatrix * glm::vec4(v.position, 1.0f));
+                        bmin = glm::min(bmin, p);
+                        bmax = glm::max(bmax, p);
+                    }
+                    glm::vec3 ctr = 0.5f * (bmin + bmax);
+                    if (ctr.x >= 0.095f && ctr.x <= 0.215f && ctr.y <= -0.048f) {
+                        isMag = true;
+                    }
+                }
+            }
+            if (isMag) m_actionRifleMagProp.entries.push_back(entry);
+            else       mainEntries.push_back(entry);
+        }
+        m_actionRifleProp.entries = std::move(mainEntries);
+        AETHER_INFO("Scene", "Articulated CYBR-MK18 Carbine: main=%zu pmag=%zu meshes",
+                    m_actionRifleProp.entries.size(), m_actionRifleMagProp.entries.size());
+        setDynamicPropTransform(m_actionRifleProp,    hideM, false, false);
+        setDynamicPropTransform(m_actionRifleMagProp, hideM, false, false);
+
+        // Attachable High-Poly CYBR-2011 Competition Pistol (loot pickup -> 360-deg inspect -> 2-hand ADS fire -> hip holster!)
+        captureDynamicGltfProp(
+            resolveActionFirearm("cybr_2011_game_lod0.glb", "cybr_2011_pistol/cybr_2011_game_lod0.glb"),
+            m_actionPistolProp, hideM, false);
+    }
 
     // Procedural Emissive Muzzle Flash Starburst + High-Speed Glowing Orange Tracer Bolt (visible only on live shots!)
     u32 muzzleCoreMat = addMaterial(materials::makeEmissive("MuzzleFlashCore", {1.00f, 0.86f, 0.42f}, 95000.0f));
@@ -1670,10 +1749,10 @@ void Scene::buildMotionSandbox() {
         setDynamicPropTransform(m_tracerBoltProp, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f)), false, false);
     }
 
-    // 7B. South Action Boulevard & Climbing Tower Complex (z = +13.4m, x in [11.0, 62.0] — completely clear of z = +9.2m trusses!)
-    placeBoxBottom("SouthBlvdLane", trackCyanMat,  {36.0f, 0.0f, 13.4f}, {52.0f, 0.005f, 5.2f});
-    placeBoxBottom("SouthBlvdLedN", cyanBeaconMat, {36.0f, 0.0f, 10.82f},{52.0f, 0.012f, 0.06f}, false);
-    placeBoxBottom("SouthBlvdLedS", orangeGlowMat, {36.0f, 0.0f, 15.98f},{52.0f, 0.012f, 0.06f}, false);
+    // 7B. South Action Boulevard & Climbing Tower Complex (z = +13.4m, x in [-8.0, 62.0] — completely clear of z = +9.2m trusses!)
+    placeBoxBottom("SouthBlvdLane", trackCyanMat,  {27.0f, 0.0f, 13.4f}, {70.0f, 0.005f, 5.2f});
+    placeBoxBottom("SouthBlvdLedN", cyanBeaconMat, {27.0f, 0.0f, 10.82f},{70.0f, 0.012f, 0.06f}, false);
+    placeBoxBottom("SouthBlvdLedS", orangeGlowMat, {27.0f, 0.0f, 15.98f},{70.0f, 0.012f, 0.06f}, false);
 
     // Stage 3A: 1.56m Glowing Cyber Mantle Wall & Deck (x in [16.0, 20.2], z in [11.4, 15.4], h = 1.56m -> triggers V7 State::Mantle!)
     placeBoxBottom("ClimbMantleBlock", darkMat,       {18.10f, 0.0f,  13.4f}, {4.20f, 1.56f, 4.00f});
@@ -1742,10 +1821,43 @@ void Scene::buildMotionSandbox() {
         placeBoxBottom("CrosswalkStripe_" + std::to_string(zi + 2), hazardMat, {37.5f, 0.0f, 13.4f + static_cast<f32>(zi) * 0.72f}, {1.85f, 0.010f, 0.34f});
     }
 
-    // Car #3: Live Moving 1969 Dodge Charger R/T (native nose -X -> yaw=0 drives straight West toward crosswalk at z = 14.05m!)
-    captureDynamicGltfProp(
-        resolveActionVehicle("charger.glb", "charger/fitted.glb"),
-        m_actionCarProp, glm::translate(glm::mat4(1.0f), glm::vec3(54.5f, 0.0f, 14.05f)), true);
+    // Car #3: Articulated 1969 Dodge Charger R/T (hinged left driver door + spinning front/rear Magnum road wheels!)
+    // Native nose = -X, driver door = +Z; default staging (54.5, 0, 14.05, yaw=0) keeps Action Mega-Showcase 100% unchanged!
+    {
+        const glm::mat4 initCarM = glm::translate(glm::mat4(1.0f), glm::vec3(54.5f, 0.0f, 14.05f));
+        captureDynamicGltfProp(
+            resolveActionVehicle("charger.glb", "charger/fitted.glb"),
+            m_actionCarProp, initCarM, true);
+        std::vector<DynamicPropGroup::Entry> bodyEntries;
+        m_actionCarDoorLProp.entries.clear();
+        m_actionCarWheelsFProp.entries.clear();
+        m_actionCarWheelsRProp.entries.clear();
+        for (const auto& entry : m_actionCarProp.entries) {
+            std::string mn;
+            if (m_registry.has<MeshRenderer>(entry.entity)) {
+                u32 mid = m_registry.get<MeshRenderer>(entry.entity).meshId;
+                if (mid < m_meshes.size()) mn = m_meshes[mid].name;
+            }
+            std::string lo = mn;
+            for (char& c : lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            const bool isDoorL  = (lo.find("hardtop-door__left") != std::string::npos);
+            const bool isWheel  = (lo.find("radial-tyre") != std::string::npos || lo.find("magnum-road-wheel") != std::string::npos);
+            const bool isFrontW = isWheel && (lo.find("__front") != std::string::npos);
+            const bool isRearW  = isWheel && (lo.find("__rear")  != std::string::npos);
+            if (isDoorL)       m_actionCarDoorLProp.entries.push_back(entry);
+            else if (isFrontW) m_actionCarWheelsFProp.entries.push_back(entry);
+            else if (isRearW)  m_actionCarWheelsRProp.entries.push_back(entry);
+            else               bodyEntries.push_back(entry);
+        }
+        m_actionCarProp.entries = std::move(bodyEntries);
+        setDynamicPropTransform(m_actionCarProp,        initCarM, true, false);
+        setDynamicPropTransform(m_actionCarDoorLProp,   initCarM, true, false);
+        setDynamicPropTransform(m_actionCarWheelsFProp, initCarM, true, false);
+        setDynamicPropTransform(m_actionCarWheelsRProp, initCarM, true, false);
+        AETHER_INFO("Scene", "Articulated 1969 Dodge Charger: body=%zu doorL=%zu wheelsF=%zu wheelsR=%zu meshes",
+                    m_actionCarProp.entries.size(), m_actionCarDoorLProp.entries.size(),
+                    m_actionCarWheelsFProp.entries.size(), m_actionCarWheelsRProp.entries.size());
+    }
 
     // Decorative physics crate pyramid + orb pedestals relocated neatly to far-east South bay (x = 70..78, z = 13.4)
     const f32 cSz = 0.68f;
@@ -1785,9 +1897,12 @@ void Scene::buildMotionSandbox() {
     addPointLight({114.6f, 3.8f,  0.0f}, {0.74f, 0.95f, 1.00f}, 22000.0f, 0.28f, 20.0f); // Final Hurdle #4 cyan key
     addPointLight({120.2f, 3.8f,  0.0f}, {0.22f, 0.92f, 1.00f}, 28000.0f, 0.25f, 22.0f); // Electric-Cyan Finish Arch beacon!
 
-    // South Cyber Action Arena dedicated studio lighting pools (Tactical Range + Lancia Stratos + Climb/Ladder Tower + Lotus Seven + Charger Boulevard!)
-    addPointLight({  4.8f, 4.0f,  5.4f}, {0.96f, 0.97f, 1.00f}, 26000.0f, 0.30f, 22.0f); // Tactical Firing Bay shooter key
+    // South Cyber Action Arena & Tactical Open-World Courtyard studio lighting pools!
+    addPointLight({ -5.8f, 3.8f,  5.4f}, {0.92f, 0.96f, 1.00f}, 26000.0f, 0.28f, 22.0f); // Cyber Terminal & Loot Crate key
+    addPointLight({  4.8f, 4.0f,  5.4f}, {0.96f, 0.97f, 1.00f}, 26000.0f, 0.30f, 22.0f); // Tactical Firing Bay + Cover Barrier key
     addPointLight({ 12.0f, 3.6f,  5.8f}, {1.00f, 0.74f, 0.44f}, 24000.0f, 0.28f, 20.0f); // Cyber Targets + Lancia Stratos highlight
+    addPointLight({ -0.5f, 4.2f, 13.4f}, {1.00f, 0.94f, 0.86f}, 28000.0f, 0.30f, 24.0f); // Courtyard 1969 Dodge Charger Boarding Bay key
+    addPointLight({  7.5f, 4.4f, 13.4f}, {0.88f, 0.95f, 1.00f}, 26000.0f, 0.30f, 24.0f); // South Boulevard Charger Driving Runway key
     addPointLight({ 18.2f, 5.2f, 13.4f}, {0.24f, 0.88f, 1.00f}, 26000.0f, 0.28f, 24.0f); // 1.56m Mantle Wall & Neon Ladder cyan wash
     addPointLight({ 23.2f, 6.2f, 13.4f}, {0.52f, 1.00f, 0.72f}, 28000.0f, 0.30f, 24.0f); // 3.74m Sky Overlook Deck emerald glow
     addPointLight({ 32.0f, 4.2f, 13.4f}, {1.00f, 0.88f, 0.76f}, 28000.0f, 0.30f, 22.0f); // Lotus Seven S2 Hood-Vault studio key

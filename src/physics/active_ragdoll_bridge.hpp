@@ -10,6 +10,16 @@ namespace aether {
 
 using ActiveRagdollTelemetry = cybr::motion::Telemetry;
 
+struct TacticalBridgeCommand {
+    cybr::motion::CoverMode      coverMode         = cybr::motion::CoverMode::None;
+    cybr::motion::TacticalAction tacticalAction    = cybr::motion::TacticalAction::None;
+    f32                          actionPhase01     = 0.0f;
+    bool                         hasInteractTarget = false;
+    glm::vec3                    interactTargetW{0.0f};
+    f32                          interactYawRad    = 0.0f;
+    f32                          steerWheelRad     = 0.0f;
+};
+
 // Thin CYBRVYBE / Aether Engine adapter over the standalone pure-C++20 `cybr::motion::MotionSession`.
 // Default backend is Zero-Python `NativeCpp` (in-process MuJoCo 3.3.7 + 76-muscle Neural MLP +
 // Phase 2 V2.6b Sober Zero-Root RL [0.0 N / 0.0 Nm] + Phase 1 Full-Gravity VMC + 2-bone Foot-Lock IK +
@@ -53,7 +63,8 @@ public:
         bool slidePressed = false,
         bool crouchHeld = false,
         bool sprint = false,
-        bool enableParkour = true);
+        bool enableParkour = true,
+        const TacticalBridgeCommand* optTacticalCmd = nullptr);
 
     // Zero-skeleton / zero-LBS physics-only step for ultra-fast --headless-physics course validation
     bool stepHeadless(
@@ -74,7 +85,8 @@ public:
         f32 rigLegScale = 1.051f,
         bool crouchHeld = false,
         bool sprint = false,
-        bool enableParkour = true);
+        bool enableParkour = true,
+        const TacticalBridgeCommand* optTacticalCmd = nullptr);
 
     f32 lastFloorY() const { return m_session.latestBodyPose().floorY; }
     const ActiveRagdollTelemetry& telemetry() const { return m_session.telemetry(); }

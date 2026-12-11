@@ -363,9 +363,13 @@ private:
     std::array<double, kNDof> m_qPrevCtrl{};
 
     // Smoothers & foot locks
-    double m_smoothPelZ = 0.92;
-    double m_smoothPit  = 0.0;
-    double m_smoothRol  = 0.0;
+    double m_smoothPelZ  = 0.92;
+    double m_smoothPit   = 0.0;
+    double m_smoothRol   = 0.0;
+    double m_crouchBlend = 0.0;
+    double m_coverHideB  = 0.0;
+    double m_coverPeekB  = 0.0;
+    double m_highPeekB   = 0.0;
     double m_prevRootVelXY[2] = {0.0, 0.0};
     double m_smoothAccXY[2]   = {0.0, 0.0};
     bool   m_hasPrevQLegs     = false;

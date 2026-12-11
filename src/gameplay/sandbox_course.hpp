@@ -23,6 +23,7 @@ struct SandboxCourseConfig {
     bool useZeroRoot          = true;
     bool skipCircle           = false;
     bool actionDemo           = false; // Full Action Mega-Showcase: Circle Run + 3D MK18 Gunfight + Wall Mantle & Ladder Climb + Lotus Seven Vault + Live Moving Charger Impact!
+    bool tacticalDemo         = false; // Tactical & Open-World Showcase: Terminal Tap, Loot Pickup, 360 Inspect, 2011 Pistol + MK18 Draw/ADS/Reload, Crouch-Walk Shoot, Low/High Cover Hide+Peek, Dodge Roll, Melee Crate Smash, Articulated Charger Enter/Drive/Exit!
     f32  startX               = -3.0f;
     f32  startY               = 0.0f;
     f32  startZ               = 0.0f;
@@ -133,6 +134,23 @@ struct SandboxParkourState {
     bool carImpactDone        = false;
     bool getupCompleted       = false;
     u32  actionDoneFrame      = 0;
+
+    // Tactical Open-World Showcase telemetry
+    bool tacticalDemoMode     = false;
+    bool tactTerminalDone     = false;
+    bool tactLootDone         = false;
+    bool tactInspectDone      = false;
+    bool tactReloadDone       = false;
+    bool tactCrouchShootDone  = false;
+    bool tactCoverDone        = false;
+    bool tactHighPeekDone     = false;
+    bool tactMeleeDone        = false;
+    bool tactCarEntered       = false;
+    bool tactCarDriven        = false;
+    bool tactCarExited        = false;
+    f32  tactCarDriveDistM    = 0.0f;
+    f32  tactCrouchMinHeadY   = 9.99f;
+    f32  tactCoverMinHeadY    = 9.99f;
 
     // Objective run telemetry (identical in headless-physics & live Vulkan capture)
     f32  minBalance      = 1.0f;
@@ -273,6 +291,7 @@ inline bool loadSandboxCourseConfig(const std::string& explicitPath, SandboxCour
     getB("useZeroRoot",          cfg.useZeroRoot);
     getB("skipCircle",           cfg.skipCircle);
     getB("actionDemo",           cfg.actionDemo);
+    getB("tacticalDemo",         cfg.tacticalDemo);
     getF("startX",               cfg.startX);
     getF("startY",               cfg.startY);
     getF("startZ",               cfg.startZ);
@@ -363,6 +382,395 @@ inline void stepSandboxCourse(
     const f32 py = charCtrl.position.y;
     const f32 pz = charCtrl.position.z;
     const auto telNow = charCtrl.ragdollTelemetry();
+    if (cfg.tacticalDemo) {
+        sbState.tacticalDemoMode = true;
+        sbState.skipCircle       = true;
+        inp.carStageCourtyard    = true;
+        inp.suppressAutoParkour  = true; // Prevent auto-mantle over Cyber Terminal, Loot Crate, and Low Cover Barrier!
+        inp.consoleActivated     = sbState.tactTerminalDone;
+
+        auto steerTo = [&](f32 tx, f32 tz, bool doSprint, f32 slowDist = 0.75f) -> f32 {
+            glm::vec3 delta(tx - px, 0.0f, tz - pz);
+            f32 dist = glm::length(delta);
+            if (dist > 0.06f) {
+                steerWorldDir(delta / dist);
+                inp.sprint = doSprint && (dist > std::max(0.85f, slowDist));
+                if (slowDist > 0.05f && dist < slowDist) {
+                    f32 sc = std::clamp(dist / slowDist, 0.25f, 1.0f);
+                    inp.moveForward *= sc;
+                    inp.moveRight   *= sc;
+                }
+            }
+            return dist;
+        };
+        auto nextTactStage = [&](int nextStage, const char* msg) {
+            sbState.actionStage       = nextStage;
+            sbState.actionStageStartT = t;
+            AETHER_INFO("TacticalShowcase", "f=%u (t=%.2fs) pos=(%.2f,%.2f,%.2f): -> Stage %d (%s)",
+                        f, t, px, py, pz, nextStage, msg);
+        };
+        const f32 stT = t - sbState.actionStageStartT;
+
+        // Default persistent gear loadout across stages:
+        // MK18 slung on back until drawn (Stage 6) and re-slung in Stage 13; 2011 Pistol on crate until picked up (Stage 3), then holstered on hip from Stage 6 onward!
+        inp.showBackSlingRifle = (sbState.actionStage < 6 || sbState.actionStage >= 14);
+        inp.pistolMode         = (sbState.actionStage < 3) ? 1u : ((sbState.actionStage >= 6) ? 4u : 2u);
+
+        if (sbState.actionStage == 0) {
+            // Stage 0: Approach glowing Cyber Security Terminal at (-7.22, 1.24, 5.4)
+            f32 dist = steerTo(-6.50f, 5.40f, false, 0.65f);
+            aimCamYawRad(glm::radians(-148.0f), 0.16f, 4.0f);
+            inp.camZoomBias = -0.35f;
+            if (dist < 0.26f || stT > 1.35f) {
+                nextTactStage(1, "Cyber Security Terminal 6-DOF Palm Tap");
+            }
+        } else if (sbState.actionStage == 1) {
+            // Stage 1: 6-DOF Right-Hand Point-Tap on glowing console screen (flashes amber -> electric cyan!)
+            const f32 dur = 1.80f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(-90.0f);
+            inp.tacticalAction    = cybr::motion::TacticalAction::TerminalInteract;
+            inp.actionPhase01     = u;
+            inp.hasInteractTarget = true;
+            inp.interactTargetW   = glm::vec3(-7.16f, 1.24f, 5.40f);
+            inp.camZoomBias       = -0.55f;
+            aimCamYawRad(glm::radians(-148.0f), 0.16f, 4.0f);
+            if (u >= 0.46f) {
+                sbState.tactTerminalDone = true;
+                inp.consoleActivated = true;
+            }
+            if (stT >= dur) {
+                nextTactStage(2, "Approach Glowing Cyber Loot Crate");
+            }
+        } else if (sbState.actionStage == 2) {
+            // Stage 2: Walk cleanly to (-5.48, 5.40) on flat floor cleanly clear of the 0.56m Loot Crate edge (zero stair-climb step-up!)
+            f32 dist = steerTo(-5.48f, 5.40f, false, 0.55f);
+            aimCamYawRad(glm::radians(-152.0f), 0.16f, 4.2f);
+            inp.camZoomBias = -0.05f;
+            if (dist < 0.22f || stT > 1.85f) {
+                nextTactStage(3, "Athletic Kneel & 6-DOF Loot Pickup (CYBR-2011 Pistol)");
+            }
+        } else if (sbState.actionStage == 3) {
+            // Stage 3: Half-Kneel + 6-DOF Right-Hand Reach lifting gleaming 3D CYBR-2011 Pistol off crate!
+            const f32 dur = 2.05f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.tacticalAction    = cybr::motion::TacticalAction::LootPickup;
+            inp.actionPhase01     = u;
+            inp.hasInteractTarget = true;
+            inp.interactTargetW   = glm::vec3(-4.82f, 0.58f, 5.40f);
+            inp.pistolMode        = (u < 0.44f) ? 1u : 2u;
+            inp.camZoomBias       = +0.05f;
+            aimCamYawRad(glm::radians(-152.0f), 0.16f, 4.0f);
+            if (u >= 0.50f) sbState.tactLootDone = true;
+            if (stT >= dur) {
+                nextTactStage(4, "360-deg Close-Up Inspect (CYBR-2011 Pistol)");
+            }
+        } else if (sbState.actionStage == 4) {
+            // Stage 4: Close-up 360-style InspectItem rotating gleaming CYBR-2011 in both hands!
+            const f32 dur = 2.75f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.tacticalAction    = cybr::motion::TacticalAction::InspectItem;
+            inp.actionPhase01     = u;
+            inp.pistolMode        = 3u;
+            inp.camZoomBias       = -0.05f; // stacks with InspectItem -1.05m tight close-up!
+            aimCamYawRad(glm::radians(-124.0f), 0.18f, 4.5f);
+            if (u >= 0.55f) sbState.tactInspectDone = true;
+            if (stT >= dur) {
+                nextTactStage(5, "CYBR-2011 2-Hand Isosceles ADS + Live Burst -> Hip Holster");
+            }
+        } else if (sbState.actionStage == 5) {
+            // Stage 5: 2-Hand Isosceles Pistol ADS + Burst Fire (0..2.2s) -> Hip Holster (2.2..3.2s)
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            if (stT < 2.20f) {
+                inp.weaponType  = 3; // CYBR-2011 Pistol
+                inp.weaponAds   = true;
+                inp.weaponFire  = (stT >= 0.45f && stT <= 0.85f) || (stT >= 1.35f && stT <= 1.75f);
+                inp.pistolMode  = 2u;
+                inp.camZoomBias = -0.32f;
+                const f32 camD  = (stT < 1.15f) ? 132.0f : -132.0f;
+                aimCamYawRad(glm::radians(camD), 0.16f, 5.2f);
+            } else {
+                const f32 hu = std::clamp((stT - 2.20f) / 0.95f, 0.0f, 1.0f);
+                inp.tacticalAction = cybr::motion::TacticalAction::HolsterPistol;
+                inp.actionPhase01  = hu;
+                inp.pistolMode     = (hu < 0.55f) ? 2u : 4u;
+                inp.camZoomBias    = -0.25f;
+                aimCamYawRad(glm::radians(134.0f), 0.16f, 4.8f);
+            }
+            if (stT >= 3.20f) {
+                nextTactStage(6, "Unsling CYBR-MK18 Carbine from Back Sling");
+            }
+        } else if (sbState.actionStage == 6) {
+            // Stage 6: Over-shoulder DrawCarbine unclipping real 3D MK18 off Spine2 into 2-hand ready!
+            const f32 dur = 1.45f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.tacticalAction    = cybr::motion::TacticalAction::DrawCarbine;
+            inp.actionPhase01     = u;
+            inp.showBackSlingRifle = false;
+            inp.camZoomBias       = -0.30f;
+            aimCamYawRad(glm::radians(132.0f), 0.18f, 4.5f);
+            if (stT >= dur) {
+                nextTactStage(7, "Standing MK18 ADS Hero Close-Up (Open Elbows + 0.0mm Grips + Trigger Pull)");
+            }
+        } else if (sbState.actionStage == 7) {
+            // Stage 7: Tight 3/4 orbit showcasing 0.0mm palm locks, curled fingers, open elbows & live burst fire!
+            inp.weaponType        = 1; // CYBR-MK18 Carbine
+            inp.weaponAds         = true;
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.weaponFire        = (stT >= 0.35f && stT <= 0.95f) || (stT >= 1.75f && stT <= 2.35f);
+            inp.camZoomBias       = -0.38f;
+            const f32 camD        = (stT < 1.35f) ? 130.0f : -132.0f;
+            aimCamYawRad(glm::radians(camD), 0.15f, 5.2f);
+            if (stT >= 2.85f) {
+                nextTactStage(8, "Tactical Magazine Reload (Detached 3D FDE PMAG + Bolt Slap)");
+            }
+        } else if (sbState.actionStage == 8) {
+            // Stage 8: Tight FRONT-RIGHT 3/4 close-up (-128 deg — 100% unobstructed view!) on Tactical Magazine Reload with real detached 3D FDE PMAG!
+            const f32 dur = 2.65f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.weaponType        = 1;
+            inp.weaponAds         = true;
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.tacticalAction    = cybr::motion::TacticalAction::ReloadWeapon;
+            inp.actionPhase01     = u;
+            inp.camZoomBias       = -0.35f;
+            aimCamYawRad(glm::radians(-128.0f), 0.18f, 5.5f);
+            if (u >= 0.65f) sbState.tactReloadDone = true;
+            if (stT >= dur) {
+                nextTactStage(9, "Tactical Crouch-Walk While Shooting (Forward + Strafe L/R)");
+            }
+        } else if (sbState.actionStage == 9) {
+            // Stage 9: Tactical walk around South side of Loot Crate (-4.60, 5.40) into open lane (-2.20, 5.40) without triggering sprint-slide,
+            // then Crouch-Walk While Shooting all the way to Low Cover Barrier (4.55, 5.40)!
+            if (px < -2.35f && stT < 3.40f) {
+                if (px < -3.85f) steerTo(-3.65f, 6.35f, false, 0.0f);
+                else             steerTo(-2.10f, 5.40f, false, 0.0f);
+                inp.weaponType = 1;
+                inp.weaponAds  = true;
+                aimCamYawRad(glm::radians(122.0f), 0.14f, 4.2f);
+                return;
+            }
+            inp.weaponType        = 1;
+            inp.weaponAds         = true;
+            inp.crouchHeld        = true;
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.camZoomBias       = +0.62f; // Full head-to-toe crouched walking + bent knees + shooting silhouette!
+            sbState.tactCrouchMinHeadY = std::min(sbState.tactCrouchMinHeadY, charCtrl.headWorldPos.y);
+            if (px < 1.65f && stT < 6.40f) {
+                // Crouch-walk steadily East (+X) down the firing lane while firing live MK18 bursts!
+                inp.moveForward = 1.0f;
+                inp.moveRight   = std::clamp((5.40f - pz) * 0.9f, -0.4f, 0.4f);
+                inp.weaponFire  = (std::fmod(stT, 1.05f) < 0.58f);
+                aimCamYawRad(glm::radians(138.0f), 0.14f, 4.2f);
+            } else if (px < 3.45f && stT < 7.90f) {
+                // Crouch-walk + strafe while firing burst, framing from front-right 3/4!
+                inp.moveForward = 0.85f;
+                inp.moveRight   = (pz > 5.75f) ? -0.55f : +0.55f;
+                inp.weaponFire  = (std::fmod(stT, 0.95f) < 0.52f);
+                aimCamYawRad(glm::radians(-130.0f), 0.15f, 4.8f);
+            } else {
+                // Close snugly right behind the 1.08m Low Cover Barrier at (4.55, 5.40) while crouched!
+                steerTo(4.55f, 5.40f, false, 0.45f);
+                inp.strafeLock        = false;
+                inp.hasAimYawOverride = false;
+                aimCamYawRad(glm::radians(126.0f), 0.15f, 4.2f);
+                if (std::hypot(px - 4.55f, pz - 5.40f) < 0.24f || stT > 9.40f) {
+                    sbState.tactCrouchShootDone = true;
+                    nextTactStage(10, "Hiding Behind 1.08m Low Cover Barrier -> Pop-Up Peek & Fire -> Conceal");
+                }
+                return;
+            }
+            if (px > 0.5f) sbState.tactCrouchShootDone = true;
+        } else if (sbState.actionStage == 10) {
+            // Stage 10: Low Cover Concealed Hide (0..1.75s) -> Pop-Up Peek & Fire (1.75..3.55s) -> Drop Back into Cover (3.55..4.60s)!
+            inp.weaponType        = 1;
+            inp.weaponAds         = true;
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.camZoomBias       = -0.15f;
+            if (stT < 1.75f) {
+                inp.coverMode = cybr::motion::CoverMode::LowHide;
+                sbState.tactCoverMinHeadY = std::min(sbState.tactCoverMinHeadY, charCtrl.headWorldPos.y);
+                aimCamYawRad(glm::radians(136.0f), 0.16f, 4.5f);
+            } else if (stT < 3.55f) {
+                inp.coverMode  = cybr::motion::CoverMode::LowPeekFire;
+                inp.weaponFire = (stT >= 2.15f && stT <= 3.15f);
+                aimCamYawRad(glm::radians(124.0f), 0.16f, 4.5f);
+            } else {
+                inp.coverMode = cybr::motion::CoverMode::LowHide;
+                sbState.tactCoverMinHeadY = std::min(sbState.tactCoverMinHeadY, charCtrl.headWorldPos.y);
+                aimCamYawRad(glm::radians(138.0f), 0.16f, 4.5f);
+            }
+            if (stT >= 4.55f) {
+                sbState.tactCoverDone = true;
+                nextTactStage(11, "Combat Dodge Roll North -> High Cover Pillar Right-Corner Peek Fire");
+            }
+        } else if (sbState.actionStage == 11) {
+            // Stage 11: Pivot North (-Z) along open side of Low Cover Barrier (0..0.48s) -> Combat Dodge Roll cleanly North (0.48..1.60s, ZERO wall clipping!)
+            // -> Position behind 2.35m High Cover Pillar (5.38, 3.45) -> HighPeekRight ADS Fire!
+            if (stT < 0.48f) {
+                steerTo(4.35f, 3.30f, false, 0.0f);
+                inp.weaponType = 1;
+                aimCamYawRad(glm::radians(128.0f), 0.16f, 4.2f);
+            } else if (stT < 0.68f) {
+                steerTo(4.35f, 3.30f, false, 0.0f);
+                inp.tacticalAction = cybr::motion::TacticalAction::CombatDodgeRoll;
+                inp.weaponType = 1;
+                aimCamYawRad(glm::radians(128.0f), 0.16f, 4.2f);
+            } else if (!sbState.tactHighPeekDone && std::hypot(px - 5.38f, pz - 3.45f) > 0.24f && stT < 3.10f) {
+                steerTo(5.38f, 3.45f, false, 0.45f);
+                inp.weaponType = 1;
+                aimCamYawRad(glm::radians(130.0f), 0.16f, 4.2f);
+            } else {
+                // Behind High Cover Pillar -> lean right (+Z) cleanly out around the amber corner strip & fire downrange!
+                inp.weaponType        = 1;
+                inp.weaponAds         = true;
+                inp.strafeLock        = true;
+                inp.hasAimYawOverride = true;
+                inp.aimYawOverrideRad = glm::radians(90.0f);
+                inp.coverMode         = cybr::motion::CoverMode::HighPeekRight;
+                inp.weaponFire        = (stT >= 2.65f && stT <= 4.05f);
+                inp.camZoomBias       = -0.20f;
+                aimCamYawRad(glm::radians(132.0f), 0.18f, 4.5f);
+                if (stT >= 3.70f) sbState.tactHighPeekDone = true;
+            }
+            if (stT >= 4.85f) {
+                sbState.tactHighPeekDone = true;
+                nextTactStage(12, "Sling MK18 to Back -> Jog to Physics Crates");
+            }
+        } else if (sbState.actionStage == 12) {
+            // Stage 12: Sling MK18 smoothly onto back (0..1.35s), then jog to Smashable Physics Crate Stack at (-0.52, 10.60)!
+            if (stT < 1.35f) {
+                inp.strafeLock        = true;
+                inp.hasAimYawOverride = true;
+                inp.aimYawOverrideRad = glm::radians(90.0f);
+                inp.tacticalAction    = cybr::motion::TacticalAction::HolsterCarbine;
+                inp.actionPhase01     = std::clamp(stT / 1.35f, 0.0f, 1.0f);
+                aimCamYawRad(glm::radians(134.0f), 0.16f, 4.2f);
+            } else {
+                inp.showBackSlingRifle = true;
+                // Step cleanly West past the Low Cover Barrier (x=5.2, z=5.4) before sprinting South-West to the Physics Crate Stack!
+                f32 dist = std::hypot(px - (-0.55f), pz - 10.60f);
+                if (px > 3.65f && pz < 6.0f) {
+                    steerTo(3.20f, 3.95f, false, 0.0f);
+                    aimCamYawRad(glm::radians(160.0f), 0.14f, 4.5f);
+                } else {
+                    dist = steerTo(-0.55f, 10.60f, true, 0.85f);
+                    aimCamYawRad(glm::radians(174.0f), 0.16f, 5.2f); // Pre-align clean side-profile for Melee Crate Smash!
+                }
+                if (dist < 0.34f || stT > 6.50f) {
+                    nextTactStage(13, "Tactical Melee Push-Kick Smashing Dynamic Physics Crates");
+                }
+            }
+        } else if (sbState.actionStage == 13) {
+            // Stage 13: Explosive Front Push-Kick smashing the 4 dynamic physics crates at (0.40, 10.60)!
+            const f32 dur = 1.35f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.showBackSlingRifle = true;
+            inp.strafeLock         = true;
+            inp.hasAimYawOverride  = true;
+            inp.aimYawOverrideRad  = glm::radians(90.0f);
+            inp.tacticalAction     = cybr::motion::TacticalAction::MeleeStrike;
+            inp.actionPhase01      = u;
+            if (!sbState.tactMeleeDone && u >= 0.36f) {
+                inp.meleeSmashPulse = true;
+                sbState.tactMeleeDone = true;
+            }
+            inp.camZoomBias = +0.35f;
+            aimCamYawRad(glm::radians(174.0f), 0.18f, 6.0f); // Pure side-profile framing kicking leg + flying physics crate stack!
+            if (stT >= dur) {
+                nextTactStage(14, "Walk to 1969 Dodge Charger R/T Driver Door");
+            }
+        } else if (sbState.actionStage == 14) {
+            // Stage 14: Walk cleanly to outside the 1969 Dodge Charger R/T driver door (-1.62, 11.98)!
+            const glm::vec3 seatW = charCtrl.chargerDriverSeatWorld();
+            const f32 doorX = seatW.x - 0.06f;
+            const f32 doorZ = seatW.z - 1.02f;
+            f32 dist = steerTo(doorX, doorZ, false, 0.65f);
+            aimCamYawRad(glm::radians(42.0f), 0.16f, 4.5f);
+            inp.camZoomBias = 0.45f;
+            if (dist < 0.32f || stT > 2.65f) {
+                nextTactStage(15, "Enter 1969 Dodge Charger R/T (Open Articulated Door -> Duck In -> Shut Door)");
+            }
+        } else if (sbState.actionStage == 15) {
+            // Stage 15: EnterCar — right hand pulls handle -> real door swings -62 deg open -> ducks under roofline -> sits in vinyl bucket seat -> shuts door!
+            const f32 dur = 2.80f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.tacticalAction    = cybr::motion::TacticalAction::EnterCar;
+            inp.actionPhase01     = u;
+            // Door opens smoothly from u=0.14..0.44, stays wide open while boarding, slams shut at u=0.78..0.96!
+            if (u < 0.14f)      inp.carDoorOpen01 = 0.0f;
+            else if (u < 0.44f) inp.carDoorOpen01 = (u - 0.14f) / 0.30f;
+            else if (u < 0.78f) inp.carDoorOpen01 = 1.0f;
+            else                inp.carDoorOpen01 = std::max(0.0f, 1.0f - (u - 0.78f) / 0.18f);
+            inp.camZoomBias = -0.35f; // Crisp tight view of driver door opening + boarding cabin!
+            aimCamYawRad(glm::radians(42.0f), 0.16f, 4.2f);
+            if (stT >= dur) {
+                sbState.tactCarEntered = true;
+                nextTactStage(16, "SeatedDrive 1969 Dodge Charger R/T Down South Boulevard (All 4 Wheels Spinning!)");
+            }
+        } else if (sbState.actionStage == 16) {
+            // Stage 16: SeatedDrive — hands 10-and-2 turning steering wheel, 4 Magnum wheels spinning, twin headlights sweeping East down South Boulevard!
+            const f32 dur = 4.20f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.tacticalAction   = cybr::motion::TacticalAction::SeatedDrive;
+            inp.actionPhase01    = u;
+            inp.carDoorOpen01    = 0.0f;
+            inp.carDriveSpeedMps = (stT < 3.15f) ? 4.45f : 0.0f; // Smooth acceleration -> cruise -> crisp brake stop around x ~ +10.2!
+            inp.steerWheelRad    = 0.28f * std::sin(glm::two_pi<f32>() * u * 1.5f);
+            inp.camZoomBias      = 0.15f;
+            // Sweeping automotive hero camera: front-left 3/4 (-44 deg) looking into windshield & roaring nose -> side-rear 3/4 (+38 deg)!
+            const f32 camD       = (stT < 2.20f) ? -44.0f : 38.0f;
+            aimCamYawRad(glm::radians(camD), 0.12f, 3.6f);
+            sbState.tactCarDriveDistM = std::max(sbState.tactCarDriveDistM, charCtrl.actionCarPos().x - (-1.5f));
+            if (sbState.tactCarDriveDistM >= 6.0f) sbState.tactCarDriven = true;
+            if (stT >= dur) {
+                nextTactStage(17, "Exit 1969 Dodge Charger R/T (Open Door -> Climb Out -> Shut Door)");
+            }
+        } else if (sbState.actionStage == 17) {
+            // Stage 17: ExitCar — door swings wide open -> legs swing out -> ducks under roofline -> stands upright -> pushes door shut!
+            const f32 dur = 2.75f;
+            const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
+            inp.tacticalAction = cybr::motion::TacticalAction::ExitCar;
+            inp.actionPhase01  = u;
+            if (u < 0.24f)      inp.carDoorOpen01 = u / 0.24f;
+            else if (u < 0.72f) inp.carDoorOpen01 = 1.0f;
+            else                inp.carDoorOpen01 = std::max(0.0f, 1.0f - (u - 0.72f) / 0.22f);
+            inp.camZoomBias = -0.35f;
+            aimCamYawRad(glm::radians(42.0f), 0.16f, 4.2f);
+            if (stT >= dur) {
+                sbState.tactCarExited = true;
+                sbState.actionDoneFrame = f;
+                nextTactStage(18, "Tactical Open-World Showcase Complete — Alive Idle Beside Parked Charger!");
+            }
+        } else {
+            // Stage 18: Triumphant poised Alive Idle beside parked 1969 Dodge Charger R/T!
+            inp.carDoorOpen01 = 0.0f;
+            inp.camZoomBias   = 0.15f;
+            aimCamYawRad(glm::radians(34.0f), 0.12f, 2.5f);
+        }
+        return;
+    }
     if (cfg.actionDemo) {
         sbState.actionDemoMode = true;
         sbState.skipCircle     = false;
@@ -823,18 +1231,34 @@ inline void printSandboxCourseScorecard(const SandboxParkourState& st, u32 frame
     const f64 wallSec = std::max(1e-6, wallMs * 0.001);
     const f64 simFps = static_cast<f64>(frames) / wallSec;
     const f64 rtFactor = simSec / wallSec;
-    const bool pass = st.actionDemoMode
-        ? (st.circleDoneFrame > 0 && st.maxShotsFired >= 6 && st.mantleReached && st.ladderReached &&
-           st.carVaultCleared && st.carImpactDone && st.getupCompleted && st.maxFractures == 0)
-        : (st.gauntletMode
-            ? (st.koFrames == 0 && st.maxFractures == 0 && st.jumpsTriggered == st.totalJumpTargets &&
-               st.slidesTriggered == st.totalSlideTargets && st.maxX >= st.goalFinishX)
-            : (st.koFrames == 0 && st.maxFractures == 0 && st.circleDoneFrame > 0 && st.hurdleJumped && st.portalSlid && st.vaultJumped));
+    const bool pass = st.tacticalDemoMode
+        ? (st.koFrames == 0 && st.maxFractures == 0 && st.tactTerminalDone && st.tactLootDone &&
+           st.tactInspectDone && st.tactReloadDone && st.tactCrouchShootDone && st.tactCoverDone &&
+           st.tactHighPeekDone && st.tactMeleeDone && st.tactCarEntered && st.tactCarDriven &&
+           st.tactCarExited && st.maxShotsFired >= 10)
+        : (st.actionDemoMode
+            ? (st.circleDoneFrame > 0 && st.maxShotsFired >= 6 && st.mantleReached && st.ladderReached &&
+               st.carVaultCleared && st.carImpactDone && st.getupCompleted && st.maxFractures == 0)
+            : (st.gauntletMode
+                ? (st.koFrames == 0 && st.maxFractures == 0 && st.jumpsTriggered == st.totalJumpTargets &&
+                   st.slidesTriggered == st.totalSlideTargets && st.maxX >= st.goalFinishX)
+                : (st.koFrames == 0 && st.maxFractures == 0 && st.circleDoneFrame > 0 && st.hurdleJumped && st.portalSlid && st.vaultJumped)));
 
     AETHER_INFO("CourseScorecard", "=================================================================");
     AETHER_INFO("CourseScorecard", "  SANDBOX COURSE SCORECARD [%s] | %u frames (%.2fs sim) in %.1f ms (%.0f sim FPS, %.1fx realtime)",
                 pass ? "PASS" : "CHECK", frames, simSec, wallMs, simFps, rtFactor);
-    if (st.actionDemoMode) {
+    if (st.tacticalDemoMode) {
+        AETHER_INFO("CourseScorecard", "  TACTICAL OPEN-WORLD: Term=%s | Loot=%s | Insp=%s | Reload=%s | Shots=%d | CrouchShoot=%s(minHead=%.2fm)",
+                    st.tactTerminalDone ? "YES" : "NO", st.tactLootDone ? "YES" : "NO",
+                    st.tactInspectDone ? "YES" : "NO", st.tactReloadDone ? "YES" : "NO",
+                    st.maxShotsFired, st.tactCrouchShootDone ? "YES" : "NO",
+                    (st.tactCrouchMinHeadY < 9.0f ? st.tactCrouchMinHeadY : 0.0f));
+        AETHER_INFO("CourseScorecard", "  COVER / MELEE / CAR: LowCover=%s(minHead=%.2fm) | HighPeek=%s | Melee=%s | ChargerIn=%s | Drive=%.1fm | Out=%s(f=%u)",
+                    st.tactCoverDone ? "YES" : "NO", (st.tactCoverMinHeadY < 9.0f ? st.tactCoverMinHeadY : 0.0f),
+                    st.tactHighPeekDone ? "YES" : "NO", st.tactMeleeDone ? "YES" : "NO",
+                    st.tactCarEntered ? "YES" : "NO", st.tactCarDriveDistM,
+                    st.tactCarExited ? "YES" : "NO", st.actionDoneFrame);
+    } else if (st.actionDemoMode) {
         AETHER_INFO("CourseScorecard", "  ACTION MEGA: Circle=%.0fdeg(f=%u) | MK18 Shots=%d | Mantle=%s | Ladder=%s(maxY=%.2fm) | Roll=%s | CarVault=%s | ChargerHit=%s | GetUp=%s(f=%u)",
                     glm::degrees(st.circleAngleAcc), st.circleDoneFrame, st.maxShotsFired,
                     st.mantleReached ? "YES" : "NO", st.ladderReached ? "YES" : "NO", st.maxClimbY,

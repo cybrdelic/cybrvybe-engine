@@ -157,10 +157,16 @@ public:
         bool visible = false;
     };
     void setDynamicPropTransform(DynamicPropGroup& group, const glm::mat4& rootMatrix, bool visible, bool updatePrevTransform = true);
-    DynamicPropGroup& actionRifleProp() { return m_actionRifleProp; }
-    DynamicPropGroup& muzzleFlashProp() { return m_muzzleFlashProp; }
-    DynamicPropGroup& tracerBoltProp()  { return m_tracerBoltProp; }
-    DynamicPropGroup& actionCarProp()   { return m_actionCarProp; }
+    DynamicPropGroup& actionRifleProp()      { return m_actionRifleProp; }
+    DynamicPropGroup& actionRifleMagProp()   { return m_actionRifleMagProp; }
+    DynamicPropGroup& actionPistolProp()     { return m_actionPistolProp; }
+    DynamicPropGroup& muzzleFlashProp()      { return m_muzzleFlashProp; }
+    DynamicPropGroup& tracerBoltProp()       { return m_tracerBoltProp; }
+    DynamicPropGroup& actionCarProp()        { return m_actionCarProp; }
+    DynamicPropGroup& actionCarDoorLProp()   { return m_actionCarDoorLProp; }
+    DynamicPropGroup& actionCarWheelsFProp() { return m_actionCarWheelsFProp; }
+    DynamicPropGroup& actionCarWheelsRProp() { return m_actionCarWheelsRProp; }
+    void setConsoleActivated(bool activated);
     i32 muzzleLightIndex() const       { return m_muzzleLightIdx; }
     i32 carHeadlightLIndex() const     { return m_carHeadlightLIdx; }
     i32 carHeadlightRIndex() const     { return m_carHeadlightRIdx; }
@@ -265,9 +271,18 @@ private:
     std::vector<ParticleEmitterGPU> m_particleEmitters;
 
     DynamicPropGroup m_actionRifleProp{};
+    DynamicPropGroup m_actionRifleMagProp{};
+    DynamicPropGroup m_actionPistolProp{};
     DynamicPropGroup m_muzzleFlashProp{};
     DynamicPropGroup m_tracerBoltProp{};
     DynamicPropGroup m_actionCarProp{};
+    DynamicPropGroup m_actionCarDoorLProp{};
+    DynamicPropGroup m_actionCarWheelsFProp{};
+    DynamicPropGroup m_actionCarWheelsRProp{};
+    Entity m_consoleScreenEntity = INVALID_ENTITY;
+    u32 m_consoleAmberMat = 0;
+    u32 m_consoleCyanMat  = 0;
+    bool m_consoleActivated = false;
     i32 m_muzzleLightIdx   = -1;
     i32 m_carHeadlightLIdx = -1;
     i32 m_carHeadlightRIdx = -1;

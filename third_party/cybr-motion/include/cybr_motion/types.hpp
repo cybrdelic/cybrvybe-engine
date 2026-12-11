@@ -208,23 +208,55 @@ struct RayHit {
 // Host engine supplies a single static-world raycast callback (decoupled from any physics engine!)
 using StaticRaycastFn = std::function<RayHit(const glm::vec3& origin, const glm::vec3& dir, float maxDist)>;
 
+enum class CoverMode : uint8_t {
+    None          = 0,
+    LowHide       = 1, // Concealed behind low cover barrier (headY ~ 1.02m, weapon tucked high-ready)
+    LowPeekFire   = 2, // Popping up cleanly over low cover barrier to ADS & fire
+    HighPeekRight = 3, // Leaning right out around high cover pillar to ADS & fire
+};
+
+enum class TacticalAction : uint8_t {
+    None             = 0,
+    DrawCarbine      = 1, // Reach over right shoulder -> unsling MK18 off back into hands
+    HolsterCarbine   = 2, // Sweep MK18 over right shoulder onto back sling
+    ReloadWeapon     = 3, // Tilt rifle, pull PMAG out with left hand, insert fresh mag, slap bolt catch
+    DrawPistol       = 4, // Draw 2011 pistol from right hip holster -> 2-hand Isosceles ADS
+    HolsterPistol    = 5, // Return 2011 pistol to right hip holster
+    LootPickup       = 6, // Athletic kneel/squat + 6-DOF palm reach down to pick up item
+    InspectItem      = 7, // Bring weapon/item to chest-eye level, rotate & inspect left/right with head tracking
+    CombatDodgeRoll  = 8, // Tactical combat dodge roll straight from locomotion
+    MeleeStrike      = 9, // Explosive tactical front kick / melee strike
+    TerminalInteract = 10,// Reach out with right 6-DOF palm IK to tap cyber security console
+    EnterCar         = 11,// Reach to car door handle -> clear door arc -> duck under roofline -> sit on driver seat -> hands on wheel
+    SeatedDrive      = 12,// Seated in driver bucket seat, hands 10-and-2 on steering wheel with live steering & road scan
+    ExitCar          = 13,// Open door -> swing legs out -> duck under roofline -> stand up -> push door shut
+};
+
 struct MotionCommand {
-    float         forwardSpeedMps = 0.0f;  // signed: positive = forward walk/sprint, negative = backpedal
-    float         lateralSpeedMps = 0.0f;  // signed: positive = strafe left (+X in Y-up / +Y in MuJoCo)
-    float         yawRateRadSec   = 0.0f;
-    bool          sprint          = false; // explicit sprint intent (triggers V7 bounding 2-tread stair running!)
-    bool          jumpPressed     = false;
-    bool          slidePressed    = false;
-    bool          crouchHeld      = false; // hold Left Ctrl / C for continuous downhill slope power-slide & land-into-slide
-    bool          allowKo           = true;
-    bool          enableParkour     = true;  // autonomous raycast hurdle / speed vault / ledge mantle / gap leap
-    bool          useZeroRootPolicy = false; // Phase 2: strict CC0 1.0 neural RL locomotion (0.0 N / 0.0 Nm pelvis forces!)
+    float          forwardSpeedMps   = 0.0f;  // signed: positive = forward walk/sprint, negative = backpedal
+    float          lateralSpeedMps   = 0.0f;  // signed: positive = strafe left (+X in Y-up / +Y in MuJoCo)
+    float          yawRateRadSec     = 0.0f;
+    bool           sprint            = false; // explicit sprint intent (triggers V7 bounding 2-tread stair running!)
+    bool           jumpPressed       = false;
+    bool           slidePressed      = false;
+    bool           crouchHeld        = false; // hold Left Ctrl / C for tactical crouch-walk (low speed) or downhill slope power-slide (sprint)
+    bool           allowKo           = true;
+    bool           enableParkour     = true;  // autonomous raycast hurdle / speed vault / ledge mantle / gap leap
+    bool           useZeroRootPolicy = false; // Phase 2: strict CC0 1.0 neural RL locomotion (0.0 N / 0.0 Nm pelvis forces!)
     // Optional subtle head/neck gaze tracking (in Y-up world space)
-    bool          enableLookAt    = false;
-    glm::vec3     lookDirWorld{0.0f, 0.0f, 1.0f};
-    float         lookAtWeight    = 0.65f;
+    bool           enableLookAt      = false;
+    glm::vec3      lookDirWorld{0.0f, 0.0f, 1.0f};
+    float          lookAtWeight      = 0.65f;
     // Optional tactical weapons handling (NativeCpp C++20 runtime)
-    WeaponCommand weapon{};
+    WeaponCommand  weapon{};
+    // Optional open-world / tactical shooter cover & scripted physical interaction states
+    CoverMode      coverMode         = CoverMode::None;
+    TacticalAction tacticalAction    = TacticalAction::None;
+    float          actionPhase01     = 0.0f;  // Normalized [0..1] phase for synchronized door/loot/reload/enter-car animations
+    bool           hasInteractTarget = false;
+    glm::vec3      interactTargetW{0.0f};     // Y-up world-space target (console button, loot item, car door handle / seat)
+    float          interactYawRad    = 0.0f;  // Target facing yaw (Y-up radians) for vehicle seating
+    float          steerWheelRad     = 0.0f;  // Steering wheel angle while SeatedDrive
 };
 
 struct BodyPoseSnapshot {

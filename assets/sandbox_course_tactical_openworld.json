@@ -1,0 +1,29 @@
+{
+  // CYBRVYBE V7 Tactical & Open-World Showcase Config
+  // Showcases in ONE unbroken real-time Vulkan 1.3 HW RT + DLSS 4.5 RR sequence:
+  //   1. Cyber Security Terminal 6-DOF Palm Tap (amber -> electric cyan)
+  //   2. Half-Kneel 6-DOF Loot Pickup (CYBR-2011 Competition Pistol off Cyber Loot Crate)
+  //   3. 360-deg Close-Up Item/Weapon Inspect (rotating in both hands with head tracking & curled fingers)
+  //   4. CYBR-2011 2-Hand Isosceles ADS + Live Burst Fire -> Right Hip Holster
+  //   5. Over-Shoulder Unsling of Back-Mounted CYBR-MK18 Carbine -> 0.0mm Foregrip/Grip IK + Open Elbows + Live Trigger Pull
+  //   6. Tactical Magazine Reload (detached 3D FDE PMAG swap + bolt catch slap)
+  //   7. Crouch-Walk While Shooting (forward + strafe firing live bursts)
+  //   8. Hiding Behind 1.08m Low Cover Barrier -> Pop-Up Peek & Fire -> Drop Back into Cover
+  //   9. Combat Dodge Roll -> 2.35m High Cover Pillar Right-Corner Lean Peek & Fire
+  //  10. Back-Sling MK18 -> Tactical Melee Push-Kick smashing dynamic physics crates
+  //  11. Articulated 1969 Dodge Charger R/T: Open Door -> Duck & Enter -> SeatedDrive 12m (4 spinning wheels!) -> Exit -> Shut Door!
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "actionDemo": false,
+  "tacticalDemo": true,
+
+  "startX": -5.85,
+  "startY": 0.0,
+  "startZ": 5.40,
+  "startYawDeg": -90.0,
+  "idleHoldSec": 0.15,
+
+  "camInitYawDeg": -148.0,
+  "camInitPitchRad": -0.10,
+  "camSpringArmDist": 2.75
+}

@@ -104,7 +104,8 @@ bool ActiveRagdollBridge::stepAndApplyPose(
     bool slidePressed,
     bool crouchHeld,
     bool sprint,
-    bool enableParkour)
+    bool enableParkour,
+    const TacticalBridgeCommand* optTacticalCmd)
 {
     if (!m_session.isRunning() || skeletonId >= scene.skeletons().size()) return false;
     SkeletonData& skel = scene.skeletons()[skeletonId];
@@ -131,6 +132,15 @@ bool ActiveRagdollBridge::stepAndApplyPose(
     }
     if (optWeaponCmd != nullptr) {
         cmd.weapon = *optWeaponCmd;
+    }
+    if (optTacticalCmd != nullptr) {
+        cmd.coverMode         = optTacticalCmd->coverMode;
+        cmd.tacticalAction    = optTacticalCmd->tacticalAction;
+        cmd.actionPhase01     = optTacticalCmd->actionPhase01;
+        cmd.hasInteractTarget = optTacticalCmd->hasInteractTarget;
+        cmd.interactTargetW   = optTacticalCmd->interactTargetW;
+        cmd.interactYawRad    = optTacticalCmd->interactYawRad;
+        cmd.steerWheelRad     = optTacticalCmd->steerWheelRad;
     }
 
     cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {
@@ -185,7 +195,8 @@ bool ActiveRagdollBridge::stepHeadless(
     f32 rigLegScale,
     bool crouchHeld,
     bool sprint,
-    bool enableParkour)
+    bool enableParkour,
+    const TacticalBridgeCommand* optTacticalCmd)
 {
     if (!m_session.isRunning()) return false;
 
@@ -209,6 +220,15 @@ bool ActiveRagdollBridge::stepHeadless(
     }
     if (optWeaponCmd != nullptr) {
         cmd.weapon = *optWeaponCmd;
+    }
+    if (optTacticalCmd != nullptr) {
+        cmd.coverMode         = optTacticalCmd->coverMode;
+        cmd.tacticalAction    = optTacticalCmd->tacticalAction;
+        cmd.actionPhase01     = optTacticalCmd->actionPhase01;
+        cmd.hasInteractTarget = optTacticalCmd->hasInteractTarget;
+        cmd.interactTargetW   = optTacticalCmd->interactTargetW;
+        cmd.interactYawRad    = optTacticalCmd->interactYawRad;
+        cmd.steerWheelRad     = optTacticalCmd->steerWheelRad;
     }
 
     cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {

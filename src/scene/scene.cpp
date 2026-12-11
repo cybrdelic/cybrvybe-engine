@@ -20,10 +20,19 @@ void Scene::clear() {
     m_projectiles.clear();
     m_fixtureEntities.clear();
     m_particleEmitters.clear();
-    m_actionRifleProp = {};
-    m_muzzleFlashProp = {};
-    m_tracerBoltProp  = {};
-    m_actionCarProp   = {};
+    m_actionRifleProp      = {};
+    m_actionRifleMagProp   = {};
+    m_actionPistolProp     = {};
+    m_muzzleFlashProp      = {};
+    m_tracerBoltProp       = {};
+    m_actionCarProp        = {};
+    m_actionCarDoorLProp   = {};
+    m_actionCarWheelsFProp = {};
+    m_actionCarWheelsRProp = {};
+    m_consoleScreenEntity  = INVALID_ENTITY;
+    m_consoleAmberMat      = 0;
+    m_consoleCyanMat       = 0;
+    m_consoleActivated     = false;
     m_muzzleLightIdx   = -1;
     m_carHeadlightLIdx = -1;
     m_carHeadlightRIdx = -1;
@@ -109,6 +118,22 @@ void Scene::setDynamicPropTransform(DynamicPropGroup& group, const glm::mat4& ro
         if (m_registry.has<MeshRenderer>(e)) {
             m_registry.get<MeshRenderer>(e).visible = visible;
         }
+    }
+}
+
+void Scene::setConsoleActivated(bool activated) {
+    if (m_consoleActivated == activated) return;
+    m_consoleActivated = activated;
+    if (m_consoleAmberMat < m_materials.size()) {
+        auto& mat = m_materials[m_consoleAmberMat];
+        if (activated) {
+            mat.gpu.baseColor = glm::vec4(0.14f, 0.96f, 1.00f, 1.0f);
+            mat.gpu.emissive  = glm::vec4(0.14f, 0.96f, 1.00f, 38000.0f);
+        } else {
+            mat.gpu.baseColor = glm::vec4(1.00f, 0.56f, 0.12f, 1.0f);
+            mat.gpu.emissive  = glm::vec4(1.00f, 0.56f, 0.12f, 26000.0f);
+        }
+        m_materialsDirty = true;
     }
 }
 
