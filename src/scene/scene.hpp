@@ -166,6 +166,8 @@ public:
     DynamicPropGroup& actionCarDoorLProp()   { return m_actionCarDoorLProp; }
     DynamicPropGroup& actionCarWheelsFProp() { return m_actionCarWheelsFProp; }
     DynamicPropGroup& actionCarWheelsRProp() { return m_actionCarWheelsRProp; }
+    DynamicPropGroup& actionRopeProp()       { return m_actionRopeProp; }
+    DynamicPropGroup& actionZiplineProp()    { return m_actionZiplineProp; }
     void setConsoleActivated(bool activated);
     i32 muzzleLightIndex() const       { return m_muzzleLightIdx; }
     i32 carHeadlightLIndex() const     { return m_carHeadlightLIdx; }
@@ -279,6 +281,8 @@ private:
     DynamicPropGroup m_actionCarDoorLProp{};
     DynamicPropGroup m_actionCarWheelsFProp{};
     DynamicPropGroup m_actionCarWheelsRProp{};
+    DynamicPropGroup m_actionRopeProp{};
+    DynamicPropGroup m_actionZiplineProp{};
     Entity m_consoleScreenEntity = INVALID_ENTITY;
     u32 m_consoleAmberMat = 0;
     u32 m_consoleCyanMat  = 0;

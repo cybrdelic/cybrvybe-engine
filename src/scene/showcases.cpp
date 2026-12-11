@@ -1312,8 +1312,8 @@ void Scene::buildMotionSandbox() {
         return placeStatic(m, mat, bottomCenter + glm::vec3(0.0f, fullSize.y * 0.5f, 0.0f), {0,0,0}, {1,1,1}, castShadow);
     };
 
-    // 3. Glossy Obsidian Cyber-Grid Arena Floor (144m x 38m Mega Parkour Gauntlet!) + Physics Floor Plane
-    placeBoxBottom("ArenaFloor", floorMat, {54.0f, -0.25f, 0.0f}, {144.0f, 0.25f, 38.0f});
+    // 3. Glossy Obsidian Cyber-Grid Arena Floor (144m x 46m Mega Parkour Gauntlet + Next-Gen Parkour Wing z in [-19, +27]!) + Physics Floor Plane
+    placeBoxBottom("ArenaFloor", floorMat, {54.0f, -0.25f, 4.0f}, {144.0f, 0.25f, 46.0f});
     {
         Entity physFloor = m_registry.create();
         m_registry.emplace<Transform>(physFloor, Transform{});
@@ -1325,28 +1325,28 @@ void Scene::buildMotionSandbox() {
 
     // Perimeter Dark Titanium Retaining Walls + Architectural Pilasters + Continuous Glowing Cyan & Amber Horizon Strips!
     placeBoxBottom("WallNorth", wallMat, { 54.0f, 0.0f, -19.0f}, {144.6f, 4.2f, 0.6f});
-    placeBoxBottom("WallSouth", wallMat, { 54.0f, 0.0f,  19.0f}, {144.6f, 4.2f, 0.6f});
-    placeBoxBottom("WallWest",  wallMat, {-18.0f, 0.0f,   0.0f}, {  0.6f, 4.2f, 38.6f});
-    placeBoxBottom("WallEast",  wallMat, {126.0f, 0.0f,   0.0f}, {  0.6f, 4.2f, 38.6f});
+    placeBoxBottom("WallSouth", wallMat, { 54.0f, 0.0f,  27.0f}, {144.6f, 4.2f, 0.6f});
+    placeBoxBottom("WallWest",  wallMat, {-18.0f, 0.0f,   4.0f}, {  0.6f, 4.2f, 46.6f});
+    placeBoxBottom("WallEast",  wallMat, {126.0f, 0.0f,   4.0f}, {  0.6f, 4.2f, 46.6f});
     placeBoxBottom("CapNorth",  metalTrimMat, { 54.0f, 4.2f, -19.0f}, {144.8f, 0.20f, 0.78f});
-    placeBoxBottom("CapSouth",  metalTrimMat, { 54.0f, 4.2f,  19.0f}, {144.8f, 0.20f, 0.78f});
-    placeBoxBottom("CapWest",   metalTrimMat, {-18.0f, 4.2f,   0.0f}, {  0.78f, 0.20f, 38.8f});
-    placeBoxBottom("CapEast",   metalTrimMat, {126.0f, 4.2f,   0.0f}, {  0.78f, 0.20f, 38.8f});
+    placeBoxBottom("CapSouth",  metalTrimMat, { 54.0f, 4.2f,  27.0f}, {144.8f, 0.20f, 0.78f});
+    placeBoxBottom("CapWest",   metalTrimMat, {-18.0f, 4.2f,   4.0f}, {  0.78f, 0.20f, 46.8f});
+    placeBoxBottom("CapEast",   metalTrimMat, {126.0f, 4.2f,   4.0f}, {  0.78f, 0.20f, 46.8f});
 
     // Architectural wall pilasters every 8m for dramatic parallax & shadow relief across the full 144m hall
     for (int i = 0; i < 18; ++i) {
         f32 px = -14.0f + static_cast<f32>(i) * 8.0f;
         placeBoxBottom("PilasterN_" + std::to_string(i), darkMat, {px, 0.0f, -18.55f}, {0.65f, 4.2f, 0.45f});
-        placeBoxBottom("PilasterS_" + std::to_string(i), darkMat, {px, 0.0f,  18.55f}, {0.65f, 4.2f, 0.45f});
+        placeBoxBottom("PilasterS_" + std::to_string(i), darkMat, {px, 0.0f,  26.55f}, {0.65f, 4.2f, 0.45f});
     }
     // Glowing electric-cyan lower horizon strips + molten-amber upper perimeter accent ribbons
     placeBoxBottom("WallCyanN",  cyanBeaconMat, { 54.0f, 0.16f, -18.67f}, {143.0f, 0.07f, 0.05f}, false);
-    placeBoxBottom("WallCyanS",  cyanBeaconMat, { 54.0f, 0.16f,  18.67f}, {143.0f, 0.07f, 0.05f}, false);
-    placeBoxBottom("WallCyanE",  cyanBeaconMat, {125.67f, 0.16f,  0.0f},  {  0.05f, 0.07f, 37.0f}, false);
-    placeBoxBottom("WallCyanW",  cyanBeaconMat, {-17.67f, 0.16f,  0.0f},  {  0.05f, 0.07f, 37.0f}, false);
+    placeBoxBottom("WallCyanS",  cyanBeaconMat, { 54.0f, 0.16f,  26.67f}, {143.0f, 0.07f, 0.05f}, false);
+    placeBoxBottom("WallCyanE",  cyanBeaconMat, {125.67f, 0.16f,  4.0f},  {  0.05f, 0.07f, 45.0f}, false);
+    placeBoxBottom("WallCyanW",  cyanBeaconMat, {-17.67f, 0.16f,  4.0f},  {  0.05f, 0.07f, 45.0f}, false);
     placeBoxBottom("WallAmberN", orangeGlowMat, { 54.0f, 2.55f, -18.67f}, {143.0f, 0.09f, 0.05f}, false);
-    placeBoxBottom("WallAmberS", orangeGlowMat, { 54.0f, 2.55f,  18.67f}, {143.0f, 0.09f, 0.05f}, false);
-    placeBoxBottom("WallAmberE", orangeGlowMat, {125.67f, 2.55f,  0.0f},  {  0.05f, 0.09f, 37.0f}, false);
+    placeBoxBottom("WallAmberS", orangeGlowMat, { 54.0f, 2.55f,  26.67f}, {143.0f, 0.09f, 0.05f}, false);
+    placeBoxBottom("WallAmberE", orangeGlowMat, {125.67f, 2.55f,  4.0f},  {  0.05f, 0.09f, 45.0f}, false);
 
     // Overhead Cyber-Lab Architectural Light-Truss Gantries (15 sleek overhead studio rigs across the 120m gauntlet!)
     u32 softPanelMesh = addMesh(procedural::createSubdividedPlane(1.0f, 1.0f, 1, 1, false));
@@ -1859,6 +1859,129 @@ void Scene::buildMotionSandbox() {
                     m_actionCarWheelsFProp.entries.size(), m_actionCarWheelsRProp.entries.size());
     }
 
+    // 7D. Next-Gen Parkour Wing (z = +20.4m, x in [9.5, 51.5] — 100% clear of all existing lanes!):
+    //     Wall-Run Panel -> 2.25m Ledge-Hang/Shimmy Mantle Tower -> Overhead Zipline Trolley -> Pendulum Rope Swing -> East Deck & Exit Ramp!
+    placeBoxBottom("ParkourWingLane", trackCyanMat,  {30.5f, 0.0f, 20.4f}, {42.0f, 0.005f, 5.2f});
+    placeBoxBottom("ParkourWingLedN", cyanBeaconMat, {30.5f, 0.0f, 17.82f},{42.0f, 0.012f, 0.06f}, false);
+    placeBoxBottom("ParkourWingLedS", orangeGlowMat, {30.5f, 0.0f, 22.98f},{42.0f, 0.012f, 0.06f}, false);
+
+    // Stage P1: Vertical Neon Wall-Run Panel (x in [10.8, 18.4], south running face at z = 18.40, h = 2.95m!)
+    placeBoxBottom("WallRunPanelBody", darkMat,       {14.6f, 0.0f,  18.20f}, {7.60f, 2.95f, 0.40f});
+    placeBoxBottom("WallRunPanelTop",  metalTrimMat,  {14.6f, 2.95f, 18.20f}, {7.64f, 0.06f, 0.44f});
+    placeNonCollidingBox("WallRunGuideLo", cyanBeaconMat,  {14.6f, 1.25f, 18.41f}, {7.20f, 0.06f, 0.02f}, false);
+    placeNonCollidingBox("WallRunGuideHi", orangeGlowMat,  {14.6f, 2.05f, 18.41f}, {7.20f, 0.06f, 0.02f}, false);
+    placeNonCollidingBox("WallRunCapLed",  cyanBeaconMat,  {14.6f, 2.98f, 18.42f}, {7.52f, 0.04f, 0.04f}, false);
+
+    // Stage P2: 2.25m Ledge-Hang & Lateral Shimmy Mantle Tower (x in [20.5, 24.5], z in [18.4, 22.4], h = 2.25m!)
+    placeBoxBottom("LedgeTowerBlock", darkMat,        {22.5f, 0.0f,   20.4f}, {4.00f, 2.25f, 4.00f});
+    placeBoxBottom("LedgeTowerTop",   limeMat,        {22.5f, 2.235f, 20.4f}, {3.98f, 0.015f,3.96f});
+    placeNonCollidingBox("LedgeGrabLip",  cyanBeaconMat,  {20.49f, 2.19f, 20.4f}, {0.05f, 0.06f, 3.92f}, false);
+    placeNonCollidingBox("LedgeTopLedN",  emeraldGlowMat, {22.5f,  2.25f, 18.44f},{3.92f, 0.04f, 0.06f}, false);
+    placeNonCollidingBox("LedgeTopLedS",  emeraldGlowMat, {22.5f,  2.25f, 22.36f},{3.92f, 0.04f, 0.06f}, false);
+
+    // Stage P3: Overhead Zipline Portals + Sloped Neon Cable (24.5, 4.16, 20.4) -> (33.5, 3.61, 20.4) + Articulated Trolley Handle!
+    placeBoxBottom("ZipWestPillarN", darkMat,      {24.4f, 2.25f, 18.55f}, {0.24f, 2.05f, 0.24f});
+    placeBoxBottom("ZipWestPillarS", darkMat,      {24.4f, 2.25f, 22.25f}, {0.24f, 2.05f, 0.24f});
+    placeNonCollidingBox("ZipWestBeam", metalTrimMat,  {24.4f, 4.18f, 20.4f}, {0.26f, 0.16f, 3.96f});
+    placeNonCollidingBox("ZipWestLed",  cyanBeaconMat, {24.4f, 4.15f, 20.4f}, {0.28f, 0.05f, 3.60f}, false);
+
+    // Rope Launch Deck (x in [32.5, 36.2], z in [18.4, 22.4], h = 1.65m — catches Zipline drop & launches Rope Swing!)
+    placeBoxBottom("RopeLaunchBlock", darkMat,       {34.35f, 0.0f,   20.4f}, {3.70f, 1.65f, 4.00f});
+    placeBoxBottom("RopeLaunchTop",   orangeMat,     {34.35f, 1.635f, 20.4f}, {3.68f, 0.015f,3.96f});
+    placeNonCollidingBox("RopeLaunchLip",  orangeGlowMat, {36.18f, 1.63f, 20.4f}, {0.08f, 0.04f, 3.92f}, false);
+    placeBoxBottom("ZipEastPillarN", darkMat,      {33.6f, 1.65f, 18.55f}, {0.24f, 2.12f, 0.24f});
+    placeBoxBottom("ZipEastPillarS", darkMat,      {33.6f, 1.65f, 22.25f}, {0.24f, 2.12f, 0.24f});
+    placeNonCollidingBox("ZipEastBeam", metalTrimMat,  {33.6f, 3.65f, 20.4f}, {0.26f, 0.16f, 3.96f});
+    placeNonCollidingBox("ZipEastLed",  orangeGlowMat, {33.6f, 3.62f, 20.4f}, {0.28f, 0.05f, 3.60f}, false);
+
+    // Sloped Zipline Cable from (24.5, 4.17, 20.4) to (33.5, 3.62, 20.4)
+    {
+        u32 cabMesh = addMesh(procedural::createBox({4.51f, 0.014f, 0.014f}));
+        m_meshes[cabMesh].name = "ZiplineCable";
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = {29.0f, 3.895f, 20.4f};
+        tf.rotation = glm::angleAxis(std::atan2(-0.55f, 9.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{cabMesh, cyanBeaconMat, true, false});
+        RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+        m_registry.emplace<RigidBody>(e, rb);
+    }
+
+    // Articulated Dynamic Zipline Trolley Handle (local origin (0,0,0) = exact handlebar center; Z = left/right grip axis!)
+    {
+        auto addPropBoxVis = [&](DynamicPropGroup& grp, const char* nm, u32 matId, glm::vec3 pos, glm::vec3 size, bool castSh = true) {
+            u32 mid = addMesh(procedural::createBox(size * 0.5f));
+            m_meshes[mid].name = nm;
+            Entity e = m_registry.create();
+            Transform tf{}; tf.position = pos;
+            m_registry.emplace<Transform>(e, tf);
+            m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+            m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, true, castSh});
+            RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+            m_registry.emplace<RigidBody>(e, rb);
+            grp.entries.push_back({e, tf.matrix()});
+        };
+        addPropBoxVis(m_actionZiplineProp, "ZipPulleyHousing", metalTrimMat,  {0.0f, 0.085f,  0.0f},  {0.16f, 0.09f, 0.08f});
+        addPropBoxVis(m_actionZiplineProp, "ZipYolkStrut",     metalTrimMat,  {0.0f, 0.042f,  0.0f},  {0.032f,0.085f,0.032f});
+        addPropBoxVis(m_actionZiplineProp, "ZipHandleBar",     orangeMat,     {0.0f, 0.000f,  0.0f},  {0.036f,0.036f,0.44f});
+        addPropBoxVis(m_actionZiplineProp, "ZipCapL",          cyanBeaconMat, {0.0f, 0.000f, -0.225f},{0.042f,0.042f,0.025f}, false);
+        addPropBoxVis(m_actionZiplineProp, "ZipCapR",          cyanBeaconMat, {0.0f, 0.000f, +0.225f},{0.042f,0.042f,0.025f}, false);
+        setDynamicPropTransform(m_actionZiplineProp, glm::translate(glm::mat4(1.0f), glm::vec3(24.5f, 4.10f, 20.4f)), true, false);
+    }
+
+    // Stage P4: High Pendulum Grapple Gantry (anchor at (39.0, 5.45, 20.4)) + Articulated 3.25m Braided Cyber Rope!
+    placeBoxBottom("RopeGantryColN", darkMat,      {39.0f, 0.0f, 18.10f}, {0.36f, 5.65f, 0.36f});
+    placeBoxBottom("RopeGantryColS", darkMat,      {39.0f, 0.0f, 22.70f}, {0.36f, 5.65f, 0.36f});
+    placeNonCollidingBox("RopeGantryBeam",  metalTrimMat,  {39.0f, 5.48f, 20.4f}, {0.38f, 0.24f, 4.96f});
+    placeNonCollidingBox("RopeGantryLed",   cyanBeaconMat, {39.0f, 5.45f, 20.4f}, {0.42f, 0.06f, 4.20f}, false);
+    placeNonCollidingBox("RopeAnchorBlock", orangeGlowMat, {39.0f, 5.38f, 20.4f}, {0.14f, 0.14f, 0.14f}, false);
+
+    // Articulated Dynamic Pendulum Rope (local origin (0,0,0) = pivot at (39.0, 5.45, 20.4), hangs along -Y to -3.25m!)
+    {
+        auto addRopeSeg = [&](const char* nm, u32 matId, glm::vec3 pos, glm::vec3 size, bool castSh = true) {
+            u32 mid = addMesh(procedural::createBox(size * 0.5f));
+            m_meshes[mid].name = nm;
+            Entity e = m_registry.create();
+            Transform tf{}; tf.position = pos;
+            m_registry.emplace<Transform>(e, tf);
+            m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+            m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, true, castSh});
+            RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+            m_registry.emplace<RigidBody>(e, rb);
+            m_actionRopeProp.entries.push_back({e, tf.matrix()});
+        };
+        addRopeSeg("CyberRopeCore", metalTrimMat, {0.0f, -1.625f, 0.0f}, {0.028f, 3.25f, 0.028f});
+        for (int ki = 0; ki < 11; ++ki) {
+            f32 ky = -0.35f - static_cast<f32>(ki) * 0.26f;
+            addRopeSeg("CyberRopeGripBand", (ki % 2 == 0) ? orangeGlowMat : cyanBeaconMat,
+                       {0.0f, ky, 0.0f}, {0.036f, 0.065f, 0.036f}, false);
+        }
+        // Weighted glowing cyber-knot sphere at bottom tip (y = -3.25m)
+        {
+            u32 knotMesh = addMesh(procedural::createUVSphere(0.058f, 20, 14));
+            m_meshes[knotMesh].name = "CyberRopeEndKnot";
+            Entity e = m_registry.create();
+            Transform tf{}; tf.position = {0.0f, -3.25f, 0.0f};
+            m_registry.emplace<Transform>(e, tf);
+            m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+            m_registry.emplace<MeshRenderer>(e, MeshRenderer{knotMesh, orangeGlowMat, true, false});
+            RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+            m_registry.emplace<RigidBody>(e, rb);
+            m_actionRopeProp.entries.push_back({e, tf.matrix()});
+        }
+        setDynamicPropTransform(m_actionRopeProp, glm::translate(glm::mat4(1.0f), glm::vec3(39.0f, 5.45f, 20.4f)), true, false);
+    }
+
+    // East Rope Landing Deck (x in [42.2, 46.5], z in [18.4, 22.4], h = 1.20m) + Smooth Descending Exit Ramp to y = 0.0 at x = 50.9!
+    placeBoxBottom("RopeLandBlock", darkMat,        {44.35f, 0.0f,   20.4f}, {4.30f, 1.20f, 4.00f});
+    placeBoxBottom("RopeLandTop",   limeMat,        {44.35f, 1.185f, 20.4f}, {4.28f, 0.015f,3.96f});
+    placeNonCollidingBox("RopeLandLedN", emeraldGlowMat, {44.35f, 1.20f, 18.44f},{4.22f, 0.04f, 0.06f}, false);
+    placeNonCollidingBox("RopeLandLedS", emeraldGlowMat, {44.35f, 1.20f, 22.36f},{4.22f, 0.04f, 0.06f}, false);
+    u32 wingExitRamp = makeWedgeRampMesh("ParkourWingExitRamp", 4.40f, 1.20f, 3.80f);
+    placeStatic(wingExitRamp, cyanMat, {50.90f, 0.0f, 20.4f}, {0.0f, 180.0f, 0.0f});
+
     // Decorative physics crate pyramid + orb pedestals relocated neatly to far-east South bay (x = 70..78, z = 13.4)
     const f32 cSz = 0.68f;
     for (int row = 0; row < 3; ++row) {
@@ -1908,6 +2031,11 @@ void Scene::buildMotionSandbox() {
     addPointLight({ 32.0f, 4.2f, 13.4f}, {1.00f, 0.88f, 0.76f}, 28000.0f, 0.30f, 22.0f); // Lotus Seven S2 Hood-Vault studio key
     addPointLight({ 39.0f, 4.4f, 13.4f}, {0.92f, 0.96f, 1.00f}, 28000.0f, 0.32f, 24.0f); // Impact Crosswalk & Charger boulevard key
     addPointLight({ 50.0f, 4.4f, 13.8f}, {1.00f, 0.76f, 0.48f}, 24000.0f, 0.32f, 24.0f); // Dodge Charger approach runway light
+    // Next-Gen Parkour Wing (z = 20.4m) studio lighting pools!
+    addPointLight({ 14.6f, 4.4f, 21.0f}, {0.26f, 0.90f, 1.00f}, 28000.0f, 0.30f, 24.0f); // Vertical Wall-Run Neon Panel key
+    addPointLight({ 22.5f, 5.2f, 20.4f}, {0.48f, 1.00f, 0.72f}, 28000.0f, 0.30f, 24.0f); // 2.25m Ledge-Hang Mantle Tower key
+    addPointLight({ 30.5f, 5.4f, 20.4f}, {1.00f, 0.88f, 0.74f}, 28000.0f, 0.30f, 24.0f); // Overhead Zipline Runway key
+    addPointLight({ 39.5f, 6.2f, 20.4f}, {0.86f, 0.94f, 1.00f}, 30000.0f, 0.32f, 26.0f); // High Pendulum Rope Swing & Landing Pad key
 
     // Pre-allocated real-time dynamic light slots for MK18 muzzle flash & 1969 Dodge Charger twin headlights + taillights
     m_muzzleLightIdx = static_cast<i32>(m_dynamicLights.size());

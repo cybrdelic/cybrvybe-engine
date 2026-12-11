@@ -67,6 +67,8 @@ void PlayableCharacterController::reset() {
     m_carMetrics = {};
     m_propMetricsReady = false;
     m_coverCornerLeanSmooth = 0.38f;
+    m_ropeSimTime = 0.0f;
+    m_colDebug.reset();
     m_hipsJoint = m_spine2Joint = m_neckJoint = m_rUpLegJoint = m_rLegJoint = -1;
     m_rArmJoint = m_rForeJoint = m_rHandJoint = m_rMidJoint = -1;
     m_lArmJoint = m_lForeJoint = m_lHandJoint = m_lMidJoint = -1;
@@ -134,6 +136,8 @@ void PlayableCharacterController::attachToSkeleton(Scene& scene, u32 skelId, glm
     m_carMetrics = {};
     m_propMetricsReady = false;
     m_coverCornerLeanSmooth = 0.38f;
+    m_ropeSimTime = 0.0f;
+    m_colDebug.reset();
     m_hipsJoint = m_spine2Joint = m_neckJoint = m_rUpLegJoint = m_rLegJoint = -1;
     m_rArmJoint = m_rForeJoint = m_rHandJoint = m_rMidJoint = -1;
     m_lArmJoint = m_lForeJoint = m_lHandJoint = m_lMidJoint = -1;
@@ -249,6 +253,8 @@ bool PlayableCharacterController::startHeadlessPhysics(Scene& scene, glm::vec3 s
     m_carMetrics = {};
     m_propMetricsReady = false;
     m_coverCornerLeanSmooth = 0.38f;
+    m_ropeSimTime = 0.0f;
+    m_colDebug.reset();
     m_hipsJoint = m_spine2Joint = m_neckJoint = m_rUpLegJoint = m_rLegJoint = -1;
     m_rArmJoint = m_rForeJoint = m_rHandJoint = m_rMidJoint = -1;
     m_lArmJoint = m_lForeJoint = m_lHandJoint = m_lMidJoint = -1;
@@ -497,10 +503,12 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
         if (input.launchChargerCar && !m_carActive && !m_carHitDone) {
             m_carActive   = true;
             m_carBraking  = false;
+            m_carCourtyardInited = false;
             m_carPos      = glm::vec3(53.5f, 0.0f, 14.05f);
             m_carYawRad   = 0.0f;
             m_carSpeed    = 2.5f;
             m_carPitchRad = 0.0f;
+            m_carDoorRad  = 0.0f;
             AETHER_INFO("ActionCar", "1969 Dodge Charger R/T launched down South Boulevard from x=%.1f!", m_carPos.x);
         }
 
@@ -1015,6 +1023,30 @@ void PlayableCharacterController::applyProceduralHandFingers(
         thumbOppZ = 0.26f;
         break;
     }
+    case HandFingerPreset::SaluteFlat: {
+        const f32 c[5][3] = {
+            {0.16f, 0.14f, 0.08f}, // Thumb tucked tight against crisp flat knife-hand!
+            {0.02f, 0.02f, 0.02f},
+            {0.02f, 0.02f, 0.02f},
+            {0.03f, 0.03f, 0.02f},
+            {0.04f, 0.04f, 0.03f},
+        };
+        std::memcpy(curl, c, sizeof(curl));
+        thumbOppZ = 0.20f;
+        break;
+    }
+    case HandFingerPreset::WaveOpen: {
+        const f32 c[5][3] = {
+            {0.08f, 0.10f, 0.06f}, // Friendly open waving palm!
+            {0.08f, 0.12f, 0.08f},
+            {0.10f, 0.14f, 0.08f},
+            {0.14f, 0.18f, 0.10f},
+            {0.18f, 0.22f, 0.12f},
+        };
+        std::memcpy(curl, c, sizeof(curl));
+        thumbOppZ = 0.14f;
+        break;
+    }
     }
 
     const auto& table = isLeft ? m_lFingerJoints : m_rFingerJoints;
@@ -1142,7 +1174,51 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
     const bool isHolsterCarbine = (tact == cybr::motion::TacticalAction::HolsterCarbine);
     const bool isReloading      = (tact == cybr::motion::TacticalAction::ReloadWeapon);
 
-    // 2. Post-Retarget 0.0 mm Hand-Grip Arm IK + Full 30-Bone Procedural Finger Curl + Live 3D Firearms!
+    // 1B. Synchronized 1:1 Articulated Next-Gen Parkour Props (Pendulum Braided Cyber Rope + Overhead Zipline Trolley!)
+    m_ropeSimTime += safeDt;
+    glm::mat4 activeRopeM(1.0f);
+    glm::mat4 activeZipM(1.0f);
+    if (!scene.actionRopeProp().entries.empty()) {
+        const glm::vec3 ropeAnchorW = (tact == cybr::motion::TacticalAction::RopeSwing && m_cmdTactical.hasInteractTarget)
+            ? m_cmdTactical.interactTargetW : glm::vec3(39.0f, 5.45f, 20.4f);
+        constexpr f32 kTh0 = -0.76f;
+        constexpr f32 kTh1 = +0.78f;
+        f32 ropeTheta = 0.032f * std::sin(m_ropeSimTime * 1.45f);
+        if (tact == cybr::motion::TacticalAction::RopeSwing) {
+            if (actU < 0.76f) {
+                const f32 uS = std::clamp((actU - 0.08f) / 0.68f, 0.0f, 1.0f);
+                ropeTheta = 0.5f * (kTh0 + kTh1) - 0.5f * (kTh1 - kTh0) * std::cos(glm::pi<f32>() * uS);
+            } else {
+                const f32 uRel = (actU - 0.76f) / 0.24f;
+                ropeTheta = kTh1 * std::cos(3.6f * uRel) * std::exp(-1.8f * uRel);
+            }
+        }
+        activeRopeM = glm::translate(glm::mat4(1.0f), ropeAnchorW)
+                    * glm::rotate(glm::mat4(1.0f), ropeTheta, glm::vec3(0.0f, 0.0f, 1.0f));
+        scene.setDynamicPropTransform(scene.actionRopeProp(), activeRopeM, true, true);
+    }
+    if (!scene.actionZiplineProp().entries.empty()) {
+        const glm::vec3 zipStartW = (tact == cybr::motion::TacticalAction::ZiplineRide && m_cmdTactical.hasInteractTarget)
+            ? m_cmdTactical.interactTargetW : glm::vec3(24.5f, 4.10f, 20.4f);
+        f32 sZip = 0.0f;
+        if (tact == cybr::motion::TacticalAction::ZiplineRide) {
+            const f32 uZ = std::clamp((actU - 0.06f) / 0.82f, 0.0f, 1.0f);
+            sZip = 0.35f * uZ + 0.65f * uZ * uZ;
+        }
+        const glm::vec3 zipPosW = zipStartW + glm::vec3(9.0f * sZip, -0.55f * sZip, 0.0f);
+        activeZipM = glm::translate(glm::mat4(1.0f), zipPosW);
+        scene.setDynamicPropTransform(scene.actionZiplineProp(), activeZipM, true, true);
+    }
+
+    // Track active weapon transforms & ignore masks for every-frame CollisionDebugger audit!
+    bool hasAuditRifle = false, auditRifleHasMag = true;
+    glm::mat4 auditRifleM(1.0f);
+    u32 auditRifleMask = 0u;
+    bool hasAuditPistol = false;
+    glm::mat4 auditPistolM(1.0f);
+    u32 auditPistolMask = 0u;
+
+    // 2. Post-Retarget 0.0 mm Hand-Grip Arm IK + Full 30-Bone Procedural Finger Curl + Live 3D Firearms + Continuous Anti-Clipping!
     if (!headlessPhysics && skeletonId < scene.skeletons().size()) {
         if (m_rHandJoint < 0 || m_lHandJoint < 0 || m_lArmJoint < 0 || m_rUpLegJoint < 0) cacheHandJointIndices(scene);
         SkeletonData& skel = scene.skeletons()[skeletonId];
@@ -1150,8 +1226,27 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
         // Choose anatomically accurate 30-bone finger presets for BOTH hands (ZERO flat mannequin paddles!)
         HandFingerPreset lPreset = (tel.speed > 2.2f) ? HandFingerPreset::Athletic : HandFingerPreset::Relaxed;
         HandFingerPreset rPreset = lPreset;
-        if (tel.parkourMode == "ladder" || tel.parkourMode == "mantle") {
+        if (tel.parkourMode == "ladder" || tel.parkourMode == "mantle" ||
+            tact == cybr::motion::TacticalAction::LedgeHangMantle ||
+            tact == cybr::motion::TacticalAction::RopeSwing ||
+            tact == cybr::motion::TacticalAction::ZiplineRide) {
             lPreset = rPreset = HandFingerPreset::TightGrasp;
+        } else if (tact == cybr::motion::TacticalAction::EmoteWave) {
+            rPreset = HandFingerPreset::WaveOpen;
+            lPreset = HandFingerPreset::Relaxed;
+        } else if (tact == cybr::motion::TacticalAction::EmoteSalute) {
+            rPreset = HandFingerPreset::SaluteFlat;
+            lPreset = HandFingerPreset::Relaxed;
+        } else if (tact == cybr::motion::TacticalAction::EmoteDanceGroove ||
+                   tact == cybr::motion::TacticalAction::EmoteTauntBringIt) {
+            lPreset = rPreset = HandFingerPreset::WaveOpen;
+        } else if (tact == cybr::motion::TacticalAction::EmoteVictoryCheer ||
+                   tact == cybr::motion::TacticalAction::MeleeBoxingCombo ||
+                   tact == cybr::motion::TacticalAction::MeleeSpinKick ||
+                   tact == cybr::motion::TacticalAction::AcroBackFlip ||
+                   tact == cybr::motion::TacticalAction::AcroFrontFlip ||
+                   tact == cybr::motion::TacticalAction::AcroSideCartwheel) {
+            lPreset = rPreset = HandFingerPreset::Athletic;
         } else if (tact == cybr::motion::TacticalAction::TerminalInteract) {
             rPreset = HandFingerPreset::PointTap;
             lPreset = HandFingerPreset::Relaxed;
@@ -1214,6 +1309,8 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
         const glm::vec3 charRightW(-charFwdW.z, 0.0f, charFwdW.x);
         glm::vec3 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, position + glm::vec3(0.0f, 1.32f, 0.0f));
         glm::vec3 lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, rPalmW + charFwdW * 0.26f);
+        bool lArmLocked = false;
+        bool rArmLocked = false;
 
         // Post-Retarget 0.0 mm Contact IK driven by LIVE PHYSICS RAYCASTS & AUTO-MEASURED ANTHROPOMETRY!
         if (tact == cybr::motion::TacticalAction::TerminalInteract) {
@@ -1234,6 +1331,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const glm::vec3 nR = glm::normalize(-upRef * 0.96f + surfNrm * 0.28f);
                 snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtW, poleR, fR, nR);
                 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, tgtW);
+                rArmLocked = true;
             }
         } else if (tact == cybr::motion::TacticalAction::LootPickup) {
             // Live downward raycast onto crate top + auto-measured pistol thickness & palm thickness -> 0.0 mm palm-on-grip contact!
@@ -1251,6 +1349,66 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const glm::vec3 nR = glm::normalize(-upRef * 0.78f - charFwdW * 0.62f);
                 snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtW, poleR, fR, nR);
                 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, tgtW);
+                rArmLocked = true;
+            }
+        } else if (tact == cybr::motion::TacticalAction::RopeSwing && actU < 0.76f && !scene.actionRopeProp().entries.empty()) {
+            // 0.0 mm 2-Hand Stacked Pendulum Rope Grip + SDF Finger Wrap synchronized 1:1 with articulated braided cyber rope!
+            const f32 wRope = smooth01(0.02f, 0.12f, actU);
+            const glm::vec3 ropeUp  = glm::normalize(glm::vec3(activeRopeM * glm::vec4(0.0f, 1.0f, 0.0f, 0.0f)));
+            const glm::vec3 lGripW  = glm::vec3(activeRopeM * glm::vec4(0.0f, -2.44f, 0.0f, 1.0f)) - charRightW * 0.024f;
+            const glm::vec3 rGripW  = glm::vec3(activeRopeM * glm::vec4(0.0f, -2.64f, 0.0f, 1.0f)) + charRightW * 0.024f;
+            const glm::vec3 poleL   = glm::normalize(-charRightW * 0.90f + charFwdW * 0.42f - ropeUp * 0.14f);
+            const glm::vec3 poleR   = glm::normalize(+charRightW * 0.90f + charFwdW * 0.42f - ropeUp * 0.14f);
+            const glm::vec3 fL      = glm::normalize(charFwdW * 0.72f + charRightW * 0.68f);
+            const glm::vec3 nL      = glm::normalize(charRightW * 0.76f - charFwdW * 0.62f);
+            const glm::vec3 fR      = glm::normalize(charFwdW * 0.72f - charRightW * 0.68f);
+            const glm::vec3 nR      = glm::normalize(-charRightW * 0.76f - charFwdW * 0.62f);
+            snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, glm::mix(lPalmW, lGripW, wRope), poleL, fL, nL);
+            snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, glm::mix(rPalmW, rGripW, wRope), poleR, fR, nR);
+            Aabb3f ropeBox{}; ropeBox.expand({-0.016f, -0.055f, -0.016f}); ropeBox.expand({+0.016f, +0.055f, +0.016f});
+            solveFingersToTargetObb(skel, charRootM, m_charAnthro, true,  glm::translate(glm::mat4(1.0f), lGripW), ropeBox, FingerGraspStyle::RimGrasp);
+            solveFingersToTargetObb(skel, charRootM, m_charAnthro, false, glm::translate(glm::mat4(1.0f), rGripW), ropeBox, FingerGraspStyle::RimGrasp);
+            lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, lGripW);
+            rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, rGripW);
+            lArmLocked = rArmLocked = true;
+        } else if (tact == cybr::motion::TacticalAction::ZiplineRide && actU < 0.86f && !scene.actionZiplineProp().entries.empty()) {
+            // 0.0 mm 2-Hand Overhead Zipline Handlebar Grip + SDF Finger Wrap synchronized 1:1 with sliding trolley prop!
+            const f32 wZip = smooth01(0.02f, 0.10f, actU) * (1.0f - smooth01(0.80f, 0.86f, actU));
+            if (wZip > 0.04f) {
+                const glm::vec3 lBarW = glm::vec3(activeZipM * glm::vec4(0.0f, -0.014f, -0.155f, 1.0f));
+                const glm::vec3 rBarW = glm::vec3(activeZipM * glm::vec4(0.0f, -0.014f, +0.155f, 1.0f));
+                const glm::vec3 poleL = glm::normalize(-charRightW * 0.65f + charFwdW * 0.72f - upRef * 0.20f);
+                const glm::vec3 poleR = glm::normalize(+charRightW * 0.65f + charFwdW * 0.72f - upRef * 0.20f);
+                const glm::vec3 fBar  = glm::normalize(charFwdW * 0.86f + upRef * 0.50f);
+                const glm::vec3 nBar  = glm::normalize(-upRef * 0.86f + charFwdW * 0.50f);
+                snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, glm::mix(lPalmW, lBarW, wZip), poleL, fBar, nBar);
+                snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, glm::mix(rPalmW, rBarW, wZip), poleR, fBar, nBar);
+                Aabb3f barBox{}; barBox.expand({-0.018f, -0.018f, -0.055f}); barBox.expand({+0.018f, +0.018f, +0.055f});
+                solveFingersToTargetObb(skel, charRootM, m_charAnthro, true,  glm::translate(glm::mat4(1.0f), lBarW), barBox, FingerGraspStyle::RimGrasp);
+                solveFingersToTargetObb(skel, charRootM, m_charAnthro, false, glm::translate(glm::mat4(1.0f), rBarW), barBox, FingerGraspStyle::RimGrasp);
+                lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, lBarW);
+                rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, rBarW);
+                lArmLocked = rArmLocked = true;
+            }
+        } else if (tact == cybr::motion::TacticalAction::LedgeHangMantle && m_cmdTactical.hasInteractTarget && actU >= 0.08f && actU <= 0.86f) {
+            // 0.0 mm 2-Hand Ledge Lip Hang, Lateral Shimmy & Muscle Pull-Up Contact IK!
+            const f32 wLip  = smooth01(0.08f, 0.20f, actU) * (1.0f - smooth01(0.74f, 0.86f, actU));
+            const f32 wShim = smooth01(0.18f, 0.44f, actU);
+            if (wLip > 0.04f) {
+                const glm::vec3 lipBase = m_cmdTactical.interactTargetW
+                    + charRightW * (0.36f * wShim)
+                    + charFwdW * 0.045f + upRef * (m_charAnthro.palmHalfThickness + 0.008f);
+                const glm::vec3 lLipW = lipBase - charRightW * 0.22f;
+                const glm::vec3 rLipW = lipBase + charRightW * 0.22f;
+                const glm::vec3 poleL = glm::normalize(-charRightW * 0.72f - charFwdW * 0.55f - upRef * 0.42f);
+                const glm::vec3 poleR = glm::normalize(+charRightW * 0.72f - charFwdW * 0.55f - upRef * 0.42f);
+                const glm::vec3 fLip  = glm::normalize(charFwdW * 0.94f - upRef * 0.34f);
+                const glm::vec3 nLip  = glm::normalize(-upRef * 0.94f - charFwdW * 0.34f);
+                snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, glm::mix(lPalmW, lLipW, wLip), poleL, fLip, nLip);
+                snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, glm::mix(rPalmW, rLipW, wLip), poleR, fLip, nLip);
+                lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, lLipW);
+                rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, rLipW);
+                lArmLocked = rArmLocked = true;
             }
         } else if ((tact == cybr::motion::TacticalAction::SeatedDrive ||
                    (tact == cybr::motion::TacticalAction::EnterCar && actU > 0.78f)) && m_cmdCarStageCourtyard) {
@@ -1289,8 +1447,12 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 solveFingersToTargetObb(skel, charRootM, m_charAnthro, false, glm::translate(glm::mat4(1.0f), rRimW), rimBox, FingerGraspStyle::RimGrasp);
                 lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, lRimW);
                 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, rRimW);
+                lArmLocked = rArmLocked = true;
             }
         }
+
+        // Update 15-capsule anatomical body rig BEFORE weapon & arm continuous runtime depenetration!
+        m_colDebug.rig.updateFromSkeleton(skel, charRootM, m_charAnthro);
 
         // Compute Back-Sling matrix from auto-measured Spine2 posterior torso+shirt depth + measured rifle half-width!
         auto computeBackSlingM = [&]() -> glm::mat4 {
@@ -1331,9 +1493,12 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const f32 spAim = std::sin(m_cmdWeapon.aimPitchRad);
                 glm::vec3 aimFwdW = glm::normalize(glm::vec3(cpAim * std::sin(aimYawW), spAim, cpAim * std::cos(aimYawW)));
 
-                // During CoverMode::LowHide, tuck MK18 cleanly high-diagonal across chest (clear of knees & cover wall!)
-                if (m_cmdTactical.coverMode == cybr::motion::CoverMode::LowHide) {
-                    aimFwdW = glm::normalize(-charRightW * 0.74f + upRef * 0.62f + charFwdW * 0.25f);
+                // During CoverMode::LowHide or CombatDodgeRoll, hold MK18 cleanly high/outward clear of chest, thighs, right forearm & floor!
+                const bool isRollWithRifle = (tel.parkourMode == "roll");
+                if (isRollWithRifle) {
+                    aimFwdW = glm::normalize(upRef * 0.80f + charFwdW * 0.44f + charRightW * 0.40f);
+                } else if (m_cmdTactical.coverMode == cybr::motion::CoverMode::LowHide) {
+                    aimFwdW = glm::normalize(upRef * 0.76f - charRightW * 0.54f + charFwdW * 0.36f);
                 }
 
                 glm::vec3 xAxis = aimFwdW;
@@ -1395,12 +1560,85 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                     glm::quat q0 = glm::quat_cast(glm::mat3(slingM));
                     glm::quat q1 = glm::quat_cast(glm::mat3(handRifleM));
                     glm::mat4 rotM = glm::mat4_cast(glm::slerp(q0, q1, sW));
-                    rotM[3] = glm::vec4(glm::mix(glm::vec3(slingM[3]), glm::vec3(handRifleM[3]), sW), 1.0f);
+                    // Sweep MK18 cleanly OUTSIDE around the right shoulder instead of linearly slicing through the chest!
+                    const f32 arcW = std::sin(glm::pi<f32>() * sW);
+                    const glm::vec3 arcOff = charRightW * (0.36f * arcW) + upRef * (0.18f * arcW) + charFwdW * (0.10f * arcW);
+                    rotM[3] = glm::vec4(glm::mix(glm::vec3(slingM[3]), glm::vec3(handRifleM[3]), sW) + arcOff, 1.0f);
                     finalRifleM = rotM;
                     lockLeftForegrip = (drawUE > 0.72f);
                 } else if (isReloading) {
                     lockLeftForegrip = (actU < 0.06f || actU > 0.90f);
                 }
+                if (isRollWithRifle) {
+                    finalRifleM[3] += glm::vec4(charRightW * 0.16f + upRef * 0.18f, 0.0f);
+                    lockLeftForegrip = false; // One-hand right-hand tactical carry during shoulder dodge roll -> ZERO L_ForeArm vs Head clip!
+                } else if (m_cmdTactical.coverMode == cybr::motion::CoverMode::LowHide) {
+                    // Hold CQB high-ready neatly tucked behind the 1.08m cover wall (clear of barrier AND chest!)
+                    finalRifleM[3] += glm::vec4(upRef * 0.04f + charRightW * 0.04f - charFwdW * 0.03f, 0.0f);
+                }
+
+                // AAA CQB WEAPON-VS-WORLD BARREL CLEARANCE helper (rotates UPWARD around +fzCur into CQB High-Ready until 100% unobstructed!)
+                auto enforceWeaponWorldClearance = [&](glm::mat4& candMat) -> bool {
+                    if (!m_rifleMetrics.valid) return false;
+                    auto checkClear = [&](const glm::mat4& m) -> bool {
+                        const glm::vec3 p0 = glm::vec3(m * glm::vec4(m_rifleMetrics.gripAabb.valid ? m_rifleMetrics.gripAabb.center().x : 0.0f, 0.0f, 0.0f, 1.0f));
+                        const glm::vec3 p1 = glm::vec3(m * glm::vec4(m_rifleMetrics.muzzleTipLocal(), 1.0f));
+                        const glm::vec3 d  = p1 - p0;
+                        const f32 len = glm::length(d);
+                        if (len < 0.05f) return true;
+                        const PhysicsRayHit h = physics.raycast(scene, p0, d / len, len, true);
+                        return (!h.hit || h.distance >= len - 0.012f);
+                    };
+                    if (checkClear(candMat)) return false;
+                    const glm::vec3 pivotW = glm::vec3(candMat * glm::vec4(rGripLoc, 1.0f));
+                    const glm::vec3 fzCur  = glm::normalize(glm::vec3(candMat[2]));
+                    const glm::vec3 fxCur  = glm::normalize(glm::vec3(candMat[0]));
+                    for (int step = 1; step <= 11; ++step) {
+                        const f32 ang = glm::radians(8.0f * static_cast<f32>(step));
+                        // Right-hand rule: cross(+fzCur, +fxCur) = +fyCur (UP!) -> positive ang around +fzCur raises barrel skyward!
+                        const glm::mat4 rotUp = glm::translate(glm::mat4(1.0f), pivotW)
+                                              * glm::rotate(glm::mat4(1.0f), ang, +fzCur)
+                                              * glm::translate(glm::mat4(1.0f), -pivotW);
+                        glm::mat4 testM = rotUp * candMat;
+                        if (checkClear(testM)) { candMat = testM; return true; }
+                    }
+                    // Fallback: vertical CQB high-ready + pullback clear of wall/floor
+                    glm::mat4 testM = glm::translate(glm::mat4(1.0f), pivotW)
+                                    * glm::rotate(glm::mat4(1.0f), glm::radians(82.0f), +fzCur)
+                                    * glm::translate(glm::mat4(1.0f), -pivotW)
+                                    * candMat;
+                    for (int pb = 1; pb <= 4; ++pb) {
+                        if (checkClear(testM)) break;
+                        testM[3] -= glm::vec4(fxCur * 0.05f - upRef * 0.04f, 0.0f);
+                    }
+                    candMat = testM;
+                    return true;
+                };
+
+                bool cqbShifted = (drawUE > 0.55f) && enforceWeaponWorldClearance(finalRifleM);
+
+                // CONTINUOUS RUNTIME ANTI-CLIPPING: Depenetrate held MK18 cleanly outside Chest/Head/Pelvis/Thighs/Arms!
+                const u32 rIgnMask = (drawUE > 0.55f ? (1u << CAP_R_HAND) : 0u)
+                                   | (lockLeftForegrip ? (1u << CAP_L_HAND) : 0u);
+                const glm::vec3 rifleShift = m_colDebug.depenetrateWeaponFromBody(
+                    finalRifleM, m_rifleMetrics, "MK18", !isReloading, rIgnMask, 0.008f);
+                // Re-enforce world clearance AFTER body push so depenetration NEVER nudges the muzzle into a cover wall!
+                if (drawUE > 0.55f && enforceWeaponWorldClearance(finalRifleM)) cqbShifted = true;
+                if ((cqbShifted || isRollWithRifle || m_cmdTactical.coverMode == cybr::motion::CoverMode::LowHide ||
+                     glm::length(rifleShift) > 0.001f) && drawUE > 0.55f) {
+                    // Re-weld right palm 0.0 mm onto the depenetrated pistol grip with outward elbow clearance!
+                    const glm::vec3 fx = glm::normalize(glm::vec3(finalRifleM[0]));
+                    const glm::vec3 fy = glm::normalize(glm::vec3(finalRifleM[1]));
+                    const glm::vec3 fz = glm::normalize(glm::vec3(finalRifleM[2]));
+                    const glm::vec3 newRGripW = glm::vec3(finalRifleM * glm::vec4(rGripLoc, 1.0f));
+                    const glm::vec3 poleR = glm::normalize(fz * 0.88f - fy * 0.44f - fx * 0.14f);
+                    const glm::vec3 nR    = glm::normalize(-fz * 0.88f + fx * 0.47f);
+                    const glm::vec3 thR   = glm::normalize( fy * 0.94f - fx * 0.34f);
+                    const glm::vec3 fR    = glm::normalize(glm::cross(nR, thR));
+                    snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, newRGripW, poleR, fR, nR);
+                    rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, newRGripW);
+                }
+                if (drawUE > 0.55f) rArmLocked = true;
 
                 // Contact-solve all 15 right-hand finger phalanges directly onto the real pistol_grip AABB + live curved_trigger!
                 if (drawUE > 0.62f && m_rifleMetrics.gripAabb.valid) {
@@ -1417,7 +1655,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                     const glm::vec3 fz = glm::normalize(glm::vec3(finalRifleM[2]));
                     const glm::vec3 lForeLoc = m_rifleMetrics.leftForegripPalmLocal(m_charAnthro);
                     const glm::vec3 foregripW = glm::vec3(finalRifleM * glm::vec4(lForeLoc, 1.0f));
-                    const glm::vec3 poleL = glm::normalize(-fz * 0.68f - fy * 0.68f - fx * 0.18f);
+                    const glm::vec3 poleL = glm::normalize(-fz * 0.88f - fy * 0.44f - fx * 0.14f);
                     const glm::vec3 fL = glm::normalize(fz * 0.78f + fx * 0.52f - fy * 0.34f);
                     const glm::vec3 nL = glm::normalize(fy * 0.70f + fz * 0.55f - fx * 0.45f);
                     snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, foregripW, poleL, fL, nL);
@@ -1426,12 +1664,40 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                                                 m_rifleMetrics.foregripAabb, FingerGraspStyle::ThumbForward);
                     }
                     lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, foregripW);
+                    lArmLocked = true;
                 } else if (isReloading && actU >= 0.16f && actU <= 0.88f) {
                     alignHandAndForearmTwist(skel, charRootM, m_lArmJoint, m_lForeJoint, m_lHandJoint, xAxis, zAxis);
                     lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, lPalmW);
+                    lArmLocked = true;
+                }
+
+                // Post-IK final check: ensure newly-solved R_ForeArm/L_ForeArm do not overlap stock/receiver!
+                m_colDebug.rig.updateFromSkeleton(skel, charRootM, m_charAnthro);
+                const glm::vec3 postShift = m_colDebug.depenetrateWeaponFromBody(
+                    finalRifleM, m_rifleMetrics, "MK18", !isReloading, rIgnMask, 0.006f);
+                if (glm::length(postShift) > 0.002f && drawUE > 0.55f) {
+                    enforceWeaponWorldClearance(finalRifleM);
+                    const glm::vec3 fx = glm::normalize(glm::vec3(finalRifleM[0]));
+                    const glm::vec3 fy = glm::normalize(glm::vec3(finalRifleM[1]));
+                    const glm::vec3 fz = glm::normalize(glm::vec3(finalRifleM[2]));
+                    const glm::vec3 newRG = glm::vec3(finalRifleM * glm::vec4(rGripLoc, 1.0f));
+                    const glm::vec3 poleR = glm::normalize(fz * 0.92f - fy * 0.36f - fx * 0.10f);
+                    const glm::vec3 nR    = glm::normalize(-fz * 0.88f + fx * 0.47f);
+                    const glm::vec3 thR   = glm::normalize( fy * 0.94f - fx * 0.34f);
+                    const glm::vec3 fR    = glm::normalize(glm::cross(nR, thR));
+                    snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, newRG, poleR, fR, nR);
+                    if (lockLeftForegrip) {
+                        const glm::vec3 lForeLoc = m_rifleMetrics.leftForegripPalmLocal(m_charAnthro);
+                        const glm::vec3 newLG = glm::vec3(finalRifleM * glm::vec4(lForeLoc, 1.0f));
+                        const glm::vec3 poleL = glm::normalize(-fz * 0.92f - fy * 0.36f - fx * 0.10f);
+                        const glm::vec3 fL = glm::normalize(fz * 0.78f + fx * 0.52f - fy * 0.34f);
+                        const glm::vec3 nL = glm::normalize(fy * 0.70f + fz * 0.55f - fx * 0.45f);
+                        snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, newLG, poleL, fL, nL);
+                    }
                 }
 
                 scene.setDynamicPropTransform(scene.actionRifleProp(), finalRifleM, true, m_rifleWasVisible);
+                hasAuditRifle = true; auditRifleHasMag = !isReloading; auditRifleM = finalRifleM; auditRifleMask = rIgnMask;
 
                 // Live Detachable 3D FDE PMAG positioned from auto-measured magAabb + contact-solved left fingers!
                 if (!scene.actionRifleMagProp().entries.empty()) {
@@ -1458,10 +1724,13 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 }
             } else if (showRifleSlung) {
                 glm::mat4 slingM = computeBackSlingM();
+                // Auto-depenetrate back-slung rifle outside Spine/Chest/Arms/Pelvis during flips, dives & dances!
+                m_colDebug.depenetrateWeaponFromBody(slingM, m_rifleMetrics, "MK18_Sling", true, 0u, 0.006f);
                 scene.setDynamicPropTransform(scene.actionRifleProp(), slingM, true, m_rifleWasVisible);
                 if (!scene.actionRifleMagProp().entries.empty()) {
                     scene.setDynamicPropTransform(scene.actionRifleMagProp(), slingM, true, m_rifleWasVisible);
                 }
+                hasAuditRifle = true; auditRifleHasMag = true; auditRifleM = slingM; auditRifleMask = 0u;
                 m_rifleWasVisible = true;
             } else if (m_rifleWasVisible) {
                 scene.setDynamicPropTransform(scene.actionRifleProp(), hideM, false, false);
@@ -1522,11 +1791,39 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                     - xAxis * (pGripLoc.x + m_recoilKickM)
                     - yAxis * pGripLoc.y
                     - zAxis * pGripLoc.z;
+                // Enforce minimum forward chest clearance during ADS / Inspect so Left Forearm NEVER grazes Chest on transitions!
+                if (!(tact == cybr::motion::TacticalAction::LootPickup && actU < 0.56f)) {
+                    const glm::vec3 chestW = (m_spine2Joint >= 0) ? jointWorldPos(m_spine2Joint) : (position + glm::vec3(0.0f, 1.24f, 0.0f));
+                    const f32 fwdDist = glm::dot(pistolOrigin - chestW, charFwdW);
+                    const f32 minFwd  = m_charAnthro.torsoBackDepth + ((effPMode == 3) ? 0.28f : 0.25f);
+                    if (fwdDist < minFwd) {
+                        pistolOrigin += charFwdW * (minFwd - fwdDist);
+                    }
+                }
                 glm::mat4 pistolM(1.0f);
                 pistolM[0] = glm::vec4(xAxis, 0.0f);
                 pistolM[1] = glm::vec4(yAxis, 0.0f);
                 pistolM[2] = glm::vec4(zAxis, 0.0f);
                 pistolM[3] = glm::vec4(pistolOrigin, 1.0f);
+
+                const bool pistolTwoHand = (effPMode == 2 && tact != cybr::motion::TacticalAction::LootPickup &&
+                    tact != cybr::motion::TacticalAction::HolsterPistol && tact != cybr::motion::TacticalAction::DrawPistol) ||
+                    (effPMode == 3);
+                const u32 pIgnMask = (!(tact == cybr::motion::TacticalAction::LootPickup && actU < 0.50f) ? (1u << CAP_R_HAND) : 0u)
+                                   | (pistolTwoHand ? (1u << CAP_L_HAND) : 0u);
+                const glm::vec3 pistolShift = m_colDebug.depenetrateWeaponFromBody(
+                    pistolM, m_pistolMetrics, "2011", false, pIgnMask, 0.005f);
+                const bool pistolMoved = (glm::length(pistolShift) > 0.001f) || (glm::length(glm::vec3(pistolM[3]) - (rPalmW - xAxis * (pGripLoc.x + m_recoilKickM) - yAxis * pGripLoc.y - zAxis * pGripLoc.z)) > 0.002f);
+                if (pistolMoved && !(tact == cybr::motion::TacticalAction::LootPickup && actU < 0.56f)) {
+                    const glm::vec3 newPGripW = glm::vec3(pistolM * glm::vec4(pGripLoc, 1.0f));
+                    const glm::vec3 poleR = glm::normalize(zAxis * 0.65f - yAxis * 0.72f - xAxis * 0.22f);
+                    const glm::vec3 nR    = glm::normalize(-zAxis * 0.88f + xAxis * 0.47f);
+                    const glm::vec3 thR   = glm::normalize( yAxis * 0.94f - xAxis * 0.34f);
+                    const glm::vec3 fR    = glm::normalize(glm::cross(nR, thR));
+                    snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, newPGripW, poleR, fR, nR);
+                    rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, newPGripW);
+                }
+                if (!(tact == cybr::motion::TacticalAction::LootPickup && actU < 0.56f)) rArmLocked = true;
 
                 // Contact-solve all 15 right-hand finger phalanges directly onto real grip_module AABB + live flat_trigger!
                 if (m_pistolMetrics.gripAabb.valid && !(tact == cybr::motion::TacticalAction::LootPickup && actU < 0.50f)) {
@@ -1541,7 +1838,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                     // Auto-measured Thumbs-Forward 2-Hand Isosceles Support Grip + contact-solved left fingers wrapping outside right fingers!
                     const glm::vec3 lSupLoc = m_pistolMetrics.leftPistolSupportPalmLocal(m_charAnthro);
                     const glm::vec3 supportW = glm::vec3(pistolM * glm::vec4(lSupLoc, 1.0f));
-                    const glm::vec3 poleL = glm::normalize(-zAxis * 0.74f - yAxis * 0.64f - xAxis * 0.16f);
+                    const glm::vec3 poleL = glm::normalize(-zAxis * 0.92f - yAxis * 0.36f + xAxis * 0.08f);
                     const glm::vec3 nL = glm::normalize(zAxis * 0.94f + yAxis * 0.24f - xAxis * 0.24f);
                     const glm::vec3 thumbL = glm::normalize(xAxis * 0.85f + yAxis * 0.52f);
                     const glm::vec3 fL = glm::normalize(glm::cross(nL, -thumbL));
@@ -1552,6 +1849,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                                                 m_pistolMetrics.gripAabb, FingerGraspStyle::ThumbForward,
                                                 nullptr, 0.0f, m_charAnthro.fingerRadius[1][2] * 1.15f);
                     }
+                    lArmLocked = true;
                 } else if (effPMode == 3) {
                     // Auto-measured InspectItem 2-Hand Cradle underneath measured wml_body/wml_bezel weapon light!
                     const glm::vec3 lCradleLoc = m_pistolMetrics.leftInspectCradlePalmLocal(m_charAnthro);
@@ -1565,9 +1863,11 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                         solveFingersToTargetObb(skel, charRootM, m_charAnthro, true, pistolM,
                                                 m_pistolMetrics.underbarrelAabb, FingerGraspStyle::ThumbForward);
                     }
+                    lArmLocked = true;
                 }
 
                 scene.setDynamicPropTransform(scene.actionPistolProp(), pistolM, true, m_pistolWasVisible);
+                hasAuditPistol = true; auditPistolM = pistolM; auditPistolMask = pIgnMask;
                 m_pistolWasVisible = true;
 
                 if (effPMode == 2 && m_cmdWeapon.weaponType == cybr::motion::WeaponType::Pistol) {
@@ -1604,7 +1904,24 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                     glm::vec3 holPos = hipsW + charRightW * (m_charAnthro.hipRadius + pHalfW + 0.018f) - upRef * 0.06f + charFwdW * 0.02f;
                     holM[0] = glm::vec4(xAx, 0.0f); holM[1] = glm::vec4(yAx, 0.0f); holM[2] = glm::vec4(zAx, 0.0f); holM[3] = glm::vec4(holPos, 1.0f);
                 }
+                // Auto-depenetrate drop-leg thigh-holstered 2011 outside Thigh/Pelvis/Hands AND clear cover walls/pillars!
+                m_colDebug.depenetrateWeaponFromBody(holM, m_pistolMetrics, "2011_Holster", false, 0u, 0.005f);
+                if (m_pistolMetrics.valid) {
+                    const glm::vec3 hp0 = glm::vec3(holM * glm::vec4(m_pistolMetrics.gripAabb.valid ? m_pistolMetrics.gripAabb.center().x : 0.0f, 0.0f, 0.0f, 1.0f));
+                    const glm::vec3 hp1 = glm::vec3(holM * glm::vec4(m_pistolMetrics.muzzleTipLocal(), 1.0f));
+                    const glm::vec3 hd  = hp1 - hp0;
+                    const f32 hlen = glm::length(hd);
+                    if (hlen > 0.05f) {
+                        const PhysicsRayHit hh = physics.raycast(scene, hp0, hd / hlen, hlen, true);
+                        if (hh.hit && hh.distance < hlen - 0.010f) {
+                            holM[3] += glm::vec4(glm::normalize(hh.normal) * (hlen - hh.distance + 0.020f) + upRef * 0.05f, 0.0f);
+                            // Re-depenetrate from R_Thigh so pillar avoidance NEVER pushes holstered pistol into the leg!
+                            m_colDebug.depenetrateWeaponFromBody(holM, m_pistolMetrics, "2011_Holster", false, 0u, 0.005f);
+                        }
+                    }
+                }
                 scene.setDynamicPropTransform(scene.actionPistolProp(), holM, true, m_pistolWasVisible);
+                hasAuditPistol = true; auditPistolM = holM; auditPistolMask = 0u;
                 m_pistolWasVisible = true;
             } else if (m_pistolWasVisible) {
                 scene.setDynamicPropTransform(scene.actionPistolProp(), hideM, false, false);
@@ -1647,8 +1964,106 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
             dl.colorIntensity = glm::vec4(1.00f, 0.62f, 0.14f, flashVisibleNow ? (96000.0f * (m_muzzleFlashTimer / 0.068f)) : 0.0f);
         }
 
-        // Bake our post-retarget 2-bone arm IK + 30-bone finger curls cleanly into the skeleton for GPU skinning!
+        // 3B. CONTINUOUS RUNTIME BODY SELF-CLIPPING GUARD (BOTH ARMS, 4 CONVERGENT ORIENTATION-INVARIANT PASSES!):
+        //     Unlocked arms depenetrate palms outward; LOCKED arms flare elbows cleanly outward while keeping palms 0.0 mm welded!
+        if (!tel.isKo) {
+            bool anyArmFixed = false;
+            const glm::vec3 chestC = (m_spine2Joint >= 0) ? jointWorldPos(m_spine2Joint) : (position + glm::vec3(0.0f, 1.24f, 0.0f));
+            for (int armPass = 0; armPass < 4; ++armPass) {
+                m_colDebug.rig.updateFromSkeleton(skel, charRootM, m_charAnthro);
+                bool moved = false;
+                {
+                    const glm::vec3 pushL = m_colDebug.computeArmSelfDepenetration(true, !lArmLocked, 0.010f);
+                    if (glm::length(pushL) > 0.002f) {
+                        const glm::vec3 curL = palmWorld(m_lHandJoint, m_lMidJoint, lPalmW);
+                        glm::vec3 outElbL = (m_lForeJoint >= 0) ? (jointWorldPos(m_lForeJoint) - chestC) : (-charRightW);
+                        if (glm::length(outElbL) < 0.05f) outElbL = -charRightW;
+                        const glm::vec3 tgtL = lArmLocked ? curL : (curL + pushL);
+                        const glm::vec3 poleOutL = lArmLocked
+                            ? glm::normalize(-charRightW * 0.88f + glm::normalize(pushL) * 0.48f)
+                            : glm::normalize(glm::normalize(outElbL) * 0.60f + glm::normalize(pushL) * 0.40f);
+                        solveTwoBoneArmIK(skel, charRootM, m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, tgtL, poleOutL);
+                        moved = anyArmFixed = true;
+                    }
+                }
+                {
+                    const glm::vec3 pushR = m_colDebug.computeArmSelfDepenetration(false, !rArmLocked, 0.010f);
+                    if (glm::length(pushR) > 0.002f) {
+                        const glm::vec3 curR = palmWorld(m_rHandJoint, m_rMidJoint, rPalmW);
+                        glm::vec3 outElbR = (m_rForeJoint >= 0) ? (jointWorldPos(m_rForeJoint) - chestC) : (+charRightW);
+                        if (glm::length(outElbR) < 0.05f) outElbR = +charRightW;
+                        const glm::vec3 tgtR = rArmLocked ? curR : (curR + pushR);
+                        const glm::vec3 poleOutR = rArmLocked
+                            ? glm::normalize(+charRightW * 0.88f + glm::normalize(pushR) * 0.48f)
+                            : glm::normalize(glm::normalize(outElbR) * 0.60f + glm::normalize(pushR) * 0.40f);
+                        solveTwoBoneArmIK(skel, charRootM, m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtR, poleOutR);
+                        moved = anyArmFixed = true;
+                    }
+                }
+                if (!moved) break;
+            }
+            if (anyArmFixed) ++m_colDebug.autoDepenArmFrames;
+        }
+
+        // Final post-Arm-IK weapon-vs-body safety pass so Step 3B arm depenetration NEVER pushes an arm back into a weapon!
+        m_colDebug.rig.updateFromSkeleton(skel, charRootM, m_charAnthro);
+        if (hasAuditRifle && !scene.actionRifleProp().entries.empty()) {
+            const glm::vec3 fSh = m_colDebug.depenetrateWeaponFromBody(
+                auditRifleM, m_rifleMetrics, "MK18", auditRifleHasMag, auditRifleMask, 0.006f);
+            if (glm::length(fSh) > 0.001f) {
+                scene.setDynamicPropTransform(scene.actionRifleProp(), auditRifleM, true, m_rifleWasVisible);
+                if (!scene.actionRifleMagProp().entries.empty() && auditRifleHasMag) {
+                    scene.setDynamicPropTransform(scene.actionRifleMagProp(), auditRifleM, true, m_rifleWasVisible);
+                }
+            }
+        }
+        if (hasAuditPistol && !scene.actionPistolProp().entries.empty()) {
+            const glm::vec3 fShP = m_colDebug.depenetrateWeaponFromBody(
+                auditPistolM, m_pistolMetrics, "2011", false, auditPistolMask, 0.005f);
+            if (glm::length(fShP) > 0.001f) {
+                scene.setDynamicPropTransform(scene.actionPistolProp(), auditPistolM, true, m_pistolWasVisible);
+            }
+        }
+
+        // Bake our post-retarget 2-bone arm IK + 30-bone finger curls + anti-clipping guards cleanly into the skeleton for GPU skinning!
         scene.markCharacterSkeletonDirty(skeletonId);
+
+        // 3C. EVERY-FRAME QUANTITATIVE COLLISION AUDIT (GPU Mixamo Skeleton + Live Cooked Firearm Hulls!)
+        const auto& bpSnap = m_ragdoll->session().latestBodyPose();
+        const f32 lFlY = bpSnap.valid ? bpSnap.leftGroundY  : m_ragdoll->lastFloorY();
+        const f32 rFlY = bpSnap.valid ? bpSnap.rightGroundY : m_ragdoll->lastFloorY();
+        const bool isSeatedOrAir = tel.isAirborne || tel.isKo || tel.isGetup || tel.isSliding ||
+            tel.parkourMode == "ladder" || tel.parkourMode == "mantle" || tel.parkourMode == "vault" || tel.parkourMode == "roll" ||
+            tact == cybr::motion::TacticalAction::EnterCar || tact == cybr::motion::TacticalAction::SeatedDrive ||
+            tact == cybr::motion::TacticalAction::ExitCar || tact == cybr::motion::TacticalAction::AcroBackFlip ||
+            tact == cybr::motion::TacticalAction::AcroFrontFlip || tact == cybr::motion::TacticalAction::AcroSideCartwheel ||
+            tact == cybr::motion::TacticalAction::WallRunLeft || tact == cybr::motion::TacticalAction::WallRunRight ||
+            tact == cybr::motion::TacticalAction::LedgeHangMantle || tact == cybr::motion::TacticalAction::RopeSwing ||
+            tact == cybr::motion::TacticalAction::ZiplineRide || tact == cybr::motion::TacticalAction::DiveShoot;
+        m_colDebug.auditFrame(
+            scene, physics, lFlY, rFlY, stateLabel(),
+            hasAuditRifle  ? &auditRifleM  : nullptr, &m_rifleMetrics,  auditRifleHasMag, auditRifleMask,
+            hasAuditPistol ? &auditPistolM : nullptr, &m_pistolMetrics, auditPistolMask,
+            isSeatedOrAir);
+    } else if (headlessPhysics) {
+        // Headless-physics fast quantitative audit directly from cybr::motion 19-body world pose!
+        const auto& bpSnap = m_ragdoll->session().latestBodyPose();
+        m_colDebug.rig.updateFromBodyPose(bpSnap, m_charAnthro);
+        const f32 lFlY = bpSnap.valid ? bpSnap.leftGroundY  : m_ragdoll->lastFloorY();
+        const f32 rFlY = bpSnap.valid ? bpSnap.rightGroundY : m_ragdoll->lastFloorY();
+        const bool isSeatedOrAir = tel.isAirborne || tel.isKo || tel.isGetup || tel.isSliding ||
+            tel.parkourMode == "ladder" || tel.parkourMode == "mantle" || tel.parkourMode == "vault" || tel.parkourMode == "roll" ||
+            tact == cybr::motion::TacticalAction::EnterCar || tact == cybr::motion::TacticalAction::SeatedDrive ||
+            tact == cybr::motion::TacticalAction::ExitCar || tact == cybr::motion::TacticalAction::AcroBackFlip ||
+            tact == cybr::motion::TacticalAction::AcroFrontFlip || tact == cybr::motion::TacticalAction::AcroSideCartwheel ||
+            tact == cybr::motion::TacticalAction::WallRunLeft || tact == cybr::motion::TacticalAction::WallRunRight ||
+            tact == cybr::motion::TacticalAction::LedgeHangMantle || tact == cybr::motion::TacticalAction::RopeSwing ||
+            tact == cybr::motion::TacticalAction::ZiplineRide || tact == cybr::motion::TacticalAction::DiveShoot;
+        m_colDebug.auditFrame(
+            scene, physics, lFlY, rFlY, stateLabel(),
+            nullptr, nullptr, false, 0u,
+            nullptr, nullptr, 0u,
+            isSeatedOrAir);
     }
 
     // 4. Articulated 1969 Dodge Charger R/T (Mode A: Courtyard Enter/Drive/Exit, OR Mode B: Action Boulevard Impact!)
@@ -1720,12 +2135,26 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
                                m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::SeatedDrive ||
                                m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::ExitCar);
     const bool isInspectCam = (m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::InspectItem);
+    const bool isEmoteCam   = (m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::EmoteWave ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::EmoteSalute ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::EmoteDanceGroove ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::EmoteTauntBringIt ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::EmoteVictoryCheer);
+    const bool isStuntCam   = (m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::AcroBackFlip ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::AcroFrontFlip ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::AcroSideCartwheel ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::WallRunLeft ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::WallRunRight ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::LedgeHangMantle ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::RopeSwing ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::ZiplineRide ||
+                               m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::DiveShoot);
     const bool isLowPosture = (m_cmdTactical.coverMode == cybr::motion::CoverMode::LowHide ||
                                m_cmdTactical.tacticalAction == cybr::motion::TacticalAction::LootPickup ||
                                (m_cmdCrouchHeld && tel.speed < 2.2f));
     glm::vec3 velXZ(velocity.x, 0.0f, velocity.z);
     f32 vxzLen = glm::length(velXZ);
-    glm::vec3 velLead = (vxzLen > 0.25f && !downState && !isVehicleCam)
+    glm::vec3 velLead = (vxzLen > 0.25f && !downState && !isVehicleCam && !isEmoteCam)
         ? (velXZ / vxzLen) * std::min(vxzLen * 0.075f, 0.28f)
         : glm::vec3(0.0f);
     f32 jumpVertBreath = (!downState && !lowSlideCam && !isVehicleCam) ? std::clamp(velocity.y * 0.030f, -0.06f, 0.24f) : 0.0f;
@@ -1735,17 +2164,21 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
             ? glm::vec3(m_carPos.x, 0.98f, m_carPos.z)
             : (isInspectCam
                 ? glm::vec3(position.x, position.y + 1.24f, position.z)
-                : (lowSlideCam
-                    ? glm::vec3(position.x + velLead.x * 0.5f, position.y + 0.66f, position.z + velLead.z * 0.5f)
-                    : (isLowPosture
-                        ? glm::vec3(position.x + velLead.x * 0.4f, std::clamp(headWorldPos.y - 0.24f, position.y + 0.72f, position.y + 1.18f), position.z + velLead.z * 0.4f)
-                        : (position + velLead + glm::vec3(0.0f, (isAirborne ? 1.56f : 1.44f) + jumpVertBreath, 0.0f))))));
+                : (isEmoteCam
+                    ? glm::vec3(position.x, position.y + 1.18f, position.z)
+                    : (isStuntCam
+                        ? glm::vec3(position.x + velLead.x * 0.6f, std::max(position.y + 1.28f, headWorldPos.y - 0.22f), position.z + velLead.z * 0.6f)
+                        : (lowSlideCam
+                            ? glm::vec3(position.x + velLead.x * 0.5f, position.y + 0.66f, position.z + velLead.z * 0.5f)
+                            : (isLowPosture
+                                ? glm::vec3(position.x + velLead.x * 0.4f, std::clamp(headWorldPos.y - 0.24f, position.y + 0.72f, position.y + 1.18f), position.z + velLead.z * 0.4f)
+                                : (position + velLead + glm::vec3(0.0f, (isAirborne ? 1.56f : 1.44f) + jumpVertBreath, 0.0f))))))));
     if (!m_camAnchorInit) {
         m_camAnchorSmooth = targetAnchor;
         m_camAnchorInit = true;
     } else {
-        f32 xzRate = isVehicleCam ? 9.5f : (downState ? 6.0f : (lowSlideCam ? 8.0f : 6.8f));
-        f32 yRate  = isAirborne ? 15.0f : (isSliding ? 10.5f : (lowSlideCam ? 6.0f : (downState ? 6.0f : 7.5f)));
+        f32 xzRate = isVehicleCam ? 9.5f : (isStuntCam ? 11.0f : (downState ? 6.0f : (lowSlideCam ? 8.0f : 6.8f)));
+        f32 yRate  = (isAirborne || isStuntCam) ? 15.0f : (isSliding ? 10.5f : (lowSlideCam ? 6.0f : (downState ? 6.0f : 7.5f)));
         f32 aXZ = 1.0f - std::exp(-xzRate * safeDt);
         f32 aY  = 1.0f - std::exp(-yRate  * safeDt);
         m_camAnchorSmooth.x += (targetAnchor.x - m_camAnchorSmooth.x) * aXZ;
@@ -1753,7 +2186,7 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
         m_camAnchorSmooth.y += (targetAnchor.y - m_camAnchorSmooth.y) * aY;
     }
 
-    // Dynamic speed-reactive + airborne + ADS/climb/inspect/vehicle spring-arm framing so every stunt reads head-to-toe!
+    // Dynamic speed-reactive + airborne + ADS/climb/inspect/vehicle/stunt spring-arm framing so every stunt reads head-to-toe!
     const bool isAdsCam = (m_cmdWeapon.weaponType != cybr::motion::WeaponType::None) &&
                           (m_cmdWeapon.stance == cybr::motion::WeaponStance::Ads) && !downState;
     const bool isClimbCam = (tel.parkourMode == "ladder" || tel.parkourMode == "mantle");
@@ -1764,12 +2197,16 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
                 ? (1.75f + m_cmdCamZoomBias)
                 : (isInspectCam
                     ? (-1.05f + m_cmdCamZoomBias)
-                    : ((isAdsCam
-                        ? -0.68f
-                        : (std::clamp((tel.speed - 1.55f) * 0.24f, 0.0f, 0.68f) +
-                           (isAirborne ? 0.38f : 0.0f) +
-                           (isClimbCam ? 0.55f : 0.0f) +
-                           (m_carActive ? 0.85f : 0.0f))) + m_cmdCamZoomBias))))
+                    : (isEmoteCam
+                        ? (-0.32f + m_cmdCamZoomBias)
+                        : (isStuntCam
+                            ? (1.05f + m_cmdCamZoomBias)
+                            : ((isAdsCam
+                                ? -0.68f
+                                : (std::clamp((tel.speed - 1.55f) * 0.24f, 0.0f, 0.68f) +
+                                   (isAirborne ? 0.38f : 0.0f) +
+                                   (isClimbCam ? 0.55f : 0.0f) +
+                                   (m_carActive ? 0.85f : 0.0f))) + m_cmdCamZoomBias))))))
         : 0.0f;
     m_sprintZoomSmooth += (targetSprintZoom - m_sprintZoomSmooth) * (1.0f - std::exp(-5.5f * safeDt));
 

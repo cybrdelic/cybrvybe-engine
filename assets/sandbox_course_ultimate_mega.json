@@ -1,0 +1,28 @@
+{
+  // CYBRVYBE Ultimate 6-Act Mega Showcase (ONE Unbroken Continuous Real-Time Vulkan 1.3 HW RT + DLSS 4.5 RR Shot!)
+  //   ACT 1: Alive Idle -> EmoteWave -> EmoteSalute -> EmoteDanceGroove -> EmoteTauntBringIt -> 360 Back-Flip -> Aerial Side-Cartwheel
+  //   ACT 2: Cyber Terminal Tap -> Squat Loot Pickup -> 360 Pistol Inspect -> 2011 ADS Fire + Drop-Leg Holster ->
+  //          MK18 Unsling -> ADS Fire -> Detached FDE PMAG Reload -> Crouch-Walk Shoot -> Low Cover Hide/Pop-Up ->
+  //          Combat Dodge Roll -> High Cover Corner Peek -> Airborne Max Payne Dive-Shoot -> Back-Sling
+  //   ACT 3: 3-Hit Boxing Combo (Jab-Cross-Hook) -> 360 Spinning Roundhouse Kick -> Push-Kick Physics Crate Smash
+  //   ACT 4: Articulated 1969 Dodge Charger R/T: Open Door -> Duck & Enter -> SeatedDrive -> Exit -> Shut Door
+  //   ACT 5: 1.56m Cyber Mantle -> 3.74m 7-Rung Vertical Neon Ladder -> Skydeck Drop Roll -> Scarlet Lotus Seven S2 Bonnet Vault
+  //   ACT 6: High-Speed Sprint + Tactical Power-Slide -> 31-deg Banked Wall-Run -> 360 Front-Flip -> 2-Stage Ledge-Hang & Shimmy Mantle ->
+  //          9m Overhead Zipline Trolley -> Harmonic Pendulum Rope Swing + Release Flip -> Live Moving 1969 Dodge Charger Impact ->
+  //          0.0N Euphoria Active Ragdoll -> 6-DOF Floor-Push Get-Up -> EmoteVictoryCheer + Finale 360 Back-Flip!
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "actionDemo": false,
+  "tacticalDemo": false,
+  "ultimateMegaDemo": true,
+
+  "startX": -6.10,
+  "startY": 0.0,
+  "startZ": 3.60,
+  "startYawDeg": 90.0,
+  "idleHoldSec": 0.15,
+
+  "camInitYawDeg": -136.0,
+  "camInitPitchRad": -0.10,
+  "camSpringArmDist": 2.75
+}

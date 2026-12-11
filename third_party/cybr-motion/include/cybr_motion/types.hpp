@@ -233,6 +233,23 @@ enum class TacticalAction : uint8_t {
     EnterCar         = 11,// Reach to car door handle -> clear door arc -> duck under roofline -> sit on driver seat -> hands on wheel
     SeatedDrive      = 12,// Seated in driver bucket seat, hands 10-and-2 on steering wheel with live steering & road scan
     ExitCar          = 13,// Open door -> swing legs out -> duck under roofline -> stand up -> push door shut
+    // Next-Gen Emotes, Acrobatics, Parkour Traversal & Martial Arts Combat
+    EmoteWave        = 14,// Expressive friendly wave with wrist flourish & head tilt
+    EmoteSalute      = 15,// Crisp tactical military knife-hand salute (zero head/hair clip)
+    EmoteDanceGroove = 16,// Full-body rhythmic dance groove with hip sway & stepping footwork
+    EmoteTauntBringIt= 17,// Athletic martial-arts beckoning taunt
+    EmoteVictoryCheer= 18,// Explosive double fist-pump & celebratory jump cheer
+    AcroBackFlip     = 19,// True quaternion 360-deg standing tucked Back-Flip + soft landing
+    AcroFrontFlip    = 20,// True quaternion 360-deg aerial Front-Flip + landing squat
+    AcroSideCartwheel= 21,// True quaternion 360-deg hands-free Aerial Side-Cartwheel
+    WallRunLeft      = 22,// Banked 30-deg full-stride Wall-Run along vertical wall on Left + kick-off
+    WallRunRight     = 23,// Banked 30-deg full-stride Wall-Run along vertical wall on Right + kick-off
+    LedgeHangMantle  = 24,// 2-Stage Jump-Grab -> Ledge Hang & Lateral Shimmy -> Muscle Pull-Up -> Leg Swing-Over Top-Out
+    RopeSwing        = 25,// Real pendulum Rope Swing (both hands stacked on cable -> pump -> release flip!)
+    ZiplineRide      = 26,// Overhead Zipline Trolley Ride (2-hand bar grip -> sloped glide -> roll-out!)
+    DiveShoot        = 27,// Max Payne / John Woo airborne sideways Dive-Shoot + recovery shoulder roll
+    MeleeBoxingCombo = 28,// Explosive 3-hit Jab -> Cross -> Hook boxing combination
+    MeleeSpinKick    = 29,// Full 360-deg Spinning Tornado / Roundhouse Kick
 };
 
 struct MotionCommand {

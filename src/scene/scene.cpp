@@ -29,6 +29,8 @@ void Scene::clear() {
     m_actionCarDoorLProp   = {};
     m_actionCarWheelsFProp = {};
     m_actionCarWheelsRProp = {};
+    m_actionRopeProp       = {};
+    m_actionZiplineProp    = {};
     m_consoleScreenEntity  = INVALID_ENTITY;
     m_consoleAmberMat      = 0;
     m_consoleCyanMat       = 0;

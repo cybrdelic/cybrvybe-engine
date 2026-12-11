@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "gameplay/camera.hpp"
+#include "gameplay/collision_debugger.hpp"
 #include "gameplay/geometry_solver.hpp"
 #include "physics/active_ragdoll_bridge.hpp"
 #include "physics/physics.hpp"
@@ -127,6 +128,7 @@ public:
     glm::vec3 actionCarPos() const  { return m_carPos; }
     glm::vec3 chargerDriverSeatWorld() const;
     glm::vec3 chargerDoorWaitWorld() const;
+    const CollisionDebugger& collisionDebugger() const { return m_colDebug; }
 
     const char* stateLabel() const;
 
@@ -139,6 +141,8 @@ private:
         TightGrasp = 4,
         PointTap = 5,
         SupportWrap = 6,
+        SaluteFlat = 7,
+        WaveOpen = 8,
     };
 
     void updateCameraRig(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera, f32 safeDt);
@@ -193,6 +197,8 @@ private:
     VehicleMetrics m_carMetrics{};
     bool m_propMetricsReady = false;
     f32  m_coverCornerLeanSmooth = 0.38f;
+    f32  m_ropeSimTime = 0.0f;
+    CollisionDebugger m_colDebug{};
 
     // Live 3D Weapon / Arm-IK / 30-Bone Finger Curl cached Mixamo joint indices
     i32 m_hipsJoint   = -1;

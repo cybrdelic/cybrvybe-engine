@@ -528,8 +528,13 @@ bool HumanoidRetargeter::retarget(
             float minSoleErr = 1e9f;
             if (m_lFootIdx >= 0) minSoleErr = std::min(minSoleErr, (fkWorld[m_lFootIdx][3].y - m_footSoleOffsetY) - lGroundLocal);
             if (m_rFootIdx >= 0) minSoleErr = std::min(minSoleErr, (fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY) - rGroundLocal);
-            if (m_lToeIdx >= 0)  minSoleErr = std::min(minSoleErr, (fkWorld[m_lToeIdx][3].y  - 0.025f)            - lGroundLocal);
-            if (m_rToeIdx >= 0)  minSoleErr = std::min(minSoleErr, (fkWorld[m_rToeIdx][3].y  - 0.025f)            - rGroundLocal);
+            if (m_lToeIdx >= 0)  minSoleErr = std::min(minSoleErr, (fkWorld[m_lToeIdx][3].y  - 0.030f)            - lGroundLocal);
+            if (m_rToeIdx >= 0)  minSoleErr = std::min(minSoleErr, (fkWorld[m_rToeIdx][3].y  - 0.030f)            - rGroundLocal);
+            // Also guard against flat floorY = 0 local plane so fast pivot steps off ramps never dip a foot underground!
+            if (m_lFootIdx >= 0) minSoleErr = std::min(minSoleErr, fkWorld[m_lFootIdx][3].y - m_footSoleOffsetY);
+            if (m_rFootIdx >= 0) minSoleErr = std::min(minSoleErr, fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY);
+            if (m_lToeIdx >= 0)  minSoleErr = std::min(minSoleErr, fkWorld[m_lToeIdx][3].y  - 0.030f);
+            if (m_rToeIdx >= 0)  minSoleErr = std::min(minSoleErr, fkWorld[m_rToeIdx][3].y  - 0.030f);
 
             if (minSoleErr < 1e8f) {
                 // Only pull down to floor when walking/standing; NEVER glue airborne sprint flight feet back to the floor!
@@ -553,10 +558,15 @@ bool HumanoidRetargeter::retarget(
                 targetLiftY = floorMinY - minBodyLocalY;
             }
         }
-        const float maxLiftY = telemetry.isSliding ? 0.07f : 0.24f;
+        const float maxLiftY = telemetry.isSliding ? 0.07f : 0.28f;
         targetLiftY = std::clamp(targetLiftY, -0.10f, maxLiftY);
-        const float liftAlpha = (targetLiftY > m_groundLiftSmooth) ? expAlpha(0.019f) : expAlpha(0.060f);
-        m_groundLiftSmooth += (targetLiftY - m_groundLiftSmooth) * liftAlpha;
+        if (targetLiftY > m_groundLiftSmooth && targetLiftY > 0.0f) {
+            // Instant upward clamp so boots/toes NEVER sink underground on fast crouches, jumps or cuts!
+            m_groundLiftSmooth = targetLiftY;
+        } else {
+            const float liftAlpha = (targetLiftY > m_groundLiftSmooth) ? expAlpha(0.019f) : expAlpha(0.060f);
+            m_groundLiftSmooth += (targetLiftY - m_groundLiftSmooth) * liftAlpha;
+        }
         if (m_hipsIdx >= 0 && std::abs(m_groundLiftSmooth) > 1e-4f) {
             const float hipsMeters = std::max(0.06f, localHipsY + m_groundLiftSmooth);
             outPose.joints[m_hipsIdx].localTranslation.y = hipsMeters / m_hipsParentScaleY;
@@ -652,6 +662,23 @@ bool HumanoidRetargeter::retarget(
         applyLegIK(m_lThighIdx, m_lShinIdx, m_lFootIdx, telemetry.leftFootGrfN,  pose.leftGroundY,  m_lFootLocked, m_lFootLockXZ, m_lFootLockW);
         applyLegIK(m_rThighIdx, m_rShinIdx, m_rFootIdx, telemetry.rightFootGrfN, pose.rightGroundY, m_rFootLocked, m_rFootLockXZ, m_rFootLockW);
         recomputeFK();
+        // Final post-FootLock-IK sole floor-clip guard: guarantees Foot-Lock IK NEVER pushes a toe underground on deep crouches/pivots!
+        if (cfg.enableFloorClamp && m_hipsIdx >= 0) {
+            float lGL = pose.leftGroundY  - pose.floorY;
+            float rGL = pose.rightGroundY - pose.floorY;
+            float postMinErr = 1e9f;
+            if (m_lFootIdx >= 0) postMinErr = std::min(postMinErr, (fkWorld[m_lFootIdx][3].y - m_footSoleOffsetY) - lGL);
+            if (m_rFootIdx >= 0) postMinErr = std::min(postMinErr, (fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY) - rGL);
+            if (m_lToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_lToeIdx][3].y  - 0.028f)            - lGL);
+            if (m_rToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_rToeIdx][3].y  - 0.028f)            - rGL);
+            if (postMinErr < 0.0f && postMinErr > -0.25f) {
+                const float extraLift = -postMinErr;
+                outPose.joints[m_hipsIdx].localTranslation.y += extraLift / m_hipsParentScaleY;
+                outPose.pelvisWorld.y += extraLift;
+                outPose.headWorld.y   += extraLift;
+                recomputeFK();
+            }
+        }
     } else {
         m_lFootLocked = m_rFootLocked = false;
         m_lFootLockW = m_rFootLockW = 0.0f;
