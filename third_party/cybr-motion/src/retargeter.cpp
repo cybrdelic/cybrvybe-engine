@@ -423,12 +423,15 @@ bool HumanoidRetargeter::retarget(
         const float soberMask = (telemetry.isKo || telemetry.isGetup)
             ? 0.0f
             : smoothstep01(0.70f, 0.92f, upWeight) * smoothstep01(0.65f, 0.92f, telemetry.balanceIntegrity);
-        const float slideMask = telemetry.isSliding ? 0.35f : 1.0f;
+        // Relax VCR horizon stiffening during dynamic parkour vaults, slides, and airborne jumps so spine & head express real athleticism!
+        const float dynMask = telemetry.isSliding
+            ? 0.25f
+            : ((!telemetry.parkourMode.empty() || telemetry.isAirborne) ? 0.45f : 1.0f);
 
         glm::quat qLumTgt = effRot[static_cast<int>(BodyId::Lumbar)];
         glm::quat qThoTgt = effRot[static_cast<int>(BodyId::Thorax)];
-        glm::quat qNckTgt = horizonLevel(effRot[static_cast<int>(BodyId::Neck)], 0.32f * soberMask * slideMask);
-        glm::quat qHdTgt  = horizonLevel(effRot[static_cast<int>(BodyId::Head)], 0.60f * soberMask * (telemetry.isSliding ? 0.55f : 1.0f));
+        glm::quat qNckTgt = horizonLevel(effRot[static_cast<int>(BodyId::Neck)], 0.28f * soberMask * dynMask);
+        glm::quat qHdTgt  = horizonLevel(effRot[static_cast<int>(BodyId::Head)], 0.52f * soberMask * dynMask);
 
         if (!m_vcrSmoothInit || soberMask < 0.05f) {
             m_lumbarRotSmooth = qLumTgt;
@@ -437,17 +440,17 @@ bool HumanoidRetargeter::retarget(
             m_headRotSmooth   = qHdTgt;
             m_vcrSmoothInit   = true;
         } else {
-            m_lumbarRotSmooth = safeSlerp(m_lumbarRotSmooth, qLumTgt, expAlpha(0.022f));
-            m_thoraxRotSmooth = safeSlerp(m_thoraxRotSmooth, qThoTgt, expAlpha(0.024f));
-            m_neckRotSmooth   = safeSlerp(m_neckRotSmooth,   qNckTgt, expAlpha(0.034f));
-            m_headRotSmooth   = safeSlerp(m_headRotSmooth,   qHdTgt,  expAlpha(0.045f));
+            m_lumbarRotSmooth = safeSlerp(m_lumbarRotSmooth, qLumTgt, expAlpha(0.018f));
+            m_thoraxRotSmooth = safeSlerp(m_thoraxRotSmooth, qThoTgt, expAlpha(0.020f));
+            m_neckRotSmooth   = safeSlerp(m_neckRotSmooth,   qNckTgt, expAlpha(0.028f));
+            m_headRotSmooth   = safeSlerp(m_headRotSmooth,   qHdTgt,  expAlpha(0.036f));
         }
 
-        const float blendS = soberMask * slideMask;
+        const float blendS = soberMask * dynMask;
         effRot[static_cast<int>(BodyId::Lumbar)] = safeSlerp(effRot[static_cast<int>(BodyId::Lumbar)], m_lumbarRotSmooth, blendS);
         effRot[static_cast<int>(BodyId::Thorax)] = safeSlerp(effRot[static_cast<int>(BodyId::Thorax)], m_thoraxRotSmooth, blendS);
-        effRot[static_cast<int>(BodyId::Neck)]   = safeSlerp(effRot[static_cast<int>(BodyId::Neck)],   m_neckRotSmooth,   soberMask);
-        effRot[static_cast<int>(BodyId::Head)]   = safeSlerp(effRot[static_cast<int>(BodyId::Head)],   m_headRotSmooth,   soberMask);
+        effRot[static_cast<int>(BodyId::Neck)]   = safeSlerp(effRot[static_cast<int>(BodyId::Neck)],   m_neckRotSmooth,   blendS);
+        effRot[static_cast<int>(BodyId::Head)]   = safeSlerp(effRot[static_cast<int>(BodyId::Head)],   m_headRotSmooth,   blendS);
     }
 
     // 4. Topological world-delta quaternion retargeting

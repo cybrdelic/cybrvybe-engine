@@ -267,8 +267,12 @@ private:
     double m_shoveLatVel   = 0.0;
     double m_shoveStumbleT = 0.0;
     double m_landAbsorbT   = 0.0;
+    double m_landDur       = 0.26;
+    double m_landDropH     = 0.0;
     double m_fallStartZ    = 0.0;
     double m_airT          = 0.0;
+    double m_airTakeoffSide = 1.0;
+    bool   m_airWasDrop    = false;
     bool   m_isSlideJump   = false;
     int    m_bhopChain     = 0;
     double m_bhopWindowT   = 0.0;
