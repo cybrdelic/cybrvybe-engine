@@ -2016,10 +2016,13 @@ bool PhysAnimV7Controller::stepTick(
         const double zgAhead = rayGround(m_rootPos[0] + 0.42 * fwd[0], m_rootPos[1] + 0.42 * fwd[1], m_rootPos[2] + 0.85);
         const double zgNear  = rayGround(m_rootPos[0] + 0.20 * fwd[0], m_rootPos[1] + 0.20 * fwd[1], m_rootPos[2] + 0.85);
         const double zgFar   = rayGround(m_rootPos[0] + 1.55 * fwd[0], m_rootPos[1] + 1.55 * fwd[1], m_rootPos[2] + 0.95);
-        const bool onStUp   = (!isSlope) && (((zgAhead - zgHere) > 0.08) || ((zgNear - zgHere) > 0.08));
-        const bool onStDn   = (!isSlope) && (!onStUp) && (((zgAhead - zgHere) < -0.08) || ((zgNear - zgHere) < -0.08));
+        const double dzAhead = zgAhead - zgHere;
+        const double dzNear  = zgNear  - zgHere;
+        // Genuine stair risers are 0.08..0.34m (never trigger false stair-climb on 0.56m loot crates or 1.08m cover walls!)
+        const bool onStUp   = (!isSlope) && parkour && ((dzAhead > 0.08 && dzAhead < 0.34) || (dzNear > 0.08 && dzNear < 0.34));
+        const bool onStDn   = (!isSlope) && parkour && (!onStUp) && ((dzAhead < -0.08 && dzAhead > -0.34) || (dzNear < -0.08 && dzNear > -0.34));
         const bool stairRun = (onStUp || onStDn) && sprint;
-        const bool stairsSoon = (!isSlope) && ((zgFar - zgHere) > 0.10) && ((zgFar - zgHere) < 0.90);
+        const bool stairsSoon = (!isSlope) && parkour && ((zgFar - zgHere) > 0.10) && ((zgFar - zgHere) < 0.90);
 
         double vDesFwd = vFwdCmd;
         if (stairRun) {
@@ -2403,20 +2406,20 @@ bool PhysAnimV7Controller::stepTick(
         }
         if (sCovH > 0.01) {
             poseTag += "_covhide";
-            rzR  = (1.0 - sCovH) * rzR + sCovH * 0.46;
-            pitR = (1.0 - sCovH) * pitR + sCovH * 0.30;
-            const double scanYaw = 0.26 * std::sin(2.0 * m_simTime);
-            qR[0]  += 0.38 * sCovH; qR[3] += 0.28 * sCovH;
-            qR[2]  += 0.26 * sCovH; qR[5] += 0.22 * sCovH;
-            qR[6]  += 0.24 * sCovH;
+            rzR  = (1.0 - sCovH) * rzR + sCovH * 0.50;
+            pitR = (1.0 - sCovH) * pitR + sCovH * 0.20;
+            const double scanYaw = 0.24 * std::sin(2.0 * m_simTime);
+            // Balanced low tactical crouch: keeps head < 1.06m, hair off back, BOTH heels flat, and shirt hem 100% clean!
+            qR[0]  += 0.22 * sCovH; qR[3] += 0.14 * sCovH;
+            qR[2]  += 0.18 * sCovH; qR[5] += 0.14 * sCovH;
+            qR[6]  += 0.12 * sCovH;
             qR[8]   = (1.0 - sCovH) * qR[8] + sCovH * scanYaw;
-            // Deep athletic tactical crouch keeping soles flat on floor AND head strictly below 1.08m Low Cover lip!
-            qR[25] = (1.0 - sCovH) * qR[25] + sCovH * (-1.68);
-            qR[28] = (1.0 - sCovH) * qR[28] + sCovH * ( 2.22);
+            qR[25] = (1.0 - sCovH) * qR[25] + sCovH * (-1.48);
+            qR[28] = (1.0 - sCovH) * qR[28] + sCovH * ( 2.02);
             qR[29] = (1.0 - sCovH) * qR[29] + sCovH * (-0.54);
-            qR[32] = (1.0 - sCovH) * qR[32] + sCovH * (-1.42);
-            qR[35] = (1.0 - sCovH) * qR[35] + sCovH * ( 2.08);
-            qR[36] = (1.0 - sCovH) * qR[36] + sCovH * (-0.52);
+            qR[32] = (1.0 - sCovH) * qR[32] + sCovH * (-1.36);
+            qR[35] = (1.0 - sCovH) * qR[35] + sCovH * ( 1.94);
+            qR[36] = (1.0 - sCovH) * qR[36] + sCovH * (-0.54);
             phaseLabel = "V7 LOW COVER CONCEALED";
         } else if (sCovP > 0.01) {
             poseTag += "_covpeek";
@@ -2452,9 +2455,9 @@ bool PhysAnimV7Controller::stepTick(
                 qAds[11] = -1.36; qAds[12] =  0.22; qAds[13] =  0.28; qAds[14] = -0.36; qAds[15] = 0.15;
                 qAds[18] = -1.36; qAds[19] =  0.24; qAds[20] = -0.28; qAds[21] = -0.36; qAds[22] = 0.15;
             } else {
-                // Confident open-elbow Carbine/Shotgun stance (BOTH elbows lifted comfortably clear of ribs!)
-                qAds[11] = -1.02; qAds[12] =  0.26; qAds[13] =  0.34; qAds[14] = -1.08; qAds[15] = 0.24;
-                qAds[18] = -0.86; qAds[19] =  0.46; qAds[20] = -0.26; qAds[21] = -1.68; qAds[22] = 0.14;
+                // Confident open-elbow Carbine/Shotgun stance (BOTH elbows lifted comfortably clear of ribs & sleeves!)
+                qAds[11] = -1.04; qAds[12] =  0.26; qAds[13] =  0.34; qAds[14] = -1.04; qAds[15] = 0.24;
+                qAds[18] = -0.96; qAds[19] =  0.46; qAds[20] = -0.24; qAds[21] = -1.32; qAds[22] = 0.14;
             }
             for (int j = 0; j < 25; ++j) qR[j] = (1.0 - sAds) * qR[j] + sAds * qAds[j];
             for (int j = 0; j < 25; ++j) qdR[j] *= (1.0 - sAds);
@@ -2514,11 +2517,11 @@ bool PhysAnimV7Controller::stepTick(
             const double wFwd   = smoothstepd(0.42, 1.0, uE);
             poseTag = "tact_draw_carbine";
             qR[0] = 0.05; qR[2] = -0.18 * wFwd + 0.14 * wReach; qR[5] = -0.14 * wFwd + 0.16 * wReach;
-            // Right arm sweeps smoothly over right shoulder to unclip slung MK18 -> swings forward into ready!
-            qR[18] = -2.35 * wReach - 0.88 * wFwd * (1.0 - wReach);
-            qR[19] =  0.48 * wReach + 0.42 * wFwd * (1.0 - wReach);
-            qR[20] = -0.35 * wReach - 0.28 * wFwd * (1.0 - wReach);
-            qR[21] = -1.78 * wReach - 1.72 * wFwd * (1.0 - wReach);
+            // Right arm bends compactly to right shoulder/stock to unclip slung MK18 -> swings smoothly forward into ready!
+            qR[18] = -1.68 * wReach - 0.92 * wFwd * (1.0 - wReach);
+            qR[19] =  0.44 * wReach + 0.42 * wFwd * (1.0 - wReach);
+            qR[20] = -0.28 * wReach - 0.24 * wFwd * (1.0 - wReach);
+            qR[21] = -1.85 * wReach - 1.32 * wFwd * (1.0 - wReach);
             // Left support arm rises smoothly to catch the angled foregrip
             qR[11] = -0.22 * (1.0 - wFwd) - 1.04 * wFwd;
             qR[12] =  0.18 * (1.0 - wFwd) - 0.10 * wFwd;
@@ -2541,18 +2544,18 @@ bool PhysAnimV7Controller::stepTick(
             phaseLabel = (tact == TacticalAction::DrawPistol) ? "V7 DRAW 2011 FROM HIP HOLSTER" : "V7 HOLSTER 2011 PISTOL";
         } else if (tact == TacticalAction::LootPickup) {
             const double wKneel = std::sin(kPi * actU);
-            const double wHold  = smoothstepd(0.15, 0.38, actU) * (1.0 - smoothstepd(0.58, 0.88, actU));
-            const double wUp    = std::max(wKneel, wHold * 0.92);
+            const double wHold  = smoothstepd(0.14, 0.36, actU) * (1.0 - smoothstepd(0.60, 0.88, actU));
+            const double wUp    = std::max(wKneel, wHold * 0.94);
             poseTag = "tact_loot_pickup";
+            // Balanced flat-footed athletic squat-reach (BOTH soles stay grounded on y=0 — zero floating foot, effortless crate reach!)
             rzR  = 0.90 - 0.34 * wUp;
-            pitR = 0.34 * wUp;
-            qR[0] = 0.24 * wUp; qR[3] = 0.18 * wUp; qR[6] = 0.28 * wUp; qR[9] = 0.16 * wUp;
-            // Athletic half-kneel lunge: left leg planted forward, right knee dipping cleanly
-            qR[25] = -1.18 * wUp; qR[28] = 1.48 * wUp; qR[29] = -0.26 * wUp;
-            qR[32] = -0.32 * wUp; qR[35] = 1.62 * wUp; qR[36] = -0.30 * wUp;
-            // Left hand rests lightly on left thigh for balance; right arm reaches cleanly down to item
-            qR[11] = -0.68 * wUp; qR[12] = 0.24 * wUp; qR[14] = -0.78 * wUp;
-            qR[18] = -1.05 * wUp; qR[19] = 0.20 * wUp; qR[21] = -0.52 * wUp;
+            pitR = 0.30 * wUp;
+            qR[0] = 0.22 * wUp; qR[3] = 0.16 * wUp; qR[6] = 0.22 * wUp; qR[9] = 0.12 * wUp;
+            qR[25] = -1.28 * wUp; qR[28] = 1.82 * wUp; qR[29] = -0.54 * wUp;
+            qR[32] = -1.12 * wUp; qR[35] = 1.68 * wUp; qR[36] = -0.56 * wUp;
+            // Left hand rests lightly near left thigh for balance; right arm reaches smoothly down to loot item
+            qR[11] = -0.58 * wUp; qR[12] = 0.24 * wUp; qR[14] = -0.78 * wUp;
+            qR[18] = -0.98 * wUp; qR[19] = 0.22 * wUp; qR[21] = -0.46 * wUp;
             for (int j = 0; j < kNDof; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 LOOT PICKUP (6-DOF REACH)";
         } else if (tact == TacticalAction::InspectItem) {
@@ -2593,47 +2596,58 @@ bool PhysAnimV7Controller::stepTick(
             for (int j = 0; j < kNDof; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 TACTICAL MELEE PUSH-KICK";
         } else if (isVehicleAct && cmd.hasInteractTarget) {
-            // Exact Charger driver-seat world pose in MuJoCo space
+            // Exact Charger driver-seat world pose in MuJoCo space + ZERO-COLLISION 3-waypoint door-swing clearance!
+            // Charger door hinge is (+0.83 fwd, +0.475 lat) from seat; at 68 deg open, trailing edge is at (+0.28 fwd, +1.84 lat).
+            // Therefore standing at (-0.48 fwd, +1.30 lat) from seat (= localX=+0.66, localZ=+1.71) is 100% BEHIND the sweeping door!
             const glm::vec3 seatMj = yUpToMjPos(cmd.interactTargetW);
             const double carYaw    = wrapPi(static_cast<double>(cmd.interactYawRad));
             const double carFwd[2] = {std::cos(carYaw), std::sin(carYaw)};
             const double carLat[2] = {-std::sin(carYaw), std::cos(carYaw)}; // +left of car (driver door side!)
-            // Standing point cleanly outside open driver door (+1.02m left of seat cushion!) on floor z = 0
-            const double floorZ = std::max(0.0, static_cast<double>(seatMj.z) - 0.39);
-            const double standOut[3] = {
-                seatMj.x - 0.06 * carFwd[0] + 1.02 * carLat[0],
-                seatMj.y - 0.06 * carFwd[1] + 1.02 * carLat[1],
+            const double floorZ    = std::max(0.0, static_cast<double>(seatMj.z) - 0.39);
+            // Waypoint 1: cleanly OUTSIDE & BEHIND the sweeping 1.475m door arc (dist to hinge = 1.805m = +33cm pure air gap at ALL angles 0..68 deg!)
+            const double pWait[3] = {
+                seatMj.x - 0.72 * carFwd[0] + 1.40 * carLat[0],
+                seatMj.y - 0.72 * carFwd[1] + 1.40 * carLat[1],
                 floorZ + 0.90
             };
-            const double seatPel[3] = {seatMj.x, seatMj.y, seatMj.z + 0.04};
+            // Waypoint 2: cleanly centered in the 1.475m open doorway (+74cm behind open 68-deg door, +56cm ahead of B-pillar!)
+            const double pDoor[3] = {
+                seatMj.x - 0.08 * carFwd[0] + 0.74 * carLat[0],
+                seatMj.y - 0.08 * carFwd[1] + 0.74 * carLat[1],
+                floorZ + 0.62
+            };
+            // Waypoint 3: deep vinyl driver bucket seat (12cm clear headroom below 1.35m Charger roof!)
+            const double seatPel[3] = {seatMj.x, seatMj.y, seatMj.z + 0.03};
 
             if (tact == TacticalAction::EnterCar) {
                 poseTag = "tact_enter_car";
-                const double wSlideIn = smoothstepd(0.42, 0.80, actU);
-                const double wDuck    = std::sin(kPi * clampd((actU - 0.36) / 0.46, 0.0, 1.0));
-                const double wSit     = smoothstepd(0.56, 0.86, actU);
-                // Face inward toward car (-carLat) while opening door, then pivot smoothly to face car forward (carYaw)!
+                // Phase A (0.00..0.38): stand at pWait while door swings wide open 0 -> 68 deg cleanly in front of her!
+                // Phase B (0.36..0.58): step cleanly from pWait -> pDoor while ducking deep beneath the 1.20m roof rail!
+                // Phase C (0.54..0.80): slide smoothly from pDoor -> seatPel with head <= 0.96m, then sit upright & shut door!
+                const double wToDoor = smoothstepd(0.36, 0.58, actU);
+                const double wToSeat = smoothstepd(0.54, 0.80, actU);
+                const double wDuck   = std::sin(kPi * clampd((actU - 0.38) / 0.44, 0.0, 1.0));
+                const double wSit    = smoothstepd(0.58, 0.86, actU);
                 const double faceDoorYaw = wrapPi(carYaw - 0.5 * kPi);
                 const double dYaw = wrapPi(carYaw - faceDoorYaw);
-                tactYawTarget = wrapPi(faceDoorYaw + dYaw * smoothstepd(0.48, 0.82, actU));
+                tactYawTarget = wrapPi(faceDoorYaw + dYaw * smoothstepd(0.52, 0.84, actU));
                 useTactYawOverride = true;
-                tactPelOverride[0] = (1.0 - wSlideIn) * standOut[0] + wSlideIn * seatPel[0];
-                tactPelOverride[1] = (1.0 - wSlideIn) * standOut[1] + wSlideIn * seatPel[1];
-                tactPelOverride[2] = (1.0 - wSlideIn) * standOut[2] + wSlideIn * seatPel[2] - 0.14 * wDuck;
+                double pTmp[3];
+                for (int k = 0; k < 3; ++k) pTmp[k] = (1.0 - wToDoor) * pWait[k] + wToDoor * pDoor[k];
+                for (int k = 0; k < 3; ++k) tactPelOverride[k] = (1.0 - wToSeat) * pTmp[k] + wToSeat * seatPel[k];
+                tactPelOverride[2] -= 0.14 * wDuck; // Deep duck keeps head < 0.96m (24cm below 1.20m door roof rail!)
                 useTactPelOverride = true;
-                tactPitOverride = 0.42 * wDuck - 0.14 * wSit;
+                tactPitOverride = 0.46 * wDuck - 0.22 * wSit;
                 tactRolOverride = 0.0;
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
-                qR[0] = 0.34 * wDuck + 0.08 * wSit; qR[3] = 0.26 * wDuck + 0.04 * wSit; qR[6] = 0.24 * wDuck;
-                // Lift right leg in first, then left leg, stretching naturally forward onto Charger floorboards!
-                const double wLegR = smoothstepd(0.40, 0.72, actU);
-                const double wLegL = smoothstepd(0.54, 0.84, actU);
-                qR[32] = -1.56 * wLegR; qR[35] = 0.92 * wLegR; qR[36] = 0.24 * wLegR;
-                qR[25] = -1.58 * wLegL; qR[28] = 0.96 * wLegL; qR[29] = 0.22 * wLegL;
-                // Arms reach to door handle -> settle to 10-and-2 steering wheel!
-                qR[11] = -0.88 * wSit - 0.55 * (1.0 - wSit); qR[12] = 0.22; qR[14] = -0.82 * wSit - 0.45 * (1.0 - wSit);
-                qR[18] = -0.88 * wSit - 0.75 * (1.0 - wSit); qR[19] = 0.22; qR[21] = -0.82 * wSit - 0.50 * (1.0 - wSit);
+                qR[0] = 0.36 * wDuck + 0.06 * wSit; qR[3] = 0.28 * wDuck + 0.04 * wSit; qR[6] = 0.24 * wDuck + 0.10 * wSit;
+                const double wLegR = smoothstepd(0.46, 0.76, actU);
+                const double wLegL = smoothstepd(0.58, 0.84, actU);
+                qR[32] = -1.56 * wLegR - 0.45 * wDuck * (1.0 - wLegR); qR[35] = 0.92 * wLegR + 0.85 * wDuck * (1.0 - wLegR); qR[36] = 0.24 * wLegR;
+                qR[25] = -1.58 * wLegL - 0.45 * wDuck * (1.0 - wLegL); qR[28] = 0.96 * wLegL + 0.85 * wDuck * (1.0 - wLegL); qR[29] = 0.22 * wLegL;
+                qR[11] = -0.88 * wSit - 0.35 * (1.0 - wSit); qR[12] = 0.24; qR[14] = -0.78 * wSit - 0.45 * (1.0 - wSit);
+                qR[18] = -0.88 * wSit - 0.55 * (1.0 - wSit); qR[19] = 0.24; qR[21] = -0.78 * wSit - 0.45 * (1.0 - wSit);
                 m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1]; m_rootPos[2] = floorZ;
                 m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
                 phaseLabel = "V7 ENTERING 1969 DODGE CHARGER";
@@ -2646,41 +2660,44 @@ bool PhysAnimV7Controller::stepTick(
                 tactPelOverride[1] = seatPel[1];
                 tactPelOverride[2] = seatPel[2];
                 useTactPelOverride = true;
-                tactPitOverride = -0.22; // Natural muscle-car bucket-seat recline (12cm clear headroom below 1.35m Charger roof!)
+                tactPitOverride = -0.22;
                 tactRolOverride = -0.06 * steer;
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
                 qR[0] = 0.06; qR[3] = 0.04; qR[6] = 0.12; qR[8] = 0.22 * steer + 0.08 * std::sin(1.4 * m_simTime);
-                qR[25] = -1.58; qR[28] = 0.96; qR[29] = 0.22; // Left foot stretched comfortably forward on dead pedal
-                qR[32] = -1.54; qR[35] = 0.86; qR[36] = 0.28; // Right foot extended onto throttle pedal!
-                // Open natural elbows gripping 10-and-2 steering wheel!
-                qR[11] = -0.92 + 0.16 * steer; qR[12] = 0.24; qR[14] = -0.76;
-                qR[18] = -0.92 - 0.16 * steer; qR[19] = 0.24; qR[21] = -0.76;
+                qR[25] = -1.58; qR[28] = 0.96; qR[29] = 0.22;
+                qR[32] = -1.54; qR[35] = 0.86; qR[36] = 0.28;
+                qR[11] = -0.92 + 0.16 * steer; qR[12] = 0.26; qR[14] = -0.72;
+                qR[18] = -0.92 - 0.16 * steer; qR[19] = 0.26; qR[21] = -0.72;
                 m_rootPos[0] = seatPel[0]; m_rootPos[1] = seatPel[1]; m_rootPos[2] = floorZ;
                 m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
                 phaseLabel = "V7 DRIVING 1969 DODGE CHARGER";
             } else if (tact == TacticalAction::ExitCar) {
                 poseTag = "tact_exit_car";
-                const double wOut  = smoothstepd(0.24, 0.72, actU);
-                const double wDuck = std::sin(kPi * clampd((actU - 0.22) / 0.48, 0.0, 1.0));
-                const double wSit  = 1.0 - smoothstepd(0.26, 0.66, actU);
+                // Exact mirror reverse: door opens 0..0.24 while seated -> duck cleanly out seatPel -> pDoor (0.22..0.52)
+                // -> step out to pWait (0.48..0.74) cleanly BEHIND door swing -> shut door (0.74..0.96)!
+                const double wOutDoor = smoothstepd(0.22, 0.52, actU);
+                const double wOutWait = smoothstepd(0.48, 0.74, actU);
+                const double wDuck    = std::sin(kPi * clampd((actU - 0.20) / 0.44, 0.0, 1.0));
+                const double wSit     = 1.0 - smoothstepd(0.24, 0.60, actU);
                 const double faceDoorYaw = wrapPi(carYaw - 0.5 * kPi);
                 const double dYaw = wrapPi(faceDoorYaw - carYaw);
-                tactYawTarget = wrapPi(carYaw + dYaw * smoothstepd(0.22, 0.64, actU));
+                tactYawTarget = wrapPi(carYaw + dYaw * smoothstepd(0.20, 0.58, actU));
                 useTactYawOverride = true;
-                tactPelOverride[0] = (1.0 - wOut) * seatPel[0] + wOut * standOut[0];
-                tactPelOverride[1] = (1.0 - wOut) * seatPel[1] + wOut * standOut[1];
-                tactPelOverride[2] = (1.0 - wOut) * seatPel[2] + wOut * standOut[2] - 0.14 * wDuck;
+                double pTmp[3];
+                for (int k = 0; k < 3; ++k) pTmp[k] = (1.0 - wOutDoor) * seatPel[k] + wOutDoor * pDoor[k];
+                for (int k = 0; k < 3; ++k) tactPelOverride[k] = (1.0 - wOutWait) * pTmp[k] + wOutWait * pWait[k];
+                tactPelOverride[2] -= 0.14 * wDuck;
                 useTactPelOverride = true;
-                tactPitOverride = 0.40 * wDuck - 0.22 * wSit;
+                tactPitOverride = 0.44 * wDuck - 0.22 * wSit;
                 tactRolOverride = 0.0;
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
-                qR[0] = 0.32 * wDuck + 0.06 * wSit; qR[3] = 0.24 * wDuck + 0.04 * wSit; qR[6] = 0.20 * wDuck + 0.12 * wSit;
-                qR[25] = -1.58 * wSit; qR[28] = 0.96 * wSit; qR[29] = 0.22 * wSit;
-                qR[32] = -1.54 * wSit; qR[35] = 0.86 * wSit; qR[36] = 0.28 * wSit;
-                qR[11] = -0.88 * wSit - 0.12 * (1.0 - wSit); qR[12] = 0.22; qR[14] = -0.78 * wSit - 0.28 * (1.0 - wSit);
-                qR[18] = -0.88 * wSit - 0.55 * (1.0 - wSit); qR[19] = 0.22; qR[21] = -0.78 * wSit - 0.42 * (1.0 - wSit);
+                qR[0] = 0.34 * wDuck + 0.06 * wSit; qR[3] = 0.26 * wDuck + 0.04 * wSit; qR[6] = 0.22 * wDuck + 0.12 * wSit;
+                qR[25] = -1.58 * wSit - 0.42 * wDuck * (1.0 - wSit); qR[28] = 0.96 * wSit + 0.80 * wDuck * (1.0 - wSit); qR[29] = 0.22 * wSit;
+                qR[32] = -1.54 * wSit - 0.42 * wDuck * (1.0 - wSit); qR[35] = 0.86 * wSit + 0.80 * wDuck * (1.0 - wSit); qR[36] = 0.28 * wSit;
+                qR[11] = -0.88 * wSit - 0.14 * (1.0 - wSit); qR[12] = 0.24; qR[14] = -0.78 * wSit - 0.28 * (1.0 - wSit);
+                qR[18] = -0.88 * wSit - 0.38 * (1.0 - wSit); qR[19] = 0.24; qR[21] = -0.78 * wSit - 0.36 * (1.0 - wSit);
                 m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1]; m_rootPos[2] = floorZ;
                 m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
                 phaseLabel = "V7 EXITING 1969 DODGE CHARGER";
@@ -2703,7 +2720,7 @@ bool PhysAnimV7Controller::stepTick(
         const double rollHip     = useMm ? mmRoll : ((1.0 - wRunLoco) * walkRollHip + runRollHip);
         double rolTarget         = useMm ? (mmRoll + 0.45 * rollBank + rollStumble + 0.35 * rolAcc)
                                          : (rollBank + rollStumble + rolAcc + rollHip);
-        rolTarget += 0.24 * sHiP;
+        rolTarget += 0.28 * sHiP;
         const double rolAlpha    = (useMm || wRunLoco > 0.20) ? 0.45 : 0.28;
         m_smoothPit += (useMm ? 0.45 : 0.55) * ((useTactRotOverride ? tactPitOverride : pitR) - m_smoothPit);
         m_smoothRol += rolAlpha * ((useTactRotOverride ? tactRolOverride : rolTarget) - m_smoothRol);
@@ -2711,8 +2728,8 @@ bool PhysAnimV7Controller::stepTick(
         quatFromZyx(m_rootYaw, m_smoothPit, m_smoothRol, quatRaw);
 
         double pelCand[3] = {
-            useTactPelOverride ? tactPelOverride[0] : (m_rootPos[0] - 0.26 * sHiP * lat[0]),
-            useTactPelOverride ? tactPelOverride[1] : (m_rootPos[1] - 0.26 * sHiP * lat[1]),
+            useTactPelOverride ? tactPelOverride[0] : (m_rootPos[0] - 0.38 * sHiP * lat[0]),
+            useTactPelOverride ? tactPelOverride[1] : (m_rootPos[1] - 0.38 * sHiP * lat[1]),
             useTactPelOverride ? tactPelOverride[2] : (m_rootPos[2] + rzR),
         };
         const bool isStrafing = !useMm && (poseTag == "strafe_l" || poseTag == "strafe_r");
@@ -2792,19 +2809,21 @@ bool PhysAnimV7Controller::stepTick(
             mat3MulVec(Rth, stockLoc, stockOff);
             const double stockP[3] = {pTh[0] + stockOff[0], pTh[1] + stockOff[1], pTh[2] + stockOff[2]};
 
-            const double rDist = isPistol ? 0.45 : 0.25;
-            const double lDist = isPistol ? 0.45 : 0.51;
+            // Exact zero-intersection reach: seats MK18 SOPMOD buttpad cleanly at shoulder pocket
+            // AND opens right elbow to a crisp ~84 deg athletic bend (ZERO dark sleeve-hem pinch!)
+            const double rDist = isPistol ? 0.47 : 0.345;
+            const double lDist = isPistol ? 0.48 : 0.600;
             const double rHandTgt[3] = {stockP[0] + rDist * aimD[0] - 0.055 * aimUp[0],
                                         stockP[1] + rDist * aimD[1] - 0.055 * aimUp[1],
                                         stockP[2] + rDist * aimD[2] - 0.055 * aimUp[2]};
-            double lHandTgt[3] = {stockP[0] + lDist * aimD[0] + (isPistol ? -0.055 : -0.024) * aimUp[0] + (isPistol ? 0.025 : 0.0) * rLatW[0],
-                                  stockP[1] + lDist * aimD[1] + (isPistol ? -0.055 : -0.024) * aimUp[1] + (isPistol ? 0.025 : 0.0) * rLatW[1],
-                                  stockP[2] + lDist * aimD[2] + (isPistol ? -0.055 : -0.024) * aimUp[2]};
+            double lHandTgt[3] = {stockP[0] + lDist * aimD[0] + (isPistol ? -0.055 : -0.036) * aimUp[0] + (isPistol ? 0.042 : 0.024) * rLatW[0],
+                                  stockP[1] + lDist * aimD[1] + (isPistol ? -0.055 : -0.036) * aimUp[1] + (isPistol ? 0.042 : 0.024) * rLatW[1],
+                                  stockP[2] + lDist * aimD[2] + (isPistol ? -0.055 : -0.036) * aimUp[2]};
             // Tactical Magazine Reload: drive left hand cleanly from foregrip -> PMAG -> hip pouch -> fresh mag insert -> bolt catch slap!
             if (tact == TacticalAction::ReloadWeapon && !isPistol) {
-                const double magP[3]   = {stockP[0] + 0.36 * aimD[0] - 0.13 * aimUp[0], stockP[1] + 0.36 * aimD[1] - 0.13 * aimUp[1], stockP[2] + 0.36 * aimD[2] - 0.13 * aimUp[2]};
-                const double pouchP[3] = {pTh[0] + 0.02 * aimD[0] + 0.22 * rLatW[0] - 0.36 * aimUp[0], pTh[1] + 0.02 * aimD[1] + 0.22 * rLatW[1] - 0.36 * aimUp[1], pTh[2] + 0.02 * aimD[2] + 0.22 * rLatW[2] - 0.36 * aimUp[2]};
-                const double boltP[3]  = {stockP[0] + 0.29 * aimD[0] + 0.04 * rLatW[0] - 0.01 * aimUp[0], stockP[1] + 0.29 * aimD[1] + 0.04 * rLatW[1] - 0.01 * aimUp[1], stockP[2] + 0.29 * aimD[2] + 0.04 * rLatW[2] - 0.01 * aimUp[2]};
+                const double magP[3]   = {stockP[0] + 0.44 * aimD[0] + 0.025 * rLatW[0] - 0.15 * aimUp[0], stockP[1] + 0.44 * aimD[1] + 0.025 * rLatW[1] - 0.15 * aimUp[1], stockP[2] + 0.44 * aimD[2] + 0.025 * rLatW[2] - 0.15 * aimUp[2]};
+                const double pouchP[3] = {pTh[0] + 0.14 * aimD[0] + 0.24 * rLatW[0] - 0.34 * aimUp[0], pTh[1] + 0.14 * aimD[1] + 0.24 * rLatW[1] - 0.34 * aimUp[1], pTh[2] + 0.14 * aimD[2] + 0.24 * rLatW[2] - 0.34 * aimUp[2]};
+                const double boltP[3]  = {stockP[0] + 0.38 * aimD[0] + 0.05 * rLatW[0] - 0.02 * aimUp[0], stockP[1] + 0.38 * aimD[1] + 0.05 * rLatW[1] - 0.02 * aimUp[1], stockP[2] + 0.38 * aimD[2] + 0.05 * rLatW[2] - 0.02 * aimUp[2]};
                 auto lerp3 = [](const double a[3], const double b[3], double w, double out[3]) {
                     for (int k = 0; k < 3; ++k) out[k] = (1.0 - w) * a[k] + w * b[k];
                 };
@@ -2815,8 +2834,8 @@ bool PhysAnimV7Controller::stepTick(
                 else                  lerp3(boltP,    lHandTgt, smoothstepd(0.86, 1.00, actU), lHandTgt);
                 phaseLabel = "V7 TACTICAL MAG RELOAD";
             }
-            // Open, athletic shooting elbow hints (never rib-pinched!)
-            const double rElbLat = isPistol ? -0.30 : -0.36;
+            // Open, athletic shooting elbow hints (never rib-pinched or sleeve-folded!)
+            const double rElbLat = isPistol ? -0.30 : -0.40;
             const double lElbLat = isPistol ? +0.30 : +0.34;
             const double rElbH[3] = {stockP[0] + 0.08 * aimD[0] + rElbLat * rLatW[0] - 0.14 * aimUp[0],
                                      stockP[1] + 0.08 * aimD[1] + rElbLat * rLatW[1] - 0.14 * aimUp[1],
@@ -2888,49 +2907,48 @@ bool PhysAnimV7Controller::stepTick(
             const double carYaw    = wrapPi(static_cast<double>(cmd.interactYawRad));
             const double cf[2]     = {std::cos(carYaw), std::sin(carYaw)};
             const double cl[2]     = {-std::sin(carYaw), std::cos(carYaw)};
-            // Phase 1 (actU in [0.06, 0.42]): Right hand reaches out to the Charger's chrome door handle & swings the door open!
-            const double wDoorReach = smoothstepd(0.05, 0.22, actU) * (1.0 - smoothstepd(0.32, 0.46, actU));
-            // Phase 3 (actU in [0.76, 1.00]): Both hands settle onto the 10-and-2 steering wheel!
+            // Phase 1 (actU in [0.04, 0.34]): Right hand reaches out to the Charger chrome door handle & pulls door open while standing safely BEHIND swing arc!
+            const double wDoorReach = smoothstepd(0.04, 0.18, actU) * (1.0 - smoothstepd(0.28, 0.40, actU));
+            // Phase 3 (actU in [0.76, 1.00]): Both hands settle onto exact 10-and-2 Charger steering wheel!
             const double wWheelSettle = smoothstepd(0.76, 0.96, actU);
             if (wDoorReach > 0.04) {
                 armLockTgtR = wDoorReach;
-                const double doorOpenU = smoothstepd(0.14, 0.44, actU);
-                // Hinge in car local is (+0.83 fwd, +0.475 lat) from seat; handle swings out along carLat!
-                const double hFwd = -0.34 + 0.22 * doorOpenU;
-                const double hLat = +0.54 + 0.56 * doorOpenU;
-                const double rTgt[3] = {seatMj.x + hFwd * cf[0] + hLat * cl[0], seatMj.y + hFwd * cf[1] + hLat * cl[1], seatMj.z + 0.34};
+                const double thDoor = smoothstepd(0.06, 0.36, actU) * (68.0 * kPi / 180.0);
+                // Exact outer door rear-edge arc (radius 1.34m from A-pillar hinge + 4cm outside outer sheet metal -> ZERO panel clip!)
+                const double hFwd = 0.83 - 1.34 * std::cos(thDoor) + 0.04 * std::sin(thDoor);
+                const double hLat = 0.475 + 1.34 * std::sin(thDoor) + 0.04 * std::cos(thDoor);
+                const double rTgt[3] = {seatMj.x + hFwd * cf[0] + hLat * cl[0], seatMj.y + hFwd * cf[1] + hLat * cl[1], seatMj.z + 0.46};
                 std::array<double, kNDof> qIk{};
                 solveArmsIkFast(pelTargetPos, rootQuat, qIn, nullptr, rTgt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 10, qIk);
                 for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wDoorReach) * qIn[j] + wDoorReach * qIk[j];
             } else if (wWheelSettle > 0.04) {
                 armLockTgtL = wWheelSettle; armLockTgtR = wWheelSettle;
-                const double wheelC[3] = {seatMj.x + 0.44 * cf[0], seatMj.y + 0.44 * cf[1], seatMj.z + 0.36};
-                const double rRim = 0.18;
-                const double lTgt[3] = {wheelC[0] + rRim * std::sin(+0.52) * cl[0], wheelC[1] + rRim * std::sin(+0.52) * cl[1], wheelC[2] + rRim * std::cos(+0.52) * 0.55};
-                const double rTgt[3] = {wheelC[0] + rRim * std::sin(-0.52) * cl[0], wheelC[1] + rRim * std::sin(-0.52) * cl[1], wheelC[2] + rRim * std::cos(-0.52) * 0.55};
-                const double lElbH[3] = {seatMj.x + 0.14 * cf[0] + 0.32 * cl[0], seatMj.y + 0.14 * cf[1] + 0.32 * cl[1], seatMj.z + 0.22};
-                const double rElbH[3] = {seatMj.x + 0.14 * cf[0] - 0.32 * cl[0], seatMj.y + 0.14 * cf[1] - 0.32 * cl[1], seatMj.z + 0.22};
+                const double wheelC[3] = {seatMj.x + 0.40 * cf[0], seatMj.y + 0.40 * cf[1], seatMj.z + 0.38};
+                const double rRim = 0.17;
+                const double lTgt[3] = {wheelC[0] + rRim * std::sin(+0.55) * cl[0], wheelC[1] + rRim * std::sin(+0.55) * cl[1], wheelC[2] + rRim * std::cos(+0.55) * 0.55};
+                const double rTgt[3] = {wheelC[0] + rRim * std::sin(-0.55) * cl[0], wheelC[1] + rRim * std::sin(-0.55) * cl[1], wheelC[2] + rRim * std::cos(-0.55) * 0.55};
+                const double lElbH[3] = {seatMj.x + 0.14 * cf[0] + 0.30 * cl[0], seatMj.y + 0.14 * cf[1] + 0.30 * cl[1], seatMj.z + 0.22};
+                const double rElbH[3] = {seatMj.x + 0.14 * cf[0] - 0.30 * cl[0], seatMj.y + 0.14 * cf[1] - 0.30 * cl[1], seatMj.z + 0.22};
                 std::array<double, kNDof> qIk{};
                 solveArmsIkFast(pelTargetPos, rootQuat, qIn, lTgt, rTgt, lElbH, rElbH, nullptr, nullptr, nullptr, nullptr, 10, qIk);
                 for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wWheelSettle) * qIn[j] + wWheelSettle * qIk[j];
             }
             ikTag = "tact_enter_ik";
         } else if (tact == TacticalAction::SeatedDrive && cmd.hasInteractTarget) {
-            // Live 6-DOF Dual-Hand 10-and-2 Steering Wheel Grip turning with steerWheelRad + open elbows!
             armLockTgtL = 1.0; armLockTgtR = 1.0;
             const glm::vec3 seatMj = yUpToMjPos(cmd.interactTargetW);
             const double carYaw    = wrapPi(static_cast<double>(cmd.interactYawRad));
             const double cf[2]     = {std::cos(carYaw), std::sin(carYaw)};
             const double cl[2]     = {-std::sin(carYaw), std::cos(carYaw)};
             const double steer     = clampd(static_cast<double>(cmd.steerWheelRad), -0.65, 0.65);
-            const double wheelC[3] = {seatMj.x + 0.44 * cf[0], seatMj.y + 0.44 * cf[1], seatMj.z + 0.36};
-            const double rRim = 0.18;
-            const double angL = +0.52 + steer; // 10 o'clock
-            const double angR = -0.52 + steer; // 2 o'clock
+            const double wheelC[3] = {seatMj.x + 0.40 * cf[0], seatMj.y + 0.40 * cf[1], seatMj.z + 0.38};
+            const double rRim = 0.17;
+            const double angL = +0.55 + steer;
+            const double angR = -0.55 + steer;
             const double lTgt[3] = {wheelC[0] + rRim * std::sin(angL) * cl[0], wheelC[1] + rRim * std::sin(angL) * cl[1], wheelC[2] + rRim * std::cos(angL) * 0.55};
             const double rTgt[3] = {wheelC[0] + rRim * std::sin(angR) * cl[0], wheelC[1] + rRim * std::sin(angR) * cl[1], wheelC[2] + rRim * std::cos(angR) * 0.55};
-            const double lElbH[3] = {seatMj.x + 0.14 * cf[0] + 0.32 * cl[0], seatMj.y + 0.14 * cf[1] + 0.32 * cl[1], seatMj.z + 0.22};
-            const double rElbH[3] = {seatMj.x + 0.14 * cf[0] - 0.32 * cl[0], seatMj.y + 0.14 * cf[1] - 0.32 * cl[1], seatMj.z + 0.22};
+            const double lElbH[3] = {seatMj.x + 0.14 * cf[0] + 0.30 * cl[0], seatMj.y + 0.14 * cf[1] + 0.30 * cl[1], seatMj.z + 0.22};
+            const double rElbH[3] = {seatMj.x + 0.14 * cf[0] - 0.30 * cl[0], seatMj.y + 0.14 * cf[1] - 0.30 * cl[1], seatMj.z + 0.22};
             std::array<double, kNDof> qIk{};
             solveArmsIkFast(pelTargetPos, rootQuat, qIn, lTgt, rTgt, lElbH, rElbH, nullptr, nullptr, nullptr, nullptr, 10, qIk);
             qIn = qIk;
@@ -2940,13 +2958,14 @@ bool PhysAnimV7Controller::stepTick(
             const double carYaw    = wrapPi(static_cast<double>(cmd.interactYawRad));
             const double cf[2]     = {std::cos(carYaw), std::sin(carYaw)};
             const double cl[2]     = {-std::sin(carYaw), std::cos(carYaw)};
-            const double wDoorShut = smoothstepd(0.70, 0.82, actU) * (1.0 - smoothstepd(0.92, 1.00, actU));
+            const double wDoorShut = smoothstepd(0.74, 0.84, actU) * (1.0 - smoothstepd(0.94, 1.00, actU));
             if (wDoorShut > 0.04) {
                 armLockTgtR = wDoorShut;
-                const double shutU = smoothstepd(0.72, 0.94, actU);
-                const double hFwd = -0.14 - 0.22 * shutU;
-                const double hLat = +1.04 - 0.50 * shutU;
-                const double rTgt[3] = {seatMj.x + hFwd * cf[0] + hLat * cl[0], seatMj.y + hFwd * cf[1] + hLat * cl[1], seatMj.z + 0.34};
+                const double thDoor = (1.0 - smoothstepd(0.74, 0.96, actU)) * (68.0 * kPi / 180.0);
+                // Exact outer door rear-edge push arc (4cm outside sheet metal -> palm pushes door shut with ZERO clip!)
+                const double hFwd = 0.83 - 1.34 * std::cos(thDoor) + 0.04 * std::sin(thDoor);
+                const double hLat = 0.475 + 1.34 * std::sin(thDoor) + 0.04 * std::cos(thDoor);
+                const double rTgt[3] = {seatMj.x + hFwd * cf[0] + hLat * cl[0], seatMj.y + hFwd * cf[1] + hLat * cl[1], seatMj.z + 0.46};
                 std::array<double, kNDof> qIk{};
                 solveArmsIkFast(pelTargetPos, rootQuat, qIn, nullptr, rTgt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 10, qIk);
                 for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wDoorShut) * qIn[j] + wDoorShut * qIk[j];

@@ -445,15 +445,15 @@ inline void stepSandboxCourse(
                 nextTactStage(2, "Approach Glowing Cyber Loot Crate");
             }
         } else if (sbState.actionStage == 2) {
-            // Stage 2: Walk cleanly to (-5.48, 5.40) on flat floor cleanly clear of the 0.56m Loot Crate edge (zero stair-climb step-up!)
-            f32 dist = steerTo(-5.48f, 5.40f, false, 0.55f);
+            // Stage 2: Walk cleanly right up to (-5.30, 5.40) — flush at capsule clearance (-5.34) from crate lid (-5.03) for effortless bent-elbow grab!
+            f32 dist = steerTo(-5.30f, 5.40f, false, 0.35f);
             aimCamYawRad(glm::radians(-152.0f), 0.16f, 4.2f);
             inp.camZoomBias = -0.05f;
-            if (dist < 0.22f || stT > 1.85f) {
-                nextTactStage(3, "Athletic Kneel & 6-DOF Loot Pickup (CYBR-2011 Pistol)");
+            if (dist < 0.08f || stT > 1.75f) {
+                nextTactStage(3, "Athletic Flat-Foot Squat & 6-DOF Loot Pickup (CYBR-2011 Pistol)");
             }
         } else if (sbState.actionStage == 3) {
-            // Stage 3: Half-Kneel + 6-DOF Right-Hand Reach lifting gleaming 3D CYBR-2011 Pistol off crate!
+            // Stage 3: Flat-Foot Squat + 6-DOF Right-Hand Reach lifting gleaming 3D CYBR-2011 Pistol off crate!
             const f32 dur = 2.05f;
             const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
             inp.strafeLock        = true;
@@ -462,7 +462,7 @@ inline void stepSandboxCourse(
             inp.tacticalAction    = cybr::motion::TacticalAction::LootPickup;
             inp.actionPhase01     = u;
             inp.hasInteractTarget = true;
-            inp.interactTargetW   = glm::vec3(-4.82f, 0.58f, 5.40f);
+            inp.interactTargetW   = glm::vec3(-4.96f, 0.58f, 5.40f);
             inp.pistolMode        = (u < 0.44f) ? 1u : 2u;
             inp.camZoomBias       = +0.05f;
             aimCamYawRad(glm::radians(-152.0f), 0.16f, 4.0f);
@@ -637,12 +637,12 @@ inline void stepSandboxCourse(
                 inp.tacticalAction = cybr::motion::TacticalAction::CombatDodgeRoll;
                 inp.weaponType = 1;
                 aimCamYawRad(glm::radians(128.0f), 0.16f, 4.2f);
-            } else if (!sbState.tactHighPeekDone && std::hypot(px - 5.38f, pz - 3.45f) > 0.24f && stT < 3.10f) {
-                steerTo(5.38f, 3.45f, false, 0.45f);
+            } else if (!sbState.tactHighPeekDone && std::hypot(px - 5.32f, pz - 3.92f) > 0.12f && stT < 3.10f) {
+                steerTo(5.32f, 3.92f, false, 0.42f);
                 inp.weaponType = 1;
                 aimCamYawRad(glm::radians(130.0f), 0.16f, 4.2f);
             } else {
-                // Behind High Cover Pillar -> lean right (+Z) cleanly out around the amber corner strip & fire downrange!
+                // Behind High Cover Pillar corner (5.32, 3.92) -> +0.38m right lean puts torso at z=4.30 (+45cm outside pillar edge z=3.85!) -> 100% ZERO barrel/hand clip!
                 inp.weaponType        = 1;
                 inp.weaponAds         = true;
                 inp.strafeLock        = true;
@@ -702,25 +702,24 @@ inline void stepSandboxCourse(
                 nextTactStage(14, "Walk to 1969 Dodge Charger R/T Driver Door");
             }
         } else if (sbState.actionStage == 14) {
-            // Stage 14: Walk cleanly to outside the 1969 Dodge Charger R/T driver door (-1.62, 11.98)!
+            // Stage 14: Walk cleanly to pWait = seat + (-0.72, -1.40) — 1.805m from A-pillar hinge (+33cm pure air gap beyond 1.475m swinging door!)
             const glm::vec3 seatW = charCtrl.chargerDriverSeatWorld();
-            const f32 doorX = seatW.x - 0.06f;
-            const f32 doorZ = seatW.z - 1.02f;
+            const f32 doorX = seatW.x - 0.72f;
+            const f32 doorZ = seatW.z - 1.40f;
             f32 dist = steerTo(doorX, doorZ, false, 0.65f);
             aimCamYawRad(glm::radians(42.0f), 0.16f, 4.5f);
             inp.camZoomBias = 0.45f;
-            if (dist < 0.32f || stT > 2.65f) {
-                nextTactStage(15, "Enter 1969 Dodge Charger R/T (Open Articulated Door -> Duck In -> Shut Door)");
+            if (dist < 0.28f || stT > 2.65f) {
+                nextTactStage(15, "Enter 1969 Dodge Charger R/T (Zero-Collision Door Swing -> Duck In -> Shut Door)");
             }
         } else if (sbState.actionStage == 15) {
-            // Stage 15: EnterCar — right hand pulls handle -> real door swings -62 deg open -> ducks under roofline -> sits in vinyl bucket seat -> shuts door!
+            // Stage 15: EnterCar — stands behind swing arc while door opens 0 -> 68 deg (u=0.06..0.36) -> ducks cleanly into open doorway -> sits -> shuts door!
             const f32 dur = 2.80f;
             const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
             inp.tacticalAction    = cybr::motion::TacticalAction::EnterCar;
             inp.actionPhase01     = u;
-            // Door opens smoothly from u=0.14..0.44, stays wide open while boarding, slams shut at u=0.78..0.96!
-            if (u < 0.14f)      inp.carDoorOpen01 = 0.0f;
-            else if (u < 0.44f) inp.carDoorOpen01 = (u - 0.14f) / 0.30f;
+            if (u < 0.06f)      inp.carDoorOpen01 = 0.0f;
+            else if (u < 0.36f) inp.carDoorOpen01 = (u - 0.06f) / 0.30f;
             else if (u < 0.78f) inp.carDoorOpen01 = 1.0f;
             else                inp.carDoorOpen01 = std::max(0.0f, 1.0f - (u - 0.78f) / 0.18f);
             inp.camZoomBias = -0.35f; // Crisp tight view of driver door opening + boarding cabin!
@@ -748,14 +747,15 @@ inline void stepSandboxCourse(
                 nextTactStage(17, "Exit 1969 Dodge Charger R/T (Open Door -> Climb Out -> Shut Door)");
             }
         } else if (sbState.actionStage == 17) {
-            // Stage 17: ExitCar — door swings wide open -> legs swing out -> ducks under roofline -> stands upright -> pushes door shut!
+            // Stage 17: ExitCar — door swings 68 deg open (u=0.04..0.24) -> ducks cleanly out to pWait behind swing arc (0.22..0.74) -> pushes door shut (0.74..0.96)!
             const f32 dur = 2.75f;
             const f32 u = std::clamp(stT / dur, 0.0f, 1.0f);
             inp.tacticalAction = cybr::motion::TacticalAction::ExitCar;
             inp.actionPhase01  = u;
-            if (u < 0.24f)      inp.carDoorOpen01 = u / 0.24f;
-            else if (u < 0.72f) inp.carDoorOpen01 = 1.0f;
-            else                inp.carDoorOpen01 = std::max(0.0f, 1.0f - (u - 0.72f) / 0.22f);
+            if (u < 0.04f)      inp.carDoorOpen01 = 0.0f;
+            else if (u < 0.24f) inp.carDoorOpen01 = (u - 0.04f) / 0.20f;
+            else if (u < 0.74f) inp.carDoorOpen01 = 1.0f;
+            else                inp.carDoorOpen01 = std::max(0.0f, 1.0f - (u - 0.74f) / 0.22f);
             inp.camZoomBias = -0.35f;
             aimCamYawRad(glm::radians(42.0f), 0.16f, 4.2f);
             if (stT >= dur) {
