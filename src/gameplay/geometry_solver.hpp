@@ -130,14 +130,19 @@ struct FirearmMetrics {
         return glm::vec3(px, py, pz);
     }
 
-    // Exact surface contact point for Left Palm on Rifle Foregrip (-Z cheek behind stub)
+    // Exact surface contact point for Left Palm on Rifle Foregrip (-Z cheek behind stub),
+    // automatically adapted to the character's measured arm reach so shorter arms grip the rear AFG/handguard naturally!
     glm::vec3 leftForegripPalmLocal(const CharacterAnthropometry& ch) const {
+        const f32 armLen = std::max(0.40f, ch.upperArmLen + ch.foreArmLen);
+        const f32 rGripX = gripAabb.valid ? (gripAabb.min.x + 0.22f * gripAabb.size().x) : 0.008f;
+        const f32 maxErgSpan = armLen * 0.42f; // Ergonomic grip-to-support span (~0.20 m on 0.48 m arm)
         if (!hasForegrip || !foregripAabb.valid) {
-            return glm::vec3(0.25f, -0.062f, -(0.018f + ch.palmHalfThickness));
+            return glm::vec3(std::min(0.25f, rGripX + maxErgSpan), -0.062f, -(0.018f + ch.palmHalfThickness));
         }
         const glm::vec3 fs = foregripAabb.size();
         const f32 rIdx = ch.fingerRadius[0][1];
-        const f32 px = foregripAabb.min.x - 0.85f * rIdx;
+        const f32 rawPx = foregripAabb.min.x - 0.85f * rIdx;
+        const f32 px = std::min(rawPx, rGripX + maxErgSpan);
         const f32 py = foregripAabb.min.y + 0.36f * fs.y;
         const f32 pz = foregripAabb.min.z - ch.palmHalfThickness - 0.35f * rIdx;
         return glm::vec3(px, py, pz);

@@ -39,6 +39,7 @@ void Scene::clear() {
     m_carHeadlightLIdx = -1;
     m_carHeadlightRIdx = -1;
     m_carTaillightIdx  = -1;
+    m_carCabinLightIdx = -1;
     m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;
     m_env.envMapPath.clear();

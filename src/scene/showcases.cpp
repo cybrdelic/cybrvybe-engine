@@ -2047,6 +2047,8 @@ void Scene::buildMotionSandbox() {
     addSpotLight({52.0f, 0.68f, 13.38f}, {-0.99f, -0.08f, 0.0f}, {1.00f, 0.95f, 0.86f}, 68000.0f, 16.0f, 34.0f, 0.07f, 28.0f);
     m_carTaillightIdx = static_cast<i32>(m_dynamicLights.size());
     addPointLight({57.35f, 0.72f, 14.05f}, {1.00f, 0.08f, 0.04f}, 14000.0f, 0.14f, 12.0f);
+    m_carCabinLightIdx = static_cast<i32>(m_dynamicLights.size());
+    addPointLight({54.50f, 1.05f, 14.05f}, {0.68f, 0.92f, 1.00f}, 0.0f, 0.10f, 3.2f);
 
     // 9. Studio Camera Presets
     m_env.cameraPresets.clear();

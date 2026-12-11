@@ -613,41 +613,42 @@ inline void stepSandboxCourse(
             }
             if (stT >= 3.40f) { sbState.tactCoverDone = true; nextMegaStage(18, "ACT 2: Dodge Roll -> High Cover Corner Peek Fire"); }
         } else if (stg == 18) {
-            if (stT < 0.42f) {
-                steerTo(4.35f, 3.30f, false, 0.0f); inp.weaponType = 1;
+            if (stT < 0.55f) {
+                // Step cleanly West-North into open concrete lane (1.4m clear of LowCoverWall & HighCoverPillar!) before rolling!
+                steerTo(3.65f, 3.60f, false, 0.0f); inp.weaponType = 1;
                 aimCamYawRad(glm::radians(128.0f), 0.16f, 4.5f);
-            } else if (stT < 0.62f) {
-                steerTo(4.35f, 3.30f, false, 0.0f);
+            } else if (stT < 0.75f) {
+                steerTo(3.65f, 3.60f, false, 0.0f);
                 inp.tacticalAction = cybr::motion::TacticalAction::CombatDodgeRoll; inp.weaponType = 1;
                 aimCamYawRad(glm::radians(128.0f), 0.16f, 4.5f);
-            } else if (!sbState.tactHighPeekDone && std::hypot(px - 5.32f, pz - 3.92f) > 0.16f && stT < 2.60f) {
+            } else if (!sbState.tactHighPeekDone && std::hypot(px - 5.32f, pz - 3.92f) > 0.16f && stT < 2.85f) {
                 steerTo(5.32f, 3.92f, false, 0.42f); inp.weaponType = 1;
                 aimCamYawRad(glm::radians(130.0f), 0.16f, 4.5f);
             } else {
                 inp.weaponType = 1; inp.weaponAds = true;
                 inp.strafeLock = true; inp.hasAimYawOverride = true; inp.aimYawOverrideRad = glm::radians(90.0f);
                 inp.coverMode  = cybr::motion::CoverMode::HighPeekRight;
-                inp.weaponFire = (stT >= 2.25f && stT <= 3.45f);
+                inp.weaponFire = (stT >= 2.40f && stT <= 3.60f);
                 inp.camZoomBias = -0.20f;
                 aimCamYawRad(glm::radians(132.0f), 0.18f, 4.5f);
-                if (stT >= 3.20f) sbState.tactHighPeekDone = true;
+                if (stT >= 3.35f) sbState.tactHighPeekDone = true;
             }
-            if (stT >= 3.95f) { sbState.tactHighPeekDone = true; nextMegaStage(19, "ACT 2: Step Clear -> Airborne Max Payne Dive-Shoot"); }
+            if (stT >= 4.10f) { sbState.tactHighPeekDone = true; nextMegaStage(19, "ACT 2: Step Clear -> Airborne Max Payne Dive-Shoot"); }
         } else if (stg == 19) {
-            // Step into clear open firing lane at (3.20, 5.20) then dive sideways RIGHT (+Z) while firing MK18 mid-air!
-            if (stT < 1.35f && std::hypot(px - 3.20f, pz - 5.20f) > 0.35f) {
-                steerTo(3.20f, 5.20f, false, 0.40f); inp.weaponType = 1; inp.weaponAds = true;
+            // Jog cleanly into open firing lane at (2.40, 5.15) (2.5m west of Low Cover!) before launching sideways Dive-Shoot (+Z)!
+            if (stT < 2.40f && std::hypot(px - 2.40f, pz - 5.15f) > 0.35f) {
+                steerTo(2.40f, 5.15f, false, 0.45f); inp.weaponType = 1; inp.weaponAds = false;
                 aimCamYawRad(glm::radians(-136.0f), 0.16f, 5.0f);
             } else {
-                if (stT < 1.35f) { sbState.actionStageStartT = t - 1.35f; }
-                const f32 dT = t - (sbState.actionStageStartT + 1.35f);
-                const f32 dur = 1.65f;
+                if (stT < 2.40f) { sbState.actionStageStartT = t - 2.40f; }
+                const f32 dT = t - (sbState.actionStageStartT + 2.40f);
+                const f32 dur = 1.75f;
                 const f32 u = std::clamp(dT / dur, 0.0f, 1.0f);
                 inp.weaponType = 1; inp.weaponAds = true;
                 inp.strafeLock = true; inp.hasAimYawOverride = true; inp.aimYawOverrideRad = glm::radians(90.0f);
                 inp.tacticalAction = cybr::motion::TacticalAction::DiveShoot;
                 inp.actionPhase01  = u;
-                inp.weaponFire     = (u >= 0.16f && u <= 0.62f);
+                inp.weaponFire     = (u >= 0.14f && u <= 0.56f);
                 aimCamYawRad(glm::radians(-136.0f), 0.18f, 5.5f);
                 if (u >= 0.55f) sbState.megaDiveShootDone = true;
                 if (dT >= dur) nextMegaStage(20, "ACT 3: Sling MK18 -> Sprint to Martial Arts & Crate Stack");
@@ -723,7 +724,7 @@ inline void stepSandboxCourse(
             inp.carDriveSpeedMps = (stT < 2.65f) ? 4.45f : 0.0f;
             inp.steerWheelRad    = 0.26f * std::sin(glm::two_pi<f32>() * u * 1.5f);
             inp.camZoomBias      = 0.15f;
-            aimCamYawRad(glm::radians(stT < 1.85f ? -44.0f : 38.0f), 0.13f, 4.0f);
+            aimCamYawRad(glm::radians(stT < 1.85f ? -44.0f : 26.0f), 0.13f, 4.0f);
             sbState.tactCarDriveDistM = std::max(sbState.tactCarDriveDistM, charCtrl.actionCarPos().x - (-1.5f));
             if (sbState.tactCarDriveDistM >= 6.0f) sbState.tactCarDriven = true;
             if (stT >= dur) nextMegaStage(27, "ACT 4: Exit 1969 Dodge Charger R/T");
@@ -736,8 +737,8 @@ inline void stepSandboxCourse(
             else if (u < 0.24f) inp.carDoorOpen01 = (u - 0.04f) / 0.20f;
             else if (u < 0.74f) inp.carDoorOpen01 = 1.0f;
             else                inp.carDoorOpen01 = std::max(0.0f, 1.0f - (u - 0.74f) / 0.22f);
-            inp.camZoomBias = -0.35f;
-            aimCamYawRad(glm::radians(42.0f), 0.16f, 4.5f);
+            inp.camZoomBias = -0.20f;
+            aimCamYawRad(glm::radians(26.0f), 0.16f, 4.5f); // Straight into open driver doorway, clear of open door & B-pillar!
             if (stT >= dur) { sbState.tactCarExited = true; nextMegaStage(28, "ACT 5: Jog Ahead of Parked Charger -> 1.56m Mantle"); }
         } else if (stg == 28) {
             // Clear the front nose of the parked Charger cleanly along North side (z = 11.4) before centering on z = 13.4!
@@ -792,10 +793,10 @@ inline void stepSandboxCourse(
                 }
                 aimCamYawRad(glm::radians(-118.0f), 0.14f, 4.2f);
             } else {
-                dist = steerTo(10.75f, 18.92f, false, 0.75f);
+                dist = steerTo(10.75f, 19.08f, false, 0.75f);
                 aimCamYawRad(glm::radians(136.0f), 0.16f, 5.2f);
             }
-            if ((dist < 0.38f && px < 11.4f && pz > 18.45f) || stT > 9.50f) {
+            if ((dist < 0.36f && px < 11.4f && pz > 18.86f) || stT > 9.50f) {
                 nextMegaStage(34, "ACT 6A: 31-deg Banked Wall-Run Left along Neon Wall");
             }
         } else if (stg == 34) {
@@ -880,7 +881,8 @@ inline void stepSandboxCourse(
                 if (dist < 0.45f) { inp.moveForward = 0.0f; inp.moveRight = 0.0f; }
                 aimCamYawRad(glm::radians(122.0f), 0.14f, 3.8f);
             } else {
-                aimCamYawRad(glm::radians(134.0f), 0.12f, 2.5f);
+                // Orbit smoothly to NE hero angle (-46 deg) so Floor-Push Get-Up is 100% unobstructed by parked Scarlet Lotus Seven S2!
+                aimCamYawRad(glm::radians(-46.0f), 0.14f, 4.8f);
                 if (sbState.chargerKoObserved && telNow.getupDone && !telNow.isKo && !telNow.isGetup) {
                     sbState.getupCompleted = true;
                     nextMegaStage(43, "ACT 6B: EmoteVictoryCheer Finale!");

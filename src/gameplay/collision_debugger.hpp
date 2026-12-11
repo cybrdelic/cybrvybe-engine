@@ -294,6 +294,8 @@ public:
     CollisionViolationPeak bodySelfClip{};
     CollisionViolationPeak weaponVsWorld{};
     CollisionViolationPeak footVsFloor{};
+    CollisionViolationPeak handGripError{};
+    CollisionViolationPeak headVsWorld{};
 
     void reset() {
         rig = {};
@@ -304,6 +306,17 @@ public:
         bodySelfClip = {};
         weaponVsWorld = {};
         footVsFloor = {};
+        handGripError = {};
+        headVsWorld = {};
+    }
+
+    // Record active grasping hand-to-socket detachment error (>15mm catches floating/detached guns or missed grips in CI!)
+    void recordHandGripError(const glm::vec3& actualPalmW, const glm::vec3& targetSocketW,
+                             const char* label, const std::string& stateName) {
+        const f32 errM = glm::length(actualPalmW - targetSocketW);
+        if (errM > 0.015f) {
+            handGripError.record(errM, totalFrames + 1, label, stateName);
+        }
     }
 
     // Build exact world-space multi-capsule hull for ANY firearm from its auto-measured FirearmMetrics!
@@ -528,6 +541,25 @@ public:
                 }
             }
         }
+
+        // 5. Head-vs-World Clearance Check (6 cardinal rays from head center -> catches wall-run head-in-wall & flip floor grazes!)
+        if (rig.caps[CAP_HEAD].valid) {
+            const glm::vec3 hc = 0.5f * (rig.caps[CAP_HEAD].a + rig.caps[CAP_HEAD].b);
+            const f32 hr = rig.caps[CAP_HEAD].radius;
+            static constexpr glm::vec3 kDirs[6] = {
+                {1,0,0}, {-1,0,0}, {0,1,0}, {0,-1,0}, {0,0,1}, {0,0,-1}
+            };
+            f32 worstHeadPen = 0.0f;
+            for (const glm::vec3& dir : kDirs) {
+                const PhysicsRayHit h = physics.raycast(scene, hc, dir, hr + 0.01f, true);
+                if (h.hit && h.distance < hr - 0.005f) {
+                    worstHeadPen = std::max(worstHeadPen, hr - h.distance);
+                }
+            }
+            if (worstHeadPen > 0.005f) {
+                headVsWorld.record(worstHeadPen, totalFrames, "Head vs World", stateName);
+            }
+        }
     }
 
     void printSummary() const {
@@ -550,6 +582,14 @@ public:
                     footVsFloor.maxPenMm, footVsFloor.framesOver5mm,
                     footVsFloor.worstPair.empty() ? "NONE" : footVsFloor.worstPair.c_str(),
                     footVsFloor.worstFrame, footVsFloor.worstState.c_str());
+        AETHER_INFO("CollisionDebug", "  Hand-Grip Err   : max=%.1fmm (>15mm=%u frames) | worst: %s @ f=%u [%s]",
+                    handGripError.maxPenMm, handGripError.framesOver5mm,
+                    handGripError.worstPair.empty() ? "NONE" : handGripError.worstPair.c_str(),
+                    handGripError.worstFrame, handGripError.worstState.c_str());
+        AETHER_INFO("CollisionDebug", "  Head-vs-World   : max=%.1fmm (>5mm=%u frames) | worst: %s @ f=%u [%s]",
+                    headVsWorld.maxPenMm, headVsWorld.framesOver5mm,
+                    headVsWorld.worstPair.empty() ? "NONE" : headVsWorld.worstPair.c_str(),
+                    headVsWorld.worstFrame, headVsWorld.worstState.c_str());
         auto dumpBreakdown = [](const char* label, const CollisionViolationPeak& pk) {
             if (pk.perState.empty()) return;
             std::vector<std::tuple<f32, u32, std::string>> rows;
@@ -557,7 +597,7 @@ public:
             std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
             const std::size_t n = std::min<std::size_t>(rows.size(), 6u);
             for (std::size_t i = 0; i < n; ++i) {
-                AETHER_INFO("CollisionDebug", "    [%s #%zu] %-30s : max=%.1fmm (%u frames >5mm)",
+                AETHER_INFO("CollisionDebug", "    [%s #%zu] %-30s : max=%.1fmm (%u frames)",
                             label, i + 1, std::get<2>(rows[i]).c_str(), std::get<0>(rows[i]), std::get<1>(rows[i]));
             }
         };
@@ -565,6 +605,8 @@ public:
         dumpBreakdown("SelfClip", bodySelfClip);
         dumpBreakdown("WeapWrld", weaponVsWorld);
         dumpBreakdown("FootFlor", footVsFloor);
+        dumpBreakdown("HandGrip", handGripError);
+        dumpBreakdown("HeadWrld", headVsWorld);
         AETHER_INFO("CollisionDebug", "=================================================================");
     }
 };

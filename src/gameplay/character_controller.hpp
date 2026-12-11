@@ -4,6 +4,7 @@
 #include "gameplay/camera.hpp"
 #include "gameplay/collision_debugger.hpp"
 #include "gameplay/geometry_solver.hpp"
+#include "gameplay/weapon_rig.hpp"
 #include "physics/active_ragdoll_bridge.hpp"
 #include "physics/physics.hpp"
 #include "scene/scene.hpp"
@@ -151,7 +152,8 @@ private:
     void cacheHandJointIndices(Scene& scene);
     void solveTwoBoneArmIK(SkeletonData& skel, const glm::mat4& charRootM,
                            i32 iArm, i32 iFore, i32 iHand, i32 iMid,
-                           const glm::vec3& targetPalmW, const glm::vec3& poleDirW);
+                           const glm::vec3& targetPalmW, const glm::vec3& poleDirW,
+                           const glm::vec3* knownFingerDirW = nullptr);
     void alignHandAndForearmTwist(SkeletonData& skel, const glm::mat4& charRootM,
                                   i32 iArm, i32 iFore, i32 iHand,
                                   const glm::vec3& desiredFingersW,
@@ -198,6 +200,7 @@ private:
     bool m_propMetricsReady = false;
     f32  m_coverCornerLeanSmooth = 0.38f;
     f32  m_ropeSimTime = 0.0f;
+    f32  m_leftForegripSmooth = 1.0f;
     CollisionDebugger m_colDebug{};
 
     // Live 3D Weapon / Arm-IK / 30-Bone Finger Curl cached Mixamo joint indices

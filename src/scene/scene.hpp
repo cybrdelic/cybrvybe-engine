@@ -173,6 +173,7 @@ public:
     i32 carHeadlightLIndex() const     { return m_carHeadlightLIdx; }
     i32 carHeadlightRIndex() const     { return m_carHeadlightRIdx; }
     i32 carTaillightIndex() const      { return m_carTaillightIdx; }
+    i32 carCabinLightIndex() const     { return m_carCabinLightIdx; }
 
     void clearDynamicLights() { m_dynamicLights.clear(); }
 
@@ -291,6 +292,7 @@ private:
     i32 m_carHeadlightLIdx = -1;
     i32 m_carHeadlightRIdx = -1;
     i32 m_carTaillightIdx  = -1;
+    i32 m_carCabinLightIdx = -1;
 };
 
 } // namespace aether

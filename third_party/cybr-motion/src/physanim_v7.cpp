@@ -1,4 +1,5 @@
 #include "physanim_v7.hpp"
+#include "traversal_solver.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -2807,288 +2808,25 @@ bool PhysAnimV7Controller::stepTick(
             qR[25] = -0.68 * wDip - 0.55 * wAir; qR[26] = 0.12; qR[28] = 1.25 * wDip + 1.05 * wAir; qR[29] = -0.40 * wDip + 0.25 * wAir;
             qR[32] = -0.68 * wDip - 0.55 * wAir; qR[33] = 0.12; qR[35] = 1.25 * wDip + 1.05 * wAir; qR[36] = -0.40 * wDip + 0.25 * wAir;
             phaseLabel = "EMOTE: VICTORY CHEER";
-        } else if (tact == TacticalAction::AcroBackFlip || tact == TacticalAction::AcroFrontFlip || tact == TacticalAction::AcroSideCartwheel) {
-            // TRUE QUATERNION 360-DEG ACROBATIC FLIPS (ZERO Euler gimbal lock!)
-            const bool isBack = (tact == TacticalAction::AcroBackFlip);
-            const bool isCart = (tact == TacticalAction::AcroSideCartwheel);
-            const double wDip  = std::sin(kPi * clampd(actU / 0.18, 0.0, 1.0));
-            const double uAir  = clampd((actU - 0.16) / 0.66, 0.0, 1.0);
-            const double wAir  = std::sin(kPi * uAir);
-            const double wLand = std::sin(kPi * clampd((actU - 0.80) / 0.20, 0.0, 1.0));
-            const double wTuck = std::sin(kPi * clampd((uAir - 0.10) / 0.78, 0.0, 1.0));
-            poseTag = isBack ? "acro_backflip" : (isCart ? "acro_cartwheel" : "acro_frontflip");
-            qR.fill(0.0); qdR.fill(0.0);
-
-            const double floorZ = m_rootPos[2];
-            const double apexH  = isCart ? 0.68 : 0.96;
-            const double pelZ   = floorZ + 0.91 - 0.22 * wDip - 0.24 * wLand + apexH * wAir;
-            // Optional gentle travel during front-flip / cartwheel
-            const double stepV  = isBack ? -0.45 : (isCart ? 1.55 : 2.15);
-            if (uAir > 0.0 && uAir < 1.0) {
-                if (isCart) {
-                    m_rootPos[0] -= lat[0] * stepV * kDt;
-                    m_rootPos[1] -= lat[1] * stepV * kDt;
-                } else {
-                    m_rootPos[0] += fwd[0] * stepV * kDt;
-                    m_rootPos[1] += fwd[1] * stepV * kDt;
-                }
+        } else if (tact == TacticalAction::AcroBackFlip || tact == TacticalAction::AcroFrontFlip ||
+                   tact == TacticalAction::AcroSideCartwheel || tact == TacticalAction::WallRunLeft ||
+                   tact == TacticalAction::WallRunRight || tact == TacticalAction::LedgeHangMantle ||
+                   tact == TacticalAction::RopeSwing || tact == TacticalAction::ZiplineRide ||
+                   tact == TacticalAction::DiveShoot) {
+            const TraversalResult tr = solveTraversalAction(cmd, actU, kDt, fwd, lat, m_rootYaw, m_rootPos, m_rootVel, qR, qdR);
+            if (tr.handled) {
+                poseTag             = tr.poseTag;
+                phaseLabel          = tr.phaseLabel;
+                useTactPelOverride  = tr.usePelOverride;
+                for (int k = 0; k < 3; ++k) tactPelOverride[k] = tr.pelOverride[k];
+                useTactQuatOverride = tr.useQuatOverride;
+                for (int k = 0; k < 4; ++k) tactQuatOverride[k] = tr.quatOverride[k];
+                useTactRotOverride  = tr.useRotOverride;
+                tactPitOverride     = tr.pitOverride;
+                tactRolOverride     = tr.rolOverride;
+                useTactYawOverride  = tr.useYawOverride;
+                tactYawTarget       = tr.yawTarget;
             }
-            tactPelOverride[0] = m_rootPos[0];
-            tactPelOverride[1] = m_rootPos[1];
-            tactPelOverride[2] = pelZ;
-            useTactPelOverride = true;
-
-            // Smooth cubic-eased full 360-deg quaternion rotation around local pitch (+Y) or roll (+X)!
-            const double sFlip = uAir * uAir * (3.0 - 2.0 * uAir);
-            const double rotAng = (isBack ? -2.0 * kPi : +2.0 * kPi) * sFlip;
-            double qYaw[4], qSpin[4];
-            quatFromZyx(m_rootYaw, 0.0, 0.0, qYaw);
-            const double spinAxis[3] = {isCart ? 1.0 : 0.0, isCart ? 0.0 : 1.0, 0.0};
-            quatAxisAngle(spinAxis, rotAng, qSpin);
-            quatMul(qYaw, qSpin, tactQuatOverride);
-            useTactQuatOverride = true;
-
-            if (isCart) {
-                // Starfish aerial side-cartwheel: wide split legs & extended balanced arms (ZERO self-clip!)
-                qR[11] = -2.45 * wTuck - 0.65 * (wDip + wLand); qR[12] = 0.65 * wTuck + 0.35; qR[14] = -0.25 * wTuck - 0.75 * wDip;
-                qR[18] = -2.45 * wTuck - 0.65 * (wDip + wLand); qR[19] = 0.65 * wTuck + 0.35; qR[21] = -0.25 * wTuck - 0.75 * wDip;
-                qR[25] = -0.78 * (wDip + wLand); qR[26] = 0.72 * wTuck + 0.10; qR[28] = 1.42 * (wDip + wLand) + 0.14 * wTuck;
-                qR[32] = -0.78 * (wDip + wLand); qR[33] = 0.72 * wTuck + 0.10; qR[35] = 1.42 * (wDip + wLand) + 0.14 * wTuck;
-            } else {
-                // Tight tucked mid-air somersault (knees wide abd=+0.22, hands wide outside shins -> ZERO self-clip!)
-                qR[0] = 0.42 * wTuck + 0.24 * (wDip + wLand);
-                qR[3] = 0.32 * wTuck + 0.16 * (wDip + wLand);
-                qR[6] = (isBack ? -0.25 : 0.32) * wTuck;
-                qR[11] = -1.65 * wTuck + 0.55 * wDip - 0.85 * wLand; qR[12] = 0.42; qR[14] = -1.45 * wTuck - 0.65 * wLand;
-                qR[18] = -1.65 * wTuck + 0.55 * wDip - 0.85 * wLand; qR[19] = 0.42; qR[21] = -1.45 * wTuck - 0.65 * wLand;
-                qR[25] = -1.72 * wTuck - 0.92 * (wDip + wLand); qR[26] = 0.22 * wTuck + 0.08; qR[28] = 2.15 * wTuck + 1.58 * (wDip + wLand); qR[29] = 0.28 * wTuck - 0.45 * (wDip + wLand);
-                qR[32] = -1.72 * wTuck - 0.92 * (wDip + wLand); qR[33] = 0.22 * wTuck + 0.08; qR[35] = 2.15 * wTuck + 1.58 * (wDip + wLand); qR[36] = 0.28 * wTuck - 0.45 * (wDip + wLand);
-            }
-            phaseLabel = isBack ? "ACRO: 360 BACK-FLIP" : (isCart ? "ACRO: AERIAL SIDE-CARTWHEEL" : "ACRO: 360 FRONT-FLIP");
-        } else if ((tact == TacticalAction::WallRunLeft || tact == TacticalAction::WallRunRight) && cmd.hasInteractTarget) {
-            // Banked 30-deg full-stride Wall-Run along vertical wall panel + explosive wall-kick launch!
-            const bool wallOnLeft = (tact == TacticalAction::WallRunLeft);
-            const double sideSgn  = wallOnLeft ? +1.0 : -1.0; // +1 = wall on +lat (Left)
-            const glm::vec3 startMj = yUpToMjPos(cmd.interactTargetW);
-            const double runYaw   = wrapPi(static_cast<double>(cmd.interactYawRad));
-            const double wf[2]    = {std::cos(runYaw), std::sin(runYaw)};
-            const double wl[2]    = {-std::sin(runYaw), std::cos(runYaw)};
-            const double runLen   = 6.8;
-            const double wWall    = smoothstepd(0.0, 0.14, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
-            const double wKick    = smoothstepd(0.80, 1.0, actU);
-            const double arcH     = 0.96 * std::sin(kPi * clampd(actU / 0.94, 0.0, 1.0));
-            const double distAlong = runLen * actU;
-            // Stand 0.64m off vertical wall face -> 29-deg bank AWAY from wall puts boots flush on wall face & head/torso cleanly outside!
-            const double latOff   = -sideSgn * (0.64 + 0.48 * wKick);
-            poseTag = wallOnLeft ? "parkour_wallrun_l" : "parkour_wallrun_r";
-            tactYawTarget = runYaw;
-            useTactYawOverride = true;
-            tactPelOverride[0] = startMj.x + distAlong * wf[0] + latOff * wl[0];
-            tactPelOverride[1] = startMj.y + distAlong * wf[1] + latOff * wl[1];
-            tactPelOverride[2] = std::max(0.0, static_cast<double>(startMj.z) - 1.15) + 0.90 + arcH;
-            useTactPelOverride = true;
-            tactPitOverride = 0.22 * wWall;
-            tactRolOverride = sideSgn * 0.50 * wWall; // +roll leans head/torso RIGHT (+Z south AWAY from left wall) while boots plant flush on wall!
-            useTactRotOverride = true;
-
-            const double strPh = 2.0 * kPi * 4.5 * actU;
-            const double sw = std::sin(strPh);
-            const double cw = std::cos(strPh);
-            qR.fill(0.0); qdR.fill(0.0);
-            qR[0] = 0.16; qR[3] = 0.12; qR[2] = -0.22 * sw; qR[5] = -0.18 * sw; qR[6] = 0.10;
-            // Outer arm pumps athletically; inner arm reaches gently toward wall surface for balance!
-            qR[11] = wallOnLeft ? (-0.75 + 0.22 * sw) : (-0.30 + 0.95 * sw);
-            qR[12] = wallOnLeft ? 0.58 : 0.36;
-            qR[14] = wallOnLeft ? -0.68 : -1.28;
-            qR[18] = wallOnLeft ? (-0.30 - 0.95 * sw) : (-0.75 - 0.22 * sw);
-            qR[19] = wallOnLeft ? 0.36 : 0.58;
-            qR[21] = wallOnLeft ? -1.28 : -0.68;
-            // High-energy bounding wall-run strides!
-            qR[25] = -0.48 - 0.78 * sw; qR[26] = 0.12; qR[28] = 0.92 + 0.78 * std::max(0.0,  cw); qR[29] = -0.18 * sw;
-            qR[32] = -0.48 + 0.78 * sw; qR[33] = 0.12; qR[35] = 0.92 + 0.78 * std::max(0.0, -cw); qR[36] = +0.18 * sw;
-            m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1];
-            m_rootPos[2] = std::max(0.0, tactPelOverride[2] - 0.90);
-            m_rootVel[0] = wf[0] * 3.8; m_rootVel[1] = wf[1] * 3.8; m_rootVel[2] = 0.0;
-            phaseLabel = wallOnLeft ? "PARKOUR: WALL-RUN LEFT" : "PARKOUR: WALL-RUN RIGHT";
-        } else if (tact == TacticalAction::LedgeHangMantle && cmd.hasInteractTarget) {
-            // BETTER 2-STAGE MANTLE: Jump-Grab -> Ledge Hang + Lateral Shimmy -> Muscle Pull-Up -> Leg Swing-Over Top-Out (ZERO knee-wall clip!)
-            const glm::vec3 lipMj = yUpToMjPos(cmd.interactTargetW);
-            const double mYaw = wrapPi(static_cast<double>(cmd.interactYawRad));
-            const double mf[2] = {std::cos(mYaw), std::sin(mYaw)};
-            const double ml[2] = {-std::sin(mYaw), std::cos(mYaw)};
-            const double floorZ = std::max(0.0, static_cast<double>(lipMj.z) - 2.25);
-            poseTag = "parkour_ledge_mantle";
-            tactYawTarget = mYaw;
-            useTactYawOverride = true;
-
-            // Phase 1 (0.00..0.18): jump up from (-0.65 fwd) to hanging cleanly 0.34m off wall (-0.34 fwd)
-            // Phase 2 (0.18..0.44): dynamic dead-hang + lateral shimmy (+0.34m right = -ml)!
-            // Phase 3 (0.44..0.76): explosive muscle pull-up lifting pelvis above ledge lip (+0.12m above lip!)
-            // Phase 4 (0.76..1.00): swing right leg UP & OVER onto ledge top (+0.52m fwd) & stand cleanly upright!
-            const double wGrab  = smoothstepd(0.00, 0.18, actU);
-            const double wShim  = smoothstepd(0.18, 0.44, actU);
-            const double wPull  = smoothstepd(0.44, 0.76, actU);
-            const double wTop   = smoothstepd(0.76, 1.00, actU);
-            const double shimLat = -0.36 * wShim;
-            const double fwdOff = -0.68 * (1.0 - wGrab) - 0.42 * wGrab * (1.0 - wTop) + 0.56 * wTop;
-            const double pelZ   = (floorZ + 0.90) * (1.0 - wGrab)
-                                + (lipMj.z - 0.78) * wGrab * (1.0 - wPull)
-                                + (lipMj.z + 0.24) * wPull * (1.0 - wTop)
-                                + (lipMj.z + 0.90) * wTop;
-            tactPelOverride[0] = lipMj.x + fwdOff * mf[0] + shimLat * ml[0];
-            tactPelOverride[1] = lipMj.y + fwdOff * mf[1] + shimLat * ml[1];
-            tactPelOverride[2] = pelZ;
-            useTactPelOverride = true;
-            tactPitOverride = 0.10 * wGrab * (1.0 - wPull) + 0.48 * wPull * (1.0 - wTop);
-            tactRolOverride = 0.08 * std::sin(2.0 * kPi * wShim) * (1.0 - wPull);
-            useTactRotOverride = true;
-
-            qR.fill(0.0); qdR.fill(0.0);
-            const double wHang = wGrab * (1.0 - wPull);
-            const double wUp   = wPull * (1.0 - wTop);
-            qR[0] = 0.08 * wHang + 0.32 * wUp; qR[3] = 0.06 * wHang + 0.24 * wUp; qR[6] = -0.22 * wHang + 0.18 * wUp;
-            // Arms overhead grabbing lip during hang -> pressing down powerfully during pull-up!
-            qR[11] = -2.75 * wHang - 0.55 * wUp; qR[12] = 0.28; qR[14] = -0.35 * wHang - 1.55 * wUp;
-            qR[18] = -2.75 * wHang - 0.55 * wUp; qR[19] = 0.28; qR[21] = -0.35 * wHang - 1.55 * wUp;
-            // Legs hang back slightly clear of wall during hang -> right knee swings cleanly UP & OVER lip during top-out (ZERO wall clip!)
-            qR[25] = +0.18 * wHang - 0.65 * wUp; qR[26] = 0.14; qR[28] = 0.42 * wHang + 1.15 * wUp;
-            qR[32] = +0.12 * wHang - 1.48 * wUp; qR[33] = 0.36 * wUp + 0.10; qR[35] = 0.38 * wHang + 1.85 * wUp;
-            m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1];
-            m_rootPos[2] = (wTop > 0.65) ? static_cast<double>(lipMj.z) : floorZ;
-            m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
-            phaseLabel = (wShim > 0.05 && wPull < 0.1) ? "PARKOUR: LEDGE HANG & SHIMMY" : "PARKOUR: 2-STAGE MANTLE TOP-OUT";
-        } else if (tact == TacticalAction::RopeSwing && cmd.hasInteractTarget) {
-            // REAL HARMONIC PENDULUM ROPE SWING synchronized 1:1 with articulated 3D rope mesh!
-            // cmd.interactTargetW = overhead rope anchor (x, y, z); rope length L = 3.25m, grip at L_grip = 2.60m!
-            const glm::vec3 ancMj = yUpToMjPos(cmd.interactTargetW);
-            const double swYaw = wrapPi(static_cast<double>(cmd.interactYawRad));
-            const double sf[2] = {std::cos(swYaw), std::sin(swYaw)};
-            const double L_grip = 2.55;
-            const double theta0 = -0.76; // -43.5 deg back
-            const double theta1 = +0.78; // +44.7 deg forward
-            poseTag = "parkour_rope_swing";
-            tactYawTarget = swYaw;
-            useTactYawOverride = true;
-
-            if (actU < 0.76) {
-                const double uS = clampd((actU - 0.08) / 0.68, 0.0, 1.0);
-                // Real harmonic pendulum angle: theta(u) = mid - amp * cos(pi * u) -> velocity peaks at bottom!
-                const double th  = 0.5 * (theta0 + theta1) - 0.5 * (theta1 - theta0) * std::cos(kPi * uS);
-                const double dTh = 0.5 * (theta1 - theta0) * kPi * std::sin(kPi * uS);
-                const double gFwd = L_grip * std::sin(th);
-                const double gZ   = ancMj.z - L_grip * std::cos(th);
-                // Pelvis hangs 0.76m further DOWN the pendulum rope vector and 0.11m BEHIND the cable -> effortless 0.0mm 2-hand grip & ZERO head clip!
-                const double backOff = -0.11;
-                tactPelOverride[0] = ancMj.x + (gFwd + 0.76 * std::sin(th) + backOff * std::cos(th)) * sf[0];
-                tactPelOverride[1] = ancMj.y + (gFwd + 0.76 * std::sin(th) + backOff * std::cos(th)) * sf[1];
-                tactPelOverride[2] = gZ - 0.76 * std::cos(th) + backOff * std::sin(th);
-                useTactPelOverride = true;
-                tactPitOverride = clampd(-0.85 * th - 0.10 * dTh, -0.82, 0.82);
-                tactRolOverride = 0.0;
-                useTactRotOverride = true;
-
-                qR.fill(0.0); qdR.fill(0.0);
-                // Arms straight overhead gripping braided cable; head tilts gently up/back clear of biceps; legs pump forward!
-                qR[0] = 0.10 - 0.18 * std::sin(kPi * uS); qR[6] = -0.22;
-                qR[11] = -2.85; qR[12] = 0.16; qR[14] = -0.26;
-                qR[18] = -2.85; qR[19] = 0.16; qR[21] = -0.26;
-                const double pump = std::sin(kPi * uS);
-                qR[25] = -0.35 - 0.78 * pump; qR[26] = 0.08; qR[28] = 0.95 - 0.35 * pump;
-                qR[32] = -0.55 - 0.64 * pump; qR[33] = 0.08; qR[35] = 1.15 - 0.40 * pump;
-                m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1];
-                m_rootPos[2] = std::max(0.0, tactPelOverride[2] - 0.90);
-                phaseLabel = "PARKOUR: PENDULUM ROPE SWING";
-            } else {
-                // Explosive forward release arc + aerial front-tuck onto East landing pad (height 1.20m)!
-                const double uR = clampd((actU - 0.76) / 0.24, 0.0, 1.0);
-                const double gFwd1 = L_grip * std::sin(theta1);
-                const double gZ1   = ancMj.z - L_grip * std::cos(theta1);
-                const double p0Fwd = gFwd1 + 0.86 * std::sin(theta1);
-                const double p0Z   = gZ1   - 0.86 * std::cos(theta1);
-                const double p1Fwd = p0Fwd + 2.25;
-                const double p1Z   = 1.20 + 0.84; // East landing deck (y=1.20m) + landing crouch!
-                tactPelOverride[0] = ancMj.x + (p0Fwd + (p1Fwd - p0Fwd) * uR) * sf[0];
-                tactPelOverride[1] = ancMj.y + (p0Fwd + (p1Fwd - p0Fwd) * uR) * sf[1];
-                tactPelOverride[2] = (1.0 - uR) * p0Z + uR * p1Z + 0.62 * std::sin(kPi * uR);
-                useTactPelOverride = true;
-                double qYaw[4], qFlip[4];
-                quatFromZyx(swYaw, 0.0, 0.0, qYaw);
-                const double axY[3] = {0.0, 1.0, 0.0};
-                quatAxisAngle(axY, 2.0 * kPi * (uR * uR * (3.0 - 2.0 * uR)), qFlip);
-                quatMul(qYaw, qFlip, tactQuatOverride);
-                useTactQuatOverride = true;
-
-                qR.fill(0.0); qdR.fill(0.0);
-                const double wT = std::sin(kPi * uR);
-                qR[0] = 0.40 * wT; qR[11] = -1.55 * wT; qR[12] = 0.42; qR[14] = -1.45 * wT;
-                qR[18] = -1.55 * wT; qR[19] = 0.42; qR[21] = -1.45 * wT;
-                qR[25] = -1.55 * wT - 0.65 * (1.0 - wT); qR[26] = 0.18; qR[28] = 2.05 * wT + 1.15 * (1.0 - wT);
-                qR[32] = -1.55 * wT - 0.65 * (1.0 - wT); qR[33] = 0.18; qR[35] = 2.05 * wT + 1.15 * (1.0 - wT);
-                m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1];
-                m_rootPos[2] = (uR > 0.72) ? 1.20 : std::max(0.0, tactPelOverride[2] - 0.90);
-                phaseLabel = "PARKOUR: ROPE RELEASE FRONT-FLIP";
-            }
-            m_rootVel[0] = sf[0] * 4.5; m_rootVel[1] = sf[1] * 4.5; m_rootVel[2] = 0.0;
-        } else if (tact == TacticalAction::ZiplineRide && cmd.hasInteractTarget) {
-            // OVERHEAD ZIPLINE TROLLEY RIDE synchronized 1:1 with articulated 3D trolley prop!
-            // cmd.interactTargetW = start trolley anchor (x=24.5, y=4.10, z=20.4), glides 9.0m along interactYawRad dropping -0.55m!
-            const glm::vec3 stMj = yUpToMjPos(cmd.interactTargetW);
-            const double zYaw = wrapPi(static_cast<double>(cmd.interactYawRad));
-            const double zf[2] = {std::cos(zYaw), std::sin(zYaw)};
-            const double zipLen = 9.0;
-            const double zipDrop = 0.55;
-            const double uZ = clampd((actU - 0.06) / 0.82, 0.0, 1.0);
-            const double sPos = 0.35 * uZ + 0.65 * uZ * uZ; // Gravity-accelerated glide!
-            const double wDrop = smoothstepd(0.86, 1.00, actU);
-            const double trolleyFwd = zipLen * sPos;
-            const double trolleyZ   = stMj.z - zipDrop * sPos;
-            poseTag = "parkour_zipline";
-            tactYawTarget = zYaw;
-            useTactYawOverride = true;
-            // Pelvis hangs cleanly 0.94m below overhead trolley handle, dropping smoothly onto 1.65m Rope Launch Deck at end!
-            tactPelOverride[0] = stMj.x + (trolleyFwd - 0.18 * (1.0 - wDrop)) * zf[0];
-            tactPelOverride[1] = stMj.y + (trolleyFwd - 0.18 * (1.0 - wDrop)) * zf[1];
-            tactPelOverride[2] = (1.0 - wDrop) * (trolleyZ - 0.94) + wDrop * (1.65 + 0.86);
-            useTactPelOverride = true;
-            tactPitOverride = -0.26 * (1.0 - wDrop) + 0.16 * wDrop;
-            tactRolOverride = 0.08 * std::sin(2.0 * kPi * 1.8 * actU) * (1.0 - wDrop);
-            useTactRotOverride = true;
-
-            qR.fill(0.0); qdR.fill(0.0);
-            const double legSw = std::sin(2.0 * kPi * 1.5 * actU);
-            qR[11] = -2.85 * (1.0 - wDrop); qR[12] = 0.24; qR[14] = -0.35 * (1.0 - wDrop);
-            qR[18] = -2.85 * (1.0 - wDrop); qR[19] = 0.24; qR[21] = -0.35 * (1.0 - wDrop);
-            qR[25] = (-0.28 + 0.22 * legSw) * (1.0 - wDrop) - 0.72 * wDrop; qR[26] = 0.10; qR[28] = (0.88 - 0.24 * legSw) * (1.0 - wDrop) + 1.32 * wDrop;
-            qR[32] = (-0.42 - 0.22 * legSw) * (1.0 - wDrop) - 0.72 * wDrop; qR[33] = 0.10; qR[35] = (1.08 + 0.24 * legSw) * (1.0 - wDrop) + 1.32 * wDrop;
-            m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1];
-            m_rootPos[2] = (wDrop > 0.5) ? 1.65 : std::max(0.0, tactPelOverride[2] - 0.90);
-            m_rootVel[0] = zf[0] * 5.2; m_rootVel[1] = zf[1] * 5.2; m_rootVel[2] = 0.0;
-            phaseLabel = "PARKOUR: OVERHEAD ZIPLINE";
-        } else if (tact == TacticalAction::DiveShoot) {
-            // Max Payne / John Woo airborne sideways Dive-Shoot -> cushioned shoulder landing & stand-up!
-            const double uAir  = clampd(actU / 0.62, 0.0, 1.0);
-            const double wAir  = std::sin(kPi * uAir);
-            const double wFlat = smoothstepd(0.08, 0.28, actU) * (1.0 - smoothstepd(0.68, 0.94, actU));
-            const double floorZ = m_rootPos[2];
-            poseTag = "combat_diveshot";
-            // Dive sideways RIGHT (-lat in MuJoCo) while keeping aim locked forward!
-            if (actU < 0.64) {
-                m_rootPos[0] -= lat[0] * 2.55 * kDt;
-                m_rootPos[1] -= lat[1] * 2.55 * kDt;
-            }
-            tactPelOverride[0] = m_rootPos[0];
-            tactPelOverride[1] = m_rootPos[1];
-            tactPelOverride[2] = floorZ + 0.90 * (1.0 - wFlat) + 0.34 * wFlat + 0.56 * wAir;
-            useTactPelOverride = true;
-            tactPitOverride = 0.12 * wFlat;
-            tactRolOverride = +1.18 * wFlat; // Full sideways horizontal dive!
-            useTactRotOverride = true;
-
-            qR.fill(0.0); qdR.fill(0.0);
-            qR[0] = -0.10 * wFlat; qR[2] = -0.25 * wFlat; qR[6] = -0.12 * wFlat;
-            qR[25] = -0.35 * wFlat; qR[26] = 0.22 * wFlat; qR[28] = 0.58 * wFlat;
-            qR[32] = -0.58 * wFlat; qR[33] = 0.18 * wFlat; qR[35] = 0.95 * wFlat;
-            phaseLabel = "COMBAT: AIRBORNE DIVE-SHOOT";
         } else if (tact == TacticalAction::MeleeBoxingCombo) {
             // Explosive 3-Hit Boxing Combo: Left Jab (0..0.33) -> Right Cross (0.33..0.66) -> Left Hook (0.66..1.00)!
             const double w1 = std::sin(kPi * clampd(actU / 0.32, 0.0, 1.0));
