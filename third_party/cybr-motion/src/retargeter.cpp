@@ -532,10 +532,12 @@ bool HumanoidRetargeter::retarget(
             if (m_rToeIdx >= 0)  minSoleErr = std::min(minSoleErr, (fkWorld[m_rToeIdx][3].y  - 0.025f)            - rGroundLocal);
 
             if (minSoleErr < 1e8f) {
-                bool grounded = (telemetry.totalGrfN > 50.0f) && telemetry.parkourMode.empty();
+                // Only pull down to floor when walking/standing; NEVER glue airborne sprint flight feet back to the floor!
+                bool groundedWalk = (telemetry.totalGrfN > 50.0f) && telemetry.parkourMode.empty()
+                                 && !telemetry.isAirborne && (telemetry.speed < 2.2f);
                 if (minSoleErr < 0.0f) {
                     targetLiftY = -minSoleErr;
-                } else if (grounded && minSoleErr < 0.08f) {
+                } else if (groundedWalk && minSoleErr < 0.08f) {
                     targetLiftY = -minSoleErr;
                 }
             }

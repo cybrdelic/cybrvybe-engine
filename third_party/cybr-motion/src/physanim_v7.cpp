@@ -1927,10 +1927,63 @@ bool PhysAnimV7Controller::stepTick(
                 phaseLabel = "V7 ATHLETIC BACKPEDAL";
             } else {
                 poseTag = "loco_core";
+                // Sample with slightly longer bounding stride cadence at high running speed (kills choppy speedwalk steps!)
+                const double wRun = smoothstepd(1.65, 3.65, spdAct);
                 sampleBlendCore(std::max(0.0, spdAct), m_phase, qR, qdR, rzR, pitR, cad);
-                m_phase = std::fmod(m_phase + cad * kDt, 1.0);
+                const double cadRun = cad * (1.0 - 0.12 * wRun);
+                m_phase = std::fmod(m_phase + cadRun * kDt, 1.0);
                 const double slopeLean = isSlope ? (-0.35 * thetaSlope) : 0.0;
-                pitR = (spdAct > 1.8 ? clampd(pitR, 0.02, 0.19) : std::min(0.14, 0.02 + 0.032 * spdAct)) + pitAcc + slopeLean;
+                // True athletic forward sprint lean (up to ~18 deg instead of stiff speedwalker 10 deg!)
+                const double basePit = (spdAct > 1.8)
+                    ? ((1.0 - wRun) * clampd(pitR, 0.04, 0.16) + wRun * clampd(0.24 + 0.08 * wRun, 0.18, 0.33))
+                    : std::min(0.14, 0.02 + 0.032 * spdAct);
+                pitR = basePit + pitAcc + slopeLean;
+
+                // OLYMPIC SPRINTER LEG BIOMECHANICS & BALLISTIC FLIGHT BOUNCE (replaces cramped treadmill jog/speedwalk!)
+                // Exact phase alignment with commercial_blendspace.npz:
+                //   ph=0.00 L-strike / ph=0.25 L-midstance / ph=0.44 L-toeoff+flight / ph=0.50 R-strike / ph=0.75 R-midstance / ph=0.94 R-toeoff+flight
+                if (wRun > 0.02 && m_shoveStumbleT <= 0.0) {
+                    const double ph = m_phase;
+                    // 1. Real SLIP spring vertical flight bounce (~9.5 cm peak-to-peak: loaded mid-stance dip -> soaring airborne flight!)
+                    const double slipBounce = -std::cos(4.0 * kPi * (ph - 0.24));
+                    rzR = (1.0 - 0.75 * wRun) * rzR + (0.75 * wRun) * (0.916 + 0.046 * slipBounce);
+
+                    // 2. Amplify leg stride into a genuine circular sprinter wheel:
+                    //    - High front knee drive (-72 deg instead of -45 deg)
+                    //    - Powerful rear push-off extension (+30 deg instead of +18 deg)
+                    //    - High swing heel-to-glute recovery (124 deg knee fold!) & bent-knee athletic forefoot strike (zero straight-leg speedwalk heel-strike!)
+                    auto enhanceLeg = [&](int hIdx, int kIdx, int aIdx, double legPhase) {
+                        double hp = qR[hIdx];
+                        double kn = qR[kIdx];
+                        double ak = qR[aIdx];
+                        // Amplify forward thigh drive & rear hip extension
+                        if (hp < -0.10)      hp = -0.10 + (hp + 0.10) * (1.0 + 0.44 * wRun);
+                        else if (hp > 0.02)  hp =  0.02 + (hp - 0.02) * (1.0 + 0.56 * wRun);
+                        // Add athletic mid-stance knee absorption (ph~0.18) + deep swing heel-to-glute tuck (ph~0.68)
+                        // and prevent stiff straight-leg heel strike at contact (ph~0.00)!
+                        const double pLeg = std::fmod(legPhase + 1.0, 1.0);
+                        const double wContact = std::exp(-std::pow(std::min(pLeg, 1.0 - pLeg) / 0.11, 2.0));
+                        const double wMidSt   = std::exp(-std::pow((pLeg - 0.20) / 0.12, 2.0));
+                        const double wPushOff = std::exp(-std::pow((pLeg - 0.43) / 0.11, 2.0));
+                        const double wSwing   = std::exp(-std::pow((pLeg - 0.72) / 0.16, 2.0));
+                        kn = kn + wRun * (0.28 * wContact + 0.26 * wMidSt + 0.34 * wSwing);
+                        // Crisp plantarflexion toe-off drive at push-off + athletic forefoot strike prep
+                        ak = ak + wRun * (0.22 * wPushOff - 0.12 * wContact);
+                        qR[hIdx] = clampd(hp, m_jmin[hIdx], m_jmax[hIdx]);
+                        qR[kIdx] = clampd(kn, m_jmin[kIdx], m_jmax[kIdx]);
+                        qR[aIdx] = clampd(ak, m_jmin[aIdx], m_jmax[aIdx]);
+                    };
+                    enhanceLeg(25, 28, 29, ph);         // Left leg (strike at ph=0.00)
+                    enhanceLeg(32, 35, 36, ph + 0.50);  // Right leg (strike at ph=0.50)
+
+                    // Forward athletic torso drive + lively counter-rotating thoracic/lumbar whip!
+                    const double swArm = std::cos(2.0 * kPi * (ph + 0.04)); // +1 when L leg leads (R arm fwd, L arm back)
+                    qR[0] += 0.07 * wRun;
+                    qR[3] += 0.05 * wRun;
+                    qR[2]  = (1.0 - wRun) * qR[2] + wRun * (-0.20 * swArm);
+                    qR[5]  = (1.0 - wRun) * qR[5] + wRun * (-0.25 * swArm);
+                }
+
                 if (m_shoveStumbleT > 0.0) {
                     const DirClip& sc = (m_shoveLatVel > 0.0) ? m_blend->dirStrafeL : m_blend->dirStrafeR;
                     std::array<double, kNDof> qSt{}, qdSt{};
@@ -2052,10 +2105,33 @@ bool PhysAnimV7Controller::stepTick(
                     qR[15] = 0.14; qR[16] = 0.0; qR[22] = 0.14; qR[23] = 0.0;
                     qR[2] = -0.09 * sw; qR[5] = -0.09 * sw;
                 }
-            } else if (poseTag == "loco_core" && spdAct > 2.2) {
-                const double wSp = smoothstepd(2.2, 3.2, spdAct);
-                qR[11] = clampd(qR[11] - 0.32 * wSp, m_jmin[11], m_jmax[11]);
-                qR[18] = clampd(qR[18] - 0.32 * wSp, m_jmin[18], m_jmax[18]);
+            } else if (poseTag == "loco_core" && spdAct > 1.65 && m_shoveStumbleT <= 0.0) {
+                // TRUE OLYMPIC "HIP-TO-LIP" SPRINTER ARM PUMPING (replaces Riglet behind-the-back T-Rex arms!)
+                // Exact opposite phase to legs: swArm=+1 when L-leg strikes -> R-arm punches forward (-58 deg), L-arm drives back (+47 deg)!
+                const double wSp   = smoothstepd(1.65, 3.35, spdAct);
+                const double swArm = std::cos(2.0 * kPi * (m_phase + 0.04));
+                const double shL   = -0.10 + 0.92 * swArm;   // -58 deg forward punch .. +47 deg back-drive
+                const double shR   = -0.10 - 0.92 * swArm;
+                const double elbL  = -1.46 + 0.34 * swArm;   // -103 deg crisp bend fwd -> -64 deg natural open back-swing
+                const double elbR  = -1.46 - 0.34 * swArm;
+                const double abdL  =  0.16 + 0.08 * std::max(0.0, swArm);
+                const double abdR  =  0.16 + 0.08 * std::max(0.0, -swArm);
+                const double rotL  = -0.18 + 0.14 * (-swArm); // Slight cross-body sprinter punch on forward swing
+                const double rotR  = -0.18 + 0.14 * (+swArm);
+
+                qR[11] = clampd((1.0 - wSp) * qR[11] + wSp * shL,  m_jmin[11], m_jmax[11]);
+                qR[12] = clampd((1.0 - wSp) * qR[12] + wSp * abdL, m_jmin[12], m_jmax[12]);
+                qR[13] = clampd((1.0 - wSp) * qR[13] + wSp * rotL, m_jmin[13], m_jmax[13]);
+                qR[14] = clampd((1.0 - wSp) * qR[14] + wSp * elbL, m_jmin[14], m_jmax[14]);
+                qR[15] = (1.0 - wSp) * qR[15] + wSp * 0.25;
+
+                qR[18] = clampd((1.0 - wSp) * qR[18] + wSp * shR,  m_jmin[18], m_jmax[18]);
+                qR[19] = clampd((1.0 - wSp) * qR[19] + wSp * abdR, m_jmin[19], m_jmax[19]);
+                qR[20] = clampd((1.0 - wSp) * qR[20] + wSp * rotR, m_jmin[20], m_jmax[20]);
+                qR[21] = clampd((1.0 - wSp) * qR[21] + wSp * elbR, m_jmin[21], m_jmax[21]);
+                qR[22] = (1.0 - wSp) * qR[22] + wSp * 0.25;
+                // Damp stale blendspace arm qd so PD tracks the clean sprinter pump without lag
+                for (int j = 11; j <= 24; ++j) qdR[j] *= (1.0 - 0.70 * wSp);
             }
             const double gazeP = onStDn ? +0.18 : (onStUp ? +0.10 : +0.05);
             qR[5]  = clampd(qR[5] + 0.16 * dyawLook, m_jmin[5], m_jmax[5]);
@@ -3343,11 +3419,13 @@ bool PhysAnimV7Controller::stepTick(
     } else if (m_state == State::Airborne || m_state == State::Vault) {
         lGrf = 0.0; rGrf = 0.0;
     } else {
-        const double mgN = m_totalMass * 9.81;
-        const double lClr = std::max(0.0, (m_d->xpos[3 * m_lfb + 2] - 0.072) - zGlNow);
-        const double rClr = std::max(0.0, (m_d->xpos[3 * m_rfb + 2] - 0.072) - zGrNow);
-        const double wl = clampd(1.0 - lClr / 0.08, 0.0, 1.0);
-        const double wr = clampd(1.0 - rClr / 0.08, 0.0, 1.0);
+        const double mgN    = m_totalMass * 9.81;
+        const double lClr   = std::max(0.0, (m_d->xpos[3 * m_lfb + 2] - 0.072) - zGlNow);
+        const double rClr   = std::max(0.0, (m_d->xpos[3 * m_rfb + 2] - 0.072) - zGrNow);
+        // Tight shoe contact clearance during running (> 2.2 m/s) preserves true airborne sprint flight phases!
+        const double clrMax = (std::hypot(m_d->qvel[0], m_d->qvel[1]) > 2.2) ? 0.028 : 0.08;
+        const double wl     = clampd(1.0 - lClr / clrMax, 0.0, 1.0);
+        const double wr     = clampd(1.0 - rClr / clrMax, 0.0, 1.0);
         if (wl + wr > 0.02) {
             lGrf = mgN * (wl / (wl + wr));
             rGrf = mgN * (wr / (wl + wr));
