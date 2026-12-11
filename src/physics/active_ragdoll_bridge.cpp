@@ -101,7 +101,10 @@ bool ActiveRagdollBridge::stepAndApplyPose(
     f32 vyTgt,
     bool useZeroRootPolicy,
     const cybr::motion::WeaponCommand* optWeaponCmd,
-    bool slidePressed)
+    bool slidePressed,
+    bool crouchHeld,
+    bool sprint,
+    bool enableParkour)
 {
     if (!m_session.isRunning() || skeletonId >= scene.skeletons().size()) return false;
     SkeletonData& skel = scene.skeletons()[skeletonId];
@@ -114,10 +117,12 @@ bool ActiveRagdollBridge::stepAndApplyPose(
     cmd.forwardSpeedMps   = vTgt;
     cmd.lateralSpeedMps   = vyTgt;
     cmd.yawRateRadSec     = wzTgt;
+    cmd.sprint            = sprint;
     cmd.jumpPressed       = jumpPressed;
     cmd.slidePressed      = slidePressed;
+    cmd.crouchHeld        = crouchHeld;
     cmd.allowKo           = true;
-    cmd.enableParkour     = true;
+    cmd.enableParkour     = enableParkour;
     cmd.useZeroRootPolicy = useZeroRootPolicy;
     if (optLookDirWorld != nullptr && glm::length(*optLookDirWorld) > 1e-4f) {
         cmd.enableLookAt = true;
@@ -177,7 +182,10 @@ bool ActiveRagdollBridge::stepHeadless(
     bool useZeroRootPolicy,
     const cybr::motion::WeaponCommand* optWeaponCmd,
     bool slidePressed,
-    f32 rigLegScale)
+    f32 rigLegScale,
+    bool crouchHeld,
+    bool sprint,
+    bool enableParkour)
 {
     if (!m_session.isRunning()) return false;
 
@@ -187,10 +195,12 @@ bool ActiveRagdollBridge::stepHeadless(
     cmd.forwardSpeedMps   = vTgt;
     cmd.lateralSpeedMps   = vyTgt;
     cmd.yawRateRadSec     = wzTgt;
+    cmd.sprint            = sprint;
     cmd.jumpPressed       = jumpPressed;
     cmd.slidePressed      = slidePressed;
+    cmd.crouchHeld        = crouchHeld;
     cmd.allowKo           = true;
-    cmd.enableParkour     = true;
+    cmd.enableParkour     = enableParkour;
     cmd.useZeroRootPolicy = useZeroRootPolicy;
     if (optLookDirWorld != nullptr && glm::length(*optLookDirWorld) > 1e-4f) {
         cmd.enableLookAt = true;

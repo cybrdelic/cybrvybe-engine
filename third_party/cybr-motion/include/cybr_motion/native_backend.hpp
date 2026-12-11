@@ -30,13 +30,15 @@ public:
     void resetPose(const glm::vec3& posYUp, float yawRad);
     void queueImpulse(int32_t bodyIdx, const glm::vec3& forceYUp, bool isKoHit, float durationSec = 0.16f);
 
-    // Advance fixed-50Hz (10 x 500Hz substeps) native MuJoCo simulation via dt accumulator and produce
-    // smooth slerped display-FPS pose snapshot.
+    // Advance fixed-50Hz native MuJoCo simulation via dt accumulator and produce
+    // smooth slerped display-FPS pose snapshot. When `raycast` is supplied, V7 PhysAnim performs
+    // live 360-degree arbitrary-mesh spatial queries directly against engine geometry!
     bool step(
         float dt,
         const MotionCommand& cmd,
         const TerrainSample& terrain,
-        BodyPoseSnapshot& outInterpolatedPose);
+        BodyPoseSnapshot& outInterpolatedPose,
+        const StaticRaycastFn* raycast = nullptr);
 
     const BodyPoseSnapshot& latestPose() const;
     const Telemetry& telemetry() const;

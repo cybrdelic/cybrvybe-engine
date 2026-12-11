@@ -174,6 +174,8 @@ struct Telemetry {
     int32_t     weaponShotsFired  = 0;
     bool        weaponDropped     = false;
     bool        isSliding         = false;
+    bool        isAirborne        = false;
+    int32_t     bhopChain         = 0;
     std::string parkourMode;
     std::string phaseLabel        = "IDLE";
 };
@@ -210,8 +212,10 @@ struct MotionCommand {
     float         forwardSpeedMps = 0.0f;  // signed: positive = forward walk/sprint, negative = backpedal
     float         lateralSpeedMps = 0.0f;  // signed: positive = strafe left (+X in Y-up / +Y in MuJoCo)
     float         yawRateRadSec   = 0.0f;
+    bool          sprint          = false; // explicit sprint intent (triggers V7 bounding 2-tread stair running!)
     bool          jumpPressed     = false;
     bool          slidePressed    = false;
+    bool          crouchHeld      = false; // hold Left Ctrl / C for continuous downhill slope power-slide & land-into-slide
     bool          allowKo           = true;
     bool          enableParkour     = true;  // autonomous raycast hurdle / speed vault / ledge mantle / gap leap
     bool          useZeroRootPolicy = false; // Phase 2: strict CC0 1.0 neural RL locomotion (0.0 N / 0.0 Nm pelvis forces!)

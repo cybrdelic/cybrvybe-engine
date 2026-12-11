@@ -82,6 +82,7 @@ private:
     bool m_spaceDown = false;
     bool m_ctrlDown = false;
     bool m_xDown = false;
+    bool m_bDown = false;
 };
 
 } // namespace aether

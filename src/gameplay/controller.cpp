@@ -294,6 +294,8 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                     ci.slidePressed      = keyPressedOnce(GLFW_KEY_LEFT_CONTROL, m_ctrlDown)
                                         || keyPressedOnce(GLFW_KEY_C, m_cDown)
                                         || keyPressedOnce(GLFW_KEY_X, m_xDown);
+                    ci.crouchHeld        = (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS)
+                                        || (glfwGetKey(window, GLFW_KEY_C) == GLFW_PRESS);
                     ci.wavePressed       = keyPressedOnce(GLFW_KEY_E, m_eDown);
                     ci.toggleFirstPerson = keyPressedOnce(GLFW_KEY_V, m_vDown);
                     ci.shovePressed      = keyPressedOnce(GLFW_KEY_J, m_jDown);
@@ -301,6 +303,7 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
                     ci.toggleRagdoll     = keyPressedOnce(GLFW_KEY_T, m_tDown);
                     ci.toggleZeroRoot    = keyPressedOnce(GLFW_KEY_Z, m_zDown);
                     ci.toggleStrafeLock  = keyPressedOnce(GLFW_KEY_Q, m_qDown);
+                    ci.toggleParkour     = keyPressedOnce(GLFW_KEY_B, m_bDown);
                 }
                 character.step(scene, physics, cam, ci, dt);
             } else {

@@ -29,6 +29,7 @@ endif()
 add_library(cybr_motion STATIC
     src/retargeter.cpp
     src/ipc_client.cpp
+    src/physanim_v7.cpp
     src/native_backend.cpp
     src/session.cpp
 )

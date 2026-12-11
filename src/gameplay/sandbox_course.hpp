@@ -81,8 +81,12 @@ struct SandboxCourseConfig {
     f32  camStopDeg           = 52.0f;
 
     // Optional data-driven Mega-Gauntlet arrays (when non-empty, drive unlimited back-to-back obstacles!)
-    std::vector<f32> jumpTriggersX;      // X positions to fire athletic jump
+    std::vector<f32> jumpTriggersX;      // X positions to fire athletic jump / Slide-Jump!
     std::vector<f32> slideTriggersX;     // X positions to fire high-speed low-duck portal clearance
+    std::vector<f32> crouchZonesFlat;    // Flat pairs [x0, x1, ...] holding crouchHeld (downhill slope power-slide!)
+    std::vector<f32> shoveTriggersX;     // X positions to trigger live physical shove catch-step!
+    f32              koTriggerX          = 9999.0f; // Optional X position for Euphoria KO -> Floor-Push Get-Up climax
+    f32              bhopAutoStartX      = 9999.0f; // Optional X position after which B-Hop chain jumps auto-fire on landing
     std::vector<f32> zWaypointsFlat;     // Flat pairs [x0, z0, x1, z1, ...] piecewise-linear lane spline
     std::vector<f32> easeZonesFlat;      // Flat triples [x0, x1, scale, ...] speed easing zones
     std::vector<f32> camZonesFlat;       // Flat triples [x0, x1, yawDeg, ...] camera framing zones
@@ -104,10 +108,14 @@ struct SandboxParkourState {
     bool gauntletMode         = false;
     u32  nextJumpIdx          = 0;
     u32  nextSlideIdx         = 0;
+    u32  nextShoveIdx         = 0;
+    bool koTriggered          = false;
+    bool prevCrouchZone       = false;
     u32  totalJumpTargets     = 0;
     u32  totalSlideTargets    = 0;
     u32  jumpsTriggered       = 0;
     u32  slidesTriggered      = 0;
+    i32  maxBhopChain         = 0;
     f32  goalFinishX          = 40.0f;
     bool skipCircle           = false;
 
@@ -297,6 +305,10 @@ inline bool loadSandboxCourseConfig(const std::string& explicitPath, SandboxCour
     getF("camStopDeg",           cfg.camStopDeg);
     getArr("jumpTriggersX",      cfg.jumpTriggersX);
     getArr("slideTriggersX",     cfg.slideTriggersX);
+    getArr("crouchZones",        cfg.crouchZonesFlat);
+    getArr("shoveTriggersX",     cfg.shoveTriggersX);
+    getF("koTriggerX",           cfg.koTriggerX);
+    getF("bhopAutoStartX",       cfg.bhopAutoStartX);
     getArr("zWaypoints",         cfg.zWaypointsFlat);
     getArr("easeZones",          cfg.easeZonesFlat);
     getArr("camZones",           cfg.camZonesFlat);
@@ -461,18 +473,61 @@ inline void stepSandboxCourse(
         }
 
         const bool readyAct = telNow.parkourMode.empty() && !telNow.isKo && !telNow.isGetup;
+
+        // V7 Downhill Slope Power-Slide crouch zones (hold crouchHeld across the 16-deg chute!)
+        bool inCrouchZone = false;
+        for (std::size_t ci = 0; ci + 1 < cfg.crouchZonesFlat.size(); ci += 2) {
+            if (px >= cfg.crouchZonesFlat[ci] && px <= cfg.crouchZonesFlat[ci + 1]) {
+                inCrouchZone = true;
+                break;
+            }
+        }
+        if (inCrouchZone) {
+            inp.crouchHeld = true;
+            if (!sbState.prevCrouchZone) inp.slidePressed = true;
+        }
+        sbState.prevCrouchZone = inCrouchZone;
+
+        // V7 Live physical shove catch-step triggers!
+        while (sbState.nextShoveIdx < cfg.shoveTriggersX.size() && px > cfg.shoveTriggersX[sbState.nextShoveIdx] + 1.5f) {
+            ++sbState.nextShoveIdx;
+        }
+        if (sbState.nextShoveIdx < cfg.shoveTriggersX.size() && px >= cfg.shoveTriggersX[sbState.nextShoveIdx] && readyAct) {
+            inp.shovePressed = true;
+            AETHER_INFO("SandboxParkour", "f=%u (t=%.2fs) x=%.2f: Triggered LIVE SHOVE CATCH-STEP!", f, t, px);
+            ++sbState.nextShoveIdx;
+        }
+
+        // V7 Optional Fortnite/Apex Bunny-Hop Auto-Chain after Slide-Jump!
+        if (px >= cfg.bhopAutoStartX && px < cfg.stopHardX - 1.5f && !telNow.isKo && !telNow.isGetup && !inCrouchZone) {
+            if (!telNow.isAirborne && !telNow.isSliding && telNow.speed > 2.5f) {
+                inp.jumpPressed = true;
+            }
+        }
+
+        // V7 Optional Euphoria KO -> Floor-Push Get-Up Climax!
+        if (!sbState.koTriggered && px >= cfg.koTriggerX && !telNow.isKo && !telNow.isGetup) {
+            inp.knockdownPressed = true;
+            sbState.koTriggered = true;
+            sbState.phase = 4;
+            sbState.stopStartFrame = f;
+            AETHER_INFO("SandboxParkour", "f=%u (t=%.2fs) x=%.2f: Triggered EUPHORIA KO RAGDOLL -> FLOOR-PUSH GET-UP!", f, t, px);
+        }
+
         if (sbState.gauntletMode) {
-            // Skip any missed past triggers cleanly and fire each upcoming jump / low-duck portal!
+            // Skip any missed past triggers cleanly and fire each upcoming jump / Slide-Jump / low-duck portal!
             while (sbState.nextJumpIdx < cfg.jumpTriggersX.size() && px > cfg.jumpTriggersX[sbState.nextJumpIdx] + 1.85f) {
                 ++sbState.nextJumpIdx;
             }
-            if (sbState.nextJumpIdx < cfg.jumpTriggersX.size() && px >= cfg.jumpTriggersX[sbState.nextJumpIdx] && readyAct) {
+            const bool canJumpHere = readyAct || telNow.isSliding; // allow Fortnite/Apex Slide-Jump cancel out of a slope slide!
+            if (sbState.nextJumpIdx < cfg.jumpTriggersX.size() && px >= cfg.jumpTriggersX[sbState.nextJumpIdx] && canJumpHere) {
                 inp.jumpPressed = true;
+                inp.crouchHeld  = false;
                 ++sbState.jumpsTriggered;
                 if (sbState.jumpsTriggered == 1) { sbState.hurdleJumped = true; sbState.hurdleFrame = f; }
                 if (sbState.jumpsTriggered == 2) { sbState.vaultJumped  = true; sbState.vaultFrame  = f; }
-                AETHER_INFO("SandboxParkour", "f=%u (t=%.2fs) x=%.2f y=%.2f: Triggered GAUNTLET JUMP #%u/%u!",
-                            f, t, px, charCtrl.position.y, sbState.nextJumpIdx + 1, sbState.totalJumpTargets);
+                AETHER_INFO("SandboxParkour", "f=%u (t=%.2fs) x=%.2f y=%.2f: Triggered GAUNTLET JUMP #%u/%u (sliding=%d)!",
+                            f, t, px, charCtrl.position.y, sbState.nextJumpIdx + 1, sbState.totalJumpTargets, telNow.isSliding ? 1 : 0);
                 ++sbState.nextJumpIdx;
             }
             while (sbState.nextSlideIdx < cfg.slideTriggersX.size() && px > cfg.slideTriggersX[sbState.nextSlideIdx] + 1.65f) {
@@ -535,6 +590,7 @@ inline void recordSandboxCourseMetrics(SandboxParkourState& st, const PlayableCh
     st.maxSpeed     = std::max(st.maxSpeed, tel.speed);
     st.maxX         = std::max(st.maxX, px);
     st.maxFractures = std::max(st.maxFractures, tel.fractureCount);
+    st.maxBhopChain = std::max(st.maxBhopChain, tel.bhopChain);
     if (tel.isKo) ++st.koFrames;
     if (tel.balanceIntegrity < 0.70f) ++st.lowBalFrames;
 
@@ -560,9 +616,9 @@ inline void printSandboxCourseScorecard(const SandboxParkourState& st, u32 frame
     AETHER_INFO("CourseScorecard", "  SANDBOX COURSE SCORECARD [%s] | %u frames (%.2fs sim) in %.1f ms (%.0f sim FPS, %.1fx realtime)",
                 pass ? "PASS" : "CHECK", frames, simSec, wallMs, simFps, rtFactor);
     if (st.gauntletMode) {
-        AETHER_INFO("CourseScorecard", "  GAUNTLET: Jumps=%u/%u | Portals=%u/%u | MaxX=%.2fm (Goal=%.1fm) | MaxSpd=%.2f m/s",
+        AETHER_INFO("CourseScorecard", "  GAUNTLET: Jumps=%u/%u | Portals=%u/%u | MaxX=%.2fm (Goal=%.1fm) | MaxSpd=%.2f m/s | MaxBHop=x%d",
                     st.jumpsTriggered, st.totalJumpTargets, st.slidesTriggered, st.totalSlideTargets,
-                    st.maxX, st.goalFinishX, st.maxSpeed);
+                    st.maxX, st.goalFinishX, st.maxSpeed, st.maxBhopChain);
     } else {
         AETHER_INFO("CourseScorecard", "  Circle 360: %.1f deg (done f=%u) | MaxX=%.2fm | MaxSpd=%.2f m/s",
                     glm::degrees(st.circleAngleAcc), st.circleDoneFrame, st.maxX, st.maxSpeed);

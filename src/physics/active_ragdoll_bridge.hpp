@@ -48,9 +48,12 @@ public:
         bool& outFirstPose,
         const glm::vec3* optLookDirWorld = nullptr,
         f32 vyTgt = 0.0f,
-        bool useZeroRootPolicy = true,
+        bool useZeroRootPolicy = false,
         const cybr::motion::WeaponCommand* optWeaponCmd = nullptr,
-        bool slidePressed = false);
+        bool slidePressed = false,
+        bool crouchHeld = false,
+        bool sprint = false,
+        bool enableParkour = true);
 
     // Zero-skeleton / zero-LBS physics-only step for ultra-fast --headless-physics course validation
     bool stepHeadless(
@@ -65,11 +68,15 @@ public:
         f32& outYawRad,
         const glm::vec3* optLookDirWorld = nullptr,
         f32 vyTgt = 0.0f,
-        bool useZeroRootPolicy = true,
+        bool useZeroRootPolicy = false,
         const cybr::motion::WeaponCommand* optWeaponCmd = nullptr,
         bool slidePressed = false,
-        f32 rigLegScale = 1.051f);
+        f32 rigLegScale = 1.051f,
+        bool crouchHeld = false,
+        bool sprint = false,
+        bool enableParkour = true);
 
+    f32 lastFloorY() const { return m_session.latestBodyPose().floorY; }
     const ActiveRagdollTelemetry& telemetry() const { return m_session.telemetry(); }
     cybr::motion::MotionSession& session() { return m_session; }
 

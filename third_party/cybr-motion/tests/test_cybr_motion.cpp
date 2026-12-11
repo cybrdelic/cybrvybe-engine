@@ -375,11 +375,185 @@ static void testNativeCppParityAndRobustness() {
     session.shutdown();
 }
 
+static void testV7PhysAnimGameplaySuite() {
+    MotionSession session;
+    auto skel = buildTestAPoseSkeleton();
+    session.bindSkeleton("v7_rig", skel);
+    WorkerLaunchConfig cfg{};
+    cfg.backendMode = BackendMode::NativeCpp;
+    REQUIRE(session.start(glm::vec3(0.0f), 0.0f, cfg), ("V7 start failed: " + session.lastError()).c_str());
+
+    RetargetedPose out{};
+
+    // 1. V7 16-deg Downhill Slope Power-Slide + Slide-Jump + 3x Bunny-Hop Chain!
+    // World: elevated flat deck (z < 2.0m, y = 2.0m) -> 16-deg downhill slope along +Z (z: 2.0 -> 8.97m, y: 2.0 -> 0.0m) -> flat runway (z >= 8.97m, y = 0.0m)
+    const float slopeTan = std::tan(glm::radians(16.0f));
+    const float rampEndZ = 2.0f + 2.0f / slopeTan;
+    const glm::vec3 nSlopeYUp = glm::normalize(glm::vec3(0.0f, 1.0f, slopeTan));
+    StaticRaycastFn slopeWorld = [=](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> RayHit {
+        RayHit h{};
+        if (dir.y < -0.5f) {
+            float ySurf = 0.0f;
+            glm::vec3 nSurf(0.0f, 1.0f, 0.0f);
+            if (origin.z <= 2.0f) {
+                ySurf = 2.0f;
+            } else if (origin.z < rampEndZ) {
+                ySurf = 2.0f - (origin.z - 2.0f) * slopeTan;
+                nSurf = nSlopeYUp;
+            }
+            if (origin.y >= ySurf - 0.1f) {
+                float d = (origin.y - ySurf) / (-dir.y);
+                if (d >= 0.0f && d <= maxDist) {
+                    h.hit = true; h.distance = d;
+                    h.point = glm::vec3(origin.x, ySurf, origin.z);
+                    h.normal = nSurf;
+                }
+            }
+        }
+        return h;
+    };
+
+    session.resetPose(glm::vec3(0.0f, 2.0f, -1.5f), 0.0f);
+    MotionCommand cmd{};
+    cmd.forwardSpeedMps = 3.85f;
+    cmd.sprint = true;
+    float maxSlopeSlideSpd = 0.0f;
+    bool didSlideJump = false;
+    int maxBhopChain = 0;
+    for (int f = 0; f < 320; ++f) {
+        const float curZ = session.latestBodyPose().pos[0].z;
+        cmd.crouchHeld   = (!didSlideJump && curZ >= 2.2f && curZ < rampEndZ - 0.3f);
+        cmd.slidePressed = (!didSlideJump && curZ >= 2.2f && curZ < 2.6f);
+        cmd.jumpPressed  = false;
+        if (!didSlideJump && curZ >= rampEndZ - 0.6f && session.telemetry().isSliding) {
+            cmd.jumpPressed = true;
+            cmd.crouchHeld  = false;
+            didSlideJump    = true;
+        } else if (didSlideJump && !session.telemetry().isAirborne && session.telemetry().speed > 2.5f) {
+            cmd.jumpPressed = true; // Chain Bunny-Hops right on landing!
+        } else if (didSlideJump && session.telemetry().isAirborne && session.latestBodyPose().pos[0].y < 1.15f) {
+            cmd.jumpPressed = true; // Pre-landing jump buffer!
+        }
+        REQUIRE(session.update(0.02f, cmd, slopeWorld, out), "V7 slope/bhop step failed");
+        if (session.telemetry().isSliding) maxSlopeSlideSpd = std::max(maxSlopeSlideSpd, session.telemetry().speed);
+        maxBhopChain = std::max(maxBhopChain, session.telemetry().bhopChain);
+    }
+    REQUIRE(maxSlopeSlideSpd > 5.2f, "V7 16-deg downhill slope slide must gravity-accelerate past 5.2 m/s");
+    REQUIRE(didSlideJump && maxBhopChain >= 3, "V7 Slide-Jump + Bunny-Hop chain must reach >= 3x");
+    REQUIRE(session.telemetry().fractureCount == 0 && !session.telemetry().isKo, "Slope slide + B-Hop must stay upright");
+
+    // 2. V7 Bounding 2-Tread Stair Running (6 steps, 17cm rise x 34cm run -> 1.02m deck)
+    StaticRaycastFn stairWorld = [](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> RayHit {
+        RayHit h{};
+        if (dir.y < -0.5f) {
+            float ySurf = 0.0f;
+            if (origin.z >= 2.0f && origin.z < 2.0f + 6.0f * 0.34f) {
+                int stepIdx = std::clamp(static_cast<int>((origin.z - 2.0f) / 0.34f), 0, 5);
+                ySurf = static_cast<float>(stepIdx + 1) * 0.17f;
+            } else if (origin.z >= 2.0f + 6.0f * 0.34f) {
+                ySurf = 6.0f * 0.17f;
+            }
+            if (origin.y >= ySurf - 0.1f) {
+                float d = (origin.y - ySurf) / (-dir.y);
+                if (d >= 0.0f && d <= maxDist) {
+                    h.hit = true; h.distance = d;
+                    h.point = glm::vec3(origin.x, ySurf, origin.z);
+                    h.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+                }
+            }
+        }
+        return h;
+    };
+    session.resetPose(glm::vec3(0.0f, 0.0f, 0.0f), 0.0f);
+    MotionCommand stCmd{};
+    stCmd.forwardSpeedMps = 3.85f;
+    stCmd.sprint = true;
+    float maxDeckY = 0.0f;
+    for (int f = 0; f < 130; ++f) {
+        REQUIRE(session.update(0.02f, stCmd, stairWorld, out), "V7 stair run step failed");
+        maxDeckY = std::max(maxDeckY, out.pelvisWorld.y);
+    }
+    REQUIRE(maxDeckY > 1.75f, "V7 Bounding Stair Run must climb 1.02m staircase onto elevated deck");
+    REQUIRE(session.telemetry().fractureCount == 0 && !session.telemetry().isKo, "V7 Stair Run must have 0 fractures & 0 KO");
+
+    // 3. V7 Solid Wall Block (0 penetration) + Head-On Sprint Trip (`enableParkour=false`) -> 0.0000N Ragdoll -> Floor-Push Get-Up!
+    // Wall box at z in [3.0, 3.6], y in [0.0, 0.85]
+    StaticRaycastFn wallWorld = [](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> RayHit {
+        RayHit h{};
+        float bestD = maxDist + 1.0f;
+        if (dir.y < -0.05f && origin.y >= 0.0f) {
+            float d = origin.y / (-dir.y);
+            if (d >= 0.0f && d < bestD) {
+                bestD = d; h.hit = true; h.distance = d;
+                h.point = origin + dir * d; h.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+            }
+        }
+        // AABB slab intersect for solid block x in [-2, 2], y in [0, 0.85], z in [3.0, 3.6]
+        glm::vec3 bMin(-2.0f, 0.0f, 3.0f), bMax(2.0f, 0.85f, 3.6f);
+        float tMin = 0.0f, tMax = bestD;
+        glm::vec3 hitN(0.0f, 1.0f, 0.0f);
+        bool ok = true;
+        for (int ax = 0; ax < 3; ++ax) {
+            if (std::abs(dir[ax]) < 1e-6f) {
+                if (origin[ax] < bMin[ax] || origin[ax] > bMax[ax]) { ok = false; break; }
+            } else {
+                float t1 = (bMin[ax] - origin[ax]) / dir[ax];
+                float t2 = (bMax[ax] - origin[ax]) / dir[ax];
+                float sgn = -1.0f;
+                if (t1 > t2) { std::swap(t1, t2); sgn = +1.0f; }
+                if (t1 > tMin) {
+                    tMin = t1;
+                    hitN = glm::vec3(0.0f); hitN[ax] = sgn;
+                }
+                tMax = std::min(tMax, t2);
+                if (tMin > tMax) { ok = false; break; }
+            }
+        }
+        if (ok && tMin > 1e-4f && tMin < bestD) {
+            h.hit = true; h.distance = tMin; h.point = origin + dir * tMin; h.normal = hitN;
+        }
+        return h;
+    };
+
+    // 3a: Slow walk into wall -> blocked cleanly before z=2.76m, ZERO NaN!
+    session.resetPose(glm::vec3(0.0f, 0.0f, 1.5f), 0.0f);
+    MotionCommand blkCmd{};
+    blkCmd.forwardSpeedMps = 1.2f;
+    blkCmd.enableParkour = false;
+    for (int f = 0; f < 90; ++f) {
+        REQUIRE(session.update(0.02f, blkCmd, wallWorld, out), "V7 wall block step failed");
+        REQUIRE(std::isfinite(out.pelvisWorld.z), "Wall block must remain finite");
+    }
+    REQUIRE(session.latestBodyPose().pos[0].z < 2.82f, "V7 capsule sweep-and-slide must prevent slow wall penetration");
+
+    // 3b: High-speed head-on sprint into box with parkour=false -> Euphoria 0.0000N Ragdoll -> Automatic Floor-Push Get-Up!
+    session.resetPose(glm::vec3(0.0f, 0.0f, 0.0f), 0.0f);
+    MotionCommand crashCmd{};
+    crashCmd.forwardSpeedMps = 3.85f;
+    crashCmd.sprint = true;
+    crashCmd.enableParkour = false;
+    bool hitRagdoll = false, hitGetup = false, finishedGetup = false;
+    for (int f = 0; f < 320; ++f) {
+        if (hitRagdoll) { crashCmd.forwardSpeedMps = 0.0f; crashCmd.sprint = false; }
+        REQUIRE(session.update(0.02f, crashCmd, wallWorld, out), "V7 trip crash step failed");
+        if (session.telemetry().isKo) hitRagdoll = true;
+        if (session.telemetry().isGetup) hitGetup = true;
+        if (session.telemetry().getupDone) finishedGetup = true;
+    }
+    REQUIRE(hitRagdoll && hitGetup && finishedGetup, "V7 head-on trip must trigger 0.0N ragdoll -> floor-push get-up -> recovery");
+    REQUIRE(out.pelvisWorld.y > 0.72f, "Post-getup pelvis must return cleanly to standing height");
+
+    std::printf("[PASS] testV7PhysAnimGameplaySuite (slopeSlide=%.2f m/s, bhopChain=x%d, stairDeckY=%.2f m, wallBlock=OK, ragdoll->getup=OK)\n",
+                maxSlopeSlideSpd, maxBhopChain, maxDeckY);
+    session.shutdown();
+}
+
 int main() {
     testAbiAndAxes();
     testTwoBoneFootLockIK();
     testScaledSkeletonAndRetargeterFixes();
     testNativeCppParityAndRobustness();
+    testV7PhysAnimGameplaySuite();
     const auto nativeRes = runFullBackendSuite(BackendMode::NativeCpp, "NativeCpp (Zero-Python MuJoCo 3.3.7)");
     const auto ipcRes    = runFullBackendSuite(BackendMode::PythonIpc, "PythonIpc (Win32 Shm Worker)");
     std::printf(

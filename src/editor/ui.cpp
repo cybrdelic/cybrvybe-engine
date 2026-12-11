@@ -134,14 +134,17 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         }
         if (controller.character.isRagdollRunning()) {
             ImGui::Checkbox("Phase 2 Zero-Root RL (0N/0Nm) [Z]", &controller.character.useZeroRootPolicy);
+            ImGui::Checkbox("Parkour Auto-Vault/Slide [B]", &controller.character.enableParkour);
             ImGui::Checkbox("Combat Strafe-Lock [Q]", &controller.character.strafeLock);
             const auto tel = controller.character.ragdollTelemetry();
             ImGui::TextDisabled("%s | %.2f ms/step",
-                controller.character.isNativeMotionCpp() ? "NativeCpp 0-Python (MuJoCo 3.3.7)" : "Python IPC",
+                controller.character.isNativeMotionCpp()
+                    ? (controller.character.useZeroRootPolicy ? "Phase 2 Zero-Root RL (MuJoCo 3.3.7)" : "V7 AAA PhysAnim + 7-DOF IK (MuJoCo 3.3.7)")
+                    : "Python IPC",
                 controller.character.motionLastStepMs());
             ImGui::TextColored(ImVec4(0.45f, 0.96f, 0.72f, 1.0f), "State: %s", tel.phaseLabel.c_str());
-            ImGui::Text("Bal: %3.0f%% | Mus: %2.0f%% | GRF: %3.0fN | Frac: %d",
-                        tel.balanceIntegrity * 100.0f, tel.muscleTorqueShare * 100.0f, tel.totalGrfN, tel.fractureCount);
+            ImGui::Text("Spd: %.1fm/s | B-Hop: x%d | GRF: %3.0fN | Frac: %d",
+                        tel.speed, tel.bhopChain, tel.totalGrfN, tel.fractureCount);
             const f32 thirdW = (fullW - ImGui::GetStyle().ItemSpacing.x * 2.0f) / 3.0f;
             if (ImGui::Button("Shove [J]", ImVec2(thirdW, 24.0f))) {
                 controller.character.triggerShove(0.0f);

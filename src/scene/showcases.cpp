@@ -1493,19 +1493,27 @@ void Scene::buildMotionSandbox() {
     // #13 Molten-Amber Overhead Portal #3 (x = 92.8m, bottom = 1.34m)
     placeOverheadPortal("G13_Portal3", 92.8f, 0.0f);
 
-    // #14 Final 10-degree Amber Up-Ramp (x = 97.0 -> 102.2m) -> Elevated Emerald Victory Deck (102.2 -> 107.0m, y = 0.92m) -> 0.92m Ballistic Drop!
-    u32 rampMesh2 = makeWedgeRampMesh("G14_RampUp2", 5.2f, 0.92f, 3.4f);
-    placeStatic(rampMesh2, orangeMat, {97.0f, 0.0f, 0.0f});
-    placeBoxBottom("G14_RailN",     darkMat,        { 99.6f, 0.0f, -1.82f}, {5.2f, 0.45f, 0.24f});
-    placeBoxBottom("G14_RailS",     darkMat,        { 99.6f, 0.0f,  1.82f}, {5.2f, 0.45f, 0.24f});
-    placeBoxBottom("G14_LedN",      orangeGlowMat,  { 99.6f, 0.45f,-1.82f}, {5.1f, 0.05f, 0.08f}, false);
-    placeBoxBottom("G14_LedS",      orangeGlowMat,  { 99.6f, 0.45f, 1.82f}, {5.1f, 0.05f, 0.08f}, false);
-    placeBoxBottom("G14_VicDeck",   limeMat,        {104.6f, 0.0f,  0.0f},  {4.8f, 0.92f, 4.2f});
-    placeBoxBottom("G14_DropLip2",  hazardMat,      {106.90f, 0.92f, 0.0f}, {0.22f, 0.015f, 4.20f});
-    placeBoxBottom("G14_DeckLedN",  emeraldGlowMat, {104.6f, 0.92f,-2.08f}, {4.7f, 0.04f, 0.06f}, false);
-    placeBoxBottom("G14_DeckLedS",  emeraldGlowMat, {104.6f, 0.92f, 2.08f}, {4.7f, 0.04f, 0.06f}, false);
+    // #14 Final 11-deg Amber Up-Ramp (x = 95.8 -> 103.2m) -> Elevated 1.45m Emerald Launch Deck (103.2 -> 106.6m) ->
+    //     16.0-deg Glowing Cyan Downhill Power-Slide Chute (106.6 -> 111.65m, y: 1.45 -> 0.0m) -> Final Hurdle Slide-Jump!
+    u32 rampMesh2 = makeWedgeRampMesh("G14_RampUp2", 7.4f, 1.45f, 3.4f);
+    placeStatic(rampMesh2, orangeMat, {95.8f, 0.0f, 0.0f});
+    placeBoxBottom("G14_RailN",     darkMat,        { 99.5f, 0.0f, -1.82f}, {7.4f, 0.48f, 0.24f});
+    placeBoxBottom("G14_RailS",     darkMat,        { 99.5f, 0.0f,  1.82f}, {7.4f, 0.48f, 0.24f});
+    placeBoxBottom("G14_LedN",      orangeGlowMat,  { 99.5f, 0.48f,-1.82f}, {7.3f, 0.05f, 0.08f}, false);
+    placeBoxBottom("G14_LedS",      orangeGlowMat,  { 99.5f, 0.48f, 1.82f}, {7.3f, 0.05f, 0.08f}, false);
+    placeBoxBottom("G14_VicDeck",   limeMat,        {104.9f, 0.0f,  0.0f},  {3.4f, 1.45f, 4.2f});
+    placeBoxBottom("G14_SlideLip",  hazardMat,      {106.50f, 1.45f, 0.0f}, {0.22f, 0.015f, 4.20f});
+    placeBoxBottom("G14_DeckLedN",  emeraldGlowMat, {104.9f, 1.45f,-2.08f}, {3.3f, 0.04f, 0.06f}, false);
+    placeBoxBottom("G14_DeckLedS",  emeraldGlowMat, {104.9f, 1.45f, 2.08f}, {3.3f, 0.04f, 0.06f}, false);
+    // Exact 16.02-deg Downhill Power-Slide Ramp (`atan(1.45 / 5.05) = 16.02 deg`): climbs in -X so rotating 180 deg around Y descends along +X!
+    u32 slideChuteMesh = makeWedgeRampMesh("G14_DownhillSlideChute", 5.05f, 1.45f, 3.8f);
+    placeStatic(slideChuteMesh, cyanMat, {111.65f, 0.0f, 0.0f}, {0.0f, 180.0f, 0.0f});
+    placeBoxBottom("G14_ChuteRailN", darkMat,       {109.12f, 0.0f, -2.02f}, {5.05f, 0.42f, 0.24f});
+    placeBoxBottom("G14_ChuteRailS", darkMat,       {109.12f, 0.0f,  2.02f}, {5.05f, 0.42f, 0.24f});
+    placeBoxBottom("G14_ChuteLedN",  cyanBeaconMat, {109.12f, 0.42f,-2.02f}, {4.95f, 0.06f, 0.08f}, false);
+    placeBoxBottom("G14_ChuteLedS",  cyanBeaconMat, {109.12f, 0.42f, 2.02f}, {4.95f, 0.06f, 0.08f}, false);
 
-    // #15 Final Cyan Sprint Hurdle #4 (x = 114.6m, h = 0.48m — crisp runway after 0.92m Victory Drop!) + Finish Arch (x = 120.2m)!
+    // #15 Final Cyan Sprint Hurdle #4 (x = 114.6m, h = 0.48m — primed for Slide-Jump launch right off the 16-deg chute!) + Finish Arch (x = 120.2m)!
     placeHurdle("G15_FinalHurdle4", 114.6f, 0.48f);
     placeBoxBottom("FinishZone",    limeMat,        {118.9f, 0.0f,  0.0f},  {8.4f, 0.008f, 4.4f});
     placeBoxBottom("FinishLedN",    emeraldGlowMat, {118.9f, 0.0f, -2.22f}, {8.4f, 0.015f, 0.07f}, false);

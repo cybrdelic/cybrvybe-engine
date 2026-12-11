@@ -1,0 +1,212 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mujoco model="cybr_humanoid_gauntlet_solid_colliders_cpu">
+  <compiler angle="radian" inertiafromgeom="false" autolimits="true" />
+  <option timestep="0.005" iterations="6" ls_iterations="4" solver="Newton" integrator="implicitfast" tolerance="1e-4" />
+  <default>
+    <joint limited="true" armature="0.028" solimplimit="0.98 0.995 0.002" solreflimit="0.02 1" />
+    <geom margin="0.001" condim="3" />
+    <default class="col_body">
+      <geom contype="1" conaffinity="2" friction="0.28 0.01 0.001" />
+    </default>
+    <default class="col_limb">
+      <geom contype="1" conaffinity="2" friction="0.28 0.01 0.001" />
+    </default>
+    <default class="col_foot">
+      <geom contype="1" conaffinity="2" friction="1.15 0.03 0.002" solref="0.015 1.0" />
+    </default>
+    <default class="col_hand">
+      <geom contype="1" conaffinity="2" friction="0.45 0.01 0.001" solref="0.015 1.0" />
+    </default>
+  </default>
+  <worldbody>
+    <geom name="floor" type="plane" size="120 120 0.1" contype="2" conaffinity="1" friction="1.15 0.03 0.002" />
+    <body name="pelvis" pos="0.0 0.0 0.9474999999999999">
+      <inertial pos="0.0003 0.0 0.0203" mass="11.4000" diaginertia="0.12510 0.06138 0.09652" />
+      <freejoint name="root" />
+      <geom name="col_pelvis" type="capsule" fromto="0 -0.095 0.015 0 0.095 0.015" size="0.088" class="col_body" />
+      <body name="lumbar" pos="-0.027 0.0 0.04">
+        <inertial pos="-0.0045 -0.0001 0.0775" mass="7.4000" diaginertia="0.01650 0.01514 0.00916" />
+        <joint name="lumbar_ext" type="hinge" axis="0 1 0" range="-0.55 0.95" damping="37.50" stiffness="22.0" />
+        <joint name="lumbar_bend" type="hinge" axis="1 0 0" range="-0.45 0.45" damping="37.50" stiffness="18.0" />
+        <joint name="lumbar_rot" type="hinge" axis="0 0 1" range="-0.55 0.55" damping="13.50" stiffness="15.0" />
+        <geom name="col_lumbar" type="capsule" fromto="0.02 0 0.02 0.02 0 0.12" size="0.085" class="col_body" />
+        <body name="thorax" pos="-0.001 0.0 0.147">
+          <inertial pos="0.0327 0.0 0.1565" mass="19.6000" diaginertia="0.43965 0.27847 0.32001" />
+          <joint name="thorax_ext" type="hinge" axis="0 1 0" range="-0.35 0.55" damping="31.50" stiffness="24.0" />
+          <joint name="thorax_bend" type="hinge" axis="1 0 0" range="-0.3 0.3" damping="31.50" stiffness="20.0" />
+          <joint name="thorax_rot" type="hinge" axis="0 0 1" range="-0.45 0.45" damping="13.50" stiffness="16.0" />
+          <geom name="col_thorax_low" type="capsule" fromto="0.025 -0.04 0.08 0.025 0.04 0.08" size="0.105" class="col_body" />
+          <geom name="col_thorax_hi" type="capsule" fromto="0.02 -0.09 0.24 0.02 0.09 0.24" size="0.095" class="col_body" />
+          <body name="neck" pos="0.006 0.0 0.316">
+            <inertial pos="0.0289 -0.0001 0.055" mass="1.3000" diaginertia="0.00171 0.00287 0.00201" />
+            <joint name="neck_pitch" type="hinge" axis="0 1 0" range="-0.6 0.65" damping="6.20" stiffness="6.0" />
+            <joint name="neck_roll" type="hinge" axis="1 0 0" range="-0.45 0.45" damping="6.20" stiffness="5.0" />
+            <joint name="neck_yaw" type="hinge" axis="0 0 1" range="-0.85 0.85" damping="6.20" stiffness="4.0" />
+            <geom name="col_neck" type="capsule" fromto="0.01 0 0.01 0.02 0 0.09" size="0.048" class="col_body" />
+            <body name="head" pos="0.022 0.0 0.107">
+              <inertial pos="0.0085 -0.0001 0.0779" mass="4.8000" diaginertia="0.03095 0.03757 0.02450" />
+              <joint name="head_pitch" type="hinge" axis="0 1 0" range="-0.45 0.45" damping="6.20" stiffness="4.0" />
+              <joint name="head_yaw" type="hinge" axis="0 0 1" range="-0.45 0.45" damping="6.00" stiffness="3.0" />
+              <geom name="col_head" type="sphere" pos="0.005 0 0.10" size="0.098" class="col_body" />
+            </body>
+          </body>
+          <body name="l_upper_arm" pos="0.028 0.195 0.278">
+            <inertial pos="0.0 0.0221 -0.149" mass="2.0500" diaginertia="0.02249 0.02159 0.00175" />
+            <joint name="shoulder_flex_l" type="hinge" axis="0 1 0" range="-2.8 1.05" damping="12.20" stiffness="2.0" />
+            <joint name="shoulder_abd_l" type="hinge" axis="1 0 0" range="-0.65 2.75" damping="12.20" stiffness="2.0" />
+            <joint name="shoulder_rot_l" type="hinge" axis="0 0 1" range="-1.25 1.35" damping="5.40" stiffness="1.5" />
+            <geom name="col_uarm_l" type="capsule" fromto="0 0.012 -0.02 0 0.032 -0.30" size="0.042" class="col_limb" />
+            <body name="l_forearm" pos="0.0 0.037 -0.326">
+              <inertial pos="-0.0037 0.0116 -0.1165" mass="1.2500" diaginertia="0.00925 0.00884 0.00093" />
+              <joint name="elbow_flex_l" type="hinge" axis="0 1 0" range="-2.55 0.04" damping="7.30" stiffness="1.2" />
+              <joint name="pronation_l" type="hinge" axis="0 0 1" range="-1.35 1.35" damping="3.00" stiffness="0.8" />
+              <geom name="col_farm_l" type="capsule" fromto="0 0.005 -0.02 0.005 0.015 -0.25" size="0.034" class="col_limb" />
+              <body name="l_hand" pos="0.005 0.016 -0.266">
+                <inertial pos="0.0049 0.0117 -0.0906" mass="0.4500" diaginertia="0.00199 0.00152 0.00066" />
+                <joint name="wrist_flex_l" type="hinge" axis="1 0 0" range="-1.2 1.2" damping="2.90" stiffness="1.0" />
+                <joint name="wrist_dev_l" type="hinge" axis="0 1 0" range="-0.55 0.65" damping="2.90" stiffness="1.0" />
+                <geom name="col_hand_l" type="box" pos="0 0 -0.075" size="0.038 0.018 0.075" class="col_hand" />
+              </body>
+            </body>
+          </body>
+          <body name="r_upper_arm" pos="0.028 -0.195 0.278">
+            <inertial pos="0.0 -0.0221 -0.149" mass="2.0500" diaginertia="0.02249 0.02159 0.00175" />
+            <joint name="shoulder_flex_r" type="hinge" axis="0 1 0" range="-2.8 1.05" damping="12.20" stiffness="2.0" />
+            <joint name="shoulder_abd_r" type="hinge" axis="-1 0 0" range="-0.65 2.75" damping="12.20" stiffness="2.0" />
+            <joint name="shoulder_rot_r" type="hinge" axis="0 0 -1" range="-1.25 1.35" damping="5.40" stiffness="1.5" />
+            <geom name="col_uarm_r" type="capsule" fromto="0 -0.012 -0.02 0 -0.032 -0.30" size="0.042" class="col_limb" />
+            <body name="r_forearm" pos="0.0 -0.037 -0.326">
+              <inertial pos="-0.0037 -0.0116 -0.1165" mass="1.2500" diaginertia="0.00925 0.00884 0.00093" />
+              <joint name="elbow_flex_r" type="hinge" axis="0 1 0" range="-2.55 0.04" damping="7.30" stiffness="1.2" />
+              <joint name="pronation_r" type="hinge" axis="0 0 -1" range="-1.35 1.35" damping="3.00" stiffness="0.8" />
+              <geom name="col_farm_r" type="capsule" fromto="0 -0.005 -0.02 0.005 -0.015 -0.25" size="0.034" class="col_limb" />
+              <body name="r_hand" pos="0.005 -0.016 -0.266">
+                <inertial pos="0.0049 -0.0117 -0.0906" mass="0.4500" diaginertia="0.00199 0.00152 0.00066" />
+                <joint name="wrist_flex_r" type="hinge" axis="-1 0 0" range="-1.2 1.2" damping="2.90" stiffness="1.0" />
+                <joint name="wrist_dev_r" type="hinge" axis="0 1 0" range="-0.55 0.65" damping="2.90" stiffness="1.0" />
+                <geom name="col_hand_r" type="box" pos="0 0 -0.075" size="0.038 0.018 0.075" class="col_hand" />
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="l_thigh" pos="0.0 0.095 -0.003">
+        <inertial pos="-0.0015 0.0111 -0.2003" mass="7.6500" diaginertia="0.14911 0.14552 0.00865" />
+        <joint name="hip_flex_l" type="hinge" axis="0 1 0" range="-2.15 0.55" damping="15.50" stiffness="3.0" />
+        <joint name="hip_abd_l" type="hinge" axis="1 0 0" range="-0.45 0.95" damping="14.50" stiffness="3.0" />
+        <joint name="hip_rot_l" type="hinge" axis="0 0 1" range="-0.7 0.7" damping="9.50" stiffness="2.0" />
+        <geom name="col_thigh_l" type="capsule" fromto="0 0.008 -0.04 0 0.00 -0.41" size="0.062" class="col_limb" />
+        <body name="l_shin" pos="0.0 0.0 -0.439">
+          <inertial pos="0.0096 0.0057 -0.213" mass="3.4500" diaginertia="0.06641 0.06607 0.00330" />
+          <joint name="knee_flex_l" type="hinge" axis="0 1 0" range="-0.03 2.4" damping="14.50" stiffness="1.5" />
+          <geom name="col_shin_l" type="capsule" fromto="0 0 -0.03 0 0 -0.41" size="0.045" class="col_limb" />
+          <body name="l_foot" pos="-0.006 0.001 -0.431">
+            <inertial pos="0.04 0.0068 -0.0275" mass="0.9500" diaginertia="0.00120 0.00439 0.00433" />
+            <joint name="ankle_flex_l" type="hinge" axis="0 1 0" range="-0.85 0.95" damping="8.50" stiffness="2.0" />
+            <joint name="ankle_inv_l" type="hinge" axis="1 0 0" range="-0.45 0.45" damping="6.50" stiffness="2.0" />
+            <geom name="col_heel_l" type="box" pos="-0.026 0.004 -0.056" size="0.042 0.036 0.016" class="col_foot" />
+            <geom name="col_midfoot_l" type="box" pos="0.068 0.002 -0.056" size="0.065 0.042 0.016" class="col_foot" />
+            <body name="l_toes" pos="0.141 0.002 -0.054">
+              <inertial pos="0.0139 0.0045 -0.0029" mass="0.1750" diaginertia="0.00015 0.00011 0.00019" />
+              <joint name="toe_flex_l" type="hinge" axis="0 1 0" range="-0.95 0.65" damping="2.80" stiffness="1.8" />
+              <geom name="col_toes_l" type="box" pos="0.025 0 -0.006" size="0.028 0.042 0.012" class="col_foot" />
+            </body>
+          </body>
+        </body>
+      </body>
+      <body name="r_thigh" pos="0.0 -0.095 -0.003">
+        <inertial pos="-0.0015 -0.0111 -0.2003" mass="7.6500" diaginertia="0.14911 0.14552 0.00865" />
+        <joint name="hip_flex_r" type="hinge" axis="0 1 0" range="-2.15 0.55" damping="15.50" stiffness="3.0" />
+        <joint name="hip_abd_r" type="hinge" axis="-1 0 0" range="-0.45 0.95" damping="14.50" stiffness="3.0" />
+        <joint name="hip_rot_r" type="hinge" axis="0 0 -1" range="-0.7 0.7" damping="9.50" stiffness="2.0" />
+        <geom name="col_thigh_r" type="capsule" fromto="0 -0.008 -0.04 0 0.00 -0.41" size="0.062" class="col_limb" />
+        <body name="r_shin" pos="0.0 0.0 -0.439">
+          <inertial pos="0.0096 -0.0057 -0.213" mass="3.4500" diaginertia="0.06641 0.06607 0.00330" />
+          <joint name="knee_flex_r" type="hinge" axis="0 1 0" range="-0.03 2.4" damping="14.50" stiffness="1.5" />
+          <geom name="col_shin_r" type="capsule" fromto="0 0 -0.03 0 0 -0.41" size="0.045" class="col_limb" />
+          <body name="r_foot" pos="-0.006 -0.001 -0.431">
+            <inertial pos="0.04 -0.0068 -0.0275" mass="0.9500" diaginertia="0.00120 0.00439 0.00433" />
+            <joint name="ankle_flex_r" type="hinge" axis="0 1 0" range="-0.85 0.95" damping="8.50" stiffness="2.0" />
+            <joint name="ankle_inv_r" type="hinge" axis="-1 0 0" range="-0.45 0.45" damping="6.50" stiffness="2.0" />
+            <geom name="col_heel_r" type="box" pos="-0.026 -0.004 -0.056" size="0.042 0.036 0.016" class="col_foot" />
+            <geom name="col_midfoot_r" type="box" pos="0.068 -0.002 -0.056" size="0.065 0.042 0.016" class="col_foot" />
+            <body name="r_toes" pos="0.141 -0.002 -0.054">
+              <inertial pos="0.0139 -0.0045 -0.0029" mass="0.1750" diaginertia="0.00015 0.00011 0.00019" />
+              <joint name="toe_flex_r" type="hinge" axis="0 1 0" range="-0.95 0.65" damping="2.80" stiffness="1.8" />
+              <geom name="col_toes_r" type="box" pos="0.025 0 -0.006" size="0.028 0.042 0.012" class="col_foot" />
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+    <geom name="obs_duck_beam" type="box" pos="99.000 0.000 1.480" size="0.150 1.200 0.140" contype="2" conaffinity="1" friction="0.4 0.01 0.001" /><geom name="obs_vault_box" type="box" pos="99.000 0.000 0.290" size="0.220 1.000 0.290" contype="2" conaffinity="1" friction="0.9 0.02 0.001" /><geom name="obs_slide_bar" type="box" pos="5.500 0.000 1.240" size="0.150 1.200 0.140" contype="2" conaffinity="1" friction="0.4 0.01 0.001" /></worldbody>
+  <contact>
+    <exclude body1="pelvis" body2="lumbar" />
+    <exclude body1="lumbar" body2="thorax" />
+    <exclude body1="pelvis" body2="thorax" />
+    <exclude body1="thorax" body2="neck" />
+    <exclude body1="neck" body2="head" />
+    <exclude body1="thorax" body2="head" />
+    <exclude body1="thorax" body2="l_upper_arm" />
+    <exclude body1="thorax" body2="r_upper_arm" />
+    <exclude body1="neck" body2="l_upper_arm" />
+    <exclude body1="neck" body2="r_upper_arm" />
+    <exclude body1="l_upper_arm" body2="l_forearm" />
+    <exclude body1="l_forearm" body2="l_hand" />
+    <exclude body1="r_upper_arm" body2="r_forearm" />
+    <exclude body1="r_forearm" body2="r_hand" />
+    <exclude body1="pelvis" body2="l_thigh" />
+    <exclude body1="pelvis" body2="r_thigh" />
+    <exclude body1="lumbar" body2="l_thigh" />
+    <exclude body1="lumbar" body2="r_thigh" />
+    <exclude body1="l_thigh" body2="l_shin" />
+    <exclude body1="l_shin" body2="l_foot" />
+    <exclude body1="l_foot" body2="l_toes" />
+    <exclude body1="l_shin" body2="l_toes" />
+    <exclude body1="r_thigh" body2="r_shin" />
+    <exclude body1="r_shin" body2="r_foot" />
+    <exclude body1="r_foot" body2="r_toes" />
+    <exclude body1="r_shin" body2="r_toes" />
+  </contact>
+  <actuator>
+    <position name="act_lumbar_ext" joint="lumbar_ext" kp="420.00" kv="0.0" ctrllimited="true" ctrlrange="-0.5500 0.9500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_lumbar_bend" joint="lumbar_bend" kp="420.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.4500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_lumbar_rot" joint="lumbar_rot" kp="160.00" kv="0.0" ctrllimited="true" ctrlrange="-0.5500 0.5500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_thorax_ext" joint="thorax_ext" kp="360.00" kv="0.0" ctrllimited="true" ctrlrange="-0.3500 0.5500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_thorax_bend" joint="thorax_bend" kp="360.00" kv="0.0" ctrllimited="true" ctrlrange="-0.3000 0.3000" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_thorax_rot" joint="thorax_rot" kp="160.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.4500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_neck_pitch" joint="neck_pitch" kp="55.00" kv="0.0" ctrllimited="true" ctrlrange="-0.6000 0.6500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_neck_roll" joint="neck_roll" kp="55.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.4500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_neck_yaw" joint="neck_yaw" kp="55.00" kv="0.0" ctrllimited="true" ctrlrange="-0.8500 0.8500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_head_pitch" joint="head_pitch" kp="55.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.4500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_head_yaw" joint="head_yaw" kp="55.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.4500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_shoulder_flex_l" joint="shoulder_flex_l" kp="130.00" kv="0.0" ctrllimited="true" ctrlrange="-2.8000 1.0500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_shoulder_abd_l" joint="shoulder_abd_l" kp="130.00" kv="0.0" ctrllimited="true" ctrlrange="-0.6500 2.7500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_shoulder_rot_l" joint="shoulder_rot_l" kp="65.00" kv="0.0" ctrllimited="true" ctrlrange="-1.2500 1.3500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_elbow_flex_l" joint="elbow_flex_l" kp="90.00" kv="0.0" ctrllimited="true" ctrlrange="-2.5500 0.0400" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_pronation_l" joint="pronation_l" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-1.3500 1.3500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_wrist_flex_l" joint="wrist_flex_l" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-1.2000 1.2000" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_wrist_dev_l" joint="wrist_dev_l" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-0.5500 0.6500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_shoulder_flex_r" joint="shoulder_flex_r" kp="130.00" kv="0.0" ctrllimited="true" ctrlrange="-2.8000 1.0500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_shoulder_abd_r" joint="shoulder_abd_r" kp="130.00" kv="0.0" ctrllimited="true" ctrlrange="-0.6500 2.7500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_shoulder_rot_r" joint="shoulder_rot_r" kp="65.00" kv="0.0" ctrllimited="true" ctrlrange="-1.2500 1.3500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_elbow_flex_r" joint="elbow_flex_r" kp="90.00" kv="0.0" ctrllimited="true" ctrlrange="-2.5500 0.0400" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_pronation_r" joint="pronation_r" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-1.3500 1.3500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_wrist_flex_r" joint="wrist_flex_r" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-1.2000 1.2000" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_wrist_dev_r" joint="wrist_dev_r" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-0.5500 0.6500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_hip_flex_l" joint="hip_flex_l" kp="400.00" kv="0.0" ctrllimited="true" ctrlrange="-2.1500 0.5500" forcelimited="true" forcerange="-240.00 240.00" />
+    <position name="act_hip_abd_l" joint="hip_abd_l" kp="320.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.9500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_hip_rot_l" joint="hip_rot_l" kp="185.00" kv="0.0" ctrllimited="true" ctrlrange="-0.7000 0.7000" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_knee_flex_l" joint="knee_flex_l" kp="380.00" kv="0.0" ctrllimited="true" ctrlrange="-0.0300 2.4000" forcelimited="true" forcerange="-240.00 240.00" />
+    <position name="act_ankle_flex_l" joint="ankle_flex_l" kp="260.00" kv="0.0" ctrllimited="true" ctrlrange="-0.8500 0.9500" forcelimited="true" forcerange="-240.00 240.00" />
+    <position name="act_ankle_inv_l" joint="ankle_inv_l" kp="140.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.4500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_toe_flex_l" joint="toe_flex_l" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-0.9500 0.6500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_hip_flex_r" joint="hip_flex_r" kp="400.00" kv="0.0" ctrllimited="true" ctrlrange="-2.1500 0.5500" forcelimited="true" forcerange="-240.00 240.00" />
+    <position name="act_hip_abd_r" joint="hip_abd_r" kp="320.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.9500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_hip_rot_r" joint="hip_rot_r" kp="185.00" kv="0.0" ctrllimited="true" ctrlrange="-0.7000 0.7000" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_knee_flex_r" joint="knee_flex_r" kp="380.00" kv="0.0" ctrllimited="true" ctrlrange="-0.0300 2.4000" forcelimited="true" forcerange="-240.00 240.00" />
+    <position name="act_ankle_flex_r" joint="ankle_flex_r" kp="260.00" kv="0.0" ctrllimited="true" ctrlrange="-0.8500 0.9500" forcelimited="true" forcerange="-240.00 240.00" />
+    <position name="act_ankle_inv_r" joint="ankle_inv_r" kp="140.00" kv="0.0" ctrllimited="true" ctrlrange="-0.4500 0.4500" forcelimited="true" forcerange="-100.00 100.00" />
+    <position name="act_toe_flex_r" joint="toe_flex_r" kp="30.00" kv="0.0" ctrllimited="true" ctrlrange="-0.9500 0.6500" forcelimited="true" forcerange="-100.00 100.00" />
+  </actuator>
+</mujoco>

@@ -46,6 +46,8 @@ void PlayableCharacterController::reset() {
     m_cmdWzTgt = 0.0f;
     m_cmdJump = false;
     m_cmdSlide = false;
+    m_cmdCrouchHeld = false;
+    m_cmdSprint = false;
     m_hasPendingStep = false;
     m_hasLookDir = false;
     m_cmdLookDir = glm::vec3(0.0f, 0.0f, 1.0f);
@@ -75,6 +77,8 @@ void PlayableCharacterController::attachToSkeleton(Scene& scene, u32 skelId, glm
     m_cmdWzTgt = 0.0f;
     m_cmdJump = false;
     m_cmdSlide = false;
+    m_cmdCrouchHeld = false;
+    m_cmdSprint = false;
     m_hasPendingStep = false;
     m_hasLookDir = false;
     active = true;
@@ -150,6 +154,8 @@ bool PlayableCharacterController::startHeadlessPhysics(Scene& scene, glm::vec3 s
     m_cmdWzTgt = 0.0f;
     m_cmdJump = false;
     m_cmdSlide = false;
+    m_cmdCrouchHeld = false;
+    m_cmdSprint = false;
     m_hasPendingStep = false;
     m_hasLookDir = false;
 
@@ -224,8 +230,13 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
     if (input.toggleZeroRoot) {
         useZeroRootPolicy = !useZeroRootPolicy;
         AETHER_INFO("Character", "Switched cybr::motion controller -> %s",
-                    useZeroRootPolicy ? "Phase 2 V2.6b Zero-Root RL (0.0 N / 0.0 Nm)"
-                                      : "Phase 1 Sober VCR Full-Gravity VMC");
+                    useZeroRootPolicy ? "Phase 2 Zero-Root RL (0.0 N / 0.0 Nm)"
+                                      : "V7 AAA PhysAnim (200Hz + 7-DOF IK + Euphoria Ragdoll)");
+    }
+
+    if (input.toggleParkour) {
+        enableParkour = !enableParkour;
+        AETHER_INFO("Character", "Parkour Auto-Vault/Mantle Assist %s", enableParkour ? "ENABLED" : "DISABLED (Trip Ragdoll Active)");
     }
 
     if (input.toggleRagdoll) {
@@ -312,21 +323,22 @@ void PlayableCharacterController::step(Scene& scene, const PhysicsWorld& physics
                 f32 maxSpd = input.sprint ? sprintSpd : walkSpd;
                 vTgt = maxSpd * moveMag * align;
             } else {
-                // Phase 1 Sober VCR Full-Gravity VMC: crisp LIPM turn-in-place on true >62 deg reversals,
-                // silky constant-speed banked curve sprints for circle runs & sweeping turns!
-                f32 turnLim = (absYaw > 1.08f) ? 1.65f : 2.15f;
-                wzTgt = std::clamp(yawErr * 2.6f, -turnLim, turnLim);
+                // V7 AAA PhysAnim: razor-sharp, 1-frame responsive 360-deg steering & banked curve sprints!
+                f32 turnLim = (absYaw > 1.25f) ? 2.60f : 2.85f;
+                wzTgt = std::clamp(yawErr * 3.8f, -turnLim, turnLim);
                 f32 maxSpd = input.sprint ? sprintSpd : walkSpd;
-                f32 align = (absYaw > 1.08f) ? 0.0f : std::pow(std::max(0.0f, std::cos(absYaw)), 1.05f);
+                f32 align = (absYaw > 1.35f) ? 0.0f : std::max(0.25f, std::cos(absYaw));
                 vTgt = maxSpd * moveMag * align;
             }
         }
 
-        m_cmdVTgt    = vTgt;
-        m_cmdVyTgt   = vyTgt;
-        m_cmdWzTgt   = wzTgt;
-        m_cmdLookDir = camLookDir;
-        m_hasLookDir = true;
+        m_cmdVTgt       = vTgt;
+        m_cmdVyTgt      = vyTgt;
+        m_cmdWzTgt      = wzTgt;
+        m_cmdLookDir    = camLookDir;
+        m_hasLookDir    = true;
+        m_cmdCrouchHeld = input.crouchHeld;
+        m_cmdSprint     = input.sprint;
         if (input.jumpPressed)  m_cmdJump  = true;
         if (input.slidePressed) m_cmdSlide = true;
         m_hasPendingStep = true;
@@ -411,12 +423,16 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
     f32 wzTgt = m_hasPendingStep ? m_cmdWzTgt : 0.0f;
     bool jmp  = m_hasPendingStep && m_cmdJump;
     bool sld  = m_hasPendingStep && m_cmdSlide;
+    bool crh  = m_hasPendingStep && m_cmdCrouchHeld;
+    bool spr  = m_hasPendingStep && m_cmdSprint;
     bool updateCam = m_hasPendingStep;
     const auto prevTel = m_ragdoll->telemetry();
     const glm::vec3* lookPtr = (m_hasPendingStep && m_hasLookDir && !prevTel.isKo && !prevTel.isGetup)
                                    ? &m_cmdLookDir : nullptr;
-    m_cmdJump  = false;
-    m_cmdSlide = false;
+    m_cmdJump       = false;
+    m_cmdSlide      = false;
+    m_cmdCrouchHeld = false;
+    m_cmdSprint     = false;
     m_hasPendingStep = false;
 
     glm::vec3 pelvPos = position + glm::vec3(0.0f, 0.95f, 0.0f);
@@ -427,12 +443,12 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
               scene, physics,
               vTgt, wzTgt, jmp, safeDt,
               pelvPos, headPos, yawOut,
-              lookPtr, vyTgt, useZeroRootPolicy, nullptr, sld)
+              lookPtr, vyTgt, useZeroRootPolicy, nullptr, sld, 1.051f, crh, spr, enableParkour)
         : m_ragdoll->stepAndApplyPose(
               scene, skeletonId, physics,
               vTgt, wzTgt, jmp, safeDt,
               pelvPos, headPos, yawOut, m_firstPose,
-              lookPtr, vyTgt, useZeroRootPolicy, nullptr, sld);
+              lookPtr, vyTgt, useZeroRootPolicy, nullptr, sld, crh, spr, enableParkour);
     if (!ok) {
         useActiveRagdoll = false;
         if (!headlessPhysics) scene.skeletons()[skeletonId].externalPoseMode = false;
@@ -441,13 +457,14 @@ void PlayableCharacterController::postPhysicsUpdate(Scene& scene, const PhysicsW
 
     const auto& tel = m_ragdoll->telemetry();
     glm::vec3 prevPos = position;
-    position = glm::vec3(pelvPos.x, std::max(0.0f, pelvPos.y - 0.94f), pelvPos.z);
-    // Keep ground floor reference cleanly synced even on lowered terrains like Jungle Ruins
-    if (pelvPos.y < 0.0f) position.y = pelvPos.y - 0.94f;
+    const f32 floorRefY = m_ragdoll->lastFloorY();
+    const bool lowRootState = tel.isSliding || tel.isKo || tel.isGetup;
+    const f32 nextY = lowRootState ? floorRefY : std::max(floorRefY, pelvPos.y - 0.94f);
+    position = glm::vec3(pelvPos.x, nextY, pelvPos.z);
     velocity = (position - prevPos) / safeDt;
     headWorldPos = headPos;
     charYawRad = yawOut;
-    grounded = (tel.totalGrfN > 40.0f);
+    grounded = !tel.isAirborne && (tel.totalGrfN > 40.0f);
 
     if (tel.speed > 2.05f)      animState = CharacterAnimState::Sprint;
     else if (tel.speed > 0.18f) animState = CharacterAnimState::Walk;
@@ -471,8 +488,11 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
     const auto tel = ragdollTelemetry();
     const bool downState = isRagdollRunning() && (tel.isKo || tel.isGetup);
     const bool isSliding = isRagdollRunning() && tel.isSliding;
-    if (isSliding) {
-        m_slideCamHold = 1.15f; // Hold low chase angle smoothly after slide so camera glides cleanly under overhead beams!
+    const bool isAirborne = isRagdollRunning() && tel.isAirborne;
+    if (isAirborne) {
+        m_slideCamHold = 0.0f; // Never stay pinned in low-slide framing on Slide-Jumps or rooftop drops!
+    } else if (isSliding) {
+        m_slideCamHold = 0.38f; // Brief ease after slide; 11-point ceiling probe handles overhead beams cleanly
     } else if (m_slideCamHold > 0.0f) {
         m_slideCamHold = std::max(0.0f, m_slideCamHold - safeDt);
     }
@@ -485,18 +505,18 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
     glm::vec3 velLead = (vxzLen > 0.25f && !downState)
         ? (velXZ / vxzLen) * std::min(vxzLen * 0.075f, 0.28f)
         : glm::vec3(0.0f);
-    f32 jumpVertBreath = (!downState && !lowSlideCam) ? std::clamp(velocity.y * 0.025f, -0.08f, 0.14f) : 0.0f;
+    f32 jumpVertBreath = (!downState && !lowSlideCam) ? std::clamp(velocity.y * 0.030f, -0.06f, 0.24f) : 0.0f;
     glm::vec3 targetAnchor = downState
         ? glm::vec3(headWorldPos.x, std::max(position.y + 0.62f, headWorldPos.y - 0.08f), headWorldPos.z)
         : (lowSlideCam
             ? glm::vec3(position.x + velLead.x * 0.5f, position.y + 0.66f, position.z + velLead.z * 0.5f)
-            : (position + velLead + glm::vec3(0.0f, 1.44f + jumpVertBreath, 0.0f)));
+            : (position + velLead + glm::vec3(0.0f, (isAirborne ? 1.56f : 1.44f) + jumpVertBreath, 0.0f)));
     if (!m_camAnchorInit) {
         m_camAnchorSmooth = targetAnchor;
         m_camAnchorInit = true;
     } else {
         f32 xzRate = downState ? 6.0f : (lowSlideCam ? 8.0f : 6.8f);
-        f32 yRate  = isSliding ? 10.5f : (lowSlideCam ? 6.0f : (downState ? 6.0f : 6.8f));
+        f32 yRate  = isAirborne ? 15.0f : (isSliding ? 10.5f : (lowSlideCam ? 6.0f : (downState ? 6.0f : 7.5f)));
         f32 aXZ = 1.0f - std::exp(-xzRate * safeDt);
         f32 aY  = 1.0f - std::exp(-yRate  * safeDt);
         m_camAnchorSmooth.x += (targetAnchor.x - m_camAnchorSmooth.x) * aXZ;
@@ -504,11 +524,11 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
         m_camAnchorSmooth.y += (targetAnchor.y - m_camAnchorSmooth.y) * aY;
     }
 
-    // Dynamic speed-reactive spring-arm pullback so explosive acceleration & sprint strides feel kinetic
-    f32 targetSprintZoom = (!firstPerson && !downState && tel.speed > 1.55f)
-        ? std::clamp((tel.speed - 1.55f) * 0.24f, 0.0f, 0.42f)
+    // Dynamic speed-reactive + airborne spring-arm pullback so explosive downhill slides & Slide-Jump B-Hops frame head-to-toe!
+    f32 targetSprintZoom = (!firstPerson && !downState)
+        ? (std::clamp((tel.speed - 1.55f) * 0.24f, 0.0f, 0.68f) + (isAirborne ? 0.38f : 0.0f))
         : 0.0f;
-    m_sprintZoomSmooth += (targetSprintZoom - m_sprintZoomSmooth) * (1.0f - std::exp(-4.0f * safeDt));
+    m_sprintZoomSmooth += (targetSprintZoom - m_sprintZoomSmooth) * (1.0f - std::exp(-5.5f * safeDt));
 
     if (firstPerson) {
         glm::vec3 eyePos = m_camAnchorSmooth + glm::vec3(0.0f, 0.10f, 0.0f) + camFlatFwd * 0.14f;
@@ -522,19 +542,19 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
         // the camera spring-arm so low beams/lintels ALWAYS trigger a smooth glide underneath with
         // ZERO black frames or beam clipping!
         f32 minCeilRel = 2.60f;
-        const f32 probeBaseY = position.y + 0.65f;
+        const f32 probeBaseY = position.y + 1.05f;
         for (int pi = 0; pi < 11; ++pi) {
             const f32 sOff = 0.80f - static_cast<f32>(pi) * 0.40f; // +0.80m .. -3.20m along camFlatFwd
             const glm::vec3 pp(position.x + camFlatFwd.x * sOff, probeBaseY, position.z + camFlatFwd.z * sOff);
-            PhysicsRayHit ch = physics.raycast(scene, pp, glm::vec3(0.0f, 1.0f, 0.0f), 1.95f, true);
+            PhysicsRayHit ch = physics.raycast(scene, pp, glm::vec3(0.0f, 1.0f, 0.0f), 1.55f, true);
             if (ch.hit) {
                 f32 ceilRel = (pp.y + ch.distance) - position.y;
-                if (ceilRel > 0.85f && ceilRel < minCeilRel) {
+                if (ceilRel > 1.18f && ceilRel < minCeilRel) {
                     minCeilRel = ceilRel;
                 }
             }
         }
-        const f32 ceilRate = (minCeilRel < m_overheadCeilSmooth) ? 22.0f : 2.2f;
+        const f32 ceilRate = (minCeilRel < m_overheadCeilSmooth) ? 22.0f : (isAirborne ? 14.0f : 8.5f);
         m_overheadCeilSmooth += (minCeilRel - m_overheadCeilSmooth) * (1.0f - std::exp(-ceilRate * safeDt));
         const f32 maxSafeCamY = position.y + std::max(0.84f, m_overheadCeilSmooth - 0.36f);
         if (headAnchor.y > maxSafeCamY) {
@@ -572,7 +592,7 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
                     PhysicsRayHit wallHit = physics.raycast(scene, rayStart, dVec / dLen, dLen, true);
                     if (wallHit.hit && wallHit.distance < dLen) {
                         const f32 frac = std::clamp((wallHit.distance - 0.34f) / dLen, 0.0f, 1.0f);
-                        targetDist = std::min(targetDist, std::max(0.55f, idealLen * frac));
+                        targetDist = std::min(targetDist, std::max(1.15f, idealLen * frac));
                     }
                 }
             }

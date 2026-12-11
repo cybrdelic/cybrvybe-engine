@@ -543,12 +543,13 @@ bool HumanoidRetargeter::retarget(
                     minBodyLocalY = std::min(minBodyLocalY, fkWorld[i][3].y);
                 }
             }
-            const float floorMinY = telemetry.isSliding ? 0.035f : 0.085f;
+            const float floorMinY = telemetry.isSliding ? 0.030f : 0.085f;
             if (minBodyLocalY < floorMinY) {
                 targetLiftY = floorMinY - minBodyLocalY;
             }
         }
-        targetLiftY = std::clamp(targetLiftY, -0.10f, 0.24f);
+        const float maxLiftY = telemetry.isSliding ? 0.07f : 0.24f;
+        targetLiftY = std::clamp(targetLiftY, -0.10f, maxLiftY);
         const float liftAlpha = (targetLiftY > m_groundLiftSmooth) ? expAlpha(0.019f) : expAlpha(0.060f);
         m_groundLiftSmooth += (targetLiftY - m_groundLiftSmooth) * liftAlpha;
         if (m_hipsIdx >= 0 && std::abs(m_groundLiftSmooth) > 1e-4f) {

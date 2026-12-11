@@ -1,0 +1,51 @@
+{
+  // CYBR MOTION V7 AAA Pure-C++20 120-Meter Mega-Gauntlet + Euphoria Ragdoll & Floor-Push Get-Up Climax
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "startX": -3.0,
+  "startY": 0.0,
+  "startZ": 0.0,
+  "startYawDeg": 90.0,
+  "idleHoldSec": 0.25,
+
+  "lanePdKp": 0.65,
+  "lanePdKd": 0.32,
+  "lanePdClamp": 0.55,
+  "portalMinSpeed": 2.0,
+
+  "jumpTriggersX": [111.35],
+  "slideTriggersX": [],
+  "crouchZones": [106.50, 111.40],
+  "shoveTriggersX": [39.5],
+  "bhopAutoStartX": 113.8,
+  "koTriggerX": 120.6,
+
+  "zWaypoints": [
+     0.0,  0.0,
+    20.5,  0.0,
+    24.8, -1.15,
+    30.8, +1.15,
+    36.8, -1.15,
+    41.2,  0.0,
+   125.0,  0.0
+  ],
+
+  "stopAfterSlideX": 124.0,
+  "stopHardX": 124.0,
+
+  "camInitYawDeg": 60.0,
+  "camInitPitchRad": -0.11,
+  "camSpringArmDist": 3.45,
+  "camDefaultDeg": 60.0,
+  "camZones": [
+     0.0,  21.5, 58.0,
+    21.5,  41.0, 68.0,
+    41.0,  58.5, 56.0,
+    58.5,  71.5, 78.0,
+    71.5,  83.0, 50.0,
+    83.0, 102.0, 58.0,
+   102.0, 117.0, 46.0,
+   117.0, 126.0, 48.0
+  ],
+  "camStopDeg": 42.0
+}

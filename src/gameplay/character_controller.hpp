@@ -26,13 +26,15 @@ struct CharacterInput {
     bool strafeLock = false;        // Hold/override: combat strafe-lock (A/D lateral strafe, S backpedal, face camera)
     bool jumpPressed = false;
     bool slidePressed = false;      // Left Ctrl / C / X: athletic tactical sprint-slide
+    bool crouchHeld = false;        // Hold Left Ctrl / C: continuous downhill slope power-slide & land-into-slide
     bool wavePressed = false;
     bool toggleFirstPerson = false; // V: toggle 3rd-person over-the-shoulder vs 1st-person view
-    bool shovePressed = false;      // J: physical shove stagger (195N Zero-Root / 620N Phase 1 VMC)
-    bool knockdownPressed = false;  // K: 940N knockdown tackle -> 0% ragdoll -> floor get-up -> walk-out
+    bool shovePressed = false;      // J: physical shove stagger (195N Zero-Root / 340N V7 PhysAnim)
+    bool knockdownPressed = false;  // K: 940N knockdown tackle -> 0% ragdoll -> floor-push get-up -> walk-out
     bool toggleRagdoll = false;     // T: toggle cybr::motion Active Ragdoll vs clip playback
-    bool toggleZeroRoot = false;    // Z: toggle Phase 2 Zero-Root RL (0N/0Nm) vs Phase 1 Full-Gravity VMC
+    bool toggleZeroRoot = false;    // Z: toggle Phase 2 Zero-Root RL (0N/0Nm) vs V7 AAA PhysAnim
     bool toggleStrafeLock = false;  // Q: toggle combat strafe-lock locomotion
+    bool toggleParkour = false;     // B: toggle autonomous parkour assist (disable to test high-speed trip ragdoll!)
     f32 lookDeltaYawDeg = 0.0f;
     f32 lookDeltaPitchDeg = 0.0f;
 };
@@ -43,9 +45,10 @@ public:
     bool headlessPhysics = false;    // Zero-skeleton / zero-Vulkan physics-only mode (--headless-physics)
     bool firstPerson = false;
     bool grounded = true;
-    bool useActiveRagdoll = true;    // cybr::motion pure-C++20 76-muscle Active Ragdoll enabled by default!
-    bool useZeroRootPolicy = false;  // Phase 1 Sober VCR Full-Gravity VMC default for crisp AAA motion ([Z] toggles Phase 2 Zero-Root RL)
-    bool strafeLock = false;        // Combat strafe-lock (A/D lateral strafe, S backpedal, face camera aim)
+    bool useActiveRagdoll = true;    // cybr::motion pure-C++20 V7 AAA PhysAnim + Euphoria Active Ragdoll enabled by default!
+    bool useZeroRootPolicy = false;  // Default: V7 AAA PhysAnim (200Hz + 7-DOF IK); [Z] toggles Phase 2 Zero-Root RL (0N/0Nm)
+    bool enableParkour = true;       // [B] toggles autonomous 360-deg speed-vault / mantle / portal slide assist
+    bool strafeLock = false;         // Combat strafe-lock (A/D lateral strafe, S backpedal, face camera aim)
     u32 skeletonId = 0;
 
     glm::vec3 position{0.0f};
@@ -112,6 +115,8 @@ private:
     f32 m_cmdWzTgt = 0.0f;
     bool m_cmdJump = false;
     bool m_cmdSlide = false;
+    bool m_cmdCrouchHeld = false;
+    bool m_cmdSprint = false;
     bool m_hasPendingStep = false;
     bool m_hasLookDir = false;
     glm::vec3 m_cmdLookDir{0.0f, 0.0f, 1.0f};

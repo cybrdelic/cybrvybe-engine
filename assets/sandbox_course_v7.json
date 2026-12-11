@@ -1,0 +1,56 @@
+{
+  // CYBR MOTION V7 AAA Pure-C++20 120-Meter Mega-Gauntlet Showcase Config
+  // Showcases: 1-Hand 6-DOF Speed Vaults, Baseball Portal Slides, Banked Slalom Sprint + Live Shove Catch-Step,
+  // 10-deg Ramp -> Elevated Skybridge -> 0.92m Drop, Bounding 2-Tread Stair Running UP/DOWN,
+  // 16.0-deg Gravity-Accelerated Downhill Slope Power-Slide -> Fortnite/Apex Slide-Jump OVER Final Hurdle -> Bunny-Hop Finish!
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "startX": -3.0,
+  "startY": 0.0,
+  "startZ": 0.0,
+  "startYawDeg": 90.0,
+  "idleHoldSec": 0.25,
+
+  "lanePdKp": 0.65,
+  "lanePdKd": 0.32,
+  "lanePdClamp": 0.55,
+  "portalMinSpeed": 2.0,
+
+  // Autonomous V7 raycast handles Hurdle #1, Portal #1, Speed Vault #1, Hurdles #2/#3, SkyPortal #2, Vault #2, Portal #3 automatically!
+  // Explicit Slide-Jump trigger right at the bottom of the 16-deg Downhill Power-Slide Chute (x = 111.4m) launches right over Hurdle #4 (x = 114.6m)!
+  "jumpTriggersX": [111.35],
+  "slideTriggersX": [],
+  "crouchZones": [106.50, 111.40],
+  "shoveTriggersX": [39.5],
+  "bhopAutoStartX": 113.8,
+
+  // Smooth S-curve slalom weaving around the 3 neon pylons at (24.8, +0.42), (30.8, -0.42), (36.8, +0.42)
+  "zWaypoints": [
+     0.0,  0.0,
+    20.5,  0.0,
+    24.8, -1.15,
+    30.8, +1.15,
+    36.8, -1.15,
+    41.2,  0.0,
+   125.0,  0.0
+  ],
+
+  "stopAfterSlideX": 122.0,
+  "stopHardX": 122.0,
+
+  "camInitYawDeg": 60.0,
+  "camInitPitchRad": -0.11,
+  "camSpringArmDist": 3.45,
+  "camDefaultDeg": 60.0,
+  "camZones": [
+     0.0,  21.5, 58.0,
+    21.5,  41.0, 68.0,
+    41.0,  58.5, 56.0,
+    58.5,  71.5, 78.0,
+    71.5,  83.0, 50.0,
+    83.0, 102.0, 58.0,
+   102.0, 117.0, 46.0,
+   117.0, 126.0, 54.0
+  ],
+  "camStopDeg": 52.0
+}
