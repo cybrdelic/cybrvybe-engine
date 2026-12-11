@@ -1,6 +1,7 @@
 #pragma once
 
 #include "motion_internal.hpp"
+#include "motion_matcher.hpp"
 
 #include <array>
 #include <filesystem>
@@ -213,6 +214,16 @@ private:
 
     SkillClipV7 m_duckClip{};
     SkillClipV7 m_slideClip{};
+
+    // Real C++20 Motion Matching engine (100STYLE CC-BY-4.0 + CMU + Novacheck 50Hz DB)
+    MotionMatcher m_mm;
+    bool          m_useMotionMatching = true;
+    bool          m_mmActivePrev      = false;
+    bool          m_hasPrevFootWorld  = false;
+    double        m_prevLfWorld[3]    = {0.0, 0.0, 0.0};
+    double        m_prevRfWorld[3]    = {0.0, 0.0, 0.0};
+    uint8_t       m_mmFootContact     = 3;
+    uint8_t       m_mmFlags           = 0;
 
     // Cached IDs & original model parameters
     std::array<int, kNumBodies> m_bodyIds19{};

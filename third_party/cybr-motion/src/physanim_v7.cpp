@@ -359,6 +359,12 @@ bool PhysAnimV7Controller::init(
         }
     }
 
+    // Load 50 Hz C++20 Motion Matching database (optional graceful fallback to blendspace + Novacheck if absent)
+    {
+        std::string mmErr;
+        m_mm.load(assetsDir / "motion_matching_db.bin", mmErr);
+    }
+
     // Cache 19 bodies
     for (int i = 0; i < kNumBodies; ++i) {
         m_bodyIds19[i] = m_mj->name2id(m_m, mjOBJ_BODY, kBodyNames[i]);
@@ -588,6 +594,11 @@ void PhysAnimV7Controller::reset(const glm::vec3& spawnPosYUp, float spawnYawRad
     m_prevRootVelXY[0] = m_rootVel[0]; m_prevRootVelXY[1] = m_rootVel[1];
     m_smoothAccXY[0] = 0.0; m_smoothAccXY[1] = 0.0;
     clearFootLocks();
+    m_mm.reset();
+    m_mmActivePrev     = false;
+    m_hasPrevFootWorld = false;
+    m_mmFootContact    = 3;
+    m_mmFlags          = 0;
 
     m_rootCoupled = -1;
     setCoupledMode(true);
@@ -2045,9 +2056,12 @@ bool PhysAnimV7Controller::stepTick(
         std::array<double, kNDof> qR{}, qdR{};
         double rzR = 0.92, pitR = 0.0, cad = 0.8, cadEff = 0.8;
         double wRunLoco = 0.0, runRollHip = 0.0;
+        bool   useMm = false;
+        double mmRoll = 0.0;
         std::string poseTag = "loco_core";
 
         if (onStUp || onStDn) {
+            m_mmActivePrev = false;
             const DirClip& clip = onStUp ? m_blend->dirStairUp : m_blend->dirStairDn;
             poseTag = std::string(onStUp ? "stair_up" : "stair_dn") + (stairRun ? "_run" : "");
             if (stairRun) {
@@ -2063,8 +2077,121 @@ bool PhysAnimV7Controller::stepTick(
                 pitR = onStUp ? 0.08 : 0.03;
                 phaseLabel = onStUp ? "V7 STAIR CLIMB IK" : "V7 STAIR DESCENT IK";
             }
-        } else {
+        } else if (m_useMotionMatching && m_mm.isLoaded()) {
+            // =========================================================================
+            // REAL C++20 MOTION MATCHING (100STYLE CC-BY-4.0 + CMU + Novacheck 50Hz DB)
+            // Drives Idle, Walk, Starts, Braking Stops, 45/90/180 Cuts, Curves, Strafes,
+            // Backpedaling & Sprints directly into 200 Hz MuJoCo PhysAnim!
+            // =========================================================================
             m_stairIk.active = false;
+            const double slopeLean = isSlope ? (-0.35 * thetaSlope) : 0.0;
+            const double cyY = std::cos(m_rootYaw);
+            const double syY = std::sin(m_rootYaw);
+
+            const double* lfW = m_d->xpos + 3 * m_lfb;
+            const double* rfW = m_d->xpos + 3 * m_rfb;
+            double lfVelW[3] = {0.0, 0.0, 0.0};
+            double rfVelW[3] = {0.0, 0.0, 0.0};
+            if (m_hasPrevFootWorld) {
+                for (int c = 0; c < 3; ++c) {
+                    lfVelW[c] = clampd((lfW[c] - m_prevLfWorld[c]) / kDt, -12.0, 12.0);
+                    rfVelW[c] = clampd((rfW[c] - m_prevRfWorld[c]) / kDt, -12.0, 12.0);
+                }
+            }
+
+            MotionMatchQuery mq{};
+            mq.curVFwd = vFwdAct;
+            mq.curVLat = vLatAct;
+            mq.curWz   = yawRate;
+            mq.desVFwd = vFwdCmd;
+            mq.desVLat = vLatCmd;
+            mq.desWz   = wzCmd;
+            mq.strafeFacingLock = hasWeapon || (m_adsBlend > 0.15)
+                               || (!sprint && std::abs(vLatCmd) > 0.45 && std::abs(vLatCmd) > 0.55 * std::abs(vFwdCmd));
+            mq.forceSearch = !m_mmActivePrev;
+
+            auto toLocalPos = [&](const double w[3], double out[3]) {
+                const double dx = w[0] - m_rootPos[0];
+                const double dy = w[1] - m_rootPos[1];
+                out[0] =  cyY * dx + syY * dy;
+                out[1] = -syY * dx + cyY * dy;
+                out[2] =  (w[2] - 0.072) - m_rootPos[2];
+            };
+            auto toLocalVel = [&](const double vw[3], double out[3]) {
+                out[0] =  cyY * vw[0] + syY * vw[1];
+                out[1] = -syY * vw[0] + cyY * vw[1];
+                out[2] =  vw[2];
+            };
+            toLocalPos(lfW, mq.lfPos);
+            toLocalPos(rfW, mq.rfPos);
+            toLocalVel(lfVelW, mq.lfVel);
+            toLocalVel(rfVelW, mq.rfVel);
+
+            const MotionMatchResult mmr = m_mm.step(mq);
+            if (mmr.valid && mmr.frame != nullptr) {
+                useMm          = true;
+                m_mmActivePrev = true;
+                const MotionMatchFrame& fr = *mmr.frame;
+                for (int j = 0; j < kNDof; ++j) {
+                    qR[j]  = clampd(static_cast<double>(fr.q[j]), m_jmin[j], m_jmax[j]);
+                    qdR[j] = clampd(static_cast<double>(fr.qd[j]), -16.0, 16.0);
+                }
+                rzR             = static_cast<double>(fr.rz);
+                pitR            = static_cast<double>(fr.pitch) + slopeLean + 0.35 * pitAcc;
+                mmRoll          = static_cast<double>(fr.roll);
+                m_mmFootContact = fr.footContact;
+                m_mmFlags       = fr.flags;
+                poseTag         = "mm_" + std::to_string(mmr.transitionId);
+
+                // Gentle clamped root-motion velocity coupling during hard braking stops & sharp cuts
+                // so planted feet hold the ground authentically while keeping crisp player responsiveness!
+                const double desSpdCmd = std::hypot(vFwdCmd, vLatCmd);
+                const bool   isHardStop = (spdAct > 1.15 && desSpdCmd < 0.25);
+                const bool   isSharpCut = (std::abs(wzCmd) > 1.25 && spdAct > 1.10);
+                if ((isHardStop || isSharpCut) && m_shoveStumbleT <= 0.0) {
+                    const double blendRm = isHardStop ? 0.28 : 0.18;
+                    const double mmVxW = fwd[0] * fr.vFwd + lat[0] * fr.vLat;
+                    const double mmVyW = fwd[1] * fr.vFwd + lat[1] * fr.vLat;
+                    m_rootVel[0] = (1.0 - blendRm) * m_rootVel[0] + blendRm * mmVxW;
+                    m_rootVel[1] = (1.0 - blendRm) * m_rootVel[1] + blendRm * mmVyW;
+                }
+
+                if (m_shoveStumbleT > 0.0) {
+                    const DirClip& sc = (m_shoveLatVel > 0.0) ? m_blend->dirStrafeL : m_blend->dirStrafeR;
+                    std::array<double, kNDof> qSt{}, qdSt{};
+                    double tRz, tPit, tCad;
+                    sampleBlendExtra(sc, m_phase, -1.0, qSt, qdSt, tRz, tPit, tCad);
+                    const double wSt = std::min(0.55, std::abs(m_shoveLatVel) * 0.42);
+                    for (int j = 0; j < kNDof; ++j) {
+                        qR[j]  = (1.0 - wSt) * qR[j]  + wSt * qSt[j];
+                        qdR[j] = (1.0 - wSt) * qdR[j] + wSt * qdSt[j];
+                    }
+                    phaseLabel = "MM SHOVE STUMBLE CATCH";
+                } else if (hasWeapon) {
+                    phaseLabel = (spdAct > 0.25) ? "MM TACTICAL COMBAT FOOTWORK" : "MM WEAPON ADS LOCK";
+                } else if (isHardStop) {
+                    phaseLabel = "MM BRAKING STOP";
+                } else if (isSharpCut || std::abs(fr.wz) > 1.35) {
+                    phaseLabel = "MM PLANT & CUT PIVOT";
+                } else if (spdAct > 2.75) {
+                    phaseLabel = "MM ATHLETIC SPRINT";
+                } else if (spdAct > 1.55) {
+                    phaseLabel = "MM AGILE RUN";
+                } else if (std::abs(vLatAct) > 0.45 && std::abs(vLatAct) > 0.55 * std::abs(vFwdAct)) {
+                    phaseLabel = (vLatAct > 0.0) ? "MM STRAFE L" : "MM STRAFE R";
+                } else if (vFwdAct < -0.25) {
+                    phaseLabel = "MM BACKPEDAL";
+                } else if (spdAct > 0.22) {
+                    phaseLabel = "MM NATURAL WALK";
+                } else {
+                    phaseLabel = "MM ALIVE IDLE";
+                }
+            }
+        }
+
+        if (!onStUp && !onStDn && !useMm) {
+            m_stairIk.active = false;
+            m_mmActivePrev   = false;
             if (!sprint && spdAct < 2.2 && std::abs(vLatAct) > 0.45 && std::abs(vLatAct) > 0.55 * std::abs(vFwdAct)) {
                 const bool goL = (vLatAct > 0.0);
                 poseTag = goL ? "strafe_l" : "strafe_r";
@@ -2170,8 +2297,8 @@ bool PhysAnimV7Controller::stepTick(
             rzR    -= clampd(0.16 * amp, 0.10, 0.24) * wLa;
         }
 
-        // Organic alive breathing & subtle weight-shift during Ready Idle (eliminates frozen mannequin stand!)
-        if (spdAct < 0.12 && !hasWeapon && !onStUp && !onStDn) {
+        // Organic alive breathing & subtle weight-shift during Ready Idle (fallback when Motion Matching is off)
+        if (!useMm && spdAct < 0.12 && !hasWeapon && !onStUp && !onStDn) {
             const double br   = std::sin(2.0 * kPi * 0.26 * m_simTime);
             const double sway = std::sin(2.0 * kPi * 0.13 * m_simTime + 0.6);
             qR[0]  += 0.014 * br;
@@ -2185,10 +2312,16 @@ bool PhysAnimV7Controller::stepTick(
             rzR    += 0.006 * br;
         }
 
-        // Fluid athletic spine preserving genuine mocap counter-rotation & dynamic shove reaction
-        qR[0] = clampd(qR[0] * 0.72 + 0.03 + 0.38 * std::max(0.0, pitAcc), -0.02, 0.28);
-        qR[3] = clampd(qR[3] * 0.72 + 0.02 + 0.28 * std::max(0.0, pitAcc), -0.02, 0.24);
-        qdR[0] *= 0.55; qdR[3] *= 0.55;
+        // Fluid athletic spine preserving genuine mocap counter-rotation, braking arch & dynamic shove reaction
+        if (useMm) {
+            qR[0] = clampd(qR[0] * 0.92 + 0.22 * pitAcc, -0.18, 0.34);
+            qR[3] = clampd(qR[3] * 0.92 + 0.16 * pitAcc, -0.16, 0.28);
+            qdR[0] *= 0.85; qdR[3] *= 0.85;
+        } else {
+            qR[0] = clampd(qR[0] * 0.72 + 0.03 + 0.38 * std::max(0.0, pitAcc), -0.02, 0.28);
+            qR[3] = clampd(qR[3] * 0.72 + 0.02 + 0.28 * std::max(0.0, pitAcc), -0.02, 0.24);
+            qdR[0] *= 0.55; qdR[3] *= 0.55;
+        }
         if (m_shoveStumbleT > 0.0) {
             const double wShv = clampd(m_shoveStumbleT / 0.65, 0.0, 1.0);
             const double sgn  = (m_shoveLatVel >= 0.0) ? 1.0 : -1.0;
@@ -2255,22 +2388,25 @@ bool PhysAnimV7Controller::stepTick(
         }
 
         std::array<double, kNDof> qIn{}, qdIn{};
-        inertialize(poseTag, qR, qdR, (onStUp || onStDn) ? 0.115 : 0.090, qIn, qdIn);
+        const double tauLocoInert = (onStUp || onStDn) ? 0.115 : (useMm ? 0.135 : 0.090);
+        inertialize(poseTag, qR, qdR, tauLocoInert, qIn, qdIn);
 
         const double rollBank    = clampd(-spdAct * yawRate / 12.0, -0.20, 0.20);
         const double rollStumble = clampd(-0.12 * m_shoveLatVel, -0.22, 0.22);
         const double walkRollHip = (spdAct > 0.35) ? clampd(0.042 * (qR[25] - qR[32]), -0.045, 0.045) : 0.0;
-        const double rollHip     = (1.0 - wRunLoco) * walkRollHip + runRollHip;
-        const double rolAlpha    = (wRunLoco > 0.20) ? 0.48 : 0.28;
-        m_smoothPit += 0.55 * (pitR - m_smoothPit);
-        m_smoothRol += rolAlpha * ((rollBank + rollStumble + rolAcc + rollHip) - m_smoothRol);
+        const double rollHip     = useMm ? mmRoll : ((1.0 - wRunLoco) * walkRollHip + runRollHip);
+        const double rolTarget   = useMm ? (mmRoll + 0.45 * rollBank + rollStumble + 0.35 * rolAcc)
+                                         : (rollBank + rollStumble + rolAcc + rollHip);
+        const double rolAlpha    = (useMm || wRunLoco > 0.20) ? 0.45 : 0.28;
+        m_smoothPit += (useMm ? 0.45 : 0.55) * (pitR - m_smoothPit);
+        m_smoothRol += rolAlpha * (rolTarget - m_smoothRol);
         double quatRaw[4];
         quatFromZyx(m_rootYaw, m_smoothPit, m_smoothRol, quatRaw);
 
         double pelCand[3] = {m_rootPos[0], m_rootPos[1], m_rootPos[2] + rzR};
-        const bool isStrafing = (poseTag == "strafe_l" || poseTag == "strafe_r");
-        const bool isWalking  = (poseTag.rfind("loco_core", 0) == 0 && spdAct > 0.25 && spdAct < 1.85 && m_shoveStumbleT <= 0.0);
-        std::string ikTag = "loco_flat";
+        const bool isStrafing = !useMm && (poseTag == "strafe_l" || poseTag == "strafe_r");
+        const bool isWalking  = !useMm && (poseTag.rfind("loco_core", 0) == 0 && spdAct > 0.25 && spdAct < 1.85 && m_shoveStumbleT <= 0.0);
+        std::string ikTag = useMm ? "loco_mm" : "loco_flat";
 
         if (onStUp || onStDn) {
             double pelGnd[3];
@@ -2307,7 +2443,7 @@ bool PhysAnimV7Controller::stepTick(
                 ikTag = "loco_walk";
             } else {
                 m_walkPin.half = -1; m_walkPin.captured = false;
-                ikTag = (spdAct >= 1.85) ? "loco_sprint" : "loco_idle";
+                ikTag = useMm ? "loco_mm" : ((spdAct >= 1.85) ? "loco_sprint" : "loco_idle");
             }
             for (int k = 0; k < 14; ++k) m_prevQLegs[k] = qIn[25 + k];
             m_hasPrevQLegs = true;
@@ -2369,10 +2505,12 @@ bool PhysAnimV7Controller::stepTick(
         const double tauPostLoco = (ikTag == "loco_strafe" || ikTag == "loco_stair" || ikTag == "loco_stair_run") ? 0.055 : 0.095;
         inertializePost(ikTag, qIn, qdIn, tauPostLoco, qIn, qdIn);
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
-        qDes[0] = std::max(-0.02, qDes[0]);
-        qDes[3] = std::max(-0.02, qDes[3]);
+        const double spMin = useMm ? -0.18 : -0.02;
+        qDes[0] = std::max(spMin, qDes[0]);
+        qDes[3] = std::max(spMin, qDes[3]);
     }
     else if (m_state == State::Airborne) {
+        m_mmActivePrev = false;
         m_coupling = 1.0;
         m_airT += kDt;
         if (jumpBtn && m_airT > 0.16) m_jumpBufT = 0.12;
@@ -3495,6 +3633,12 @@ bool PhysAnimV7Controller::stepTick(
     }
     m_mj->kinematics(m_m, m_d);
     m_qPrevCtrl = qDes;
+    if (m_state != State::Loco) m_mmActivePrev = false;
+    for (int c = 0; c < 3; ++c) {
+        m_prevLfWorld[c] = m_d->xpos[3 * m_lfb + c];
+        m_prevRfWorld[c] = m_d->xpos[3 * m_rfb + c];
+    }
+    m_hasPrevFootWorld = true;
 
     // --- POPULATE 19-BODY SNAPSHOT & HONEST TELEMETRY ---
     const double zFloorNow = rayGround(m_d->qpos[0], m_d->qpos[1], m_d->qpos[2] + 0.60);

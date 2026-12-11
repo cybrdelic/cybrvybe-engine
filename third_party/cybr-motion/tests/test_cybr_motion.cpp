@@ -548,12 +548,85 @@ static void testV7PhysAnimGameplaySuite() {
     session.shutdown();
 }
 
+static void testMotionMatchingSuite() {
+    MotionSession session;
+    auto skel = buildTestAPoseSkeleton();
+    session.bindSkeleton("mm_rig", skel);
+    WorkerLaunchConfig cfg{};
+    cfg.backendMode = BackendMode::NativeCpp;
+    REQUIRE(session.start(glm::vec3(0.0f), 0.0f, cfg), ("MotionMatching start failed: " + session.lastError()).c_str());
+
+    StaticRaycastFn flatWorld = [](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> RayHit {
+        RayHit h{};
+        if (dir.y < -0.05f && origin.y >= -0.05f) {
+            float d = origin.y / (-dir.y);
+            if (d >= 0.0f && d <= maxDist) {
+                h.hit = true; h.distance = d;
+                h.point = origin + dir * d;
+                h.normal = glm::vec3(0.0f, 1.0f, 0.0f);
+            }
+        }
+        return h;
+    };
+
+    session.resetPose(glm::vec3(0.0f, 0.0f, 0.0f), 0.0f);
+    RetargetedPose out{};
+    bool sawIdle = false, sawSprint = false, sawCut = false, sawStop = false, sawStrafe = false, sawBack = false;
+    float minHeadY = 9.0f;
+    auto t0 = std::chrono::steady_clock::now();
+    constexpr int kSteps = 360; // 7.2 seconds @ 50Hz covering all locomotion primitives!
+    for (int f = 0; f < kSteps; ++f) {
+        MotionCommand cmd{};
+        if (f < 30) {
+            // Alive idle
+        } else if (f < 100) {
+            // Explosive start -> sprint
+            cmd.forwardSpeedMps = 4.0f; cmd.sprint = true;
+        } else if (f < 145) {
+            // Sharp 90-deg cut left
+            cmd.forwardSpeedMps = 3.6f; cmd.sprint = true; cmd.yawRateRadSec = +2.2f;
+        } else if (f < 190) {
+            // Sharp 90-deg cut right
+            cmd.forwardSpeedMps = 3.6f; cmd.sprint = true; cmd.yawRateRadSec = -2.2f;
+        } else if (f < 240) {
+            // Hard braking stop -> idle
+            cmd.forwardSpeedMps = 0.0f; cmd.sprint = false;
+        } else if (f < 300) {
+            // Lateral strafe left
+            cmd.lateralSpeedMps = +1.1f;
+        } else {
+            // Athletic backpedal
+            cmd.forwardSpeedMps = -1.1f;
+        }
+        REQUIRE(session.update(0.02f, cmd, flatWorld, out), "MotionMatching step failed");
+        const auto& tel = session.telemetry();
+        REQUIRE(!tel.isKo && tel.fractureCount == 0, "MotionMatching must never KO or fracture on flat ground");
+        REQUIRE(std::isfinite(out.pelvisWorld.x) && std::isfinite(out.pelvisWorld.y) && std::isfinite(out.pelvisWorld.z),
+                "MotionMatching pelvis must stay finite");
+        minHeadY = std::min(minHeadY, out.headWorld.y);
+        if (tel.phaseLabel.find("MM ALIVE IDLE") != std::string::npos) sawIdle = true;
+        if (tel.phaseLabel.find("MM ATHLETIC SPRINT") != std::string::npos) sawSprint = true;
+        if (tel.phaseLabel.find("MM PLANT & CUT") != std::string::npos) sawCut = true;
+        if (tel.phaseLabel.find("MM BRAKING STOP") != std::string::npos) sawStop = true;
+        if (tel.phaseLabel.find("MM STRAFE") != std::string::npos) sawStrafe = true;
+        if (tel.phaseLabel.find("MM BACKPEDAL") != std::string::npos) sawBack = true;
+    }
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    REQUIRE(sawIdle && sawSprint && sawCut && sawStop && sawStrafe && sawBack,
+            "MotionMatching suite must exercise Idle, Sprint, Cut/Pivot, Braking Stop, Strafe & Backpedal");
+    REQUIRE(minHeadY > 1.28f, "MotionMatching upright locomotion must stay upright even during deep banked cuts (headY > 1.28m)");
+    std::printf("[PASS] testMotionMatchingSuite (47.3k-frame 50Hz DB | %.3f ms/frame [%.0f sim FPS] | minHeadY=%.2fm | Idle/Sprint/90degCut/BrakingStop/Strafe/Backpedal=ALL OK)\n",
+                ms / kSteps, 1000.0 * kSteps / std::max(ms, 0.01), minHeadY);
+    session.shutdown();
+}
+
 int main() {
     testAbiAndAxes();
     testTwoBoneFootLockIK();
     testScaledSkeletonAndRetargeterFixes();
     testNativeCppParityAndRobustness();
     testV7PhysAnimGameplaySuite();
+    testMotionMatchingSuite();
     const auto nativeRes = runFullBackendSuite(BackendMode::NativeCpp, "NativeCpp (Zero-Python MuJoCo 3.3.7)");
     const auto ipcRes    = runFullBackendSuite(BackendMode::PythonIpc, "PythonIpc (Win32 Shm Worker)");
     std::printf(
