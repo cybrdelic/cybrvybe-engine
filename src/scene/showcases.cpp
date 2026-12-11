@@ -1541,37 +1541,234 @@ void Scene::buildMotionSandbox() {
     placeBoxBottom("WallRunBlock",    darkMat,       {34.5f, 0.0f, -12.2f}, {8.0f, 3.40f, 0.60f});
     placeBoxBottom("WallRunStripe",   cyanBeaconMat, {34.5f, 1.65f,-11.87f},{7.6f, 0.12f, 0.05f}, false);
 
-    // 7. ZONE 4 (SOUTH): Cyber Slalom Bollards + Dynamic Dark-Tech Crate Pyramid + Crystal/Gold/Emissive Orbs
-    for (int p = 0; p < 5; ++p) {
-        f32 px = 4.2f + static_cast<f32>(p) * 3.4f;
-        f32 pz = 6.8f + ((p % 2 == 0) ? -0.65f : 0.65f);
-        placeBoxBottom("SlalomPylon_" + std::to_string(p), darkMat, {px, 0.0f, pz}, {0.42f, 1.30f, 0.42f});
-        placeBoxBottom("SlalomGlow_" + std::to_string(p),  (p % 2 == 0) ? orangeGlowMat : cyanBeaconMat, {px, 1.30f, pz}, {0.44f, 0.10f, 0.44f}, false);
+    // 7. ZONE 4 (SOUTH): CYBR ACTION MEGA-ARENA — Tactical Firing Bay + Lancia Stratos + Wall Mantle & Neon Ladder Tower + Lotus Seven Hood Vault + Live Moving 1969 Dodge Charger Boulevard!
+    // (100% clear of the 120m East Parkour Lane z in [-2.5, +2.5] AND North Circle-Run Plaza (1.5, 0, -6.2)!)
+    namespace fs = std::filesystem;
+    auto resolveActionFirearm = [](const std::string& relAsset, const std::string& relCybrGeo) -> fs::path {
+        std::vector<fs::path> cands = {
+            fs::path("assets/firearms") / relAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path() / "assets/firearms" / relAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path().parent_path() / "cybr-geo/demo_outputs" / relCybrGeo,
+            fs::path("C:/Users/alexf/.gemini/antigravity/scratch/cybr-geo/demo_outputs") / relCybrGeo
+        };
+        for (const auto& c : cands) {
+            if (fs::exists(c)) return c;
+        }
+        return {};
+    };
+    auto resolveActionVehicle = [](const std::string& localAsset, const std::string& workshopRel, const std::string& fallbackAbs = "") -> fs::path {
+        std::vector<fs::path> cands = {
+            fs::path("assets/vehicles") / localAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path() / "assets/vehicles" / localAsset,
+            fs::path("C:/Users/alexf/Documents/ChatGPT/cybr/vehicle-workshop") / workshopRel
+        };
+        if (!fallbackAbs.empty()) cands.push_back(fs::path(fallbackAbs));
+        for (const auto& c : cands) {
+            if (fs::exists(c)) return c;
+        }
+        return {};
+    };
+    auto captureDynamicGltfProp = [&](const fs::path& glbPath, DynamicPropGroup& dst, const glm::mat4& initRoot, bool initVisible) {
+        if (glbPath.empty()) return;
+        const std::size_t beforeCount = m_registry.view<MeshRenderer>().size();
+        const std::size_t prevSkels   = m_skeletons.size();
+        GltfImportOptions opt{};
+        opt.authoredMaterialsOnly = true;
+        opt.yawRad = 0.0f;
+        if (!loadGltfScene(glbPath.string(), *this, glm::vec3(0.0f), 1.0f, opt)) return;
+        const auto& view = m_registry.view<MeshRenderer>();
+        dst.entries.clear();
+        dst.entries.reserve(view.size() - beforeCount);
+        for (std::size_t i = beforeCount; i < view.size(); ++i) {
+            Entity e = view[i];
+            // Strip any prop animation components (e.g. MK18 bolt/trigger clips) so kinematic hand-attachment owns Transform
+            // and never hijacks skeleton slot 0 from the playable humanoid character!
+            if (m_registry.has<AnimatedNode>(e)) m_registry.remove<AnimatedNode>(e);
+            if (m_registry.has<SkinnedMesh>(e))  m_registry.remove<SkinnedMesh>(e);
+            glm::mat4 loc = m_registry.has<Transform>(e) ? m_registry.get<Transform>(e).matrix() : glm::mat4(1.0f);
+            dst.entries.push_back({e, loc});
+            // Mark kinematic static RigidBody so PhysicsWorld::syncStaticColliders never bakes a ghost wall at origin!
+            if (!m_registry.has<RigidBody>(e)) {
+                RigidBody rb{};
+                rb.isStatic = true;
+                rb.isKinematic = true;
+                rb.invMass = 0.0f;
+                rb.invInertia = glm::vec3(0.0f);
+                m_registry.emplace<RigidBody>(e, rb);
+            }
+        }
+        if (m_skeletons.size() > prevSkels) {
+            m_skeletons.resize(prevSkels);
+        }
+        setDynamicPropTransform(dst, initRoot, initVisible, false);
+    };
+
+    // 7A. Tactical Firing Bay (x in [0.0, 14.8], z in [3.4, 8.0]) — Obsidian Shooting Pad + 3 Armored Cyber-Target Silhouettes + Parked Lancia Stratos
+    placeBoxBottom("RangePad",      trackCyanMat,  { 7.2f, 0.0f, 5.4f},  {14.8f, 0.006f, 4.4f});
+    placeBoxBottom("RangeLedN",     orangeGlowMat, { 7.2f, 0.0f, 3.22f}, {14.6f, 0.014f, 0.06f}, false);
+    placeBoxBottom("RangeLedS",     cyanBeaconMat, { 7.2f, 0.0f, 7.58f}, {14.6f, 0.014f, 0.06f}, false);
+    placeBoxBottom("RangeLine5m",   laneLineMat,   { 6.2f, 0.0f, 5.4f},  { 0.08f, 0.010f, 4.1f}, false);
+    placeBoxBottom("RangeLine10m",  laneLineMat,   {10.4f, 0.0f, 5.4f},  { 0.08f, 0.010f, 4.1f}, false);
+    placeBoxBottom("RangeBackstop", darkMat,       {14.85f,0.0f, 5.4f},  { 0.45f, 2.35f, 4.6f});
+    placeBoxBottom("RangeBackLed",  orangeGlowMat, {14.60f,2.24f,5.4f},  { 0.05f, 0.08f, 4.3f}, false);
+
+    // 3 Tactical Armored Cyber-Target Silhouettes downrange at x = 13.85m (z = 4.2, 5.4, 6.6)
+    const f32 tgtZs[3] = {4.2f, 5.4f, 6.6f};
+    for (int ti = 0; ti < 3; ++ti) {
+        f32 tz = tgtZs[ti];
+        const std::string tg = "CyberTgt" + std::to_string(ti);
+        u32 bullMat = (ti == 1) ? orangeGlowMat : cyanBeaconMat;
+        placeBoxBottom(tg + "_Base",  darkMat,      {13.85f, 0.0f,  tz}, {0.52f, 0.14f, 0.62f});
+        placeBoxBottom(tg + "_Post",  metalTrimMat, {13.85f, 0.14f, tz}, {0.10f, 0.68f, 0.12f});
+        placeBoxBottom(tg + "_Torso", darkMat,      {13.85f, 0.82f, tz}, {0.10f, 0.68f, 0.48f});
+        placeBoxBottom(tg + "_Head",  darkMat,      {13.85f, 1.50f, tz}, {0.10f, 0.24f, 0.22f});
+        placeBoxBottom(tg + "_Bull",  bullMat,      {13.79f, 1.06f, tz}, {0.03f, 0.20f, 0.20f}, false);
+        placeBoxBottom(tg + "_HeadB", bullMat,      {13.79f, 1.56f, tz}, {0.03f, 0.10f, 0.10f}, false);
     }
+
+    // Parked Iconic Lancia Stratos Rally Supercar framing the Tactical Firing Bay at (8.6, 0.0, 8.2) (clear of z = 5.4 lane AND z = 9.2 truss line!)
+    {
+        auto pWhole = resolveActionVehicle("stratos.glb", "stratos/fitted.glb", "C:/Users/alexf/Documents/ChatGPT/cybr/stratos-master/whole-body/Stratos.glb");
+        if (!pWhole.empty()) {
+            GltfImportOptions opt{};
+            opt.authoredMaterialsOnly = true;
+            opt.yawRad = glm::radians(156.0f); // Sleek 3/4 wedge facing West-South-West toward the firing lane
+            loadGltfScene(pWhole.string(), *this, {8.6f, 0.004f, 8.05f}, 1.0f, opt);
+        }
+    }
+
+    // Attachable High-Poly CYBR-MK18 Carbine (0.782m long along +X, pistol grip at (+0.022, -0.072, 0), foregrip at (+0.276, -0.044, 0), muzzle at (+0.501, 0, 0))
+    captureDynamicGltfProp(
+        resolveActionFirearm("cybr_mk18_game_lod0.glb", "cybr_mk18_carbine/cybr_mk18_game_lod0.glb"),
+        m_actionRifleProp, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f)), false);
+
+    // Procedural Emissive Muzzle Flash Starburst + High-Speed Glowing Orange Tracer Bolt (visible only on live shots!)
+    u32 muzzleCoreMat = addMaterial(materials::makeEmissive("MuzzleFlashCore", {1.00f, 0.86f, 0.42f}, 95000.0f));
+    u32 muzzleWingMat = addMaterial(materials::makeEmissive("MuzzleFlashWing", {1.00f, 0.48f, 0.08f}, 62000.0f));
+    {
+        auto addPropBox = [&](DynamicPropGroup& grp, const char* nm, u32 matId, glm::vec3 pos, glm::vec3 rotDeg, glm::vec3 size) {
+            u32 mid = addMesh(procedural::createBox(size * 0.5f));
+            m_meshes[mid].name = nm;
+            Entity e = m_registry.create();
+            Transform tf{};
+            tf.position = pos;
+            tf.rotation = glm::quat(glm::radians(rotDeg));
+            m_registry.emplace<Transform>(e, tf);
+            m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+            m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, false, false});
+            RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+            m_registry.emplace<RigidBody>(e, rb);
+            grp.entries.push_back({e, tf.matrix()});
+        };
+        addPropBox(m_muzzleFlashProp, "MuzzleCore",  muzzleCoreMat, {0.045f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.095f, 0.028f, 0.028f});
+        addPropBox(m_muzzleFlashProp, "MuzzleFinA",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, { 45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
+        addPropBox(m_muzzleFlashProp, "MuzzleFinB",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, {-45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
+        addPropBox(m_muzzleFlashProp, "MuzzleSpike", muzzleWingMat, {0.105f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.165f, 0.016f, 0.016f});
+        setDynamicPropTransform(m_muzzleFlashProp, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f)), false, false);
+
+        addPropBox(m_tracerBoltProp, "TracerBolt", muzzleCoreMat, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.65f, 0.018f, 0.018f});
+        setDynamicPropTransform(m_tracerBoltProp, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f)), false, false);
+    }
+
+    // 7B. South Action Boulevard & Climbing Tower Complex (z = +13.4m, x in [11.0, 62.0] — completely clear of z = +9.2m trusses!)
+    placeBoxBottom("SouthBlvdLane", trackCyanMat,  {36.0f, 0.0f, 13.4f}, {52.0f, 0.005f, 5.2f});
+    placeBoxBottom("SouthBlvdLedN", cyanBeaconMat, {36.0f, 0.0f, 10.82f},{52.0f, 0.012f, 0.06f}, false);
+    placeBoxBottom("SouthBlvdLedS", orangeGlowMat, {36.0f, 0.0f, 15.98f},{52.0f, 0.012f, 0.06f}, false);
+
+    // Stage 3A: 1.56m Glowing Cyber Mantle Wall & Deck (x in [16.0, 20.2], z in [11.4, 15.4], h = 1.56m -> triggers V7 State::Mantle!)
+    placeBoxBottom("ClimbMantleBlock", darkMat,       {18.10f, 0.0f,  13.4f}, {4.20f, 1.56f, 4.00f});
+    placeBoxBottom("ClimbMantleTop",   cyanMat,       {18.10f, 1.545f,13.4f}, {4.18f, 0.015f,3.96f});
+    placeBoxBottom("ClimbMantleLip",   cyanBeaconMat, {15.99f, 1.50f, 13.4f}, {0.04f, 0.06f, 3.92f}, false);
+    placeBoxBottom("ClimbMantleLedN",  cyanBeaconMat, {18.10f, 1.56f, 11.44f},{4.12f, 0.04f, 0.06f}, false);
+    placeBoxBottom("ClimbMantleLedS",  cyanBeaconMat, {18.10f, 1.56f, 15.36f},{4.12f, 0.04f, 0.06f}, false);
+
+    // Stage 3B: 3.74m Sky Overlook Tower (x in [20.2, 24.4], hRel = 2.18m above 1.56m deck -> triggers V7 State::Ladder!)
+    placeBoxBottom("LadderTowerBlock", darkMat,        {22.30f, 0.0f,  13.4f}, {4.20f, 3.74f, 4.00f});
+    placeBoxBottom("LadderTowerTop",   limeMat,        {22.30f, 3.725f,13.4f}, {4.18f, 0.015f,3.96f});
+    placeBoxBottom("LadderTopLedN",    emeraldGlowMat, {22.30f, 3.74f, 11.44f},{4.12f, 0.04f, 0.06f}, false);
+    placeBoxBottom("LadderTopLedS",    emeraldGlowMat, {22.30f, 3.74f, 15.36f},{4.12f, 0.04f, 0.06f}, false);
+    placeBoxBottom("LadderLaunchLip",  hazardMat,      {24.30f, 3.74f, 13.4f}, {0.22f, 0.018f,3.96f});
+
+    // Physical Glowing Neon Ladder Rails & 7 Rungs aligned to exact physanim_v7.cpp coordinates (x = 20.08, y = 1.56 + 0.23 + i*0.32)!
+    // Marked kinematic RigidBody so rayWorld hits the clean vertical tower face at x = 20.20 while hands/feet lock DEAD-CENTER on the rungs!
+    auto placeNonCollidingBox = [&](const std::string& nm, u32 matId, glm::vec3 botCenter, glm::vec3 size, bool castShadow = true) {
+        u32 mid = addMesh(procedural::createBox(size * 0.5f));
+        m_meshes[mid].name = nm;
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = botCenter + glm::vec3(0.0f, size.y * 0.5f, 0.0f);
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, true, castShadow});
+        RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+        m_registry.emplace<RigidBody>(e, rb);
+    };
+    placeNonCollidingBox("NeonLadderRailN", metalTrimMat,  {20.08f, 1.56f, 13.13f}, {0.06f, 2.34f, 0.06f});
+    placeNonCollidingBox("NeonLadderRailS", metalTrimMat,  {20.08f, 1.56f, 13.67f}, {0.06f, 2.34f, 0.06f});
+    for (int ri = 0; ri < 7; ++ri) {
+        f32 ry = std::min(3.64f, 1.56f + 0.23f + static_cast<f32>(ri) * 0.32f);
+        placeNonCollidingBox("NeonLadderRung_" + std::to_string(ri), cyanBeaconMat, {20.08f, ry - 0.02f, 13.4f}, {0.045f, 0.040f, 0.52f}, false);
+    }
+    // Landing Roll Pad right below the 3.74m Sky Overlook launch edge!
+    placeBoxBottom("SkyDropRollPad", limeMat, {27.6f, 0.0f, 13.4f}, {4.8f, 0.008f, 3.8f});
+
+    // 7C. Real High-Poly Ray-Traced Cars Stage (z = +13.4m):
+    // Car #2: Parked Scarlet Lotus Seven S2 sideways across z = 13.4m (bonnet center at x = 32.0, z = 13.4, width = 0.92m, h = 0.747m -> 1-Hand Speed Vault!)
+    {
+        auto pSeven = resolveActionVehicle("seven.glb", "seven/fitted.glb");
+        if (!pSeven.empty()) {
+            const std::size_t beforeSeven = m_registry.view<MeshRenderer>().size();
+            GltfImportOptions opt{};
+            opt.authoredMaterialsOnly = true;
+            opt.yawRad = glm::radians(90.0f); // Native nose -X -> points +Z so bonnet spans x in [31.54, 32.46], z in [12.90, 13.91]!
+            loadGltfScene(pSeven.string(), *this, {32.0f, 0.0f, 12.90f}, 1.0f, opt);
+            // Mark detailed fender/louver visual meshes kinematic so curved wheel arches don't trigger stair-step false positives;
+            // the hidden internal engine-bay vault core below provides a razor-clean 0.73m flat bonnet surface (palm locks at 0.746m = 1mm flush on scarlet paint!).
+            const auto& view = m_registry.view<MeshRenderer>();
+            for (std::size_t i = beforeSeven; i < view.size(); ++i) {
+                Entity e = view[i];
+                if (!m_registry.has<RigidBody>(e)) {
+                    RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+                    m_registry.emplace<RigidBody>(e, rb);
+                }
+            }
+        }
+        // Slim hidden engine-bay collider strictly beneath the tapered scarlet Lotus Seven bonnet (top y = 0.65m < 0.669m skin everywhere -> 100% invisible!)
+        placeBoxBottom("SevenVaultCore", darkMat, {32.0f, 0.0f, 13.38f}, {0.44f, 0.65f, 0.72f});
+    }
+
+    // Glowing Amber Vehicle Impact Crosswalk at x = 37.5, z = 13.4
+    for (int zi = -2; zi <= 2; ++zi) {
+        placeBoxBottom("CrosswalkStripe_" + std::to_string(zi + 2), hazardMat, {37.5f, 0.0f, 13.4f + static_cast<f32>(zi) * 0.72f}, {1.85f, 0.010f, 0.34f});
+    }
+
+    // Car #3: Live Moving 1969 Dodge Charger R/T (native nose -X -> yaw=0 drives straight West toward crosswalk at z = 14.05m!)
+    captureDynamicGltfProp(
+        resolveActionVehicle("charger.glb", "charger/fitted.glb"),
+        m_actionCarProp, glm::translate(glm::mat4(1.0f), glm::vec3(54.5f, 0.0f, 14.05f)), true);
+
+    // Decorative physics crate pyramid + orb pedestals relocated neatly to far-east South bay (x = 70..78, z = 13.4)
     const f32 cSz = 0.68f;
     for (int row = 0; row < 3; ++row) {
         int count = 3 - row;
         for (int i = 0; i < count; ++i) {
-            f32 cx = 12.2f + (static_cast<f32>(i) - 0.5f * static_cast<f32>(count - 1)) * (cSz + 0.04f);
+            f32 cx = 72.0f + (static_cast<f32>(i) - 0.5f * static_cast<f32>(count - 1)) * (cSz + 0.04f);
             f32 cy = (static_cast<f32>(row) + 0.5f) * cSz + 0.01f;
-            spawnPhysicsBox({cx, cy, 11.4f}, glm::vec3(cSz * 0.5f), ((row + i) % 2 == 0) ? orangeMat : cyanMat, 3.2f);
+            spawnPhysicsBox({cx, cy, 13.4f}, glm::vec3(cSz * 0.5f), ((row + i) % 2 == 0) ? orangeMat : cyanMat, 3.2f);
         }
     }
-    u32 sideRampMesh = makeWedgeRampMesh("SouthPracticeRamp", 4.2f, 0.78f, 2.8f);
-    placeStatic(sideRampMesh, cyanMat, {23.0f, 0.0f, 10.2f});
-    placeBoxBottom("SouthDeck",   limeMat,     {29.2f, 0.0f, 10.2f}, {4.0f, 0.78f, 3.0f});
-    placeBoxBottom("OrbPed0", darkMat, {19.0f, 0.0f, 11.4f}, {0.75f, 0.42f, 0.75f});
-    placeBoxBottom("OrbPed1", darkMat, {20.8f, 0.0f, 11.4f}, {0.75f, 0.42f, 0.75f});
+    placeBoxBottom("OrbPed0", darkMat, {76.0f, 0.0f, 13.4f}, {0.75f, 0.42f, 0.75f});
+    placeBoxBottom("OrbPed1", darkMat, {77.8f, 0.0f, 13.4f}, {0.75f, 0.42f, 0.75f});
     u32 orbMesh = addMesh(procedural::createUVSphere(0.32f, 48, 32));
-    placeStatic(orbMesh, m_goldBallMat,  {19.0f, 0.74f, 11.4f});
-    placeStatic(orbMesh, m_glassBallMat, {20.8f, 0.74f, 11.4f});
+    placeStatic(orbMesh, m_goldBallMat,  {76.0f, 0.74f, 13.4f});
+    placeStatic(orbMesh, m_glassBallMat, {77.8f, 0.74f, 13.4f});
     // West dark-steel entry arch with glowing cyan crossbar behind spawn
     placeBoxBottom("WestGateN", darkMat,       {-10.0f, 0.0f, -3.2f}, {0.48f, 3.4f, 0.48f});
     placeBoxBottom("WestGateS", darkMat,       {-10.0f, 0.0f,  3.2f}, {0.48f, 3.4f, 0.48f});
     placeBoxBottom("WestGateT", metalTrimMat,  {-10.0f, 3.2f,  0.0f}, {0.52f, 0.32f, 6.9f});
     placeBoxBottom("WestLedT",  cyanBeaconMat, {-9.72f, 3.24f, 0.0f}, {0.05f, 0.10f, 6.4f}, false);
 
-    // 8. Dynamic Architectural Zone Lights across the full 120m 15-Obstacle Mega Parkour Gauntlet!
+    // 8. Dynamic Architectural Zone Lights across the full 120m 15-Obstacle Mega Parkour Gauntlet + South Cyber Action Arena!
     clearDynamicLights();
     addPointLight({  1.5f, 3.8f, -6.2f}, {0.22f, 0.88f, 1.00f}, 24000.0f, 0.25f, 22.0f); // Circle-Run Plaza cyan glow
     addPointLight({  6.2f, 3.8f,  0.0f}, {0.72f, 0.94f, 1.00f}, 22000.0f, 0.28f, 20.0f); // Hurdle #1 cool studio pool
@@ -1588,11 +1785,33 @@ void Scene::buildMotionSandbox() {
     addPointLight({114.6f, 3.8f,  0.0f}, {0.74f, 0.95f, 1.00f}, 22000.0f, 0.28f, 20.0f); // Final Hurdle #4 cyan key
     addPointLight({120.2f, 3.8f,  0.0f}, {0.22f, 0.92f, 1.00f}, 28000.0f, 0.25f, 22.0f); // Electric-Cyan Finish Arch beacon!
 
+    // South Cyber Action Arena dedicated studio lighting pools (Tactical Range + Lancia Stratos + Climb/Ladder Tower + Lotus Seven + Charger Boulevard!)
+    addPointLight({  4.8f, 4.0f,  5.4f}, {0.96f, 0.97f, 1.00f}, 26000.0f, 0.30f, 22.0f); // Tactical Firing Bay shooter key
+    addPointLight({ 12.0f, 3.6f,  5.8f}, {1.00f, 0.74f, 0.44f}, 24000.0f, 0.28f, 20.0f); // Cyber Targets + Lancia Stratos highlight
+    addPointLight({ 18.2f, 5.2f, 13.4f}, {0.24f, 0.88f, 1.00f}, 26000.0f, 0.28f, 24.0f); // 1.56m Mantle Wall & Neon Ladder cyan wash
+    addPointLight({ 23.2f, 6.2f, 13.4f}, {0.52f, 1.00f, 0.72f}, 28000.0f, 0.30f, 24.0f); // 3.74m Sky Overlook Deck emerald glow
+    addPointLight({ 32.0f, 4.2f, 13.4f}, {1.00f, 0.88f, 0.76f}, 28000.0f, 0.30f, 22.0f); // Lotus Seven S2 Hood-Vault studio key
+    addPointLight({ 39.0f, 4.4f, 13.4f}, {0.92f, 0.96f, 1.00f}, 28000.0f, 0.32f, 24.0f); // Impact Crosswalk & Charger boulevard key
+    addPointLight({ 50.0f, 4.4f, 13.8f}, {1.00f, 0.76f, 0.48f}, 24000.0f, 0.32f, 24.0f); // Dodge Charger approach runway light
+
+    // Pre-allocated real-time dynamic light slots for MK18 muzzle flash & 1969 Dodge Charger twin headlights + taillights
+    m_muzzleLightIdx = static_cast<i32>(m_dynamicLights.size());
+    addPointLight({0.0f, -10.0f, 0.0f}, {1.00f, 0.62f, 0.16f}, 0.0f, 0.08f, 14.0f);
+
+    m_carHeadlightLIdx = static_cast<i32>(m_dynamicLights.size());
+    addSpotLight({52.0f, 0.68f, 14.72f}, {-0.99f, -0.08f, 0.0f}, {1.00f, 0.95f, 0.86f}, 68000.0f, 16.0f, 34.0f, 0.07f, 28.0f);
+    m_carHeadlightRIdx = static_cast<i32>(m_dynamicLights.size());
+    addSpotLight({52.0f, 0.68f, 13.38f}, {-0.99f, -0.08f, 0.0f}, {1.00f, 0.95f, 0.86f}, 68000.0f, 16.0f, 34.0f, 0.07f, 28.0f);
+    m_carTaillightIdx = static_cast<i32>(m_dynamicLights.size());
+    addPointLight({57.35f, 0.72f, 14.05f}, {1.00f, 0.08f, 0.04f}, 14000.0f, 0.14f, 12.0f);
+
     // 9. Studio Camera Presets
     m_env.cameraPresets.clear();
     m_env.cameraPresets.push_back({"Cyber Sandbox Overview",        {-10.5f, 6.2f, 11.5f},  {11.5f, 1.2f, -1.0f}, 32.0f, 5.6f});
     m_env.cameraPresets.push_back({"Parkour Obstacle Straightaway", {  2.5f, 2.2f,  3.6f},  {18.5f, 1.0f,  0.0f}, 34.0f, 4.0f});
     m_env.cameraPresets.push_back({"Circle-Run Track Plaza",        { -5.8f, 3.4f,  3.5f},  { 1.5f, 0.9f, -3.0f}, 35.0f, 4.0f});
+    m_env.cameraPresets.push_back({"Tactical Firing Bay & Stratos", { -1.2f, 2.1f,  8.8f},  { 9.5f, 1.0f,  5.8f}, 34.0f, 4.0f});
+    m_env.cameraPresets.push_back({"Climb Tower & Cars Boulevard",  { 12.5f, 4.2f,  7.2f},  {29.0f, 1.5f, 13.4f}, 30.0f, 4.5f});
     m_env.cameraPresets.push_back({"Stair Tower & Stepping Blocks", { 12.0f, 4.2f, -1.5f},  {16.5f, 1.1f,-11.5f}, 32.0f, 4.0f});
 }
 

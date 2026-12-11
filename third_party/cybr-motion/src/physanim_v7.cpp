@@ -2317,6 +2317,11 @@ bool PhysAnimV7Controller::stepTick(
             qR[0] = clampd(qR[0] * 0.92 + 0.22 * pitAcc, -0.18, 0.34);
             qR[3] = clampd(qR[3] * 0.92 + 0.16 * pitAcc, -0.16, 0.28);
             qdR[0] *= 0.85; qdR[3] *= 0.85;
+            // Suppress occasional wide A-pose balance arm flares from raw mocap braking stops
+            if (spdAct < 1.15 && !hasWeapon && m_shoveStumbleT <= 0.0) {
+                qR[12] = std::min(qR[12], 0.36);
+                qR[19] = std::min(qR[19], 0.36);
+            }
         } else {
             qR[0] = clampd(qR[0] * 0.72 + 0.03 + 0.38 * std::max(0.0, pitAcc), -0.02, 0.28);
             qR[3] = clampd(qR[3] * 0.72 + 0.02 + 0.28 * std::max(0.0, pitAcc), -0.02, 0.24);
@@ -2339,12 +2344,18 @@ bool PhysAnimV7Controller::stepTick(
             poseTag += "_ads";
             pitR = (1.0 - sAds) * pitR + sAds * 0.04;
             rzR -= 0.038 * sAds;
-            std::array<double, 11> qAds{};
-            qAds[0] = 0.05; qAds[1] = 0.0; qAds[2] = -0.24;
-            qAds[3] = 0.04; qAds[4] = 0.0; qAds[5] = -0.20;
-            qAds[6] = 0.14 - 0.35 * aimPitchCmd; qAds[7] = -0.14; qAds[8] = 0.34 + 0.35 * aimYawRel;
-            qAds[9] = 0.06 - 0.35 * aimPitchCmd; qAds[10] = 0.08 + 0.25 * aimYawRel;
-            for (int j = 0; j < 11; ++j) qR[j] = (1.0 - sAds) * qR[j] + sAds * qAds[j];
+            // Seed BOTH torso AND both arms cleanly into a 2-handed rifle ready pose BEFORE solveArmsIkFast
+            // so the 7-DOF Jacobian solver ALWAYS starts inside the global optimum (never traps left arm out wide)!
+            std::array<double, 25> qAds{};
+            qAds[0]  =  0.05; qAds[1]  =  0.00; qAds[2]  = -0.24;
+            qAds[3]  =  0.04; qAds[4]  =  0.00; qAds[5]  = -0.20;
+            qAds[6]  =  0.14 - 0.35 * aimPitchCmd; qAds[7] = -0.14; qAds[8] = 0.34 + 0.35 * aimYawRel;
+            qAds[9]  =  0.06 - 0.35 * aimPitchCmd; qAds[10] = 0.08 + 0.25 * aimYawRel;
+            // Left support arm forward across chest cradling foregrip
+            qAds[11] = -1.08; qAds[12] = -0.32; qAds[13] =  0.55; qAds[14] = -1.12; qAds[15] = 0.25;
+            // Right firing arm tucked tight gripping pistol grip
+            qAds[18] = -0.82; qAds[19] =  0.18; qAds[20] = -0.25; qAds[21] = -1.82; qAds[22] = 0.12;
+            for (int j = 0; j < 25; ++j) qR[j] = (1.0 - sAds) * qR[j] + sAds * qAds[j];
             for (int j = 0; j < 25; ++j) qdR[j] *= (1.0 - sAds);
 
             const bool isShotgun = (cmd.weapon.weaponType == WeaponType::Shotgun);
@@ -2482,9 +2493,9 @@ bool PhysAnimV7Controller::stepTick(
             const double rHandTgt[3] = {stockP[0] + rDist * aimD[0] - 0.055 * aimUp[0],
                                         stockP[1] + rDist * aimD[1] - 0.055 * aimUp[1],
                                         stockP[2] + rDist * aimD[2] - 0.055 * aimUp[2]};
-            const double lHandTgt[3] = {stockP[0] + lDist * aimD[0] + (isPistol ? -0.055 : 0.012) * aimUp[0] + (isPistol ? 0.025 : 0.0) * rLatW[0],
-                                        stockP[1] + lDist * aimD[1] + (isPistol ? -0.055 : 0.012) * aimUp[1] + (isPistol ? 0.025 : 0.0) * rLatW[1],
-                                        stockP[2] + lDist * aimD[2] + (isPistol ? -0.055 : 0.012) * aimUp[2]};
+            const double lHandTgt[3] = {stockP[0] + lDist * aimD[0] + (isPistol ? -0.055 : -0.024) * aimUp[0] + (isPistol ? 0.025 : 0.0) * rLatW[0],
+                                        stockP[1] + lDist * aimD[1] + (isPistol ? -0.055 : -0.024) * aimUp[1] + (isPistol ? 0.025 : 0.0) * rLatW[1],
+                                        stockP[2] + lDist * aimD[2] + (isPistol ? -0.055 : -0.024) * aimUp[2]};
             const double rElbH[3] = {stockP[0] + 0.10 * aimD[0] - 0.18 * rLatW[0] - 0.24 * aimUp[0],
                                      stockP[1] + 0.10 * aimD[1] - 0.18 * rLatW[1] - 0.24 * aimUp[1],
                                      stockP[2] + 0.10 * aimD[2] - 0.18 * rLatW[2] - 0.24 * aimUp[2]};
@@ -3175,8 +3186,9 @@ bool PhysAnimV7Controller::stepTick(
         qR[6] = 0.04 * wGr + 0.06 * wPu + 0.10 * wPr + 0.04 * wSt;
         qR[25] = -0.18 * wGr + 0.08 * wPu - 1.25 * wPr - 0.08 * wSt; qR[28] = 0.55 * wGr + 0.72 * wPu + 1.80 * wPr + 0.14 * wSt;
         qR[32] = -0.22 * wGr - 0.05 * wPu - 1.55 * wPr - 0.06 * wSt; qR[35] = 0.62 * wGr + 0.65 * wPu + 1.92 * wPr + 0.12 * wSt;
-        qR[11] = qR[18] = -2.20 * wGr - 1.25 * wPu - 0.50 * wPr - 0.08 * wSt;
-        qR[14] = qR[21] = -0.35 * wGr - 1.55 * wPu - 0.65 * wPr - 0.25 * wSt;
+        qR[11] = qR[18] = -2.20 * wGr - 1.25 * wPu - 0.55 * wPr - 0.10 * wSt;
+        qR[12] = qR[19] =  0.14;
+        qR[14] = qR[21] = -0.35 * wGr - 1.55 * wPu - 0.90 * wPr - 0.38 * wSt;
         qR[15] = qR[22] = 1.18 * (wGr + wPu + wPr) + 0.16 * wSt;
         qR[16] = qR[23] = 0.25 * wGr - 0.45 * wPu - 1.15 * wPr;
 
@@ -3244,7 +3256,7 @@ bool PhysAnimV7Controller::stepTick(
 
             double lZR, rZR, lOut, rOut, lfZR, rfZR, lfOut, rfOut, swS;
             if (ci % 2 == 0) {
-                lZR = (1.0 - uS) * zRungs[std::min(5, ci + 1)] + uS * zRungs[std::min(5, ci + 3)];
+                lZR = (1.0 - uS) * zRungs[std::min(5, ci + 1)] + uS * zRungs[std::min(6, ci + 3)];
                 rZR = zRungs[std::min(5, ci + 2)];
                 lOut = 0.07 * arcH; rOut = 0.0;
                 lfZR = zRungs[std::max(0, ci - 1)];
@@ -3253,7 +3265,7 @@ bool PhysAnimV7Controller::stepTick(
                 swS = +1.0 - 2.0 * uS;
             } else {
                 lZR = zRungs[std::min(5, ci + 2)];
-                rZR = (1.0 - uS) * zRungs[std::min(5, ci + 1)] + uS * zRungs[std::min(5, ci + 3)];
+                rZR = (1.0 - uS) * zRungs[std::min(5, ci + 1)] + uS * zRungs[std::min(6, ci + 3)];
                 lOut = 0.0; rOut = 0.07 * arcH;
                 rfZR = zRungs[std::max(0, ci - 1)];
                 lfZR = (1.0 - uS) * zRungs[std::max(0, ci - 2)] + uS * zRungs[std::min(4, ci)];

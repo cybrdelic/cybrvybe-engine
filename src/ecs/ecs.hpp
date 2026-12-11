@@ -247,6 +247,11 @@ public:
         }
     }
 
+    template <typename T>
+    void remove(Entity e) {
+        if (auto* p = findPool<T>()) p->remove(e);
+    }
+
     void destroy(Entity e) {
         for (auto& [k, p] : m_pools) {
             (void)k;

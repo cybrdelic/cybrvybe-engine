@@ -35,6 +35,15 @@ struct CharacterInput {
     bool toggleZeroRoot = false;    // Z: toggle Phase 2 Zero-Root RL (0N/0Nm) vs V7 AAA PhysAnim
     bool toggleStrafeLock = false;  // Q: toggle combat strafe-lock locomotion
     bool toggleParkour = false;     // B: toggle autonomous parkour assist (disable to test high-speed trip ragdoll!)
+    u8   weaponType = 0;            // 0=None, 1=Carbine (CYBR-MK18), 2=Shotgun, 3=Pistol
+    bool weaponAds = false;         // Raise weapon into 7-DOF ADS stance
+    bool weaponFire = false;        // Pull trigger (live recoil + muzzle flash + tracer bolts!)
+    f32  weaponAimPitch = 0.0f;     // Aim pitch radians
+    f32  weaponAimYawRel = 0.0f;    // Relative aim yaw radians
+    bool hasAimYawOverride = false; // Optional world-space character facing yaw during strafeLock (decouples cinematic camera orbit from weapon aim!)
+    f32  aimYawOverrideRad = 0.0f;
+    bool launchChargerCar = false;  // Trigger live moving 1969 Dodge Charger boulevard run!
+    bool resetChargerCar = false;   // Reset Dodge Charger back to staging position
     f32 lookDeltaYawDeg = 0.0f;
     f32 lookDeltaPitchDeg = 0.0f;
 };
@@ -95,11 +104,16 @@ public:
     ActiveRagdollTelemetry ragdollTelemetry() const {
         return m_ragdoll ? m_ragdoll->telemetry() : ActiveRagdollTelemetry{};
     }
+    bool isActionCarHitDone() const { return m_carHitDone; }
+    bool isActionCarActive() const  { return m_carActive; }
+    glm::vec3 actionCarPos() const  { return m_carPos; }
 
     const char* stateLabel() const;
 
 private:
     void updateCameraRig(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera, f32 safeDt);
+    void updateActionProps(Scene& scene, f32 safeDt);
+    void cacheHandJointIndices(const Scene& scene);
 
     f32 m_leanPitchRad = 0.0f;
     bool m_firstPose = true;
@@ -120,6 +134,29 @@ private:
     bool m_hasPendingStep = false;
     bool m_hasLookDir = false;
     glm::vec3 m_cmdLookDir{0.0f, 0.0f, 1.0f};
+    cybr::motion::WeaponCommand m_cmdWeapon{};
+
+    // Live 3D MK18 Carbine attachment + muzzle flash + tracer state
+    i32 m_rHandJoint = -1;
+    i32 m_rMidJoint  = -1;
+    i32 m_lHandJoint = -1;
+    i32 m_lMidJoint  = -1;
+    bool m_rifleWasVisible = false;
+    i32 m_prevShotsFired = 0;
+    f32 m_muzzleFlashTimer = 0.0f;
+    f32 m_recoilKickM = 0.0f;
+    f32 m_tracerTimer = 0.0f;
+    glm::vec3 m_tracerOrigin{0.0f};
+    glm::vec3 m_tracerDir{1.0f, 0.0f, 0.0f};
+
+    // Live Moving 1969 Dodge Charger boulevard simulation state
+    bool m_carActive = false;
+    bool m_carBraking = false;
+    bool m_carHitDone = false;
+    glm::vec3 m_carPos{54.5f, 0.0f, 14.05f};
+    f32 m_carSpeed = 0.0f;
+    f32 m_carPitchRad = 0.0f;
+
     std::unique_ptr<ActiveRagdollBridge> m_ragdoll;
     mutable std::string m_stateLabelCache;
 };

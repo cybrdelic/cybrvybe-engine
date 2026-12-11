@@ -146,6 +146,26 @@ public:
 
     std::vector<DynamicLightGPU>& dynamicLights() { return m_dynamicLights; }
     const std::vector<DynamicLightGPU>& dynamicLights() const { return m_dynamicLights; }
+    // Dynamic kinematic prop groups (held 3D weapons, muzzle flash, tracer bolt, live moving vehicles)
+    struct DynamicPropGroup {
+        struct Entry {
+            Entity entity = INVALID_ENTITY;
+            glm::mat4 localMatrix{1.0f};
+        };
+        std::vector<Entry> entries;
+        glm::mat4 rootMatrix{1.0f};
+        bool visible = false;
+    };
+    void setDynamicPropTransform(DynamicPropGroup& group, const glm::mat4& rootMatrix, bool visible, bool updatePrevTransform = true);
+    DynamicPropGroup& actionRifleProp() { return m_actionRifleProp; }
+    DynamicPropGroup& muzzleFlashProp() { return m_muzzleFlashProp; }
+    DynamicPropGroup& tracerBoltProp()  { return m_tracerBoltProp; }
+    DynamicPropGroup& actionCarProp()   { return m_actionCarProp; }
+    i32 muzzleLightIndex() const       { return m_muzzleLightIdx; }
+    i32 carHeadlightLIndex() const     { return m_carHeadlightLIdx; }
+    i32 carHeadlightRIndex() const     { return m_carHeadlightRIdx; }
+    i32 carTaillightIndex() const      { return m_carTaillightIdx; }
+
     void clearDynamicLights() { m_dynamicLights.clear(); }
 
     static constexpr u32 MAX_PARTICLE_EMITTERS = 16;
@@ -243,6 +263,15 @@ private:
     std::vector<Entity> m_projectiles;
     std::vector<Entity> m_fixtureEntities;
     std::vector<ParticleEmitterGPU> m_particleEmitters;
+
+    DynamicPropGroup m_actionRifleProp{};
+    DynamicPropGroup m_muzzleFlashProp{};
+    DynamicPropGroup m_tracerBoltProp{};
+    DynamicPropGroup m_actionCarProp{};
+    i32 m_muzzleLightIdx   = -1;
+    i32 m_carHeadlightLIdx = -1;
+    i32 m_carHeadlightRIdx = -1;
+    i32 m_carTaillightIdx  = -1;
 };
 
 } // namespace aether

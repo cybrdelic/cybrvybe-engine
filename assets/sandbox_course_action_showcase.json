@@ -1,0 +1,28 @@
+{
+  // CYBRVYBE V7 AAA Action Mega-Showcase Config
+  // Showcases in ONE unbroken real-time Vulkan 1.3 RT sequence:
+  //   1. Full 360-deg Banked High-Speed Circle Run on Glowing Cyan Plaza + Sharp Cut + Braking Stop
+  //   2. Real 3D CYBR-MK18 Carbine 7-DOF Hand IK + Muzzle Flash + Tracer Bolts + Tactical Strafe L/R & Backpedal beside Lancia Stratos
+  //   3. Real Climbing: 1.56m 2-Hand Ledge Mantle -> 2.18m Physical Vertical Neon Ladder Climb (3.74m Skydeck) -> Ballistic Drop + Shoulder Parkour Roll
+  //   4. Real Ray-Traced Cars: Scarlet Lotus Seven S2 Bonnet 1-Hand Speed-Vault -> Live Moving 1969 Dodge Charger R/T Impact -> 0.0N Euphoria Active Ragdoll -> 6-DOF Floor-Push Get-Up!
+  "useZeroRoot": false,
+  "skipCircle": false,
+  "actionDemo": true,
+
+  "startX": -1.50,
+  "startY": 0.0,
+  "startZ": -6.20,
+  "startYawDeg": 0.0,
+  "idleHoldSec": 0.25,
+
+  "circleCenterX": 1.50,
+  "circleCenterZ": -6.20,
+  "circleRadius": 3.00,
+  "circleRadialGain": 0.72,
+  "circleRadialClamp": 0.55,
+
+  "camInitYawDeg": -18.0,
+  "camInitPitchRad": -0.12,
+  "camSpringArmDist": 3.35,
+  "camCircleOffsetDeg": 26.0
+}

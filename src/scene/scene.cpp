@@ -20,6 +20,14 @@ void Scene::clear() {
     m_projectiles.clear();
     m_fixtureEntities.clear();
     m_particleEmitters.clear();
+    m_actionRifleProp = {};
+    m_muzzleFlashProp = {};
+    m_tracerBoltProp  = {};
+    m_actionCarProp   = {};
+    m_muzzleLightIdx   = -1;
+    m_carHeadlightLIdx = -1;
+    m_carHeadlightRIdx = -1;
+    m_carTaillightIdx  = -1;
     m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;
     m_env.envMapPath.clear();
@@ -81,6 +89,28 @@ void decomposeMatrixToTransform(const glm::mat4& m, Transform& tf) {
     tf.rotation = glm::normalize(glm::quat_cast(rm));
 }
 } // namespace
+
+void Scene::setDynamicPropTransform(DynamicPropGroup& group, const glm::mat4& rootMatrix, bool visible, bool updatePrevTransform) {
+    group.rootMatrix = rootMatrix;
+    group.visible = visible;
+    for (const auto& entry : group.entries) {
+        Entity e = entry.entity;
+        if (!m_registry.has<Transform>(e)) continue;
+        auto& tf = m_registry.get<Transform>(e);
+        glm::mat4 world = rootMatrix * entry.localMatrix;
+        if (m_registry.has<PrevTransform>(e)) {
+            if (updatePrevTransform) {
+                m_registry.get<PrevTransform>(e).matrix = tf.matrix();
+            } else {
+                m_registry.get<PrevTransform>(e).matrix = world;
+            }
+        }
+        decomposeMatrixToTransform(world, tf);
+        if (m_registry.has<MeshRenderer>(e)) {
+            m_registry.get<MeshRenderer>(e).visible = visible;
+        }
+    }
+}
 
 void Scene::setCharacterRootTransform(u32 skeletonId, const glm::mat4& rootTransform, bool updatePrevTransform) {
     for (Entity e : m_registry.view<SkinnedMesh>()) {
@@ -324,10 +354,10 @@ void Scene::rebuildEmissiveLights() {
 
     m_registry.each<MeshRenderer>([&](Entity e, const MeshRenderer& mr) {
         if (!mr.visible || mr.meshId >= m_meshes.size() || mr.materialId >= m_materials.size()) return;
-        // Never bake fast-moving dynamic RigidBody emissive orbs into static world-space emissive triangle CDF
+        // Never bake fast-moving dynamic or kinematic RigidBody emissive props into static world-space emissive triangle CDF
         if (m_registry.has<RigidBody>(e)) {
             const auto& rb = m_registry.get<RigidBody>(e);
-            if (!rb.isStatic && glm::length(rb.velocity) > 0.25f) return;
+            if (rb.isKinematic || (!rb.isStatic && glm::length(rb.velocity) > 0.25f)) return;
         }
         const auto& mat = m_materials[mr.materialId].gpu;
         f32 powerScalar = mat.emissive.w * (mat.emissive.x + mat.emissive.y + mat.emissive.z);

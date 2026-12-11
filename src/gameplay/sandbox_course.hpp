@@ -22,6 +22,7 @@ namespace aether {
 struct SandboxCourseConfig {
     bool useZeroRoot          = true;
     bool skipCircle           = false;
+    bool actionDemo           = false; // Full Action Mega-Showcase: Circle Run + 3D MK18 Gunfight + Wall Mantle & Ladder Climb + Lotus Seven Vault + Live Moving Charger Impact!
     f32  startX               = -3.0f;
     f32  startY               = 0.0f;
     f32  startZ               = 0.0f;
@@ -118,6 +119,20 @@ struct SandboxParkourState {
     i32  maxBhopChain         = 0;
     f32  goalFinishX          = 40.0f;
     bool skipCircle           = false;
+
+    // Action Mega-Showcase telemetry & state machine
+    bool actionDemoMode       = false;
+    int  actionStage          = 0;
+    f32  actionStageStartT    = 0.0f;
+    i32  maxShotsFired        = 0;
+    f32  maxClimbY            = 0.0f;
+    bool mantleReached        = false;
+    bool ladderReached        = false;
+    bool rollReached          = false;
+    bool carVaultCleared      = false;
+    bool carImpactDone        = false;
+    bool getupCompleted       = false;
+    u32  actionDoneFrame      = 0;
 
     // Objective run telemetry (identical in headless-physics & live Vulkan capture)
     f32  minBalance      = 1.0f;
@@ -257,6 +272,7 @@ inline bool loadSandboxCourseConfig(const std::string& explicitPath, SandboxCour
 
     getB("useZeroRoot",          cfg.useZeroRoot);
     getB("skipCircle",           cfg.skipCircle);
+    getB("actionDemo",           cfg.actionDemo);
     getF("startX",               cfg.startX);
     getF("startY",               cfg.startY);
     getF("startZ",               cfg.startZ);
@@ -344,8 +360,204 @@ inline void stepSandboxCourse(
     };
 
     const f32 px = charCtrl.position.x;
+    const f32 py = charCtrl.position.y;
     const f32 pz = charCtrl.position.z;
     const auto telNow = charCtrl.ragdollTelemetry();
+    if (cfg.actionDemo) {
+        sbState.actionDemoMode = true;
+        sbState.skipCircle     = false;
+        auto steerToPoint = [&](f32 tx, f32 tz, bool doSprint, f32 slowDist = 0.0f) -> f32 {
+            glm::vec3 delta(tx - px, 0.0f, tz - pz);
+            f32 dist = glm::length(delta);
+            if (dist > 0.05f) {
+                steerWorldDir(delta / dist);
+                inp.sprint = doSprint && (dist > std::max(0.6f, slowDist));
+                if (slowDist > 0.05f && dist < slowDist) {
+                    f32 sc = std::clamp(dist / slowDist, 0.25f, 1.0f);
+                    inp.moveForward *= sc;
+                    inp.moveRight   *= sc;
+                }
+            }
+            return dist;
+        };
+        auto enterStage = [&](int nextStage, const char* msg) {
+            sbState.actionStage       = nextStage;
+            sbState.actionStageStartT = t;
+            AETHER_INFO("ActionShowcase", "f=%u (t=%.2fs) pos=(%.2f,%.2f,%.2f): -> Stage %d (%s)",
+                        f, t, px, py, pz, nextStage, msg);
+        };
+        const f32 stageT = t - sbState.actionStageStartT;
+
+        if (sbState.actionStage == 0) {
+            // Brief poised Alive Idle on the Glowing Cyan Circle-Run Track Plaza
+            aimCamYawRad(glm::radians(cfg.camInitYawDeg), 0.14f, 1.8f);
+            if (t >= cfg.idleHoldSec) {
+                sbState.circleInit = false;
+                sbState.circleAngleAcc = 0.0f;
+                enterStage(1, "360-deg Banked Circle Sprint");
+            }
+        } else if (sbState.actionStage == 1) {
+            // STAGE 1: Full 360-deg Banked High-Speed Sprint around the Glowing Cyan Circle-Run Plaza!
+            const f32 rx = px - cfg.circleCenterX;
+            const f32 rz = pz - cfg.circleCenterZ;
+            const f32 rDist = std::max(0.25f, std::hypot(rx, rz));
+            const f32 theta = std::atan2(rx, rz);
+            if (!sbState.circleInit) {
+                sbState.circlePrevTheta = theta;
+                sbState.circleInit = true;
+            } else {
+                f32 dTh = theta - sbState.circlePrevTheta;
+                while (dTh >  glm::pi<f32>()) dTh -= glm::two_pi<f32>();
+                while (dTh < -glm::pi<f32>()) dTh += glm::two_pi<f32>();
+                sbState.circleAngleAcc += dTh;
+                sbState.circlePrevTheta = theta;
+            }
+            glm::vec3 rHat(rx / rDist, 0.0f, rz / rDist);
+            glm::vec3 tCcw(rz / rDist, 0.0f, -rx / rDist);
+            f32 rErr = cfg.circleRadius - rDist;
+            glm::vec3 desDir = glm::normalize(tCcw + rHat * std::clamp(rErr * cfg.circleRadialGain, -cfg.circleRadialClamp, cfg.circleRadialClamp));
+            steerWorldDir(desDir);
+            inp.sprint = true;
+            f32 desYaw = std::atan2(desDir.x, desDir.z);
+            aimCamYawRad(desYaw - glm::radians(cfg.camCircleOffsetDeg), 0.15f, 3.6f);
+            if (sbState.circleAngleAcc >= glm::two_pi<f32>() + 0.12f) {
+                sbState.circleDoneFrame = f;
+                enterStage(2, "Sharp Cut -> Tactical Firing Bay Sprint");
+            }
+        } else if (sbState.actionStage == 2) {
+            // Sharp southbound cut across open floor into the Tactical Firing Bay + hard planted-foot braking stop!
+            f32 dist = steerToPoint(2.2f, 5.4f, true, 1.35f);
+            aimCamYawRad(glm::radians(32.0f), 0.12f, 2.8f);
+            if (dist < 0.85f || stageT > 4.8f) {
+                enterStage(3, "Hard Braking Stop & Face Targets");
+            }
+        } else if (sbState.actionStage == 3) {
+            // Motion-Matching Hard Braking Stop + draw real 3D MK18 Carbine facing downrange Cyber-Targets (+X)!
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            // Frame crisp 3/4 rear-right side profile (132 deg) so the FULL 0.78m MK18, both hands, and targets stay 100% unobstructed!
+            aimCamYawRad(glm::radians(132.0f), 0.18f, 4.5f);
+            if (stageT > 0.22f) {
+                inp.weaponType = 1; // CYBR-MK18 Carbine
+                inp.weaponAds  = true;
+            }
+            if ((telNow.speed < 0.35f && stageT > 0.55f) || stageT > 1.05f) {
+                enterStage(4, "3D MK18 Gunfight + Tactical Strafe L/R & Backpedal");
+            }
+        } else if (sbState.actionStage == 4) {
+            // STAGE 2: Real 3D MK18 Carbine 7-DOF ADS Gunfight with Muzzle Flash, Tracer Bolts, Recoil & Motion-Matching Combat Footwork!
+            inp.weaponType        = 1; // CYBR-MK18 Carbine
+            inp.weaponAds         = true;
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f); // Lock character & MK18 barrel DEAD-ON downrange Cyber-Targets (+X)!
+            inp.weaponAimYawRel   = 0.0f;
+
+            // Cinematic 3/4 RIGHT-SIDE hero camera sweep:
+            //  0.0..2.1s: 3/4 rear-right (46 deg) — full profile of 3D MK18, both gripping hands, muzzle flash, tracers & Cyber-Targets!
+            //  2.1..4.7s: smooth sweep around to 3/4 front-right (-36 deg -> looking back-left across her face, cheek weld & blazing MK18!)
+            // Wait: camLookDir = (sin(camYaw), 0, cos(camYaw)), so camera sits at character - camLookDir * dist!
+            //  - camYaw = +46 deg -> camera is at (-X, -Z) [rear-left? NO: sin(46)=+0.72, cos(46)=+0.69 -> cam is at (-0.72, -0.69) = rear-LEFT looking +X/+Z!]
+            //  - camYaw = +134 deg -> sin(134)=+0.72, cos(134)=-0.69 -> cam is at (-0.72, +0.69) = REAR-RIGHT looking +X/-Z across her RIGHT SHOULDER & FULL MK18!!
+            //  - camYaw = +34 deg  -> wait: at +134 deg camera is at REAR-RIGHT looking straight over the gleaming MK18 toward the Cyber-Targets!
+            //  - camYaw = -142 deg -> sin(-142)=-0.62, cos(-142)=-0.79 -> cam is at (+0.62, +0.79) = FRONT-RIGHT looking back across her face, cheek weld & full 0.78m MK18!
+            const f32 tgtCamDeg = (stageT < 1.65f) ? 132.0f : ((stageT < 3.05f) ? 164.0f : ((stageT < 4.55f) ? -144.0f : 122.0f));
+            aimCamYawRad(glm::radians(tgtCamDeg), 0.14f, 4.8f);
+
+            if (stageT < 0.55f) {
+                inp.weaponFire = (stageT >= 0.15f && stageT <= 0.42f);
+            } else if (stageT < 1.95f) {
+                // Tactical Strafe Left (-Z) + burst!
+                inp.moveRight  = -1.0f;
+                inp.weaponFire = (stageT >= 0.78f && stageT <= 1.38f);
+            } else if (stageT < 3.55f) {
+                // Tactical Strafe Right (+Z) + burst!
+                inp.moveRight  = +1.0f;
+                inp.weaponFire = (stageT >= 2.35f && stageT <= 3.05f);
+            } else if (stageT < 4.75f) {
+                // Tactical Backpedal (-X) + suppressing burst!
+                inp.moveForward = -1.0f;
+                inp.weaponFire  = (stageT >= 3.80f && stageT <= 4.35f);
+            } else {
+                // Cease fire & cleanly holster MK18
+                inp.weaponType        = 0;
+                inp.weaponAds         = false;
+                inp.strafeLock        = false;
+                inp.hasAimYawOverride = false;
+            }
+            if (stageT >= 5.10f) {
+                enterStage(5, "Transit to South Climbing & Cars Boulevard");
+            }
+        } else if (sbState.actionStage == 5) {
+            // Pass cleanly through the 8.2m open gap West of the Lancia Stratos (x = 3.6, z = 13.4) onto South Action Boulevard!
+            f32 dist = steerToPoint(3.6f, 13.4f, true);
+            aimCamYawRad(glm::radians(32.0f), 0.14f, 3.2f);
+            if (dist < 1.35f || pz >= 12.6f) {
+                enterStage(6, "Sprint into 1.56m Glowing Cyber Mantle Wall");
+            }
+        } else if (sbState.actionStage == 6) {
+            // STAGE 3A: Sprint straight into the 1.56m Cyber Mantle Wall at (16.0, 13.4) -> autonomous 2-Hand 6-DOF Ledge Mantle!
+            steerToPoint(19.0f, 13.4f, true);
+            aimCamYawRad(glm::radians(56.0f), 0.14f, 3.0f);
+            if (py > 1.35f && px > 16.35f && telNow.parkourMode.empty()) {
+                sbState.mantleReached = true;
+                enterStage(7, "Climb 2.18m Physical Vertical Neon Ladder to 3.74m Skydeck");
+            }
+        } else if (sbState.actionStage == 7) {
+            // STAGE 3B: Run straight into the x = 20.2 Vertical Neon Ladder -> hand-over-hand 7-rung climb to y = 3.74m Skydeck!
+            steerToPoint(23.5f, 13.4f, false);
+            aimCamYawRad(glm::radians(42.0f), 0.14f, 2.8f);
+            if (py > 3.45f && px > 20.55f && telNow.parkourMode.empty()) {
+                sbState.ladderReached = true;
+                enterStage(8, "3.74m Skydeck Sprint -> Ballistic Drop -> Shoulder Parkour Roll");
+            }
+        } else if (sbState.actionStage == 8) {
+            // STAGE 3C: Sprint off the 3.74m Emerald Sky Overlook Deck -> Ballistic Drop -> Automatic Shoulder Parkour Roll!
+            steerToPoint(29.5f, 13.4f, true);
+            aimCamYawRad(glm::radians(48.0f), 0.14f, 2.8f);
+            if (telNow.parkourMode == "roll") sbState.rollReached = true;
+            if (py < 0.25f && px > 27.6f && telNow.parkourMode.empty()) {
+                enterStage(9, "Lotus Seven S2 Car Hood 1-Hand Speed-Vault");
+            }
+        } else if (sbState.actionStage == 9) {
+            // STAGE 4A: Sprint straight at the parked scarlet Lotus Seven S2 (32.0, 13.4) -> 1-Hand Flat-Palm Bonnet Speed-Vault!
+            steerToPoint(36.5f, 13.4f, true);
+            aimCamYawRad(glm::radians(40.0f), 0.14f, 2.8f);
+            if (px > 34.0f && telNow.parkourMode.empty()) {
+                sbState.carVaultCleared = true;
+                enterStage(10, "Crosswalk & Live Moving 1969 Dodge Charger Impact -> 0.0N Ragdoll -> Get-Up!");
+            }
+        } else if (sbState.actionStage == 10) {
+            // STAGE 4B: Step onto Amber Impact Crosswalk (37.4, 13.15), launch live 1969 Dodge Charger R/T -> Euphoria Ragdoll -> Floor-Push Get-Up!
+            inp.launchChargerCar = true;
+            if (charCtrl.isActionCarHitDone()) {
+                sbState.carImpactDone = true;
+            }
+            if (!sbState.carImpactDone && !telNow.isKo && !telNow.isGetup) {
+                f32 dist = steerToPoint(37.4f, 13.15f, true, 1.10f);
+                if (dist < 0.65f) {
+                    inp.moveForward = 0.0f;
+                    inp.moveRight   = 0.0f;
+                    inp.sprint      = false;
+                }
+                // Dramatic 3/4 side-front framing looking East-South-East down the boulevard at the oncoming twin headlights & Charger!
+                aimCamYawRad(glm::radians(122.0f), 0.14f, 3.2f);
+            } else {
+                // Hold crisp wide framing on the 0.0N Euphoria Ragdoll tumble, stopped Charger & 6-DOF Floor-Push Get-Up!
+                aimCamYawRad(glm::radians(134.0f), 0.10f, 2.0f);
+                if (telNow.getupDone && !telNow.isKo && !telNow.isGetup) {
+                    sbState.getupCompleted = true;
+                    if (sbState.actionDoneFrame == 0) {
+                        sbState.actionDoneFrame = f;
+                        AETHER_INFO("ActionShowcase", "f=%u (t=%.2fs): COMPLETE! Recovered to Alive Idle beside stopped 1969 Dodge Charger!", f, t);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     if (!cfg.jumpTriggersX.empty() || !cfg.slideTriggersX.empty()) {
         sbState.gauntletMode      = true;
         sbState.totalJumpTargets  = static_cast<u32>(cfg.jumpTriggersX.size());
@@ -591,6 +803,10 @@ inline void recordSandboxCourseMetrics(SandboxParkourState& st, const PlayableCh
     st.maxX         = std::max(st.maxX, px);
     st.maxFractures = std::max(st.maxFractures, tel.fractureCount);
     st.maxBhopChain = std::max(st.maxBhopChain, tel.bhopChain);
+    st.maxShotsFired = std::max(st.maxShotsFired, tel.weaponShotsFired);
+    st.maxClimbY    = std::max(st.maxClimbY, charCtrl.position.y);
+    if (charCtrl.isActionCarHitDone()) st.carImpactDone = true;
+    if (tel.getupDone && st.carImpactDone) st.getupCompleted = true;
     if (tel.isKo) ++st.koFrames;
     if (tel.balanceIntegrity < 0.70f) ++st.lowBalFrames;
 
@@ -607,15 +823,24 @@ inline void printSandboxCourseScorecard(const SandboxParkourState& st, u32 frame
     const f64 wallSec = std::max(1e-6, wallMs * 0.001);
     const f64 simFps = static_cast<f64>(frames) / wallSec;
     const f64 rtFactor = simSec / wallSec;
-    const bool pass = st.gauntletMode
-        ? (st.koFrames == 0 && st.maxFractures == 0 && st.jumpsTriggered == st.totalJumpTargets &&
-           st.slidesTriggered == st.totalSlideTargets && st.maxX >= st.goalFinishX)
-        : (st.koFrames == 0 && st.maxFractures == 0 && st.circleDoneFrame > 0 && st.hurdleJumped && st.portalSlid && st.vaultJumped);
+    const bool pass = st.actionDemoMode
+        ? (st.circleDoneFrame > 0 && st.maxShotsFired >= 6 && st.mantleReached && st.ladderReached &&
+           st.carVaultCleared && st.carImpactDone && st.getupCompleted && st.maxFractures == 0)
+        : (st.gauntletMode
+            ? (st.koFrames == 0 && st.maxFractures == 0 && st.jumpsTriggered == st.totalJumpTargets &&
+               st.slidesTriggered == st.totalSlideTargets && st.maxX >= st.goalFinishX)
+            : (st.koFrames == 0 && st.maxFractures == 0 && st.circleDoneFrame > 0 && st.hurdleJumped && st.portalSlid && st.vaultJumped));
 
     AETHER_INFO("CourseScorecard", "=================================================================");
     AETHER_INFO("CourseScorecard", "  SANDBOX COURSE SCORECARD [%s] | %u frames (%.2fs sim) in %.1f ms (%.0f sim FPS, %.1fx realtime)",
                 pass ? "PASS" : "CHECK", frames, simSec, wallMs, simFps, rtFactor);
-    if (st.gauntletMode) {
+    if (st.actionDemoMode) {
+        AETHER_INFO("CourseScorecard", "  ACTION MEGA: Circle=%.0fdeg(f=%u) | MK18 Shots=%d | Mantle=%s | Ladder=%s(maxY=%.2fm) | Roll=%s | CarVault=%s | ChargerHit=%s | GetUp=%s(f=%u)",
+                    glm::degrees(st.circleAngleAcc), st.circleDoneFrame, st.maxShotsFired,
+                    st.mantleReached ? "YES" : "NO", st.ladderReached ? "YES" : "NO", st.maxClimbY,
+                    st.rollReached ? "YES" : "NO", st.carVaultCleared ? "YES" : "NO",
+                    st.carImpactDone ? "YES" : "NO", st.getupCompleted ? "YES" : "NO", st.actionDoneFrame);
+    } else if (st.gauntletMode) {
         AETHER_INFO("CourseScorecard", "  GAUNTLET: Jumps=%u/%u | Portals=%u/%u | MaxX=%.2fm (Goal=%.1fm) | MaxSpd=%.2f m/s | MaxBHop=x%d",
                     st.jumpsTriggered, st.totalJumpTargets, st.slidesTriggered, st.totalSlideTargets,
                     st.maxX, st.goalFinishX, st.maxSpeed, st.maxBhopChain);
