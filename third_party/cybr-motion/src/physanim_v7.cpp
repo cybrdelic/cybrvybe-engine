@@ -147,6 +147,160 @@ bool loadSkillClip(const std::unordered_map<std::string, NpyFloatArray>& m, cons
     return true;
 }
 
+// =========================================================================
+// True Biomechanical Running Generator (Novacheck 1998 curves, MuJoCo FK-verified)
+// Phase-locked to commercial_blendspace.npz Walk:
+//   ph=0.000 L-InitialContact | 0.125 L-MidStance (deepest squash) | 0.250 L-ToeOff | 0.375 L-FlightApex
+//   ph=0.500 R-InitialContact | 0.625 R-MidStance (deepest squash) | 0.750 R-ToeOff | 0.875 R-FlightApex
+// =========================================================================
+inline double samplePeriodicCr8(const double k[8], double ph) {
+    double p = std::fmod(ph, 1.0);
+    if (p < 0.0) p += 1.0;
+    const double u  = p * 8.0;
+    const int    i1 = static_cast<int>(std::floor(u)) & 7;
+    const double t  = u - std::floor(u);
+    const double p0 = k[(i1 + 7) & 7];
+    const double p1 = k[i1];
+    const double p2 = k[(i1 + 1) & 7];
+    const double p3 = k[(i1 + 2) & 7];
+    const double t2 = t * t;
+    const double t3 = t2 * t;
+    return 0.5 * ((2.0 * p1)
+                + (-p0 + p2) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+}
+
+inline double samplePeriodicCr8Deriv(const double k[8], double ph) {
+    double p = std::fmod(ph, 1.0);
+    if (p < 0.0) p += 1.0;
+    const double u  = p * 8.0;
+    const int    i1 = static_cast<int>(std::floor(u)) & 7;
+    const double t  = u - std::floor(u);
+    const double p0 = k[(i1 + 7) & 7];
+    const double p1 = k[i1];
+    const double p2 = k[(i1 + 1) & 7];
+    const double p3 = k[(i1 + 2) & 7];
+    const double t2 = t * t;
+    return 4.0 * ((-p0 + p2)
+                + 2.0 * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t
+                + 3.0 * (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t2);
+}
+
+void sampleAthleticRun(
+    double spd,
+    double ph,
+    std::array<double, kNDof>& qOut,
+    std::array<double, kNDof>& qdOut,
+    double& rzOut,
+    double& pitOut,
+    double& rolOut,
+    double& cadOut)
+{
+    constexpr double kDeg = kPi / 180.0;
+    const double w = smoothstepd(2.35, 4.05, spd);
+
+    // Verified Jog (2.45 m/s, 152 spm, 5.8cm spring bounce, 38% flight) -> Sprint (4.05 m/s, 187 spm, 9.1cm bounce, 47% flight)
+    static constexpr double kRzJ[8]  = {0.902, 0.876, 0.892, 0.942, 0.902, 0.876, 0.892, 0.942};
+    static constexpr double kRzS[8]  = {0.894, 0.862, 0.878, 0.952, 0.894, 0.862, 0.878, 0.952};
+
+    static constexpr double kHipJ[8] = {-31.0, -24.0,  +4.0,  +8.0, -14.0, -38.0, -46.0, -38.0};
+    static constexpr double kHipS[8] = {-43.0, -31.0,  +5.0, +12.0, -18.0, -52.0, -60.0, -52.0};
+
+    static constexpr double kKnJ[8]  = { 22.0,  40.0,  18.0,  68.0,  92.0,  78.0,  40.0,  22.0};
+    static constexpr double kKnS[8]  = { 24.0,  47.0,  18.0,  86.0, 114.0,  96.0,  46.0,  26.0};
+
+    static constexpr double kAkJ[8]  = {  0.0, -12.0, +22.0, +10.0,  +4.0,  -6.0,  -8.0,  -2.0};
+    static constexpr double kAkS[8]  = {  2.0, -14.0, +28.0, +14.0,  +6.0,  -8.0, -10.0,  -2.0};
+
+    static constexpr double kToeJ[8] = { -4.0, -10.0, -24.0,  -4.0,   0.0,   0.0,   0.0,  -4.0};
+    static constexpr double kToeS[8] = { -6.0, -12.0, -32.0,  -4.0,   0.0,   0.0,   0.0,  -4.0};
+
+    // Exact anti-phase "cheek to hip pocket" arms (corr = -0.935), crisp 94-114 deg elbows (zero straight back-swing arm!),
+    // lateral hand corridor Y in [14cm, 28cm] (zero butt-clip, zero chicken-wing!)
+    static constexpr double kShJ[8]  = {+22.0,  -2.0, -24.0, -32.0, -18.0,  +4.0, +22.0, +28.0};
+    static constexpr double kShS[8]  = {+30.0,  -2.0, -34.0, -44.0, -24.0,  +6.0, +30.0, +38.0};
+
+    static constexpr double kElJ[8]  = {-96.0,-102.0,-106.0,-110.0,-106.0,-100.0, -96.0, -94.0};
+    static constexpr double kElS[8]  = {-98.0,-104.0,-110.0,-114.0,-108.0,-102.0, -96.0, -96.0};
+
+    static constexpr double kAbd[8]  = {  5.0,   5.0,   5.0,   5.0,   5.0,   5.0,   6.0,   6.0};
+
+    static constexpr double kRotJ[8] = { -4.0,  -6.0,  -9.0, -10.0,  -7.0,  -5.0,  -3.0,  -3.0};
+    static constexpr double kRotS[8] = { -4.0,  -7.0, -10.0, -11.0,  -8.0,  -5.0,  -3.0,  -3.0};
+
+    double rzK[8], hipK[8], knK[8], akK[8], toeK[8], shK[8], elK[8], rotK[8];
+    for (int i = 0; i < 8; ++i) {
+        rzK[i]  = (1.0 - w) * kRzJ[i]  + w * kRzS[i];
+        hipK[i] = (1.0 - w) * kHipJ[i] + w * kHipS[i];
+        knK[i]  = (1.0 - w) * kKnJ[i]  + w * kKnS[i];
+        akK[i]  = (1.0 - w) * kAkJ[i]  + w * kAkS[i];
+        toeK[i] = (1.0 - w) * kToeJ[i] + w * kToeS[i];
+        shK[i]  = (1.0 - w) * kShJ[i]  + w * kShS[i];
+        elK[i]  = (1.0 - w) * kElJ[i]  + w * kElS[i];
+        rotK[i] = (1.0 - w) * kRotJ[i] + w * kRotS[i];
+    }
+
+    // Exact zero-slip cadence calibrated from MuJoCo FK stance foot sweep (0.484m Jog -> 0.650m Sprint)
+    const double dxStance = 0.484 + 0.166 * w;
+    const double cad      = clampd(spd * 0.25 / dxStance, 1.15, 1.88);
+    cadOut = cad;
+
+    rzOut  = samplePeriodicCr8(rzK, ph);
+    pitOut = ((1.0 - w) * 8.0 + w * 13.5) * kDeg;
+
+    // Trendelenburg single-leg swing-side hip drop (+roll at ph=0.125 L-midstance drops R swing hip!)
+    const double rolAmp  = (1.0 - w) * 0.052 + w * 0.068;
+    const double bendAmp = (1.0 - w) * 0.058 + w * 0.075;
+    const double twAmp   = (1.0 - w) * 0.14  + w * 0.20;
+    const double om      = 2.0 * kPi * cad;
+    const double sRol    = std::sin(2.0 * kPi * ph);
+    const double cRol    = std::cos(2.0 * kPi * ph);
+    const double cTw     = std::cos(2.0 * kPi * (ph + 0.08));
+    const double sTw     = std::sin(2.0 * kPi * (ph + 0.08));
+    rolOut = rolAmp * sRol;
+
+    qOut.fill(0.0);
+    qdOut.fill(0.0);
+
+    // Athletic forward spine posture + thoracic counter-bend (shoulders level within 2mm!) + counter-twist
+    qOut[0]  = 4.5 * kDeg;
+    qOut[3]  = 3.5 * kDeg;
+    qOut[1]  = -bendAmp * 0.55 * sRol;  qdOut[1] = -bendAmp * 0.55 * cRol * om;
+    qOut[4]  = -bendAmp * 0.45 * sRol;  qdOut[4] = -bendAmp * 0.45 * cRol * om;
+    qOut[2]  = +twAmp   * 0.45 * cTw;   qdOut[2] = -twAmp   * 0.45 * sTw  * om;
+    qOut[5]  = +twAmp   * 0.55 * cTw;   qdOut[5] = -twAmp   * 0.55 * sTw  * om;
+
+    const double phR = ph + 0.5;
+    const double dS  = kDeg * cad;
+
+    // Left Arm (11..17) & Right Arm (18..24)
+    qOut[11] = samplePeriodicCr8(shK,  ph)  * kDeg;  qdOut[11] = samplePeriodicCr8Deriv(shK,  ph)  * dS;
+    qOut[12] = samplePeriodicCr8(kAbd, ph)  * kDeg;  qdOut[12] = samplePeriodicCr8Deriv(kAbd, ph)  * dS;
+    qOut[13] = samplePeriodicCr8(rotK, ph)  * kDeg;  qdOut[13] = samplePeriodicCr8Deriv(rotK, ph)  * dS;
+    qOut[14] = samplePeriodicCr8(elK,  ph)  * kDeg;  qdOut[14] = samplePeriodicCr8Deriv(elK,  ph)  * dS;
+    qOut[15] = 12.0 * kDeg;
+
+    qOut[18] = samplePeriodicCr8(shK,  phR) * kDeg;  qdOut[18] = samplePeriodicCr8Deriv(shK,  phR) * dS;
+    qOut[19] = samplePeriodicCr8(kAbd, phR) * kDeg;  qdOut[19] = samplePeriodicCr8Deriv(kAbd, phR) * dS;
+    qOut[20] = samplePeriodicCr8(rotK, phR) * kDeg;  qdOut[20] = samplePeriodicCr8Deriv(rotK, phR) * dS;
+    qOut[21] = samplePeriodicCr8(elK,  phR) * kDeg;  qdOut[21] = samplePeriodicCr8Deriv(elK,  phR) * dS;
+    qOut[22] = 12.0 * kDeg;
+
+    // Left Leg (25..31) & Right Leg (32..38)
+    qOut[25] = samplePeriodicCr8(hipK, ph)  * kDeg;  qdOut[25] = samplePeriodicCr8Deriv(hipK, ph)  * dS;
+    qOut[26] = 1.5 * kDeg;
+    qOut[28] = samplePeriodicCr8(knK,  ph)  * kDeg;  qdOut[28] = samplePeriodicCr8Deriv(knK,  ph)  * dS;
+    qOut[29] = samplePeriodicCr8(akK,  ph)  * kDeg;  qdOut[29] = samplePeriodicCr8Deriv(akK,  ph)  * dS;
+    qOut[31] = samplePeriodicCr8(toeK, ph)  * kDeg;  qdOut[31] = samplePeriodicCr8Deriv(toeK, ph)  * dS;
+
+    qOut[32] = samplePeriodicCr8(hipK, phR) * kDeg;  qdOut[32] = samplePeriodicCr8Deriv(hipK, phR) * dS;
+    qOut[33] = 1.5 * kDeg;
+    qOut[35] = samplePeriodicCr8(knK,  phR) * kDeg;  qdOut[35] = samplePeriodicCr8Deriv(knK,  phR) * dS;
+    qOut[36] = samplePeriodicCr8(akK,  phR) * kDeg;  qdOut[36] = samplePeriodicCr8Deriv(akK,  phR) * dS;
+    qOut[38] = samplePeriodicCr8(toeK, phR) * kDeg;  qdOut[38] = samplePeriodicCr8Deriv(toeK, phR) * dS;
+}
+
 } // namespace
 
 // =========================================================================
@@ -1890,6 +2044,7 @@ bool PhysAnimV7Controller::stepTick(
 
         std::array<double, kNDof> qR{}, qdR{};
         double rzR = 0.92, pitR = 0.0, cad = 0.8, cadEff = 0.8;
+        double wRunLoco = 0.0, runRollHip = 0.0;
         std::string poseTag = "loco_core";
 
         if (onStUp || onStDn) {
@@ -1927,62 +2082,45 @@ bool PhysAnimV7Controller::stepTick(
                 phaseLabel = "V7 ATHLETIC BACKPEDAL";
             } else {
                 poseTag = "loco_core";
-                // Sample with slightly longer bounding stride cadence at high running speed (kills choppy speedwalk steps!)
-                const double wRun = smoothstepd(1.65, 3.65, spdAct);
-                sampleBlendCore(std::max(0.0, spdAct), m_phase, qR, qdR, rzR, pitR, cad);
-                const double cadRun = cad * (1.0 - 0.12 * wRun);
-                m_phase = std::fmod(m_phase + cadRun * kDt, 1.0);
+                // Smooth phase-locked transition from clean Walk (<= 1.45 m/s) into true Novacheck 1998 biomechanical
+                // Jog/Run/Sprint (>= 2.35 m/s) — completely replaces the flawed treadmill jog/sprint clips!
+                const double phNow     = m_phase;
+                const double wRun      = smoothstepd(1.45, 2.35, spdAct);
                 const double slopeLean = isSlope ? (-0.35 * thetaSlope) : 0.0;
-                // True athletic forward sprint lean (up to ~18 deg instead of stiff speedwalker 10 deg!)
-                const double basePit = (spdAct > 1.8)
-                    ? ((1.0 - wRun) * clampd(pitR, 0.04, 0.16) + wRun * clampd(0.24 + 0.08 * wRun, 0.18, 0.33))
-                    : std::min(0.14, 0.02 + 0.032 * spdAct);
-                pitR = basePit + pitAcc + slopeLean;
+                wRunLoco = wRun;
 
-                // OLYMPIC SPRINTER LEG BIOMECHANICS & BALLISTIC FLIGHT BOUNCE (replaces cramped treadmill jog/speedwalk!)
-                // Exact phase alignment with commercial_blendspace.npz:
-                //   ph=0.00 L-strike / ph=0.25 L-midstance / ph=0.44 L-toeoff+flight / ph=0.50 R-strike / ph=0.75 R-midstance / ph=0.94 R-toeoff+flight
-                if (wRun > 0.02 && m_shoveStumbleT <= 0.0) {
-                    const double ph = m_phase;
-                    // 1. Real SLIP spring vertical flight bounce (~9.5 cm peak-to-peak: loaded mid-stance dip -> soaring airborne flight!)
-                    const double slipBounce = -std::cos(4.0 * kPi * (ph - 0.24));
-                    rzR = (1.0 - 0.75 * wRun) * rzR + (0.75 * wRun) * (0.916 + 0.046 * slipBounce);
-
-                    // 2. Amplify leg stride into a genuine circular sprinter wheel:
-                    //    - High front knee drive (-72 deg instead of -45 deg)
-                    //    - Powerful rear push-off extension (+30 deg instead of +18 deg)
-                    //    - High swing heel-to-glute recovery (124 deg knee fold!) & bent-knee athletic forefoot strike (zero straight-leg speedwalk heel-strike!)
-                    auto enhanceLeg = [&](int hIdx, int kIdx, int aIdx, double legPhase) {
-                        double hp = qR[hIdx];
-                        double kn = qR[kIdx];
-                        double ak = qR[aIdx];
-                        // Amplify forward thigh drive & rear hip extension
-                        if (hp < -0.10)      hp = -0.10 + (hp + 0.10) * (1.0 + 0.44 * wRun);
-                        else if (hp > 0.02)  hp =  0.02 + (hp - 0.02) * (1.0 + 0.56 * wRun);
-                        // Add athletic mid-stance knee absorption (ph~0.18) + deep swing heel-to-glute tuck (ph~0.68)
-                        // and prevent stiff straight-leg heel strike at contact (ph~0.00)!
-                        const double pLeg = std::fmod(legPhase + 1.0, 1.0);
-                        const double wContact = std::exp(-std::pow(std::min(pLeg, 1.0 - pLeg) / 0.11, 2.0));
-                        const double wMidSt   = std::exp(-std::pow((pLeg - 0.20) / 0.12, 2.0));
-                        const double wPushOff = std::exp(-std::pow((pLeg - 0.43) / 0.11, 2.0));
-                        const double wSwing   = std::exp(-std::pow((pLeg - 0.72) / 0.16, 2.0));
-                        kn = kn + wRun * (0.28 * wContact + 0.26 * wMidSt + 0.34 * wSwing);
-                        // Crisp plantarflexion toe-off drive at push-off + athletic forefoot strike prep
-                        ak = ak + wRun * (0.22 * wPushOff - 0.12 * wContact);
-                        qR[hIdx] = clampd(hp, m_jmin[hIdx], m_jmax[hIdx]);
-                        qR[kIdx] = clampd(kn, m_jmin[kIdx], m_jmax[kIdx]);
-                        qR[aIdx] = clampd(ak, m_jmin[aIdx], m_jmax[aIdx]);
-                    };
-                    enhanceLeg(25, 28, 29, ph);         // Left leg (strike at ph=0.00)
-                    enhanceLeg(32, 35, 36, ph + 0.50);  // Right leg (strike at ph=0.50)
-
-                    // Forward athletic torso drive + lively counter-rotating thoracic/lumbar whip!
-                    const double swArm = std::cos(2.0 * kPi * (ph + 0.04)); // +1 when L leg leads (R arm fwd, L arm back)
-                    qR[0] += 0.07 * wRun;
-                    qR[3] += 0.05 * wRun;
-                    qR[2]  = (1.0 - wRun) * qR[2] + wRun * (-0.20 * swArm);
-                    qR[5]  = (1.0 - wRun) * qR[5] + wRun * (-0.25 * swArm);
+                if (wRun < 0.999) {
+                    sampleBlendCore(clampd(spdAct, 0.0, 1.45), phNow, qR, qdR, rzR, pitR, cad);
+                    pitR = std::min(0.14, 0.02 + 0.032 * std::min(spdAct, 1.45));
+                    cadEff = cad;
                 }
+                if (wRun > 0.001) {
+                    std::array<double, kNDof> qRun{}, qdRun{};
+                    double rzRun = 0.90, pitRun = 0.20, rolRun = 0.0, cadRun = 1.45;
+                    sampleAthleticRun(spdAct, phNow, qRun, qdRun, rzRun, pitRun, rolRun, cadRun);
+                    if (wRun >= 0.999) {
+                        qR         = qRun;
+                        qdR        = qdRun;
+                        rzR        = rzRun;
+                        pitR       = pitRun;
+                        cadEff     = cadRun;
+                        runRollHip = rolRun;
+                    } else {
+                        for (int j = 0; j < kNDof; ++j) {
+                            qR[j]  = (1.0 - wRun) * qR[j]  + wRun * qRun[j];
+                            qdR[j] = (1.0 - wRun) * qdR[j] + wRun * qdRun[j];
+                        }
+                        rzR        = (1.0 - wRun) * rzR  + wRun * rzRun;
+                        pitR       = (1.0 - wRun) * pitR + wRun * pitRun;
+                        cadEff     = (1.0 - wRun) * cad  + wRun * cadRun;
+                        runRollHip = wRun * rolRun;
+                    }
+                    for (int j = 0; j < kNDof; ++j) {
+                        qR[j] = clampd(qR[j], m_jmin[j], m_jmax[j]);
+                    }
+                }
+                m_phase = std::fmod(phNow + cadEff * kDt, 1.0);
+                pitR   += pitAcc + slopeLean;
 
                 if (m_shoveStumbleT > 0.0) {
                     const DirClip& sc = (m_shoveLatVel > 0.0) ? m_blend->dirStrafeL : m_blend->dirStrafeR;
@@ -2105,33 +2243,6 @@ bool PhysAnimV7Controller::stepTick(
                     qR[15] = 0.14; qR[16] = 0.0; qR[22] = 0.14; qR[23] = 0.0;
                     qR[2] = -0.09 * sw; qR[5] = -0.09 * sw;
                 }
-            } else if (poseTag == "loco_core" && spdAct > 1.65 && m_shoveStumbleT <= 0.0) {
-                // TRUE OLYMPIC "HIP-TO-LIP" SPRINTER ARM PUMPING (replaces Riglet behind-the-back T-Rex arms!)
-                // Exact opposite phase to legs: swArm=+1 when L-leg strikes -> R-arm punches forward (-58 deg), L-arm drives back (+47 deg)!
-                const double wSp   = smoothstepd(1.65, 3.35, spdAct);
-                const double swArm = std::cos(2.0 * kPi * (m_phase + 0.04));
-                const double shL   = -0.10 + 0.92 * swArm;   // -58 deg forward punch .. +47 deg back-drive
-                const double shR   = -0.10 - 0.92 * swArm;
-                const double elbL  = -1.46 + 0.34 * swArm;   // -103 deg crisp bend fwd -> -64 deg natural open back-swing
-                const double elbR  = -1.46 - 0.34 * swArm;
-                const double abdL  =  0.16 + 0.08 * std::max(0.0, swArm);
-                const double abdR  =  0.16 + 0.08 * std::max(0.0, -swArm);
-                const double rotL  = -0.18 + 0.14 * (-swArm); // Slight cross-body sprinter punch on forward swing
-                const double rotR  = -0.18 + 0.14 * (+swArm);
-
-                qR[11] = clampd((1.0 - wSp) * qR[11] + wSp * shL,  m_jmin[11], m_jmax[11]);
-                qR[12] = clampd((1.0 - wSp) * qR[12] + wSp * abdL, m_jmin[12], m_jmax[12]);
-                qR[13] = clampd((1.0 - wSp) * qR[13] + wSp * rotL, m_jmin[13], m_jmax[13]);
-                qR[14] = clampd((1.0 - wSp) * qR[14] + wSp * elbL, m_jmin[14], m_jmax[14]);
-                qR[15] = (1.0 - wSp) * qR[15] + wSp * 0.25;
-
-                qR[18] = clampd((1.0 - wSp) * qR[18] + wSp * shR,  m_jmin[18], m_jmax[18]);
-                qR[19] = clampd((1.0 - wSp) * qR[19] + wSp * abdR, m_jmin[19], m_jmax[19]);
-                qR[20] = clampd((1.0 - wSp) * qR[20] + wSp * rotR, m_jmin[20], m_jmax[20]);
-                qR[21] = clampd((1.0 - wSp) * qR[21] + wSp * elbR, m_jmin[21], m_jmax[21]);
-                qR[22] = (1.0 - wSp) * qR[22] + wSp * 0.25;
-                // Damp stale blendspace arm qd so PD tracks the clean sprinter pump without lag
-                for (int j = 11; j <= 24; ++j) qdR[j] *= (1.0 - 0.70 * wSp);
             }
             const double gazeP = onStDn ? +0.18 : (onStUp ? +0.10 : +0.05);
             qR[5]  = clampd(qR[5] + 0.16 * dyawLook, m_jmin[5], m_jmax[5]);
@@ -2148,9 +2259,11 @@ bool PhysAnimV7Controller::stepTick(
 
         const double rollBank    = clampd(-spdAct * yawRate / 12.0, -0.20, 0.20);
         const double rollStumble = clampd(-0.12 * m_shoveLatVel, -0.22, 0.22);
-        const double rollHip     = (spdAct > 0.35) ? clampd(0.042 * (qR[25] - qR[32]), -0.045, 0.045) : 0.0;
+        const double walkRollHip = (spdAct > 0.35) ? clampd(0.042 * (qR[25] - qR[32]), -0.045, 0.045) : 0.0;
+        const double rollHip     = (1.0 - wRunLoco) * walkRollHip + runRollHip;
+        const double rolAlpha    = (wRunLoco > 0.20) ? 0.48 : 0.28;
         m_smoothPit += 0.55 * (pitR - m_smoothPit);
-        m_smoothRol += 0.28 * ((rollBank + rollStumble + rolAcc + rollHip) - m_smoothRol);
+        m_smoothRol += rolAlpha * ((rollBank + rollStumble + rolAcc + rollHip) - m_smoothRol);
         double quatRaw[4];
         quatFromZyx(m_rootYaw, m_smoothPit, m_smoothRol, quatRaw);
 

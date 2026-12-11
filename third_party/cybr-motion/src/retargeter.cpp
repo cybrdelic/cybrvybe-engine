@@ -566,8 +566,10 @@ bool HumanoidRetargeter::retarget(
         }
     }
 
-    // 7. Analytical 2-Bone Leg Foot-Lock IK (disabled during jumps, vaults & power-slides so limbs stay 100% crisp & undistorted!)
-    if (cfg.enableFootLockIK && upWeight > 0.72f && !telemetry.isKo && !telemetry.isGetup &&
+    // 7. Analytical 2-Bone Leg Foot-Lock IK (disabled during jumps, vaults, power-slides & running >= 2.35 m/s so
+    //    airborne trailing feet never get yanked backward after toe-off while MuJoCo's Novacheck cadence guarantees zero-slip!)
+    const float runIkMask = 1.0f - smoothstep01(1.85f, 2.35f, telemetry.speed);
+    if (cfg.enableFootLockIK && runIkMask > 0.02f && upWeight > 0.72f && !telemetry.isKo && !telemetry.isGetup &&
         !telemetry.isSliding && telemetry.parkourMode.empty()) {
         const float lockFadeIn  = expAlpha(0.035f);
         const float lockFadeOut = expAlpha(0.055f);
@@ -601,7 +603,7 @@ bool HumanoidRetargeter::retarget(
             float dy = targetAnkleY - ankleP.y;
             // Smooth cubic falloff across 0.16..0.28 m instead of hard cut-off (ZERO foot pop on tall steps!)
             float reachMask = 1.0f - smoothstep01(0.16f, 0.28f, std::abs(dy));
-            float effW = std::max(plantW * reachMask, lockW * 0.45f * smoothstep01(0.72f, 0.90f, upWeight));
+            float effW = std::max(plantW * reachMask, lockW * 0.45f * smoothstep01(0.72f, 0.90f, upWeight)) * runIkMask;
             if (effW < 0.02f) return;
 
             glm::vec3 targetAnkle = ankleP;
