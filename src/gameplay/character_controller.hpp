@@ -4,6 +4,7 @@
 #include "gameplay/camera.hpp"
 #include "gameplay/collision_debugger.hpp"
 #include "gameplay/geometry_solver.hpp"
+#include "gameplay/secondary_motion.hpp"
 #include "gameplay/weapon_rig.hpp"
 #include "physics/active_ragdoll_bridge.hpp"
 #include "physics/physics.hpp"
@@ -158,6 +159,8 @@ private:
                                   i32 iArm, i32 iFore, i32 iHand,
                                   const glm::vec3& desiredFingersW,
                                   const glm::vec3& desiredPalmNormalW);
+    void applyClaviclePreReach(SkeletonData& skel, const glm::mat4& charRootM,
+                               bool isLeft, const glm::vec3& tgtPalmW, f32 maxWeight = 0.28f);
     void applyProceduralHandFingers(SkeletonData& skel, bool isLeft, HandFingerPreset preset, f32 triggerPull01 = 0.0f);
     void updateChargerArticulated(Scene& scene, const glm::mat4& carRootM, f32 doorOpenRad, f32 wheelSpinRad, bool updatePrev);
 
@@ -207,8 +210,12 @@ private:
     i32 m_hipsJoint   = -1;
     i32 m_spine2Joint = -1;
     i32 m_neckJoint   = -1;
+    i32 m_headJoint   = -1;
+    i32 m_lClavJoint  = -1;
+    i32 m_rClavJoint  = -1;
     i32 m_rUpLegJoint = -1;
     i32 m_rLegJoint   = -1;
+    SecondaryMotionRig m_secondary{};
     i32 m_rArmJoint   = -1;
     i32 m_rForeJoint  = -1;
     i32 m_rHandJoint  = -1;

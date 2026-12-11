@@ -70,8 +70,9 @@ void PlayableCharacterController::reset() {
     m_ropeSimTime = 0.0f;
     m_leftForegripSmooth = 1.0f;
     m_colDebug.reset();
-    m_hipsJoint = m_spine2Joint = m_neckJoint = m_rUpLegJoint = m_rLegJoint = -1;
+    m_hipsJoint = m_spine2Joint = m_neckJoint = m_headJoint = m_lClavJoint = m_rClavJoint = m_rUpLegJoint = m_rLegJoint = -1;
     m_rArmJoint = m_rForeJoint = m_rHandJoint = m_rMidJoint = -1;
+    m_secondary.reset();
     m_lArmJoint = m_lForeJoint = m_lHandJoint = m_lMidJoint = -1;
     for (int f = 0; f < 5; ++f) for (int p = 0; p < 3; ++p) { m_lFingerJoints[f][p] = -1; m_rFingerJoints[f][p] = -1; }
     m_rifleWasVisible = false;
@@ -140,8 +141,9 @@ void PlayableCharacterController::attachToSkeleton(Scene& scene, u32 skelId, glm
     m_ropeSimTime = 0.0f;
     m_leftForegripSmooth = 1.0f;
     m_colDebug.reset();
-    m_hipsJoint = m_spine2Joint = m_neckJoint = m_rUpLegJoint = m_rLegJoint = -1;
+    m_hipsJoint = m_spine2Joint = m_neckJoint = m_headJoint = m_lClavJoint = m_rClavJoint = m_rUpLegJoint = m_rLegJoint = -1;
     m_rArmJoint = m_rForeJoint = m_rHandJoint = m_rMidJoint = -1;
+    m_secondary.reset();
     m_lArmJoint = m_lForeJoint = m_lHandJoint = m_lMidJoint = -1;
     for (int f = 0; f < 5; ++f) for (int p = 0; p < 3; ++p) { m_lFingerJoints[f][p] = -1; m_rFingerJoints[f][p] = -1; }
     m_rifleWasVisible = false;
@@ -258,8 +260,9 @@ bool PlayableCharacterController::startHeadlessPhysics(Scene& scene, glm::vec3 s
     m_ropeSimTime = 0.0f;
     m_leftForegripSmooth = 1.0f;
     m_colDebug.reset();
-    m_hipsJoint = m_spine2Joint = m_neckJoint = m_rUpLegJoint = m_rLegJoint = -1;
+    m_hipsJoint = m_spine2Joint = m_neckJoint = m_headJoint = m_lClavJoint = m_rClavJoint = m_rUpLegJoint = m_rLegJoint = -1;
     m_rArmJoint = m_rForeJoint = m_rHandJoint = m_rMidJoint = -1;
+    m_secondary.reset();
     m_lArmJoint = m_lForeJoint = m_lHandJoint = m_lMidJoint = -1;
     for (int f = 0; f < 5; ++f) for (int p = 0; p < 3; ++p) { m_lFingerJoints[f][p] = -1; m_rFingerJoints[f][p] = -1; }
     m_rifleWasVisible = false;
@@ -762,6 +765,7 @@ void PlayableCharacterController::ensureGeometryMetrics(Scene& scene) {
         m_hipsJoint   = m_charAnthro.hipsJoint;
         m_spine2Joint = m_charAnthro.spine2Joint;
         m_neckJoint   = m_charAnthro.neckJoint;
+        m_headJoint   = m_charAnthro.headJoint;
         m_rUpLegJoint = m_charAnthro.rUpLegJoint;
         m_rLegJoint   = m_charAnthro.rLegJoint;
         m_lArmJoint   = m_charAnthro.lArmJoint;
@@ -772,6 +776,17 @@ void PlayableCharacterController::ensureGeometryMetrics(Scene& scene) {
         m_rForeJoint  = m_charAnthro.rForeJoint;
         m_rHandJoint  = m_charAnthro.rHandJoint;
         m_rMidJoint   = m_charAnthro.rMidJoint;
+        {
+            const SkeletonData& sk = scene.skeletons()[skeletonId];
+            m_lClavJoint = m_rClavJoint = -1;
+            for (std::size_t ji = 0; ji < sk.joints.size(); ++ji) {
+                std::string jn = detail_geom::toLowerCopy(sk.joints[ji].name);
+                if (auto p = jn.rfind(':'); p != std::string::npos) jn = jn.substr(p + 1);
+                if (jn == "leftshoulder")  m_lClavJoint = static_cast<i32>(ji);
+                if (jn == "rightshoulder") m_rClavJoint = static_cast<i32>(ji);
+            }
+            m_secondary.bind(scene, skeletonId);
+        }
         for (int fi = 0; fi < 5; ++fi) {
             for (int pi = 0; pi < 3; ++pi) {
                 m_lFingerJoints[fi][pi] = m_charAnthro.fingerJoints[0][fi][pi];
@@ -942,6 +957,40 @@ void PlayableCharacterController::alignHandAndForearmTwist(
     skel.updateWorldFromLocalPose();
 }
 
+void PlayableCharacterController::applyClaviclePreReach(
+    SkeletonData& skel, const glm::mat4& charRootM, bool isLeft, const glm::vec3& tgtPalmW, f32 maxWeight)
+{
+    const i32 iClav = isLeft ? m_lClavJoint : m_rClavJoint;
+    const i32 iArm  = isLeft ? m_lArmJoint  : m_rArmJoint;
+    if (iClav < 0 || iArm < 0) return;
+    const f32 armTotal = m_charAnthro.upperArmLen + m_charAnthro.foreArmLen;
+    if (armTotal < 0.25f) return;
+
+    const glm::vec3 clavW = glm::vec3(charRootM * skel.joints[static_cast<std::size_t>(iClav)].worldMatrix * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+    const glm::vec3 armW  = glm::vec3(charRootM * skel.joints[static_cast<std::size_t>(iArm)].worldMatrix  * glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+    const glm::vec3 curDir = armW - clavW;
+    const glm::vec3 tgtDir = tgtPalmW - clavW;
+    const f32 reachDist = glm::length(tgtDir);
+    const f32 reachU = std::clamp((reachDist / armTotal - 0.54f) / 0.46f, 0.0f, 1.0f);
+    if (reachU <= 1e-3f || glm::length(curDir) < 1e-4f || reachDist < 1e-4f) return;
+
+    const f32 blendW = std::clamp(maxWeight * reachU, 0.0f, 0.20f);
+    const glm::quat qSwingW = shortestArcBetween(curDir, tgtDir);
+    const f32 fullAng = 2.0f * std::acos(std::clamp(std::abs(qSwingW.w), 0.0f, 1.0f));
+    const f32 effBlend = (fullAng > 1e-4f) ? std::min(blendW, glm::radians(10.0f) / fullAng) : 0.0f;
+    const glm::quat qClavW = glm::slerp(glm::quat(1.0f, 0.0f, 0.0f, 0.0f), qSwingW, effBlend);
+
+    auto& jClav = skel.joints[static_cast<std::size_t>(iClav)];
+    const i32 parentIdx = jClav.parentIndex;
+    glm::quat qParentW = glm::normalize(glm::quat_cast(orthonormalMat3(charRootM)));
+    if (parentIdx >= 0 && static_cast<std::size_t>(parentIdx) < skel.joints.size()) {
+        qParentW = glm::normalize(glm::quat_cast(orthonormalMat3(charRootM * skel.joints[static_cast<std::size_t>(parentIdx)].worldMatrix)));
+    }
+    const glm::quat qCurW = glm::normalize(glm::quat_cast(orthonormalMat3(charRootM * jClav.worldMatrix)));
+    jClav.localRotation = glm::normalize(glm::inverse(qParentW) * qClavW * qCurW);
+    skel.updateWorldFromLocalPose();
+}
+
 void PlayableCharacterController::applyProceduralHandFingers(
     SkeletonData& skel, bool isLeft, HandFingerPreset preset, f32 triggerPull01)
 {
@@ -953,15 +1002,16 @@ void PlayableCharacterController::applyProceduralHandFingers(
 
     switch (preset) {
     case HandFingerPreset::Relaxed: {
+        const f32 exCurl = m_secondary.exertion01() * 0.14f;
         const f32 c[5][3] = {
-            {0.18f, 0.22f, 0.14f}, // Thumb
-            {0.22f, 0.28f, 0.18f}, // Index
-            {0.30f, 0.36f, 0.22f}, // Middle
-            {0.38f, 0.44f, 0.28f}, // Ring
-            {0.46f, 0.52f, 0.34f}, // Pinky
+            {0.18f + exCurl * 0.5f, 0.22f + exCurl * 0.6f, 0.14f + exCurl * 0.4f}, // Thumb
+            {0.22f + exCurl,        0.28f + exCurl,        0.18f + exCurl * 0.7f}, // Index
+            {0.30f + exCurl,        0.36f + exCurl,        0.22f + exCurl * 0.7f}, // Middle
+            {0.38f + exCurl,        0.44f + exCurl,        0.28f + exCurl * 0.7f}, // Ring
+            {0.46f + exCurl,        0.52f + exCurl,        0.34f + exCurl * 0.7f}, // Pinky
         };
         std::memcpy(curl, c, sizeof(curl));
-        thumbOppZ = 0.22f;
+        thumbOppZ = 0.22f + exCurl * 0.4f;
         break;
     }
     case HandFingerPreset::Athletic: {
@@ -1325,6 +1375,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
         const glm::vec3 upRef(0.0f, 1.0f, 0.0f);
         const glm::vec3 charFwdW(std::sin(charYawRad), 0.0f, std::cos(charYawRad));
         const glm::vec3 charRightW(-charFwdW.z, 0.0f, charFwdW.x);
+        glm::vec3 activeGazeAimW = charFwdW;
         glm::vec3 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, position + glm::vec3(0.0f, 1.32f, 0.0f));
         glm::vec3 lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, rPalmW + charFwdW * 0.26f);
         bool lArmLocked = false;
@@ -1347,6 +1398,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const glm::vec3 poleR = glm::normalize(charRightW * 0.55f - upRef * 0.80f - charFwdW * 0.22f);
                 const glm::vec3 fR = glm::normalize(-surfNrm * 0.96f - upRef * 0.28f);
                 const glm::vec3 nR = glm::normalize(-upRef * 0.96f + surfNrm * 0.28f);
+                applyClaviclePreReach(skel, charRootM, false, tgtW, 0.22f);
                 snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtW, poleR, fR, nR);
                 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, tgtW);
                 rArmLocked = true;
@@ -1365,6 +1417,7 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const glm::vec3 poleR = glm::normalize(charRightW * 0.62f - upRef * 0.35f - charFwdW * 0.70f);
                 const glm::vec3 fR = glm::normalize(charFwdW * 0.78f - upRef * 0.62f);
                 const glm::vec3 nR = glm::normalize(-upRef * 0.78f - charFwdW * 0.62f);
+                applyClaviclePreReach(skel, charRootM, false, tgtW, 0.22f);
                 snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtW, poleR, fR, nR);
                 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, tgtW);
                 rArmLocked = true;
@@ -1381,8 +1434,12 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
             const glm::vec3 nL      = glm::normalize(charRightW * 0.76f - charFwdW * 0.62f);
             const glm::vec3 fR      = glm::normalize(charFwdW * 0.72f - charRightW * 0.68f);
             const glm::vec3 nR      = glm::normalize(-charRightW * 0.76f - charFwdW * 0.62f);
-            snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, glm::mix(lPalmW, lGripW, wRope), poleL, fL, nL);
-            snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, glm::mix(rPalmW, rGripW, wRope), poleR, fR, nR);
+            const glm::vec3 tgtRopeL = glm::mix(lPalmW, lGripW, wRope);
+            const glm::vec3 tgtRopeR = glm::mix(rPalmW, rGripW, wRope);
+            applyClaviclePreReach(skel, charRootM, true,  tgtRopeL, 0.22f);
+            applyClaviclePreReach(skel, charRootM, false, tgtRopeR, 0.22f);
+            snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, tgtRopeL, poleL, fL, nL);
+            snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtRopeR, poleR, fR, nR);
             Aabb3f ropeBox{}; ropeBox.expand({-0.016f, -0.055f, -0.016f}); ropeBox.expand({+0.016f, +0.055f, +0.016f});
             solveFingersToTargetObb(skel, charRootM, m_charAnthro, true,  glm::translate(glm::mat4(1.0f), lGripW), ropeBox, FingerGraspStyle::RimGrasp);
             solveFingersToTargetObb(skel, charRootM, m_charAnthro, false, glm::translate(glm::mat4(1.0f), rGripW), ropeBox, FingerGraspStyle::RimGrasp);
@@ -1403,8 +1460,12 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const glm::vec3 poleR = glm::normalize(+charRightW * 0.65f + charFwdW * 0.72f - upRef * 0.20f);
                 const glm::vec3 fBar  = glm::normalize(charFwdW * 0.86f + upRef * 0.50f);
                 const glm::vec3 nBar  = glm::normalize(-upRef * 0.86f + charFwdW * 0.50f);
-                snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, glm::mix(lPalmW, lBarW, wZip), poleL, fBar, nBar);
-                snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, glm::mix(rPalmW, rBarW, wZip), poleR, fBar, nBar);
+                const glm::vec3 tgtZipL = glm::mix(lPalmW, lBarW, wZip);
+                const glm::vec3 tgtZipR = glm::mix(rPalmW, rBarW, wZip);
+                applyClaviclePreReach(skel, charRootM, true,  tgtZipL, 0.22f);
+                applyClaviclePreReach(skel, charRootM, false, tgtZipR, 0.22f);
+                snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, tgtZipL, poleL, fBar, nBar);
+                snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtZipR, poleR, fBar, nBar);
                 Aabb3f barBox{}; barBox.expand({-0.018f, -0.018f, -0.055f}); barBox.expand({+0.018f, +0.018f, +0.055f});
                 solveFingersToTargetObb(skel, charRootM, m_charAnthro, true,  glm::translate(glm::mat4(1.0f), lBarW), barBox, FingerGraspStyle::RimGrasp);
                 solveFingersToTargetObb(skel, charRootM, m_charAnthro, false, glm::translate(glm::mat4(1.0f), rBarW), barBox, FingerGraspStyle::RimGrasp);
@@ -1430,8 +1491,12 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const glm::vec3 poleR = glm::normalize(+charRightW * 0.90f - charFwdW * 0.22f - upRef * 0.36f);
                 const glm::vec3 fLip  = glm::normalize(charFwdW * 0.94f - upRef * 0.34f);
                 const glm::vec3 nLip  = glm::normalize(-upRef * 0.94f - charFwdW * 0.34f);
-                snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, glm::mix(lPalmW, lLipW, wLip), poleL, fLip, nLip);
-                snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, glm::mix(rPalmW, rLipW, wLip), poleR, fLip, nLip);
+                const glm::vec3 tgtLipL = glm::mix(lPalmW, lLipW, wLip);
+                const glm::vec3 tgtLipR = glm::mix(rPalmW, rLipW, wLip);
+                applyClaviclePreReach(skel, charRootM, true,  tgtLipL, 0.22f);
+                applyClaviclePreReach(skel, charRootM, false, tgtLipR, 0.22f);
+                snapArmAndHand(m_lArmJoint, m_lForeJoint, m_lHandJoint, m_lMidJoint, tgtLipL, poleL, fLip, nLip);
+                snapArmAndHand(m_rArmJoint, m_rForeJoint, m_rHandJoint, m_rMidJoint, tgtLipR, poleR, fLip, nLip);
                 lPalmW = palmWorld(m_lHandJoint, m_lMidJoint, lLipW);
                 rPalmW = palmWorld(m_rHandJoint, m_rMidJoint, rLipW);
                 lArmLocked = rArmLocked = true;
@@ -1517,9 +1582,12 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                 const f32 aimYawW = charYawRad + m_cmdWeapon.aimYawRelRad;
                 const f32 cpAim = std::cos(m_cmdWeapon.aimPitchRad);
                 const f32 spAim = std::sin(m_cmdWeapon.aimPitchRad);
-                const glm::vec3 aimFwdW = glm::normalize(glm::vec3(cpAim * std::sin(aimYawW), spAim, cpAim * std::cos(aimYawW)));
                 const bool isRollWithRifle = (tel.parkourMode == "roll");
                 const bool isLowCoverHide  = (m_cmdTactical.coverMode == cybr::motion::CoverMode::LowHide);
+                const glm::vec3 rawAimFwdW = glm::normalize(glm::vec3(cpAim * std::sin(aimYawW), spAim, cpAim * std::cos(aimYawW)));
+                const glm::vec3 aimFwdW = (isReloading || isRollWithRifle || isLowCoverHide || isDrawCarbine || isHolsterCarbine)
+                    ? rawAimFwdW : m_secondary.stepWeaponInertia(rawAimFwdW, safeDt);
+                activeGazeAimW = aimFwdW;
                 const f32  drawUE          = isDrawCarbine ? actU : (isHolsterCarbine ? (1.0f - actU) : 1.0f);
                 const glm::vec3 rGripLoc   = m_rifleMetrics.rightPalmLocal(m_charAnthro);
                 const glm::vec3 lForeLoc   = m_rifleMetrics.leftForegripPalmLocal(m_charAnthro);
@@ -1545,6 +1613,11 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
                     finalRifleM = weapon_rig::computeRollHandAttachedRifle(rForeW, rPalmW, charRightW, upRef, rGripLoc, m_ragdoll->lastFloorY());
                     m_colDebug.depenetrateWeaponFromBody(finalRifleM, m_rifleMetrics, "MK18", true, (1u << CAP_R_HAND), 0.005f);
                     weapon_rig::clampWeaponToArmReach(finalRifleM, rGripLoc, rShoulderW, m_charAnthro, 0.014f);
+                    if (!weapon_rig::isBarrelWorldClear(scene, physics, finalRifleM, m_rifleMetrics)) {
+                        weapon_rig::solveErgonomicCqbClearance(scene, physics, finalRifleM, m_rifleMetrics, rGripLoc, charFwdW, charRightW, upRef, false);
+                        m_colDebug.depenetrateWeaponFromBody(finalRifleM, m_rifleMetrics, "MK18", true, (1u << CAP_R_HAND), 0.005f);
+                        weapon_rig::clampWeaponToArmReach(finalRifleM, rGripLoc, rShoulderW, m_charAnthro, 0.014f);
+                    }
                 } else if (isDrawCarbine || isHolsterCarbine) {
                     // MODE B — PARENT-ANCHORED REACH-CLAMPED DRAW/HOLSTER:
                     //   uEff < 0.36: rifle seated on back sling while R_Hand arcs UP & OVER right shoulder to sling grip (ZERO chest clip!)
@@ -2011,11 +2084,45 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
             if (anyArmFixed) ++m_colDebug.autoDepenArmFrames;
         }
 
-        // Bake our single-pass post-retarget 2-bone arm IK + 30-bone finger curls cleanly into the skeleton for GPU skinning!
+        // Pillar #4: 3D Eye-Lead Gaze Saccades (Eye_L_eyeball & Eye_R_eyeball look toward active interaction/aim target)
+        {
+            const glm::vec3 headW = (m_headJoint >= 0) ? jointWorldPos(m_headJoint) : headWorldPos;
+            glm::vec3 gazeTargetW = headW + activeGazeAimW * 6.5f;
+            if (tact == cybr::motion::TacticalAction::TerminalInteract) {
+                gazeTargetW = m_cmdTactical.hasInteractTarget
+                    ? m_cmdTactical.interactTargetW
+                    : (position + charFwdW * 1.1f + glm::vec3(0.0f, 1.32f, 0.0f));
+            } else if (tact == cybr::motion::TacticalAction::LootPickup) {
+                gazeTargetW = m_cmdTactical.hasInteractTarget
+                    ? m_cmdTactical.interactTargetW
+                    : (position + charFwdW * 0.9f + glm::vec3(0.0f, 0.62f, 0.0f));
+            } else if (tact == cybr::motion::TacticalAction::InspectItem) {
+                gazeTargetW = (hasAuditPistol ? glm::vec3(auditPistolM[3]) : rPalmW);
+            } else if (isReloading && hasAuditRifle) {
+                gazeTargetW = glm::mix(glm::vec3(auditRifleM[3]), lPalmW, 0.45f);
+            } else if (tact == cybr::motion::TacticalAction::RopeSwing ||
+                       tact == cybr::motion::TacticalAction::ZiplineRide ||
+                       tact == cybr::motion::TacticalAction::LedgeHangMantle) {
+                gazeTargetW = (lPalmW + rPalmW) * 0.5f + upRef * 0.16f;
+            } else if (tact == cybr::motion::TacticalAction::SeatedDrive) {
+                const glm::vec3 carFwdW(-std::cos(m_carYawRad), 0.08f, std::sin(m_carYawRad));
+                gazeTargetW = headW + carFwdW * 8.0f;
+            } else if (tact == cybr::motion::TacticalAction::EnterCar || tact == cybr::motion::TacticalAction::ExitCar) {
+                gazeTargetW = chargerDoorWaitWorld() + upRef * 1.15f;
+            }
+            m_secondary.stepEyeGaze(skel, charRootM, gazeTargetW, safeDt);
+            skel.updateWorldFromLocalPose();
+        }
+
+        // Bake our single-pass post-retarget 2-bone arm IK + 30-bone finger curls + Eye Gaze cleanly into the skeleton for GPU skinning!
         scene.markCharacterSkeletonDirty(skeletonId);
 
         // 3C. EVERY-FRAME QUANTITATIVE COLLISION AUDIT (Pure Read-Only Verification on Final Baked Pose!)
         m_colDebug.rig.updateFromSkeleton(skel, charRootM, m_charAnthro);
+
+        // Pillar #4: 60 Hz XPBD Hair Physics Cage (VitHair) + Shirt-Hem Cloth Sway & Ribcage Breathing
+        m_secondary.stepHairXPBD(scene, skel, charRootM, m_colDebug.rig, safeDt);
+        scene.secondaryClothParams() = m_secondary.stepShirtCloth(position, velocity, charYawRad, tel.speed, safeDt);
         const auto& bpSnap = m_ragdoll->session().latestBodyPose();
         const f32 lFlY = bpSnap.valid ? bpSnap.leftGroundY  : m_ragdoll->lastFloorY();
         const f32 rFlY = bpSnap.valid ? bpSnap.rightGroundY : m_ragdoll->lastFloorY();

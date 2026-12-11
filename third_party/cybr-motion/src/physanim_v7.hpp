@@ -1,5 +1,6 @@
 #pragma once
 
+#include "anim_layers.hpp"
 #include "motion_internal.hpp"
 #include "motion_matcher.hpp"
 
@@ -393,6 +394,14 @@ private:
     // Telemetry diagnostics
     double m_maxRagdollPelvisN = 0.0;
     double m_lastPalmIkErrM    = 0.0;
+
+    // Pillar #2 layered animation & per-foot terrain normal state
+    AnimLayerState m_animLayers{};
+    bool           m_wasAirbornePrev = false;
+    double         m_prevPelVz       = 0.0;
+    int32_t        m_prevLayerShots  = 0;
+    glm::vec3      m_lastLeftGroundNormal{0.0f, 1.0f, 0.0f};
+    glm::vec3      m_lastRightGroundNormal{0.0f, 1.0f, 0.0f};
 };
 
 } // namespace cybr::motion::detail

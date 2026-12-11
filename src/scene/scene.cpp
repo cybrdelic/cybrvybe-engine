@@ -40,6 +40,7 @@ void Scene::clear() {
     m_carHeadlightRIdx = -1;
     m_carTaillightIdx  = -1;
     m_carCabinLightIdx = -1;
+    m_secondaryCloth = {};
     m_projectileAssetsReady = false;
     m_totalEmissivePower = 0.0f;
     m_env.envMapPath.clear();
@@ -268,6 +269,14 @@ u32 Scene::spawnPlayableCharacter(glm::vec3 startPos, f32 yawRad) {
             opt.yawRad = yawRad;
             opt.initialClipName = "Idle";
             if (loadGltfScene(cp.string(), *this, startPos, 1.0f, opt) && !m_skeletons.empty()) {
+                for (auto& mesh : m_meshes) {
+                    std::string low = mesh.name;
+                    for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    if (low.find("hs_transfer") != std::string::npos || low.find("hair") != std::string::npos) {
+                        mesh.dynamic = true;
+                        mesh.gpuDirty = true;
+                    }
+                }
                 stepAnimations(0.0f);
                 AETHER_INFO("Scene", "Spawned playable glTF character (%zu clips) from %s",
                     m_skeletons[0].clips.size(), cp.string().c_str());
@@ -333,6 +342,41 @@ bool Scene::stepAnimations(f32 dt) {
             sk.weights,
             m_meshes[sk.meshId],
             palettePtr);
+        if (m_secondaryCloth.active) {
+            MeshData& clothMesh = m_meshes[sk.meshId];
+            std::string low = clothMesh.name;
+            for (char& ch : low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (low.find("plane.001") != std::string::npos || low.find("shirt") != std::string::npos) {
+                const std::size_t nV = std::min(clothMesh.vertices.size(), sk.bindPositions.size());
+                glm::vec3 bMin(1e9f), bMax(-1e9f);
+                const glm::vec3 hemSway = m_secondaryCloth.hemSwayLocal;
+                const f32 breath = m_secondaryCloth.breathExpand;
+                for (std::size_t v = 0; v < nV; ++v) {
+                    const f32 by = sk.bindPositions[v].y;
+                    glm::vec3& pos = clothMesh.vertices[v].position;
+                    // Shirt hem weight: peaks at bottom edge (0.958 m), fades cleanly to 0 at mid-waist (1.17 m)
+                    const f32 hemT = std::clamp((1.17f - by) / 0.215f, 0.0f, 1.0f);
+                    if (hemT > 1e-3f) {
+                        const f32 w = hemT * hemT;
+                        pos += hemSway * w;
+                    }
+                    // Ribcage breathing radial micro-expansion over upper chest [1.26 m, 1.46 m]
+                    const f32 chestT = 1.0f - std::clamp(std::abs(by - 1.36f) / 0.11f, 0.0f, 1.0f);
+                    if (chestT > 1e-3f && std::abs(breath) > 1e-6f) {
+                        glm::vec3 outward = clothMesh.vertices[v].normal;
+                        outward.y *= 0.25f;
+                        pos += outward * (breath * chestT);
+                    }
+                    bMin = glm::min(bMin, pos);
+                    bMax = glm::max(bMax, pos);
+                }
+                if (nV > 0) {
+                    clothMesh.aabbMin = bMin;
+                    clothMesh.aabbMax = bMax;
+                }
+                clothMesh.gpuDirty = true;
+            }
+        }
         anyUpdated = true;
     }
 

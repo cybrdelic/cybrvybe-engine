@@ -588,6 +588,12 @@ void PhysAnimV7Controller::reset(const glm::vec3& spawnPosYUp, float spawnYawRad
     m_shotsFired = 0; m_weaponDropped = false;
     m_armLockL = 0.0; m_armLockR = 0.0;
     m_maxRagdollPelvisN = 0.0; m_lastPalmIkErrM = 0.0;
+    m_animLayers.reset();
+    m_wasAirbornePrev = false;
+    m_prevPelVz = 0.0;
+    m_prevLayerShots = 0;
+    m_lastLeftGroundNormal  = glm::vec3(0.0f, 1.0f, 0.0f);
+    m_lastRightGroundNormal = glm::vec3(0.0f, 1.0f, 0.0f);
 
     m_smoothPelZ  = zg + rz0;
     m_smoothPit   = pit0;
@@ -2402,19 +2408,21 @@ bool PhysAnimV7Controller::stepTick(
             qR[18] -= 0.45 * wShv; qR[19] += (sgn < 0 ? 0.95 : 0.45) * wShv; qR[21] += 0.35 * wShv;
         }
 
-        // --- TACTICAL CROUCH-WALK & COVER HIDING / PEEKING OVERLAYS (100% composable with 7-DOF Weapon ADS & Firing!) ---
+        // Track landing vertical impulse before state-reset clears m_rootVel[2]
+        const double justLandedVy = (m_simTime > 0.85 && m_wasAirbornePrev && m_state == State::Loco) ? std::max(0.0, -m_prevPelVz) : 0.0;
+        const std::array<double, kNDof> qLocoBase = qR;
+
+        // --- TACTICAL CROUCH-WALK, SLOPE CONFORMANCE & COVER HIDING / PEEKING OVERLAYS (composable with mocap legs & 7-DOF ADS!) ---
         const double sCr   = smoothstepd(0.0, 1.0, m_crouchBlend);
         const double sCovH = smoothstepd(0.0, 1.0, m_coverHideB);
         const double sCovP = smoothstepd(0.0, 1.0, m_coverPeekB);
         const double sHiP  = smoothstepd(0.0, 1.0, m_highPeekB);
-        if (sCr > 0.01) {
-            poseTag += "_crouch";
-            rzR  = (1.0 - sCr) * rzR + sCr * 0.56;
-            pitR += 0.18 * sCr;
-            qR[0]  += 0.24 * sCr; qR[3] += 0.18 * sCr;
-            qR[25] -= 1.02 * sCr; qR[28] += 1.66 * sCr; qR[29] -= 0.48 * sCr;
-            qR[32] -= 1.02 * sCr; qR[35] += 1.66 * sCr; qR[36] -= 0.48 * sCr;
-            phaseLabel = hasWeapon ? "V7 CROUCH-WALK COMBAT ADS" : "V7 STEALTH CROUCH-WALK";
+        if (sCr > 0.01 || (isSlope && !onStUp && !onStDn)) {
+            applyMocapCrouchAndSlopeMod(qR, rzR, pitR, sCr, isSlope ? thetaSlope : 0.0, m_jmin, m_jmax);
+            if (sCr > 0.01) {
+                poseTag += "_crouch";
+                phaseLabel = hasWeapon ? "V7 CROUCH-WALK COMBAT ADS" : "V7 STEALTH CROUCH-WALK";
+            }
         }
         if (sCovH > 0.01) {
             poseTag += "_covhide";
@@ -2460,8 +2468,8 @@ bool PhysAnimV7Controller::stepTick(
             std::array<double, 25> qAds{};
             qAds[0]  =  0.06; qAds[1]  =  0.00; qAds[2]  = isPistol ? -0.08 : -0.22;
             qAds[3]  =  0.04; qAds[4]  =  0.00; qAds[5]  = isPistol ? -0.06 : -0.18;
-            qAds[6]  =  0.12 - 0.35 * aimPitchCmd; qAds[7] = isPistol ? -0.04 : -0.12; qAds[8] = (isPistol ? 0.12 : 0.30) + 0.35 * aimYawRel;
-            qAds[9]  =  0.05 - 0.35 * aimPitchCmd; qAds[10] = (isPistol ? 0.04 : 0.08) + 0.25 * aimYawRel;
+            qAds[6]  =  0.12; qAds[7] = isPistol ? -0.04 : -0.12; qAds[8] = (isPistol ? 0.12 : 0.30);
+            qAds[9]  =  0.05; qAds[10] = (isPistol ? 0.04 : 0.08);
             if (isPistol) {
                 // Open, athletic 2-handed Isosceles competition pistol stance (clear of ribs!)
                 qAds[11] = -1.36; qAds[12] =  0.22; qAds[13] =  0.28; qAds[14] = -0.36; qAds[15] = 0.15;
@@ -2473,6 +2481,8 @@ bool PhysAnimV7Controller::stepTick(
             }
             for (int j = 0; j < 25; ++j) qR[j] = (1.0 - sAds) * qR[j] + sAds * qAds[j];
             for (int j = 0; j < 25; ++j) qdR[j] *= (1.0 - sAds);
+            // Smooth 2D Aim-Offset distributed across Lumbar (20%) -> Thorax (35%) -> Neck (20%) -> Head (25%)
+            applyAimOffset2D(qR, m_jmin, m_jmax, aimYawRel, aimPitchCmd, sAds);
 
             const double rpm = isShotgun ? 135.0 : (isPistol ? 420.0 : 750.0);
             if (hasWeapon && cmd.weapon.fire && sAds > 0.65 && m_fireCooldown <= 0.0 && cmd.tacticalAction != TacticalAction::ReloadWeapon) {
@@ -2530,31 +2540,34 @@ bool PhysAnimV7Controller::stepTick(
             const double wReach = std::sin(kPi * smoothstepd(0.0, 0.72, uE));
             const double wFwd   = smoothstepd(0.42, 1.0, uE);
             poseTag = "tact_draw_carbine";
-            qR[0] = 0.05; qR[2] = -0.18 * wFwd + 0.14 * wReach; qR[5] = -0.14 * wFwd + 0.16 * wReach;
+            std::array<double, kNDof> qUp = qR;
+            qUp[0] = 0.05; qUp[2] = -0.18 * wFwd + 0.14 * wReach; qUp[5] = -0.14 * wFwd + 0.16 * wReach;
             // Right arm bends compactly to right shoulder/stock to unclip slung MK18 -> swings smoothly forward into ready!
-            qR[18] = -1.68 * wReach - 0.92 * wFwd * (1.0 - wReach);
-            qR[19] =  0.44 * wReach + 0.42 * wFwd * (1.0 - wReach);
-            qR[20] = -0.28 * wReach - 0.24 * wFwd * (1.0 - wReach);
-            qR[21] = -1.85 * wReach - 1.32 * wFwd * (1.0 - wReach);
+            qUp[18] = -1.68 * wReach - 0.92 * wFwd * (1.0 - wReach);
+            qUp[19] =  0.44 * wReach + 0.42 * wFwd * (1.0 - wReach);
+            qUp[20] = -0.28 * wReach - 0.24 * wFwd * (1.0 - wReach);
+            qUp[21] = -1.85 * wReach - 1.32 * wFwd * (1.0 - wReach);
             // Left support arm rises smoothly to catch the angled foregrip
-            qR[11] = -0.22 * (1.0 - wFwd) - 1.04 * wFwd;
-            qR[12] =  0.18 * (1.0 - wFwd) - 0.10 * wFwd;
-            qR[13] =  0.45 * wFwd;
-            qR[14] = -0.45 * (1.0 - wFwd) - 1.14 * wFwd;
-            for (int j = 11; j < 25; ++j) qdR[j] = 0.0;
+            qUp[11] = -0.22 * (1.0 - wFwd) - 1.04 * wFwd;
+            qUp[12] =  0.18 * (1.0 - wFwd) - 0.10 * wFwd;
+            qUp[13] =  0.45 * wFwd;
+            qUp[14] = -0.45 * (1.0 - wFwd) - 1.14 * wFwd;
+            const double wMask = std::sin(kPi * clampd(uE, 0.0, 1.0)) * 0.35 + 0.65;
+            applyUpperBodyMaskedLayer(qLocoBase, qUp, 0.70, 0.35, wMask, 1.0, qR, qdR);
             phaseLabel = (tact == TacticalAction::DrawCarbine) ? "V7 DRAW MK18 FROM BACK SLING" : "V7 SLING MK18 TO BACK";
         } else if (tact == TacticalAction::DrawPistol || tact == TacticalAction::HolsterPistol) {
             const double uE = (tact == TacticalAction::DrawPistol) ? actU : (1.0 - actU);
             const double wHip = std::sin(kPi * smoothstepd(0.0, 0.58, uE));
             const double wOut = smoothstepd(0.38, 1.0, uE);
             poseTag = "tact_draw_pistol";
-            qR[18] = +0.26 * wHip - 1.36 * wOut * (1.0 - wHip);
-            qR[19] =  0.34 * wHip + 0.18 * wOut * (1.0 - wHip);
-            qR[21] = -0.95 * wHip - 0.34 * wOut * (1.0 - wHip);
-            qR[11] = -0.30 * wHip - 1.36 * wOut * (1.0 - wHip);
-            qR[12] =  0.16 * wHip + 0.04 * wOut * (1.0 - wHip);
-            qR[14] = -0.85 * wHip - 0.34 * wOut * (1.0 - wHip);
-            for (int j = 11; j < 25; ++j) qdR[j] = 0.0;
+            std::array<double, kNDof> qUp = qR;
+            qUp[18] = +0.26 * wHip - 1.36 * wOut * (1.0 - wHip);
+            qUp[19] =  0.34 * wHip + 0.18 * wOut * (1.0 - wHip);
+            qUp[21] = -0.95 * wHip - 0.34 * wOut * (1.0 - wHip);
+            qUp[11] = -0.30 * wHip - 1.36 * wOut * (1.0 - wHip);
+            qUp[12] =  0.16 * wHip + 0.04 * wOut * (1.0 - wHip);
+            qUp[14] = -0.85 * wHip - 0.34 * wOut * (1.0 - wHip);
+            applyUpperBodyMaskedLayer(qLocoBase, qUp, 0.35, 0.25, 1.0, 1.0, qR, qdR);
             phaseLabel = (tact == TacticalAction::DrawPistol) ? "V7 DRAW 2011 FROM HIP HOLSTER" : "V7 HOLSTER 2011 PISTOL";
         } else if (tact == TacticalAction::LootPickup) {
             const double wKneel = std::sin(kPi * actU);
@@ -2865,6 +2878,20 @@ bool PhysAnimV7Controller::stepTick(
             qR[25] = -0.32 * wK; qR[26] = 0.10; qR[28] = 0.52 * wK;
             qR[32] = -1.78 * wK; qR[33] = 0.52 * wK; qR[35] = 0.22 * wK; qR[36] = -0.25 * wK;
             phaseLabel = "MELEE: 360 SPINNING ROUNDHOUSE";
+        }
+
+        if (!isVehicleAct && !isKinematicTraversal && !useTactPelOverride && !useTactQuatOverride) {
+            const bool isStandIdle = useMm && (spdAct < 0.24) && !hasWeapon && (tact == TacticalAction::None) &&
+                                     (cmd.coverMode == CoverMode::None);
+            stepTurnInPlace(m_animLayers, spdAct, isStandIdle, (std::abs(wzCmd) > 0.45 ? wzCmd : 0.0), kDt, qR);
+            const bool shotFiredNow = (m_shotsFired > m_prevLayerShots);
+            m_prevLayerShots = m_shotsFired;
+            const double shoveF = (!extImp.isKoHit && pushMag > 1.0) ? (extImp.force[0] * fwd[0] + extImp.force[1] * fwd[1]) : 0.0;
+            const double shoveL = (!extImp.isKoHit && pushMag > 1.0) ? (extImp.force[0] * lat[0] + extImp.force[1] * lat[1]) : 0.0;
+            const bool armsOccupied = hasWeapon || (sCovH > 0.1) || (m_adsBlend > 0.2) || (tact != TacticalAction::None);
+            applyBreathingAndPhysicalFlinch(
+                m_animLayers, spdAct, false, false, false, armsOccupied, (m_simTime > 0.85) ? justLandedVy : 0.0,
+                shotFiredNow, shoveF, shoveL, kDt, qR, m_jmin, m_jmax);
         }
 
         if (useTactYawOverride) {
@@ -3253,6 +3280,10 @@ bool PhysAnimV7Controller::stepTick(
                 double vxy[2] = {m_rootVel[0], m_rootVel[1]};
                 enterRoll(m_rootPos, zgUnder, vxy);
             } else {
+                const double impactVy = std::max(0.0, -m_rootVel[2]);
+                if (impactVy > 1.2) {
+                    m_animLayers.landVel += clampd((impactVy - 1.0) * 1.15, 0.35, 3.2);
+                }
                 m_rootVel[2] = 0.0;
                 m_landDropH   = dropH;
                 m_landDur     = clampd(0.22 + 0.14 * dropH, 0.22, 0.36);
@@ -4295,9 +4326,22 @@ bool PhysAnimV7Controller::stepTick(
     m_hasPrevFootWorld = true;
 
     // --- POPULATE 19-BODY SNAPSHOT & HONEST TELEMETRY ---
+    m_wasAirbornePrev = (m_state == State::Airborne);
+    m_prevPelVz       = m_rootVel[2];
     const double zFloorNow = rayGround(m_d->qpos[0], m_d->qpos[1], m_d->qpos[2] + 0.60);
-    const double zGlNow    = rayGround(m_d->xpos[3 * m_lfb + 0], m_d->xpos[3 * m_lfb + 1], m_d->qpos[2] + 0.50);
-    const double zGrNow    = rayGround(m_d->xpos[3 * m_rfb + 0], m_d->xpos[3 * m_rfb + 1], m_d->qpos[2] + 0.50);
+    double zGlNow = 0.0, nGlMj[3] = {0.0, 0.0, 1.0};
+    double zGrNow = 0.0, nGrMj[3] = {0.0, 0.0, 1.0};
+    rayGroundNormal(m_d->xpos[3 * m_lfb + 0], m_d->xpos[3 * m_lfb + 1], m_d->qpos[2] + 0.50, zGlNow, nGlMj);
+    rayGroundNormal(m_d->xpos[3 * m_rfb + 0], m_d->xpos[3 * m_rfb + 1], m_d->qpos[2] + 0.50, zGrNow, nGrMj);
+    auto toSafeYUpNrm = [](const double nMj[3]) -> glm::vec3 {
+        float nf[3] = {static_cast<float>(nMj[0]), static_cast<float>(nMj[1]), static_cast<float>(nMj[2])};
+        glm::vec3 n = mjToYUpPos(nf);
+        if (n.y < 0.72f) n.y = 0.72f;
+        const float nl = glm::length(n);
+        return (nl > 1e-4f) ? (n / nl) : glm::vec3(0.0f, 1.0f, 0.0f);
+    };
+    m_lastLeftGroundNormal  = toSafeYUpNrm(nGlMj);
+    m_lastRightGroundNormal = toSafeYUpNrm(nGrMj);
 
     for (int i = 0; i < kNumBodies; ++i) {
         const int bid = m_bodyIds19[i];
@@ -4308,10 +4352,12 @@ bool PhysAnimV7Controller::stepTick(
         outSnapshot.pos[i] = mjToYUpPos(pf);
         outSnapshot.rot[i] = mjToYUpQuat(qf);
     }
-    outSnapshot.floorY       = static_cast<float>(zFloorNow);
-    outSnapshot.leftGroundY  = static_cast<float>(zGlNow);
-    outSnapshot.rightGroundY = static_cast<float>(zGrNow);
-    outSnapshot.valid        = true;
+    outSnapshot.floorY            = static_cast<float>(zFloorNow);
+    outSnapshot.leftGroundY       = static_cast<float>(zGlNow);
+    outSnapshot.rightGroundY      = static_cast<float>(zGrNow);
+    outSnapshot.leftGroundNormal  = m_lastLeftGroundNormal;
+    outSnapshot.rightGroundNormal = m_lastRightGroundNormal;
+    outSnapshot.valid             = true;
 
     // Compute grounded foot GRF (live contactForce in ragdoll; physically grounded stance split when coupled!)
     double lGrf = 0.0, rGrf = 0.0;

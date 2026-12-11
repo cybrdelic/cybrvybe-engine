@@ -175,6 +175,14 @@ public:
     i32 carTaillightIndex() const      { return m_carTaillightIdx; }
     i32 carCabinLightIndex() const     { return m_carCabinLightIdx; }
 
+    struct SecondaryClothParams {
+        glm::vec3 hemSwayLocal{0.0f};
+        f32 breathExpand = 0.0f;
+        bool active = false;
+    };
+    SecondaryClothParams& secondaryClothParams() { return m_secondaryCloth; }
+    const SecondaryClothParams& secondaryClothParams() const { return m_secondaryCloth; }
+
     void clearDynamicLights() { m_dynamicLights.clear(); }
 
     static constexpr u32 MAX_PARTICLE_EMITTERS = 16;
@@ -293,6 +301,7 @@ private:
     i32 m_carHeadlightRIdx = -1;
     i32 m_carTaillightIdx  = -1;
     i32 m_carCabinLightIdx = -1;
+    SecondaryClothParams m_secondaryCloth{};
 };
 
 } // namespace aether

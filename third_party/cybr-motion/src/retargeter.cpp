@@ -479,13 +479,23 @@ bool HumanoidRetargeter::retarget(
             jp.localRotation = glm::normalize(glm::inverse(parentWRot) * targetW);
             currWorldRot[idx] = targetW;
         } else if (static_cast<int32_t>(idx) == m_lClavIdx || static_cast<int32_t>(idx) == m_rClavIdx) {
-            const int armB = (static_cast<int32_t>(idx) == m_lClavIdx)
-                                 ? static_cast<int>(BodyId::LUpperArm)
-                                 : static_cast<int>(BodyId::RUpperArm);
+            const bool isLeft = (static_cast<int32_t>(idx) == m_lClavIdx);
+            const int armB = isLeft ? static_cast<int>(BodyId::LUpperArm)
+                                    : static_cast<int>(BodyId::RUpperArm);
             glm::quat qTh = effRot[static_cast<int>(BodyId::Thorax)];
             glm::quat qArm = effRot[armB];
             if (glm::dot(qTh, qArm) < 0.0f) qArm = -qArm;
-            glm::quat qClav = glm::normalize(glm::slerp(qTh, qArm, cfg.clavicleFollow));
+            // Anatomical scapulohumeral rhythm (gated to overhead lift + subtle protraction so weapon shoulder pocket stays unchanged):
+            const glm::vec3 armLocal = glm::inverse(qTh) * (qArm * glm::vec3(0.0f, -1.0f, 0.0f));
+            const float elev01 = smoothstep01(0.05f, 0.95f, armLocal.y);
+            const float prot01 = smoothstep01(0.25f, 0.98f, armLocal.z) * (1.0f - 0.5f * elev01);
+            const float sgn = isLeft ? 1.0f : -1.0f;
+            const glm::vec3 thFwd = qTh * glm::vec3(0.0f, 0.0f, 1.0f);
+            const glm::vec3 thUp  = qTh * glm::vec3(0.0f, 1.0f, 0.0f);
+            const glm::quat qElev = glm::angleAxis(sgn * glm::radians(14.0f * elev01), thFwd);
+            const glm::quat qProt = glm::angleAxis(-sgn * glm::radians(6.5f * prot01), thUp);
+            const glm::quat qFollow = glm::normalize(glm::slerp(qTh, qArm, cfg.clavicleFollow));
+            const glm::quat qClav = glm::normalize(qElev * qProt * qFollow);
             glm::quat targetW = glm::normalize(qClav * m_bindWorldRot[idx]);
             jp.localRotation = glm::normalize(glm::inverse(parentWRot) * targetW);
             currWorldRot[idx] = targetW;
@@ -584,8 +594,8 @@ bool HumanoidRetargeter::retarget(
         const float lockFadeIn  = expAlpha(0.035f);
         const float lockFadeOut = expAlpha(0.055f);
         auto applyLegIK = [&](
-            int32_t thighIdx, int32_t shinIdx, int32_t footIdx,
-            float footGrfN, float footGroundY,
+            int32_t thighIdx, int32_t shinIdx, int32_t footIdx, int32_t toeIdx,
+            float footGrfN, float footGroundY, const glm::vec3& footGroundNrm,
             bool& isLocked, glm::vec2& lockXZ, float& lockW)
         {
             if (thighIdx < 0 || shinIdx < 0 || footIdx < 0) return;
@@ -638,20 +648,54 @@ bool HumanoidRetargeter::retarget(
 
             outPose.joints[thighIdx].localRotation = glm::normalize(glm::inverse(thighParentW) * newThighW);
             outPose.joints[shinIdx].localRotation  = glm::normalize(glm::inverse(newThighW) * newShinW);
-            // Bug #10B Fix: Align planted sole gently to local terrain slope so sole edges never clip ramps/stairs!
+
+            // True per-foot surface normal conformance (ramps, stairs, uneven ground)
             glm::quat footTargetW = origFootW;
-            if (plantW > 0.20f) {
-                float slopeH = std::clamp((pose.leftGroundY - pose.rightGroundY) * 0.5f, -0.25f, 0.25f);
-                if (std::abs(slopeH) > 0.015f) {
-                    glm::vec3 footRight = origFootW * glm::vec3(1.0f, 0.0f, 0.0f);
-                    footRight.y = 0.0f;
-                    if (glm::length(footRight) > 0.1f) {
-                        footRight = glm::normalize(footRight);
-                        glm::quat qSlope = glm::angleAxis(std::clamp(slopeH * 0.45f, -0.18f, 0.18f) * plantW, footRight);
-                        footTargetW = glm::normalize(qSlope * origFootW);
+            if (plantW > 0.15f) {
+                glm::vec3 safeN = footGroundNrm;
+                if (glm::length(safeN) > 0.2f) {
+                    safeN = glm::normalize(safeN);
+                    if (safeN.y < 0.72f) safeN = glm::normalize(glm::vec3(safeN.x, 0.72f, safeN.z));
+                    glm::quat qSurf = shortestArcQuat(glm::vec3(0.0f, 1.0f, 0.0f), safeN);
+                    glm::quat qIdF(1.0f, 0.0f, 0.0f, 0.0f);
+                    if (glm::dot(qIdF, qSurf) < 0.0f) qSurf = -qSurf;
+                    footTargetW = glm::normalize(glm::slerp(qIdF, qSurf, 0.85f * plantW) * origFootW);
+                }
+            }
+
+            // 3-Point Heel-Ball-Toe gait roll while walking forward (only during swing/transition plantW < 0.72 so stance stays flat!)
+            if (telemetry.speed > 0.25f && upWeight > 0.82f && plantW < 0.72f) {
+                glm::vec3 pelF = pose.rot[0] * glm::vec3(0.0f, 0.0f, 1.0f);
+                pelF.y = 0.0f;
+                glm::vec3 pelL = pose.rot[0] * glm::vec3(1.0f, 0.0f, 0.0f);
+                pelL.y = 0.0f;
+                if (glm::length(pelF) > 0.2f && glm::length(pelL) > 0.2f) {
+                    pelF = glm::normalize(pelF);
+                    pelL = glm::normalize(pelL);
+                    const glm::vec3 pelPosLocal(0.0f, outPose.pelvisWorld.y - outPose.rootOriginWorld.y, 0.0f);
+                    const float relFwd = glm::dot(targetAnkle - pelPosLocal, pelF);
+                    float anklePitchRad = 0.0f;
+                    float toeCounterRad = 0.0f;
+                    if (relFwd > 0.08f && footGrfN < 180.0f) {
+                        const float hW = smoothstep01(0.08f, 0.22f, relFwd) * (1.0f - smoothstep01(40.0f, 180.0f, footGrfN));
+                        anklePitchRad = -glm::radians(6.0f * hW);
+                    } else if (relFwd < -0.05f && footGrfN > 15.0f && footGrfN < 340.0f) {
+                        const float pW = smoothstep01(-0.05f, -0.18f, relFwd) * (1.0f - smoothstep01(140.0f, 340.0f, footGrfN));
+                        anklePitchRad = +glm::radians(8.5f * pW);
+                        toeCounterRad = -glm::radians(14.0f * pW);
+                    }
+                    if (std::abs(anklePitchRad) > 1e-3f) {
+                        footTargetW = glm::normalize(glm::angleAxis(anklePitchRad, pelL) * footTargetW);
+                        if (toeIdx >= 0 && std::abs(toeCounterRad) > 1e-3f) {
+                            const glm::quat toeOrigW = currWorldRot[toeIdx];
+                            const glm::quat toeTgtW  = glm::normalize(glm::angleAxis(toeCounterRad, pelL) * toeOrigW);
+                            outPose.joints[toeIdx].localRotation = glm::normalize(glm::inverse(footTargetW) * toeTgtW);
+                            currWorldRot[toeIdx] = toeTgtW;
+                        }
                     }
                 }
             }
+
             outPose.joints[footIdx].localRotation  = glm::normalize(glm::inverse(newShinW) * footTargetW);
 
             currWorldRot[thighIdx] = newThighW;
@@ -659,20 +703,24 @@ bool HumanoidRetargeter::retarget(
             currWorldRot[footIdx]  = footTargetW;
         };
 
-        applyLegIK(m_lThighIdx, m_lShinIdx, m_lFootIdx, telemetry.leftFootGrfN,  pose.leftGroundY,  m_lFootLocked, m_lFootLockXZ, m_lFootLockW);
-        applyLegIK(m_rThighIdx, m_rShinIdx, m_rFootIdx, telemetry.rightFootGrfN, pose.rightGroundY, m_rFootLocked, m_rFootLockXZ, m_rFootLockW);
+        applyLegIK(m_lThighIdx, m_lShinIdx, m_lFootIdx, m_lToeIdx, telemetry.leftFootGrfN,  pose.leftGroundY,  pose.leftGroundNormal,  m_lFootLocked, m_lFootLockXZ, m_lFootLockW);
+        applyLegIK(m_rThighIdx, m_rShinIdx, m_rFootIdx, m_rToeIdx, telemetry.rightFootGrfN, pose.rightGroundY, pose.rightGroundNormal, m_rFootLocked, m_rFootLockXZ, m_rFootLockW);
         recomputeFK();
-        // Final post-FootLock-IK sole floor-clip guard: guarantees Foot-Lock IK NEVER pushes a toe underground on deep crouches/pivots!
+        // Final post-FootLock-IK sole floor-clip guard: guarantees Foot-Lock IK + gait roll NEVER pushes a toe/sole below floor or terrain!
         if (cfg.enableFloorClamp && m_hipsIdx >= 0) {
             float lGL = pose.leftGroundY  - pose.floorY;
             float rGL = pose.rightGroundY - pose.floorY;
             float postMinErr = 1e9f;
             if (m_lFootIdx >= 0) postMinErr = std::min(postMinErr, (fkWorld[m_lFootIdx][3].y - m_footSoleOffsetY) - lGL);
             if (m_rFootIdx >= 0) postMinErr = std::min(postMinErr, (fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY) - rGL);
-            if (m_lToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_lToeIdx][3].y  - 0.028f)            - lGL);
-            if (m_rToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_rToeIdx][3].y  - 0.028f)            - rGL);
-            if (postMinErr < 0.0f && postMinErr > -0.25f) {
-                const float extraLift = -postMinErr;
+            if (m_lToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_lToeIdx][3].y  - 0.030f)            - lGL);
+            if (m_rToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_rToeIdx][3].y  - 0.030f)            - rGL);
+            if (m_lFootIdx >= 0) postMinErr = std::min(postMinErr, fkWorld[m_lFootIdx][3].y - m_footSoleOffsetY);
+            if (m_rFootIdx >= 0) postMinErr = std::min(postMinErr, fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY);
+            if (m_lToeIdx >= 0)  postMinErr = std::min(postMinErr, fkWorld[m_lToeIdx][3].y  - 0.030f);
+            if (m_rToeIdx >= 0)  postMinErr = std::min(postMinErr, fkWorld[m_rToeIdx][3].y  - 0.030f);
+            if (postMinErr < 0.0f) {
+                const float extraLift = std::clamp(-postMinErr, 0.0f, 0.35f);
                 outPose.joints[m_hipsIdx].localTranslation.y += extraLift / m_hipsParentScaleY;
                 outPose.pelvisWorld.y += extraLift;
                 outPose.headWorld.y   += extraLift;

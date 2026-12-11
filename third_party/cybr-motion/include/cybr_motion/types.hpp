@@ -294,10 +294,12 @@ struct MotionCommand {
 struct BodyPoseSnapshot {
     std::array<glm::vec3, kNumBodies> pos{};
     std::array<glm::quat, kNumBodies> rot{};
-    float floorY       = 0.0f;
-    float leftGroundY  = 0.0f;
-    float rightGroundY = 0.0f;
-    bool  valid        = false;
+    float     floorY       = 0.0f;
+    float     leftGroundY  = 0.0f;
+    float     rightGroundY = 0.0f;
+    glm::vec3 leftGroundNormal{0.0f, 1.0f, 0.0f};
+    glm::vec3 rightGroundNormal{0.0f, 1.0f, 0.0f};
+    bool      valid        = false;
 };
 
 struct SkeletonJointDesc {
