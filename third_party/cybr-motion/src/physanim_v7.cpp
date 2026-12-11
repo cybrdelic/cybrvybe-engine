@@ -2596,27 +2596,40 @@ bool PhysAnimV7Controller::stepTick(
             for (int j = 0; j < kNDof; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 TACTICAL MELEE PUSH-KICK";
         } else if (isVehicleAct && cmd.hasInteractTarget) {
-            // Exact Charger driver-seat world pose in MuJoCo space + ZERO-COLLISION 3-waypoint door-swing clearance!
-            // Charger door hinge is (+0.83 fwd, +0.475 lat) from seat; at 68 deg open, trailing edge is at (+0.28 fwd, +1.84 lat).
-            // Therefore standing at (-0.48 fwd, +1.30 lat) from seat (= localX=+0.66, localZ=+1.71) is 100% BEHIND the sweeping door!
+            // Auto-measured vehicle aperture & door-swing clearance derived directly from live vehicle + character geometry!
             const glm::vec3 seatMj = yUpToMjPos(cmd.interactTargetW);
             const double carYaw    = wrapPi(static_cast<double>(cmd.interactYawRad));
             const double carFwd[2] = {std::cos(carYaw), std::sin(carYaw)};
             const double carLat[2] = {-std::sin(carYaw), std::cos(carYaw)}; // +left of car (driver door side!)
             const double floorZ    = std::max(0.0, static_cast<double>(seatMj.z) - 0.39);
-            // Waypoint 1: cleanly OUTSIDE & BEHIND the sweeping 1.475m door arc (dist to hinge = 1.805m = +33cm pure air gap at ALL angles 0..68 deg!)
+
+            const double hingeFwd  = (cmd.carDoorHingeOffFwdM > 0.1f) ? static_cast<double>(cmd.carDoorHingeOffFwdM) : 0.83;
+            const double hingeLat  = (cmd.carDoorHingeOffLatM > 0.1f) ? static_cast<double>(cmd.carDoorHingeOffLatM) : 0.475;
+            const double doorLen   = (cmd.carDoorLenM         > 0.3f) ? static_cast<double>(cmd.carDoorLenM)         : 1.475;
+            const double charCapR  = (cmd.charCapsuleR        > 0.1f) ? static_cast<double>(cmd.charCapsuleR)        : 0.28;
+            const double roofRailZ = floorZ + ((cmd.carRoofRailRelY > 0.6f) ? static_cast<double>(cmd.carRoofRailRelY) : 1.20);
+            const double pelToHead = (cmd.charPelvisToCrownM  > 0.3f) ? static_cast<double>(cmd.charPelvisToCrownM)  : 0.68;
+
+            // Guaranteed zero-collision wait spot BEHIND the sweeping door arc: dist(hinge, pWait) >= doorLen + charCapR + 0.05m!
+            const double waitBackFromHinge = doorLen + 0.075;
+            const double waitFwdFromSeat   = hingeFwd - waitBackFromHinge; // negative (behind seat)
+            const double safeArcR          = doorLen + charCapR + 0.05;
+            const double waitLatFromHinge  = std::sqrt(std::max(0.16, safeArcR * safeArcR - waitBackFromHinge * waitBackFromHinge));
+            const double waitLatFromSeat   = std::max(hingeLat + waitLatFromHinge, hingeLat + charCapR + 0.56);
             const double pWait[3] = {
-                seatMj.x - 0.72 * carFwd[0] + 1.40 * carLat[0],
-                seatMj.y - 0.72 * carFwd[1] + 1.40 * carLat[1],
+                seatMj.x + waitFwdFromSeat * carFwd[0] + waitLatFromSeat * carLat[0],
+                seatMj.y + waitFwdFromSeat * carFwd[1] + waitLatFromSeat * carLat[1],
                 floorZ + 0.90
             };
-            // Waypoint 2: cleanly centered in the 1.475m open doorway (+74cm behind open 68-deg door, +56cm ahead of B-pillar!)
+            // Waypoint 2: cleanly centered inside the open doorway gap, with pelvis duck height auto-computed from roofRailZ & character height!
+            const double duckPelZ = clampd(roofRailZ - pelToHead * 0.72 - 0.10, floorZ + 0.44, floorZ + 0.64);
+            const double doorGapLat = hingeLat + charCapR - 0.02;
             const double pDoor[3] = {
-                seatMj.x - 0.08 * carFwd[0] + 0.74 * carLat[0],
-                seatMj.y - 0.08 * carFwd[1] + 0.74 * carLat[1],
-                floorZ + 0.62
+                seatMj.x - 0.08 * carFwd[0] + doorGapLat * carLat[0],
+                seatMj.y - 0.08 * carFwd[1] + doorGapLat * carLat[1],
+                duckPelZ
             };
-            // Waypoint 3: deep vinyl driver bucket seat (12cm clear headroom below 1.35m Charger roof!)
+            // Waypoint 3: deep vinyl driver bucket seat (measured directly from driver seat mesh!)
             const double seatPel[3] = {seatMj.x, seatMj.y, seatMj.z + 0.03};
 
             if (tact == TacticalAction::EnterCar) {
@@ -2727,9 +2740,11 @@ bool PhysAnimV7Controller::stepTick(
         double quatRaw[4];
         quatFromZyx(m_rootYaw, m_smoothPit, m_smoothRol, quatRaw);
 
+        const double hiPeekLatM = (cmd.coverCornerLeanLatM > 0.05f)
+            ? clampd(static_cast<double>(cmd.coverCornerLeanLatM), 0.16, 0.56) : 0.38;
         double pelCand[3] = {
-            useTactPelOverride ? tactPelOverride[0] : (m_rootPos[0] - 0.38 * sHiP * lat[0]),
-            useTactPelOverride ? tactPelOverride[1] : (m_rootPos[1] - 0.38 * sHiP * lat[1]),
+            useTactPelOverride ? tactPelOverride[0] : (m_rootPos[0] - hiPeekLatM * sHiP * lat[0]),
+            useTactPelOverride ? tactPelOverride[1] : (m_rootPos[1] - hiPeekLatM * sHiP * lat[1]),
             useTactPelOverride ? tactPelOverride[2] : (m_rootPos[2] + rzR),
         };
         const bool isStrafing = !useMm && (poseTag == "strafe_l" || poseTag == "strafe_r");
@@ -2809,10 +2824,11 @@ bool PhysAnimV7Controller::stepTick(
             mat3MulVec(Rth, stockLoc, stockOff);
             const double stockP[3] = {pTh[0] + stockOff[0], pTh[1] + stockOff[1], pTh[2] + stockOff[2]};
 
-            // Exact zero-intersection reach: seats MK18 SOPMOD buttpad cleanly at shoulder pocket
-            // AND opens right elbow to a crisp ~84 deg athletic bend (ZERO dark sleeve-hem pinch!)
-            const double rDist = isPistol ? 0.47 : 0.345;
-            const double lDist = isPistol ? 0.48 : 0.600;
+            // Auto-measured ADS shoulder-to-grip & shoulder-to-foregrip reach distances from live weapon stock/foregrip & arm length!
+            const double rDist = (cmd.weapon.adsRightDistM > 0.10f)
+                ? static_cast<double>(cmd.weapon.adsRightDistM) : (isPistol ? 0.47 : 0.345);
+            const double lDist = (cmd.weapon.adsLeftDistM > 0.10f)
+                ? static_cast<double>(cmd.weapon.adsLeftDistM)  : (isPistol ? 0.48 : 0.600);
             const double rHandTgt[3] = {stockP[0] + rDist * aimD[0] - 0.055 * aimUp[0],
                                         stockP[1] + rDist * aimD[1] - 0.055 * aimUp[1],
                                         stockP[2] + rDist * aimD[2] - 0.055 * aimUp[2]};
@@ -2907,24 +2923,30 @@ bool PhysAnimV7Controller::stepTick(
             const double carYaw    = wrapPi(static_cast<double>(cmd.interactYawRad));
             const double cf[2]     = {std::cos(carYaw), std::sin(carYaw)};
             const double cl[2]     = {-std::sin(carYaw), std::cos(carYaw)};
-            // Phase 1 (actU in [0.04, 0.34]): Right hand reaches out to the Charger chrome door handle & pulls door open while standing safely BEHIND swing arc!
+            const double hingeFwd  = (cmd.carDoorHingeOffFwdM > 0.1f) ? static_cast<double>(cmd.carDoorHingeOffFwdM) : 0.83;
+            const double hingeLat  = (cmd.carDoorHingeOffLatM > 0.1f) ? static_cast<double>(cmd.carDoorHingeOffLatM) : 0.475;
+            const double doorLen   = (cmd.carDoorLenM         > 0.3f) ? static_cast<double>(cmd.carDoorLenM)         : 1.475;
+            const double maxOpenR  = (cmd.carDoorMaxOpenRad   > 0.2f) ? static_cast<double>(cmd.carDoorMaxOpenRad)   : (68.0 * kPi / 180.0);
+            const double stFwd     = (cmd.carSteerOffFwdM     > 0.1f) ? static_cast<double>(cmd.carSteerOffFwdM)     : 0.40;
+            const double stUp      = (cmd.carSteerOffUpM      > 0.1f) ? static_cast<double>(cmd.carSteerOffUpM)      : 0.38;
+            const double rRim      = (cmd.carSteerRadiusM     > 0.05f)? static_cast<double>(cmd.carSteerRadiusM)     : 0.17;
+            // Phase 1 (actU in [0.04, 0.34]): Right hand reaches out to measured door rear edge while standing safely BEHIND swing arc!
             const double wDoorReach = smoothstepd(0.04, 0.18, actU) * (1.0 - smoothstepd(0.28, 0.40, actU));
-            // Phase 3 (actU in [0.76, 1.00]): Both hands settle onto exact 10-and-2 Charger steering wheel!
+            // Phase 3 (actU in [0.76, 1.00]): Both hands settle onto measured 10-and-2 steering wheel rim!
             const double wWheelSettle = smoothstepd(0.76, 0.96, actU);
             if (wDoorReach > 0.04) {
                 armLockTgtR = wDoorReach;
-                const double thDoor = smoothstepd(0.06, 0.36, actU) * (68.0 * kPi / 180.0);
-                // Exact outer door rear-edge arc (radius 1.34m from A-pillar hinge + 4cm outside outer sheet metal -> ZERO panel clip!)
-                const double hFwd = 0.83 - 1.34 * std::cos(thDoor) + 0.04 * std::sin(thDoor);
-                const double hLat = 0.475 + 1.34 * std::sin(thDoor) + 0.04 * std::cos(thDoor);
+                const double thDoor = smoothstepd(0.06, 0.36, actU) * maxOpenR;
+                const double handleR = doorLen * 0.91;
+                const double hFwd = hingeFwd - handleR * std::cos(thDoor) + 0.04 * std::sin(thDoor);
+                const double hLat = hingeLat + handleR * std::sin(thDoor) + 0.04 * std::cos(thDoor);
                 const double rTgt[3] = {seatMj.x + hFwd * cf[0] + hLat * cl[0], seatMj.y + hFwd * cf[1] + hLat * cl[1], seatMj.z + 0.46};
                 std::array<double, kNDof> qIk{};
                 solveArmsIkFast(pelTargetPos, rootQuat, qIn, nullptr, rTgt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 10, qIk);
                 for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wDoorReach) * qIn[j] + wDoorReach * qIk[j];
             } else if (wWheelSettle > 0.04) {
                 armLockTgtL = wWheelSettle; armLockTgtR = wWheelSettle;
-                const double wheelC[3] = {seatMj.x + 0.40 * cf[0], seatMj.y + 0.40 * cf[1], seatMj.z + 0.38};
-                const double rRim = 0.17;
+                const double wheelC[3] = {seatMj.x + stFwd * cf[0], seatMj.y + stFwd * cf[1], seatMj.z + stUp};
                 const double lTgt[3] = {wheelC[0] + rRim * std::sin(+0.55) * cl[0], wheelC[1] + rRim * std::sin(+0.55) * cl[1], wheelC[2] + rRim * std::cos(+0.55) * 0.55};
                 const double rTgt[3] = {wheelC[0] + rRim * std::sin(-0.55) * cl[0], wheelC[1] + rRim * std::sin(-0.55) * cl[1], wheelC[2] + rRim * std::cos(-0.55) * 0.55};
                 const double lElbH[3] = {seatMj.x + 0.14 * cf[0] + 0.30 * cl[0], seatMj.y + 0.14 * cf[1] + 0.30 * cl[1], seatMj.z + 0.22};
@@ -2941,8 +2963,10 @@ bool PhysAnimV7Controller::stepTick(
             const double cf[2]     = {std::cos(carYaw), std::sin(carYaw)};
             const double cl[2]     = {-std::sin(carYaw), std::cos(carYaw)};
             const double steer     = clampd(static_cast<double>(cmd.steerWheelRad), -0.65, 0.65);
-            const double wheelC[3] = {seatMj.x + 0.40 * cf[0], seatMj.y + 0.40 * cf[1], seatMj.z + 0.38};
-            const double rRim = 0.17;
+            const double stFwd     = (cmd.carSteerOffFwdM > 0.1f) ? static_cast<double>(cmd.carSteerOffFwdM) : 0.40;
+            const double stUp      = (cmd.carSteerOffUpM  > 0.1f) ? static_cast<double>(cmd.carSteerOffUpM)  : 0.38;
+            const double rRim      = (cmd.carSteerRadiusM > 0.05f)? static_cast<double>(cmd.carSteerRadiusM) : 0.17;
+            const double wheelC[3] = {seatMj.x + stFwd * cf[0], seatMj.y + stFwd * cf[1], seatMj.z + stUp};
             const double angL = +0.55 + steer;
             const double angR = -0.55 + steer;
             const double lTgt[3] = {wheelC[0] + rRim * std::sin(angL) * cl[0], wheelC[1] + rRim * std::sin(angL) * cl[1], wheelC[2] + rRim * std::cos(angL) * 0.55};
@@ -2958,13 +2982,17 @@ bool PhysAnimV7Controller::stepTick(
             const double carYaw    = wrapPi(static_cast<double>(cmd.interactYawRad));
             const double cf[2]     = {std::cos(carYaw), std::sin(carYaw)};
             const double cl[2]     = {-std::sin(carYaw), std::cos(carYaw)};
+            const double hingeFwd  = (cmd.carDoorHingeOffFwdM > 0.1f) ? static_cast<double>(cmd.carDoorHingeOffFwdM) : 0.83;
+            const double hingeLat  = (cmd.carDoorHingeOffLatM > 0.1f) ? static_cast<double>(cmd.carDoorHingeOffLatM) : 0.475;
+            const double doorLen   = (cmd.carDoorLenM         > 0.3f) ? static_cast<double>(cmd.carDoorLenM)         : 1.475;
+            const double maxOpenR  = (cmd.carDoorMaxOpenRad   > 0.2f) ? static_cast<double>(cmd.carDoorMaxOpenRad)   : (68.0 * kPi / 180.0);
             const double wDoorShut = smoothstepd(0.74, 0.84, actU) * (1.0 - smoothstepd(0.94, 1.00, actU));
             if (wDoorShut > 0.04) {
                 armLockTgtR = wDoorShut;
-                const double thDoor = (1.0 - smoothstepd(0.74, 0.96, actU)) * (68.0 * kPi / 180.0);
-                // Exact outer door rear-edge push arc (4cm outside sheet metal -> palm pushes door shut with ZERO clip!)
-                const double hFwd = 0.83 - 1.34 * std::cos(thDoor) + 0.04 * std::sin(thDoor);
-                const double hLat = 0.475 + 1.34 * std::sin(thDoor) + 0.04 * std::cos(thDoor);
+                const double thDoor = (1.0 - smoothstepd(0.74, 0.96, actU)) * maxOpenR;
+                const double handleR = doorLen * 0.91;
+                const double hFwd = hingeFwd - handleR * std::cos(thDoor) + 0.04 * std::sin(thDoor);
+                const double hLat = hingeLat + handleR * std::sin(thDoor) + 0.04 * std::cos(thDoor);
                 const double rTgt[3] = {seatMj.x + hFwd * cf[0] + hLat * cl[0], seatMj.y + hFwd * cf[1] + hLat * cl[1], seatMj.z + 0.46};
                 std::array<double, kNDof> qIk{};
                 solveArmsIkFast(pelTargetPos, rootQuat, qIn, nullptr, rTgt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 10, qIk);

@@ -134,13 +134,24 @@ bool ActiveRagdollBridge::stepAndApplyPose(
         cmd.weapon = *optWeaponCmd;
     }
     if (optTacticalCmd != nullptr) {
-        cmd.coverMode         = optTacticalCmd->coverMode;
-        cmd.tacticalAction    = optTacticalCmd->tacticalAction;
-        cmd.actionPhase01     = optTacticalCmd->actionPhase01;
-        cmd.hasInteractTarget = optTacticalCmd->hasInteractTarget;
-        cmd.interactTargetW   = optTacticalCmd->interactTargetW;
-        cmd.interactYawRad    = optTacticalCmd->interactYawRad;
-        cmd.steerWheelRad     = optTacticalCmd->steerWheelRad;
+        cmd.coverMode           = optTacticalCmd->coverMode;
+        cmd.tacticalAction      = optTacticalCmd->tacticalAction;
+        cmd.actionPhase01       = optTacticalCmd->actionPhase01;
+        cmd.hasInteractTarget   = optTacticalCmd->hasInteractTarget;
+        cmd.interactTargetW     = optTacticalCmd->interactTargetW;
+        cmd.interactYawRad      = optTacticalCmd->interactYawRad;
+        cmd.steerWheelRad       = optTacticalCmd->steerWheelRad;
+        cmd.charCapsuleR        = optTacticalCmd->charCapsuleR;
+        cmd.charPelvisToCrownM  = optTacticalCmd->charPelvisToCrownM;
+        cmd.coverCornerLeanLatM = optTacticalCmd->coverCornerLeanLatM;
+        cmd.carDoorHingeOffFwdM = optTacticalCmd->carDoorHingeOffFwdM;
+        cmd.carDoorHingeOffLatM = optTacticalCmd->carDoorHingeOffLatM;
+        cmd.carDoorLenM         = optTacticalCmd->carDoorLenM;
+        cmd.carDoorMaxOpenRad   = optTacticalCmd->carDoorMaxOpenRad;
+        cmd.carRoofRailRelY     = optTacticalCmd->carRoofRailRelY;
+        cmd.carSteerOffFwdM     = optTacticalCmd->carSteerOffFwdM;
+        cmd.carSteerOffUpM      = optTacticalCmd->carSteerOffUpM;
+        cmd.carSteerRadiusM     = optTacticalCmd->carSteerRadiusM;
     }
 
     cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {
@@ -222,13 +233,24 @@ bool ActiveRagdollBridge::stepHeadless(
         cmd.weapon = *optWeaponCmd;
     }
     if (optTacticalCmd != nullptr) {
-        cmd.coverMode         = optTacticalCmd->coverMode;
-        cmd.tacticalAction    = optTacticalCmd->tacticalAction;
-        cmd.actionPhase01     = optTacticalCmd->actionPhase01;
-        cmd.hasInteractTarget = optTacticalCmd->hasInteractTarget;
-        cmd.interactTargetW   = optTacticalCmd->interactTargetW;
-        cmd.interactYawRad    = optTacticalCmd->interactYawRad;
-        cmd.steerWheelRad     = optTacticalCmd->steerWheelRad;
+        cmd.coverMode           = optTacticalCmd->coverMode;
+        cmd.tacticalAction      = optTacticalCmd->tacticalAction;
+        cmd.actionPhase01       = optTacticalCmd->actionPhase01;
+        cmd.hasInteractTarget   = optTacticalCmd->hasInteractTarget;
+        cmd.interactTargetW     = optTacticalCmd->interactTargetW;
+        cmd.interactYawRad      = optTacticalCmd->interactYawRad;
+        cmd.steerWheelRad       = optTacticalCmd->steerWheelRad;
+        cmd.charCapsuleR        = optTacticalCmd->charCapsuleR;
+        cmd.charPelvisToCrownM  = optTacticalCmd->charPelvisToCrownM;
+        cmd.coverCornerLeanLatM = optTacticalCmd->coverCornerLeanLatM;
+        cmd.carDoorHingeOffFwdM = optTacticalCmd->carDoorHingeOffFwdM;
+        cmd.carDoorHingeOffLatM = optTacticalCmd->carDoorHingeOffLatM;
+        cmd.carDoorLenM         = optTacticalCmd->carDoorLenM;
+        cmd.carDoorMaxOpenRad   = optTacticalCmd->carDoorMaxOpenRad;
+        cmd.carRoofRailRelY     = optTacticalCmd->carRoofRailRelY;
+        cmd.carSteerOffFwdM     = optTacticalCmd->carSteerOffFwdM;
+        cmd.carSteerOffUpM      = optTacticalCmd->carSteerOffUpM;
+        cmd.carSteerRadiusM     = optTacticalCmd->carSteerRadiusM;
     }
 
     cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {

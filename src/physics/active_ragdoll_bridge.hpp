@@ -18,6 +18,18 @@ struct TacticalBridgeCommand {
     glm::vec3                    interactTargetW{0.0f};
     f32                          interactYawRad    = 0.0f;
     f32                          steerWheelRad     = 0.0f;
+    // Auto-measured character/vehicle/cover geometry forwarded directly into cybr::motion!
+    f32                          charCapsuleR        = 0.0f;
+    f32                          charPelvisToCrownM  = 0.0f;
+    f32                          coverCornerLeanLatM = 0.0f;
+    f32                          carDoorHingeOffFwdM = 0.0f;
+    f32                          carDoorHingeOffLatM = 0.0f;
+    f32                          carDoorLenM         = 0.0f;
+    f32                          carDoorMaxOpenRad   = 0.0f;
+    f32                          carRoofRailRelY     = 0.0f;
+    f32                          carSteerOffFwdM     = 0.0f;
+    f32                          carSteerOffUpM      = 0.0f;
+    f32                          carSteerRadiusM     = 0.0f;
 };
 
 // Thin CYBRVYBE / Aether Engine adapter over the standalone pure-C++20 `cybr::motion::MotionSession`.

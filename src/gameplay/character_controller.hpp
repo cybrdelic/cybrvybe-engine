@@ -2,6 +2,7 @@
 
 #include "core/types.hpp"
 #include "gameplay/camera.hpp"
+#include "gameplay/geometry_solver.hpp"
 #include "physics/active_ragdoll_bridge.hpp"
 #include "physics/physics.hpp"
 #include "scene/scene.hpp"
@@ -125,6 +126,7 @@ public:
     bool isActionCarActive() const  { return m_carActive; }
     glm::vec3 actionCarPos() const  { return m_carPos; }
     glm::vec3 chargerDriverSeatWorld() const;
+    glm::vec3 chargerDoorWaitWorld() const;
 
     const char* stateLabel() const;
 
@@ -140,8 +142,9 @@ private:
     };
 
     void updateCameraRig(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera, f32 safeDt);
-    void updateActionProps(Scene& scene, f32 safeDt);
-    void cacheHandJointIndices(const Scene& scene);
+    void updateActionProps(Scene& scene, const PhysicsWorld& physics, f32 safeDt);
+    void ensureGeometryMetrics(Scene& scene);
+    void cacheHandJointIndices(Scene& scene);
     void solveTwoBoneArmIK(SkeletonData& skel, const glm::mat4& charRootM,
                            i32 iArm, i32 iFore, i32 iHand, i32 iMid,
                            const glm::vec3& targetPalmW, const glm::vec3& poleDirW);
@@ -182,6 +185,14 @@ private:
     bool m_cmdMeleeSmashPulse   = false;
     bool m_cmdSuppressParkour   = false;
     f32  m_cmdCamZoomBias       = 0.0f;
+
+    // Auto-measured Character Anthropometry + Firearm & Vehicle Geometry Metrics (ZERO hardcoded lengths/radii!)
+    CharacterAnthropometry m_charAnthro{};
+    FirearmMetrics m_rifleMetrics{};
+    FirearmMetrics m_pistolMetrics{};
+    VehicleMetrics m_carMetrics{};
+    bool m_propMetricsReady = false;
+    f32  m_coverCornerLeanSmooth = 0.38f;
 
     // Live 3D Weapon / Arm-IK / 30-Bone Finger Curl cached Mixamo joint indices
     i32 m_hipsJoint   = -1;

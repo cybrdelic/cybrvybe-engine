@@ -153,6 +153,9 @@ struct WeaponCommand {
     float        aimYawRelRad = 0.0f;
     bool         fire         = false;
     bool         reloadPulse  = false;
+    // Optional auto-measured shoulder-pocket -> grip/foregrip ADS distances (m, 0 = built-in defaults)
+    float        adsRightDistM = 0.0f;
+    float        adsLeftDistM  = 0.0f;
 };
 
 struct Telemetry {
@@ -257,6 +260,18 @@ struct MotionCommand {
     glm::vec3      interactTargetW{0.0f};     // Y-up world-space target (console button, loot item, car door handle / seat)
     float          interactYawRad    = 0.0f;  // Target facing yaw (Y-up radians) for vehicle seating
     float          steerWheelRad     = 0.0f;  // Steering wheel angle while SeatedDrive
+    // Optional auto-measured character/vehicle/cover geometry (0 = built-in fallback)
+    float          charCapsuleR         = 0.0f; // Measured character horizontal clearance radius (m)
+    float          charPelvisToCrownM   = 0.0f; // Measured standing Hips->HeadCrown height (m)
+    float          coverCornerLeanLatM  = 0.0f; // Raycast-solved lateral corner lean clearance (m)
+    float          carDoorHingeOffFwdM  = 0.0f; // Door hinge forward offset from driver seat (m)
+    float          carDoorHingeOffLatM  = 0.0f; // Door hinge lateral offset from driver seat (m)
+    float          carDoorLenM          = 0.0f; // Measured driver door span (m)
+    float          carDoorMaxOpenRad    = 0.0f; // Max open swing angle (rad)
+    float          carRoofRailRelY      = 0.0f; // Measured roof side-rail height above ground (m)
+    float          carSteerOffFwdM      = 0.0f; // Steering wheel forward offset from driver seat (m)
+    float          carSteerOffUpM       = 0.0f; // Steering wheel height above driver seat (m)
+    float          carSteerRadiusM      = 0.0f; // Steering wheel rim radius (m)
 };
 
 struct BodyPoseSnapshot {

@@ -702,11 +702,9 @@ inline void stepSandboxCourse(
                 nextTactStage(14, "Walk to 1969 Dodge Charger R/T Driver Door");
             }
         } else if (sbState.actionStage == 14) {
-            // Stage 14: Walk cleanly to pWait = seat + (-0.72, -1.40) — 1.805m from A-pillar hinge (+33cm pure air gap beyond 1.475m swinging door!)
-            const glm::vec3 seatW = charCtrl.chargerDriverSeatWorld();
-            const f32 doorX = seatW.x - 0.72f;
-            const f32 doorZ = seatW.z - 1.40f;
-            f32 dist = steerTo(doorX, doorZ, false, 0.65f);
+            // Stage 14: Walk cleanly to auto-measured zero-collision door-wait point (derived from door mesh AABB + character capsule radius!)
+            const glm::vec3 waitW = charCtrl.chargerDoorWaitWorld();
+            f32 dist = steerTo(waitW.x, waitW.z, false, 0.65f);
             aimCamYawRad(glm::radians(42.0f), 0.16f, 4.5f);
             inp.camZoomBias = 0.45f;
             if (dist < 0.28f || stT > 2.65f) {
