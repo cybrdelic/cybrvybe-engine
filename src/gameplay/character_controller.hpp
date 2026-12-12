@@ -171,6 +171,11 @@ private:
     f32 m_sprintZoomSmooth = 0.0f;
     f32 m_slideCamHold = 0.0f;
     f32 m_overheadCeilSmooth = 2.60f;
+    f32 m_camLiftSmooth = 0.14f;
+    f32 m_camShoulderSmooth = 0.32f;
+    f32 m_camLotusLiftSmooth = 0.0f;
+    glm::vec3 m_camPosSmooth{0.0f};
+    bool m_camPosSmoothInit = false;
 
     // Stashed steering commands from controller.update() -> consumed in postPhysicsUpdate()
     f32 m_cmdVTgt = 0.0f;
@@ -204,6 +209,14 @@ private:
     f32  m_coverCornerLeanSmooth = 0.38f;
     f32  m_ropeSimTime = 0.0f;
     f32  m_leftForegripSmooth = 1.0f;
+    f32  m_rifleRightIkSmooth = 0.0f;
+    f32  m_pistolIkSmooth = 0.0f;
+    glm::mat4 m_rifleSmoothM{1.0f};
+    bool m_hasRifleSmooth = false;
+    glm::mat4 m_holsterStartRifleM{1.0f};
+    bool m_hasHolsterStartRifle = false;
+    glm::mat4 m_pistolSmoothM{1.0f};
+    bool m_hasPistolSmooth = false;
     CollisionDebugger m_colDebug{};
 
     // Live 3D Weapon / Arm-IK / 30-Bone Finger Curl cached Mixamo joint indices

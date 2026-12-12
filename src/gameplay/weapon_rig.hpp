@@ -97,28 +97,39 @@ inline bool clampWeaponToDualArmReach(
     return moved;
 }
 
-// Check whether a firearm's barrel segment (grip -> muzzle) is clear of static scene geometry.
+// Check whether a firearm's 3-ray hull envelope (centerline, lower rail/foregrip, upper optic) is clear of static scene geometry.
 inline bool isBarrelWorldClear(
     const Scene& scene,
     const PhysicsWorld& physics,
     const glm::mat4& propM,
     const FirearmMetrics& fm,
-    f32 marginM = 0.014f,
+    f32 marginM = 0.022f,
     f32* outHitFrac = nullptr)
 {
     if (!fm.valid) return true;
-    const glm::vec3 p0 = glm::vec3(propM * glm::vec4(fm.gripAabb.valid ? fm.gripAabb.center().x : 0.0f, 0.0f, 0.0f, 1.0f));
-    const glm::vec3 p1 = glm::vec3(propM * glm::vec4(fm.muzzleTipLocal(), 1.0f));
-    const glm::vec3 d  = p1 - p0;
-    const f32 len = glm::length(d);
-    if (len < 0.05f) return true;
-    const PhysicsRayHit h = physics.raycast(scene, p0, d / len, len, true);
-    if (h.hit && h.distance < len - marginM) {
-        if (outHitFrac) *outHitFrac = std::clamp(h.distance / len, 0.0f, 1.0f);
-        return false;
+    const f32 xStart = (fm.gripAabb.valid ? fm.gripAabb.center().x : 0.0f) - 0.04f;
+    const f32 xEnd   = fm.muzzleTipLocal().x;
+    if (xEnd - xStart < 0.05f) {
+        if (outHitFrac) *outHitFrac = 1.0f;
+        return true;
     }
-    if (outHitFrac) *outHitFrac = 1.0f;
-    return true;
+    static constexpr f32 kYOffs[3] = {0.0f, -0.052f, +0.052f};
+    f32 minFrac = 1.0f;
+    bool clear = true;
+    for (f32 yOff : kYOffs) {
+        const glm::vec3 p0 = glm::vec3(propM * glm::vec4(xStart, yOff, 0.0f, 1.0f));
+        const glm::vec3 p1 = glm::vec3(propM * glm::vec4(xEnd,   yOff, 0.0f, 1.0f));
+        const glm::vec3 d  = p1 - p0;
+        const f32 len = glm::length(d);
+        if (len < 0.05f) continue;
+        const PhysicsRayHit h = physics.raycast(scene, p0, d / len, len, true);
+        if (h.hit && h.distance < len - marginM) {
+            clear = false;
+            minFrac = std::min(minFrac, std::clamp(h.distance / len, 0.0f, 1.0f));
+        }
+    }
+    if (outHitFrac) *outHitFrac = minFrac;
+    return clear;
 }
 
 // HARD INVARIANT #2: Ergonomic CQB Diagonal Port-Arms / Low-Ready Pose Blending
@@ -152,14 +163,14 @@ inline void solveErgonomicCqbClearance(
     if (!fm.valid) return;
     const glm::vec3 pivotW = glm::vec3(propM * glm::vec4(gripLocal, 1.0f));
     // Authentic Tactical CQB Low-Ready behind Low Cover: carbine tucked snugly across the chest
-    // parallel to the cover wall (gentle -20 deg downward muzzle) -> relaxed low elbows, neutral wrists, ZERO barrier/forearm clip!
-    const glm::vec3 lowReadyDir = glm::normalize(charFwdW * 0.24f - charRightW * 0.91f - upRef * 0.34f);
+    // strictly parallel to the cover wall (gentle -22 deg downward muzzle) -> relaxed low elbows, neutral wrists, ZERO barrier/forearm clip!
+    const glm::vec3 lowReadyDir = glm::normalize(charFwdW * 0.04f - charRightW * 0.92f - upRef * 0.38f);
     // High Port-Arms fallback if an obstacle is low/below the muzzle
-    const glm::vec3 highPortDir = glm::normalize(charFwdW * 0.32f - charRightW * 0.56f + upRef * 0.76f);
+    const glm::vec3 highPortDir = glm::normalize(charFwdW * 0.16f - charRightW * 0.60f + upRef * 0.78f);
 
     if (forceLowCoverReady) {
         glm::mat4 mTgt = buildBasisFromAim(lowReadyDir, upRef, glm::vec3(0.0f));
-        const glm::vec3 tuckedPivot = pivotW - charFwdW * 0.04f + charRightW * 0.02f - upRef * 0.04f;
+        const glm::vec3 tuckedPivot = pivotW - charFwdW * 0.07f + charRightW * 0.03f - upRef * 0.04f;
         mTgt[3] = glm::vec4(tuckedPivot - glm::mat3(mTgt) * gripLocal, 1.0f);
         if (isBarrelWorldClear(scene, physics, mTgt, fm)) {
             propM = mTgt;
@@ -202,13 +213,9 @@ inline glm::mat4 computeRollHandAttachedRifle(
 {
     glm::vec3 foreDir = rPalmW - rForeW;
     const f32 fLen = glm::length(foreDir);
-    glm::vec3 xAx = (fLen > 0.04f) ? (foreDir / fLen) : glm::normalize(upRef * 0.7f + charRightW * 0.7f);
-    // Keep muzzle angled cleanly outboard & slightly skyward during shoulder rolls (muzzle never digs into concrete!)
-    xAx = glm::normalize(xAx * 0.72f + charRightW * 0.36f + upRef * 0.58f);
-    if (xAx.y < 0.28f) {
-        xAx.y = 0.28f;
-        xAx = glm::normalize(xAx);
-    }
+    glm::vec3 xAx = glm::normalize(charRightW * 0.64f + upRef * 0.64f + ((fLen > 0.04f) ? (foreDir / fLen) : charRightW) * 0.28f);
+    xAx.y = std::clamp(xAx.y, 0.34f, 0.72f);
+    xAx = glm::normalize(xAx);
     glm::mat4 m = buildBasisFromAim(xAx, upRef, glm::vec3(0.0f));
     glm::vec3 origin = rPalmW - glm::mat3(m) * gripLocal;
     // Also ensure buttstock tail (-0.30m) clears floorY + 0.05m during inverted mid-roll!

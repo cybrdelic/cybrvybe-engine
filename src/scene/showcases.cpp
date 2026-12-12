@@ -1932,10 +1932,10 @@ void Scene::buildMotionSandbox() {
     }
 
     // Stage P4: High Pendulum Grapple Gantry (anchor at (39.0, 5.45, 20.4)) + Articulated 3.25m Braided Cyber Rope!
-    placeBoxBottom("RopeGantryColN", darkMat,      {39.0f, 0.0f, 18.10f}, {0.36f, 5.65f, 0.36f});
-    placeBoxBottom("RopeGantryColS", darkMat,      {39.0f, 0.0f, 22.70f}, {0.36f, 5.65f, 0.36f});
-    placeNonCollidingBox("RopeGantryBeam",  metalTrimMat,  {39.0f, 5.48f, 20.4f}, {0.38f, 0.24f, 4.96f});
-    placeNonCollidingBox("RopeGantryLed",   cyanBeaconMat, {39.0f, 5.45f, 20.4f}, {0.42f, 0.06f, 4.20f}, false);
+    placeBoxBottom("RopeGantryColN", darkMat,      {39.0f, 0.0f, 17.60f}, {0.36f, 5.65f, 0.36f});
+    placeBoxBottom("RopeGantryColS", darkMat,      {39.0f, 0.0f, 23.80f}, {0.36f, 5.65f, 0.36f});
+    placeNonCollidingBox("RopeGantryBeam",  metalTrimMat,  {39.0f, 5.48f, 20.7f}, {0.38f, 0.24f, 6.56f});
+    placeNonCollidingBox("RopeGantryLed",   cyanBeaconMat, {39.0f, 5.45f, 20.7f}, {0.42f, 0.06f, 5.60f}, false);
     placeNonCollidingBox("RopeAnchorBlock", orangeGlowMat, {39.0f, 5.38f, 20.4f}, {0.14f, 0.14f, 0.14f}, false);
 
     // Articulated Dynamic Pendulum Rope (local origin (0,0,0) = pivot at (39.0, 5.45, 20.4), hangs along -Y to -3.25m!)

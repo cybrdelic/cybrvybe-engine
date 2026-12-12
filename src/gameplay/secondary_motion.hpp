@@ -223,8 +223,11 @@ public:
         }
 
         const f32 dtClamped = std::min(dt, 1.0f / 30.0f);
-        const f32 damp = std::exp(-7.0f * dtClamped);
+        const f32 damp = std::exp(-6.0f * dtClamped);
         const glm::vec3 gravityW(0.0f, -9.81f, 0.0f);
+        const glm::vec3 headUpW = glm::normalize(glm::vec3(hairWorldM[1]));
+        const f32 upness = std::clamp(headUpW.y, 0.0f, 1.0f);
+        const f32 styleScale = glm::mix(0.22f, 1.0f, upness * upness);
 
         // Capsule clearance helper (only pushes out if penetrating below min(restDist, capRadius + margin))
         auto pushOutsideCap = [&](const Capsule3f& cap, glm::vec3& pW, const glm::vec3& restW, f32 margin) {
@@ -252,13 +255,13 @@ public:
                 const glm::vec3 vel = (m_cagePosW[s][k] - m_cagePrevPosW[s][k]) * damp;
                 m_cagePrevPosW[s][k] = m_cagePosW[s][k];
                 const f32 uSeg = static_cast<f32>(k) / static_cast<f32>(HAIR_SEG_NODES - 1u);
-                const f32 styleK = glm::mix(46.0f, 15.0f, uSeg);
-                const glm::vec3 accel = gravityW * (0.28f + 0.72f * uSeg) + (worldRest[s][k] - m_cagePosW[s][k]) * styleK;
+                const f32 styleK = glm::mix(28.0f, 9.0f, uSeg) * styleScale;
+                const glm::vec3 accel = gravityW * (0.42f + 0.58f * uSeg) + (worldRest[s][k] - m_cagePosW[s][k]) * styleK;
                 m_cagePosW[s][k] += vel + accel * (dtClamped * dtClamped);
             }
         }
 
-        // XPBD distance + capsule collision solve (3 iterations)
+        // XPBD distance + head/torso capsule collision solve (3 iterations; omits arm capsules to avoid armpit flare-outs)
         for (int iter = 0; iter < 3; ++iter) {
             for (u32 s = 0; s < HAIR_STRANDS; ++s) {
                 m_cagePosW[s][0] = worldRest[s][0];
@@ -277,25 +280,28 @@ public:
                     }
                     pushOutsideCap(rig.caps[CAP_HEAD], m_cagePosW[s][k], worldRest[s][k], 0.012f);
                     pushOutsideCap(rig.caps[CAP_CHEST], m_cagePosW[s][k], worldRest[s][k], 0.015f);
-                    pushOutsideCap(rig.caps[CAP_L_UPPER_ARM], m_cagePosW[s][k], worldRest[s][k], 0.010f);
-                    pushOutsideCap(rig.caps[CAP_R_UPPER_ARM], m_cagePosW[s][k], worldRest[s][k], 0.010f);
                 }
             }
         }
 
-        // Clamp world deviation & map back to hair-local space
+        // Clamp world deviation & map back to hair-local space (keep back strands from pushing forward through chest/armpits!)
         std::array<std::array<glm::vec3, HAIR_SEG_NODES>, HAIR_STRANDS> deltaLocal{};
         f32 maxDeltaLen = 0.0f;
         for (u32 s = 0; s < HAIR_STRANDS; ++s) {
             for (u32 k = 1; k < HAIR_SEG_NODES; ++k) {
                 const f32 uSeg = static_cast<f32>(k) / static_cast<f32>(HAIR_SEG_NODES - 1u);
-                const f32 maxDev = glm::mix(0.035f, 0.125f, uSeg);
+                const f32 maxDev = glm::mix(glm::mix(0.055f, 0.24f, uSeg), glm::mix(0.040f, 0.145f, uSeg), upness);
                 const glm::vec3 dev = m_cagePosW[s][k] - worldRest[s][k];
                 const f32 devL = glm::length(dev);
                 if (devL > maxDev) {
                     m_cagePosW[s][k] = worldRest[s][k] + (dev / devL) * maxDev;
                 }
-                deltaLocal[s][k] = glm::vec3(invHairWorldM * glm::vec4(m_cagePosW[s][k], 1.0f)) - m_cageRestLocal[s][k];
+                glm::vec3 posL = glm::vec3(invHairWorldM * glm::vec4(m_cagePosW[s][k], 1.0f));
+                if (m_cageRestLocal[s][k].z < -0.02f && posL.z > 0.02f) {
+                    posL.z = 0.02f;
+                    m_cagePosW[s][k] = glm::vec3(hairWorldM * glm::vec4(posL, 1.0f));
+                }
+                deltaLocal[s][k] = posL - m_cageRestLocal[s][k];
                 maxDeltaLen = std::max(maxDeltaLen, glm::length(deltaLocal[s][k]));
             }
         }
@@ -390,8 +396,8 @@ public:
                 const glm::vec3 d = dirL / dLen;
                 if (d.z > 0.25f) {
                     const f32 horiz = std::max(0.01f, std::hypot(d.x, d.z));
-                    tgtYaw   = std::clamp(std::atan2(d.x, d.z), -glm::radians(22.0f), glm::radians(22.0f));
-                    tgtPitch = std::clamp(-std::atan2(d.y, horiz), -glm::radians(15.0f), glm::radians(15.0f));
+                    tgtYaw   = std::clamp(std::atan2(d.x, d.z), -glm::radians(16.0f), glm::radians(16.0f));
+                    tgtPitch = std::clamp(-std::atan2(d.y, horiz), -glm::radians(10.0f), glm::radians(10.0f));
                 }
             }
             curYaw   += (tgtYaw   - curYaw)   * aSaccade;
@@ -406,8 +412,14 @@ public:
     }
 
     glm::vec3 stepWeaponInertia(const glm::vec3& desiredAimFwdW, f32 dt) {
+        if (!std::isfinite(desiredAimFwdW.x + desiredAimFwdW.y + desiredAimFwdW.z) ||
+            glm::length(desiredAimFwdW) < 1e-5f) {
+            return m_hasAimLag ? m_aimLagFwd : glm::vec3(0.0f, 0.0f, 1.0f);
+        }
         const glm::vec3 dNorm = glm::normalize(desiredAimFwdW);
-        if (!m_hasAimLag || dt <= 0.0f) {
+        if (!m_hasAimLag || dt <= 0.0f ||
+            !std::isfinite(m_aimLagFwd.x + m_aimLagFwd.y + m_aimLagFwd.z) ||
+            !std::isfinite(m_aimLagVel.x + m_aimLagVel.y + m_aimLagVel.z)) {
             m_aimLagFwd = dNorm;
             m_aimLagVel = glm::vec3(0.0f);
             m_hasAimLag = true;
@@ -415,9 +427,12 @@ public:
         }
         const f32 dtSub = std::min(dt, 1.0f / 30.0f);
         constexpr f32 omega = 34.0f;
-        const glm::vec3 force = (dNorm - m_aimLagFwd) * (omega * omega) - m_aimLagVel * (2.0f * omega);
-        m_aimLagVel += force * dtSub;
-        m_aimLagFwd += m_aimLagVel * dtSub;
+        // Unconditionally stable critically-damped analytical spring (NEVER diverges at 30 Hz!)
+        const f32 e = std::exp(-omega * dtSub);
+        const glm::vec3 d = m_aimLagFwd - dNorm;
+        const glm::vec3 temp = (m_aimLagVel + omega * d) * dtSub;
+        m_aimLagVel = (m_aimLagVel - omega * temp) * e;
+        m_aimLagFwd = dNorm + (d + temp) * e;
         if (glm::length(m_aimLagFwd) < 1e-4f) {
             m_aimLagFwd = dNorm;
         } else {
@@ -429,6 +444,7 @@ public:
         const f32 diffLen = glm::length(diff);
         if (diffLen > maxSin) {
             m_aimLagFwd = glm::normalize(dNorm + (diff / diffLen) * maxSin);
+            m_aimLagVel *= 0.5f;
         }
         return m_aimLagFwd;
     }

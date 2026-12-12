@@ -297,6 +297,29 @@ public:
     CollisionViolationPeak handGripError{};
     CollisionViolationPeak headVsWorld{};
 
+    // Quantitative TemporalContinuityAuditor (catches 1-frame root/wrist/weapon/camera snaps!)
+    CollisionViolationPeak pelvisSnap{};
+    CollisionViolationPeak wristSnap{};
+    CollisionViolationPeak weaponSnap{};
+    CollisionViolationPeak camSnap{};
+    f32 maxCamYawStepDeg = 0.0f;
+    u32 worstCamYawFrame = 0;
+
+    bool hasPrevPelvis = false;
+    glm::vec3 prevPelvisW{0.0f};
+    bool hasPrevPelvisDp = false;
+    glm::vec3 prevPelvisDp{0.0f};
+    bool hasPrevHands = false;
+    glm::vec3 prevLHandRel{0.0f};
+    glm::vec3 prevRHandRel{0.0f};
+    bool hasPrevRifle = false;
+    glm::vec3 prevRifleRel{0.0f};
+    bool hasPrevPistol = false;
+    glm::vec3 prevPistolRel{0.0f};
+    bool hasPrevCam = false;
+    glm::vec3 prevCamPos{0.0f};
+    f32 prevCamYawRad = 0.0f;
+
     void reset() {
         rig = {};
         totalFrames = 0;
@@ -308,6 +331,37 @@ public:
         footVsFloor = {};
         handGripError = {};
         headVsWorld = {};
+        pelvisSnap = {};
+        wristSnap = {};
+        weaponSnap = {};
+        camSnap = {};
+        maxCamYawStepDeg = 0.0f;
+        worstCamYawFrame = 0;
+        hasPrevPelvis = hasPrevPelvisDp = hasPrevHands = hasPrevRifle = hasPrevPistol = hasPrevCam = false;
+    }
+
+    void recordCameraStep(const glm::vec3& camPos, f32 camYawRad, const std::string& stateName) {
+        if (hasPrevCam) {
+            const f32 dp = glm::length(camPos - prevCamPos);
+            if (dp > 0.35f) {
+                camSnap.record(dp, totalFrames, "CamPos Jump", stateName);
+            }
+            f32 dy = camYawRad - prevCamYawRad;
+            while (dy >  3.14159265f) dy -= 6.28318530f;
+            while (dy < -3.14159265f) dy += 6.28318530f;
+            const f32 deg = std::abs(dy) * 57.2957795f;
+            if (deg > maxCamYawStepDeg) {
+                maxCamYawStepDeg = deg;
+                worstCamYawFrame = totalFrames;
+            }
+            if (deg > 9.0f) {
+                // Store excess yaw deg*0.01 in meters-equivalent field for summary breakdown
+                camSnap.record(deg * 0.01f, totalFrames, "CamYaw Whip", stateName);
+            }
+        }
+        prevCamPos = camPos;
+        prevCamYawRad = camYawRad;
+        hasPrevCam = true;
     }
 
     // Record active grasping hand-to-socket detachment error (>15mm catches floating/detached guns or missed grips in CI!)
@@ -512,21 +566,92 @@ public:
         checkWeaponBody(pistolM, pistolFm, "2011", false,       pistolIgnoreMask);
         if (frameWeapMax > 0.0f) weaponVsBody.record(frameWeapMax, totalFrames, frameWeapPair, stateName);
 
-        // 3. Weapon-vs-World raycast check along barrel (grip -> muzzle)!
+        // 3. 3-Ray Full-Envelope Weapon-vs-World raycast check (centerline, lower barrel/foregrip, upper optic)!
         auto checkWeaponWorld = [&](const glm::mat4* pm, const FirearmMetrics* fm, const char* tag) {
             if (!pm || !fm || !fm->valid) return;
-            const glm::vec3 p0 = glm::vec3((*pm) * glm::vec4(fm->gripAabb.valid ? fm->gripAabb.center().x : 0.0f, 0.0f, 0.0f, 1.0f));
-            const glm::vec3 p1 = glm::vec3((*pm) * glm::vec4(fm->muzzleTipLocal(), 1.0f));
-            const glm::vec3 d = p1 - p0;
-            const f32 len = glm::length(d);
-            if (len < 0.05f) return;
-            const PhysicsRayHit h = physics.raycast(scene, p0, d / len, len, true);
-            if (h.hit && h.distance < len - 0.015f) {
-                weaponVsWorld.record(len - h.distance, totalFrames, std::string(tag) + "_Barrel vs World", stateName);
+            const f32 xStart = (fm->gripAabb.valid ? fm->gripAabb.center().x : 0.0f) - 0.04f;
+            const f32 xEnd   = fm->muzzleTipLocal().x;
+            if (xEnd - xStart < 0.05f) return;
+            static constexpr f32 kYOffs[3] = {0.0f, -0.052f, +0.052f};
+            f32 worstPen = 0.0f;
+            for (f32 yOff : kYOffs) {
+                const glm::vec3 p0 = glm::vec3((*pm) * glm::vec4(xStart, yOff, 0.0f, 1.0f));
+                const glm::vec3 p1 = glm::vec3((*pm) * glm::vec4(xEnd,   yOff, 0.0f, 1.0f));
+                const glm::vec3 d = p1 - p0;
+                const f32 len = glm::length(d);
+                if (len < 0.05f) continue;
+                const PhysicsRayHit h = physics.raycast(scene, p0, d / len, len, true);
+                if (h.hit && h.distance < len - 0.015f) {
+                    worstPen = std::max(worstPen, len - h.distance);
+                }
+            }
+            if (worstPen > 0.0f) {
+                weaponVsWorld.record(worstPen, totalFrames, std::string(tag) + "_Envelope vs World", stateName);
             }
         };
         checkWeaponWorld(rifleM,  rifleFm,  "MK18");
         checkWeaponWorld(pistolM, pistolFm, "2011");
+
+        // 3b. TemporalContinuityAuditor: track pelvis, wrist, and active weapon 1-frame discontinuities!
+        if (rig.caps[CAP_PELVIS].valid) {
+            const glm::vec3 pelW = 0.5f * (rig.caps[CAP_PELVIS].a + rig.caps[CAP_PELVIS].b);
+            if (!isSeatedOrAirborne && hasPrevPelvis) {
+                const glm::vec3 dpVec = pelW - prevPelvisW;
+                if (std::abs(dpVec.y) > 0.16f) {
+                    pelvisSnap.record(std::abs(dpVec.y), totalFrames, "Pelvis_1Frame_YStep", stateName);
+                } else if (hasPrevPelvisDp) {
+                    const f32 dVel = glm::length(dpVec - prevPelvisDp);
+                    if (dVel > 0.18f) {
+                        pelvisSnap.record(dVel, totalFrames, "Pelvis_1Frame_Step", stateName);
+                    }
+                }
+                prevPelvisDp = dpVec;
+                hasPrevPelvisDp = true;
+            } else {
+                hasPrevPelvisDp = false;
+            }
+            prevPelvisW = pelW;
+            hasPrevPelvis = true;
+
+            const glm::vec3 chestRef = rig.caps[CAP_CHEST].valid ? 0.5f * (rig.caps[CAP_CHEST].a + rig.caps[CAP_CHEST].b) : pelW;
+            if (rig.caps[CAP_L_HAND].valid && rig.caps[CAP_R_HAND].valid) {
+                const glm::vec3 lRel = rig.caps[CAP_L_HAND].b - chestRef;
+                const glm::vec3 rRel = rig.caps[CAP_R_HAND].b - chestRef;
+                if (hasPrevHands) {
+                    const f32 dl = glm::length(lRel - prevLHandRel);
+                    const f32 dr = glm::length(rRel - prevRHandRel);
+                    const f32 dm = std::max(dl, dr);
+                    if (dm > 0.18f) {
+                        wristSnap.record(dm, totalFrames, (dl >= dr) ? "L_Hand_Snap" : "R_Hand_Snap", stateName);
+                    }
+                }
+                prevLHandRel = lRel;
+                prevRHandRel = rRel;
+                hasPrevHands = true;
+            }
+            if (rifleM) {
+                const glm::vec3 rRel = glm::vec3((*rifleM)[3]) - chestRef;
+                if (hasPrevRifle) {
+                    const f32 dr = glm::length(rRel - prevRifleRel);
+                    if (dr > 0.14f) weaponSnap.record(dr, totalFrames, "MK18_Snap", stateName);
+                }
+                prevRifleRel = rRel;
+                hasPrevRifle = true;
+            } else {
+                hasPrevRifle = false;
+            }
+            if (pistolM) {
+                const glm::vec3 pRel = glm::vec3((*pistolM)[3]) - chestRef;
+                if (hasPrevPistol) {
+                    const f32 dp = glm::length(pRel - prevPistolRel);
+                    if (dp > 0.14f) weaponSnap.record(dp, totalFrames, "2011_Snap", stateName);
+                }
+                prevPistolRel = pRel;
+                hasPrevPistol = true;
+            } else {
+                hasPrevPistol = false;
+            }
+        }
 
         // 4. Foot-vs-Floor sink check using each foot's EXACT local raycast terrain height (accurate on ramps & stairs!)
         if (!isSeatedOrAirborne) {
@@ -590,6 +715,12 @@ public:
                     headVsWorld.maxPenMm, headVsWorld.framesOver5mm,
                     headVsWorld.worstPair.empty() ? "NONE" : headVsWorld.worstPair.c_str(),
                     headVsWorld.worstFrame, headVsWorld.worstState.c_str());
+        AETHER_INFO("CollisionDebug", "  Pelvis-Snap     : max=%.1fmm (>160mm=%u frames) | Wrist-Snap: max=%.1fmm (>180mm=%u f) | Weapon-Snap: max=%.1fmm (>140mm=%u f)",
+                    pelvisSnap.maxPenMm, pelvisSnap.framesOver5mm,
+                    wristSnap.maxPenMm, wristSnap.framesOver5mm,
+                    weaponSnap.maxPenMm, weaponSnap.framesOver5mm);
+        AETHER_INFO("CollisionDebug", "  Camera-Snap     : max=%.1fmm (>350mm/9deg=%u frames) | maxYawStep=%.2f deg @ f=%u",
+                    camSnap.maxPenMm, camSnap.framesOver5mm, maxCamYawStepDeg, worstCamYawFrame);
         auto dumpBreakdown = [](const char* label, const CollisionViolationPeak& pk) {
             if (pk.perState.empty()) return;
             std::vector<std::tuple<f32, u32, std::string>> rows;
@@ -607,6 +738,10 @@ public:
         dumpBreakdown("FootFlor", footVsFloor);
         dumpBreakdown("HandGrip", handGripError);
         dumpBreakdown("HeadWrld", headVsWorld);
+        dumpBreakdown("PelvSnap", pelvisSnap);
+        dumpBreakdown("WrstSnap", wristSnap);
+        dumpBreakdown("WeapSnap", weaponSnap);
+        dumpBreakdown("CamSnap ", camSnap);
         AETHER_INFO("CollisionDebug", "=================================================================");
     }
 };

@@ -328,6 +328,10 @@ private:
     // Weapon state (Carbine / Shotgun / Pistol)
     double m_adsBlend      = 0.0;
     double m_recoilPitch   = 0.0;
+    // Start-anchored traversal origin (zero 1-frame root teleports on traversal start!)
+    TacticalAction m_prevTactAction = TacticalAction::None;
+    double m_tactStartPel[3]        = {0.0, 0.0, 0.90};
+    double m_tactStartYaw           = 0.0;
     double m_fireCooldown  = 0.0;
     int    m_shotsFired    = 0;
     bool   m_weaponDropped = false;

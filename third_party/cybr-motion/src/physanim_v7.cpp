@@ -585,6 +585,9 @@ void PhysAnimV7Controller::reset(const glm::vec3& spawnPosYUp, float spawnYawRad
     m_phase = 0.0; m_state = State::Loco;
     m_coupling = 1.0; m_parkourCd = 0; m_ragdollT = 0; m_getupDone = false;
     m_adsBlend = 0.0; m_recoilPitch = 0.0; m_fireCooldown = 0.0;
+    m_prevTactAction = TacticalAction::None;
+    m_tactStartPel[0] = x; m_tactStartPel[1] = y; m_tactStartPel[2] = zg + rz0;
+    m_tactStartYaw = yaw;
     m_shotsFired = 0; m_weaponDropped = false;
     m_armLockL = 0.0; m_armLockR = 0.0;
     m_maxRagdollPelvisN = 0.0; m_lastPalmIkErrM = 0.0;
@@ -1389,10 +1392,14 @@ void PhysAnimV7Controller::groundFeetAndFootLockIk(
     const double fy = fwdXY ? fwdXY[1] : 0.0;
     const double* lf = m_dIk->xpos + 3 * m_lfb;
     const double* rf = m_dIk->xpos + 3 * m_rfb;
-    const double zGl = std::max(rayGround(lf[0] - 0.04 * fx, lf[1] - 0.04 * fy, pelPos[2] + 0.50),
-                                rayGround(lf[0] + 0.14 * fx, lf[1] + 0.14 * fy, pelPos[2] + 0.50));
-    const double zGr = std::max(rayGround(rf[0] - 0.04 * fx, rf[1] - 0.04 * fy, pelPos[2] + 0.50),
-                                rayGround(rf[0] + 0.14 * fx, rf[1] + 0.14 * fy, pelPos[2] + 0.50));
+    double zGl = std::max(rayGround(lf[0] - 0.04 * fx, lf[1] - 0.04 * fy, pelPos[2] + 0.50),
+                          rayGround(lf[0] + 0.14 * fx, lf[1] + 0.14 * fy, pelPos[2] + 0.50));
+    double zGr = std::max(rayGround(rf[0] - 0.04 * fx, rf[1] - 0.04 * fy, pelPos[2] + 0.50),
+                          rayGround(rf[0] + 0.14 * fx, rf[1] + 0.14 * fy, pelPos[2] + 0.50));
+    if (!doStairIk) {
+        zGl = clampd(zGl, m_rootPos[2] - 0.18, m_rootPos[2] + 0.22);
+        zGr = clampd(zGr, m_rootPos[2] - 0.18, m_rootPos[2] + 0.22);
+    }
 
     const double soleL = lf[2] - 0.072;
     const double soleR = rf[2] - 0.072;
@@ -1405,6 +1412,10 @@ void PhysAnimV7Controller::groundFeetAndFootLockIk(
     } else {
         const double minClr = std::min(soleL - zGl, soleR - zGr);
         if (minClr < 0.0) pelOut[2] -= minClr;
+    }
+    if (!doStairIk) {
+        const double dz = clampd(pelOut[2] - pelPos[2], -0.18, +0.20);
+        pelOut[2] = pelPos[2] + dz;
     }
     qOut = qIn;
 }
@@ -1618,8 +1629,8 @@ void PhysAnimV7Controller::inertializeRoot(
     if (tag != m_rootInertTag) {
         double dp[3] = {m_rootPOut[0] - posRaw[0], m_rootPOut[1] - posRaw[1], m_rootPOut[2] - posRaw[2]};
         double dpN = vec3Norm(dp);
-        if (dpN > 0.45) {
-            const double sc = 0.45 / dpN;
+        if (dpN > 1.20) {
+            const double sc = 1.20 / dpN;
             dp[0] *= sc; dp[1] *= sc; dp[2] *= sc;
         }
         double dr[3];
@@ -2524,6 +2535,13 @@ bool PhysAnimV7Controller::stepTick(
 
         // --- FULL TACTICAL / OPEN-WORLD ACTIONS (Draw/Holster, Reload, Loot Pickup, Inspect, Terminal Tap, Melee, Car Enter/Drive/Exit!) ---
         const TacticalAction tact = cmd.tacticalAction;
+        if (tact != m_prevTactAction) {
+            m_tactStartPel[0] = m_rootPOut[0];
+            m_tactStartPel[1] = m_rootPOut[1];
+            m_tactStartPel[2] = m_rootPOut[2];
+            m_tactStartYaw = m_rootYaw;
+            m_prevTactAction = tact;
+        }
         const double actU = clampd(static_cast<double>(cmd.actionPhase01), 0.0, 1.0);
         double tactPelOverride[3] = {m_rootPos[0], m_rootPos[1], m_rootPos[2] + rzR};
         bool   useTactPelOverride = false;
@@ -2656,32 +2674,34 @@ bool PhysAnimV7Controller::stepTick(
                 seatMj.y - 0.08 * carFwd[1] + doorGapLat * carLat[1],
                 duckPelZ
             };
-            // Waypoint 3: deep vinyl driver bucket seat (measured directly from driver seat mesh!)
-            const double seatPel[3] = {seatMj.x, seatMj.y, seatMj.z + 0.03};
+            // Waypoint 3: deep vinyl driver bucket seat (elevated +8cm so head/shoulders read cleanly through side window!)
+            const double seatPel[3] = {seatMj.x, seatMj.y, seatMj.z + 0.08};
+            const double wCarEntry = smoothstepd(0.0, 0.14, actU);
 
             if (tact == TacticalAction::EnterCar) {
                 poseTag = "tact_enter_car";
                 // Phase A (0.00..0.38): stand at pWait while door swings wide open 0 -> 68 deg cleanly in front of her!
-                // Phase B (0.36..0.58): step cleanly from pWait -> pDoor while ducking deep beneath the 1.20m roof rail!
-                // Phase C (0.54..0.80): slide smoothly from pDoor -> seatPel with head <= 0.96m, then sit upright & shut door!
-                const double wToDoor = smoothstepd(0.36, 0.58, actU);
-                const double wToSeat = smoothstepd(0.54, 0.80, actU);
-                const double wDuck   = std::sin(kPi * clampd((actU - 0.38) / 0.44, 0.0, 1.0));
-                const double wSit    = smoothstepd(0.58, 0.86, actU);
+                // Phase B (0.28..0.88): full deep duck plateau BEFORE crossing doorway & until fully seated!
+                const double wToDoor = smoothstepd(0.36, 0.56, actU);
+                const double wToSeat = smoothstepd(0.54, 0.78, actU);
+                const double wDuck   = smoothstepd(0.28, 0.42, actU) * (1.0 - smoothstepd(0.76, 0.88, actU));
+                const double wSit    = smoothstepd(0.76, 0.94, actU);
                 const double faceDoorYaw = wrapPi(carYaw - 0.5 * kPi);
                 const double dYaw = wrapPi(carYaw - faceDoorYaw);
                 tactYawTarget = wrapPi(faceDoorYaw + dYaw * smoothstepd(0.52, 0.84, actU));
                 useTactYawOverride = true;
-                double pTmp[3];
-                for (int k = 0; k < 3; ++k) pTmp[k] = (1.0 - wToDoor) * pWait[k] + wToDoor * pDoor[k];
-                for (int k = 0; k < 3; ++k) tactPelOverride[k] = (1.0 - wToSeat) * pTmp[k] + wToSeat * seatPel[k];
-                tactPelOverride[2] -= 0.14 * wDuck; // Deep duck keeps head < 0.96m (24cm below 1.20m door roof rail!)
+                double pTmp[3], tgtPel[3];
+                for (int k = 0; k < 3; ++k) pTmp[k]   = (1.0 - wToDoor) * pWait[k] + wToDoor * pDoor[k];
+                for (int k = 0; k < 3; ++k) tgtPel[k] = (1.0 - wToSeat) * pTmp[k] + wToSeat * seatPel[k];
+                tgtPel[2] -= 0.24 * wDuck;
+                if (wDuck > 0.25) tgtPel[2] = std::min(tgtPel[2], seatMj.z + 0.20);
+                for (int k = 0; k < 3; ++k) tactPelOverride[k] = (1.0 - wCarEntry) * m_tactStartPel[k] + wCarEntry * tgtPel[k];
                 useTactPelOverride = true;
-                tactPitOverride = 0.46 * wDuck - 0.22 * wSit;
+                tactPitOverride = 0.60 * wDuck - 0.20 * wSit;
                 tactRolOverride = 0.0;
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
-                qR[0] = 0.36 * wDuck + 0.06 * wSit; qR[3] = 0.28 * wDuck + 0.04 * wSit; qR[6] = 0.24 * wDuck + 0.10 * wSit;
+                qR[0] = 0.46 * wDuck + 0.06 * wSit; qR[3] = 0.36 * wDuck + 0.04 * wSit; qR[6] = 0.32 * wDuck + 0.10 * wSit;
                 const double wLegR = smoothstepd(0.46, 0.76, actU);
                 const double wLegL = smoothstepd(0.58, 0.84, actU);
                 qR[32] = -1.56 * wLegR - 0.45 * wDuck * (1.0 - wLegR); qR[35] = 0.92 * wLegR + 0.85 * wDuck * (1.0 - wLegR); qR[36] = 0.24 * wLegR;
@@ -2700,7 +2720,7 @@ bool PhysAnimV7Controller::stepTick(
                 tactPelOverride[1] = seatPel[1];
                 tactPelOverride[2] = seatPel[2];
                 useTactPelOverride = true;
-                tactPitOverride = -0.22;
+                tactPitOverride = -0.20;
                 tactRolOverride = -0.06 * steer;
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
@@ -2714,11 +2734,10 @@ bool PhysAnimV7Controller::stepTick(
                 phaseLabel = "V7 DRIVING 1969 DODGE CHARGER";
             } else if (tact == TacticalAction::ExitCar) {
                 poseTag = "tact_exit_car";
-                // Exact mirror reverse: door opens 0..0.24 while seated -> duck cleanly out seatPel -> pDoor (0.22..0.52)
-                // -> step out to pWait (0.48..0.74) cleanly BEHIND door swing -> shut door (0.74..0.96)!
-                const double wOutDoor = smoothstepd(0.22, 0.52, actU);
-                const double wOutWait = smoothstepd(0.48, 0.74, actU);
-                const double wDuck    = std::sin(kPi * clampd((actU - 0.20) / 0.44, 0.0, 1.0));
+                // Exact mirror reverse: duck FIRST (0.14..0.26), stay low crossing doorway (0.24..0.68), ONLY stand upright AFTER clearing roofline!
+                const double wOutDoor = smoothstepd(0.24, 0.48, actU);
+                const double wOutWait = smoothstepd(0.44, 0.68, actU);
+                const double wDuck    = smoothstepd(0.14, 0.26, actU) * (1.0 - smoothstepd(0.68, 0.82, actU));
                 const double wSit     = 1.0 - smoothstepd(0.24, 0.60, actU);
                 const double faceDoorYaw = wrapPi(carYaw - 0.5 * kPi);
                 const double dYaw = wrapPi(faceDoorYaw - carYaw);
@@ -2727,13 +2746,14 @@ bool PhysAnimV7Controller::stepTick(
                 double pTmp[3];
                 for (int k = 0; k < 3; ++k) pTmp[k] = (1.0 - wOutDoor) * seatPel[k] + wOutDoor * pDoor[k];
                 for (int k = 0; k < 3; ++k) tactPelOverride[k] = (1.0 - wOutWait) * pTmp[k] + wOutWait * pWait[k];
-                tactPelOverride[2] -= 0.14 * wDuck;
+                tactPelOverride[2] -= 0.24 * wDuck;
+                if (wDuck > 0.25) tactPelOverride[2] = std::min(tactPelOverride[2], seatMj.z + 0.20);
                 useTactPelOverride = true;
-                tactPitOverride = 0.44 * wDuck - 0.22 * wSit;
+                tactPitOverride = 0.60 * wDuck - 0.20 * wSit;
                 tactRolOverride = 0.0;
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
-                qR[0] = 0.34 * wDuck + 0.06 * wSit; qR[3] = 0.26 * wDuck + 0.04 * wSit; qR[6] = 0.22 * wDuck + 0.12 * wSit;
+                qR[0] = 0.46 * wDuck + 0.06 * wSit; qR[3] = 0.36 * wDuck + 0.04 * wSit; qR[6] = 0.32 * wDuck + 0.12 * wSit;
                 qR[25] = -1.58 * wSit - 0.42 * wDuck * (1.0 - wSit); qR[28] = 0.96 * wSit + 0.80 * wDuck * (1.0 - wSit); qR[29] = 0.22 * wSit;
                 qR[32] = -1.54 * wSit - 0.42 * wDuck * (1.0 - wSit); qR[35] = 0.86 * wSit + 0.80 * wDuck * (1.0 - wSit); qR[36] = 0.28 * wSit;
                 qR[11] = -0.88 * wSit - 0.14 * (1.0 - wSit); qR[12] = 0.24; qR[14] = -0.78 * wSit - 0.28 * (1.0 - wSit);
@@ -2826,7 +2846,7 @@ bool PhysAnimV7Controller::stepTick(
                    tact == TacticalAction::WallRunRight || tact == TacticalAction::LedgeHangMantle ||
                    tact == TacticalAction::RopeSwing || tact == TacticalAction::ZiplineRide ||
                    tact == TacticalAction::DiveShoot) {
-            const TraversalResult tr = solveTraversalAction(cmd, actU, kDt, fwd, lat, m_rootYaw, m_rootPos, m_rootVel, qR, qdR);
+            const TraversalResult tr = solveTraversalAction(cmd, actU, kDt, fwd, lat, m_rootYaw, m_rootPos, m_rootVel, qR, qdR, m_tactStartPel);
             if (tr.handled) {
                 poseTag             = tr.poseTag;
                 phaseLabel          = tr.phaseLabel;
@@ -2934,7 +2954,7 @@ bool PhysAnimV7Controller::stepTick(
 
         if (useTactPelOverride || useTactQuatOverride) {
             // Vehicle boarding / flips / wall-run / rope / zipline / dive-shoot: smooth inertialized 6-DOF root!
-            const double tauRoot = useTactQuatOverride ? 0.045 : 0.075;
+            const double tauRoot = useTactQuatOverride ? 0.095 : 0.095;
             inertializeRoot(poseTag, pelCand, m_rootVel, quatRaw, tauRoot, pelTargetPos, pelTargetVel, rootQuat);
             ikTag = poseTag;
         } else if (onStUp || onStDn) {
@@ -3653,15 +3673,15 @@ bool PhysAnimV7Controller::stepTick(
                                         + 0.08 * smoothstepd(0.62, 1.0, uWhip);
                     qR[25] = -0.68 * wTo + lHipFl * wFl - 0.78 * wLa;
                     qR[26] = -0.24 * bell;
-                    qR[28] = 0.95 * wTo + (2.15 * bell + 0.65 * (1.0 - bell)) * wFl + 1.15 * wLa;
+                    qR[28] = 0.95 * wTo + (2.35 * bell + 0.65 * (1.0 - bell)) * wFl + 1.15 * wLa;
                     qR[29] = 0.35 * bell - 0.22 * wLa;
 
                     qR[32] = +0.32 * wTo + rHipFl * wFl - 0.22 * wLa;
                     qR[33] = +0.64 * bell;
-                    qR[35] = 0.32 * wTo + (2.05 * bell + 0.85 * wPush) * wFl + 0.72 * wLa;
+                    qR[35] = 0.32 * wTo + (2.25 * bell + 0.85 * wPush) * wFl + 0.72 * wLa;
                     qR[36] = 0.42 * bell - 0.14 * wLa;
 
-                    const double apexNeed = (m_warp.zTop - m_warp.zg) + 0.42;
+                    const double apexNeed = (m_warp.zTop - m_warp.zg) + 0.58;
                     rzUse = 0.92 + wArc * (apexNeed - 0.92) + crouchDip;
                     pitR  = 0.18 * wTo + (0.42 * (1.0 - 0.35 * uWhip)) * wFl + 0.24 * wLa;
                     rolR  = -0.60 * bell;
@@ -3846,8 +3866,8 @@ bool PhysAnimV7Controller::stepTick(
         const double wYaw = std::atan2(m_warp.wDir[1], m_warp.wDir[0]);
         m_rootYaw = wrapPi(m_rootYaw + 0.35 * wrapPi(wYaw - m_rootYaw));
 
-        double wGr = 1.0 - smoothstepd(0.18, 0.30, u);
-        double wPu = smoothstepd(0.18, 0.30, u) * (1.0 - smoothstepd(0.46, 0.58, u));
+        double wGr = 1.0 - smoothstepd(0.14, 0.26, u);
+        double wPu = smoothstepd(0.14, 0.26, u) * (1.0 - smoothstepd(0.46, 0.58, u));
         double wPr = smoothstepd(0.46, 0.58, u) * (1.0 - smoothstepd(0.76, 0.88, u));
         double wSt = smoothstepd(0.76, 0.88, u);
         const double ws = std::max(wGr + wPu + wPr + wSt, 1e-4);
@@ -3870,7 +3890,7 @@ bool PhysAnimV7Controller::stepTick(
             (m_warp.pLip[0] - 0.38 * m_warp.wDir[0]) * (1.0 - overW) + (m_warp.pLip[0] + 0.72 * m_warp.wDir[0]) * overW,
             (m_warp.pLip[1] - 0.38 * m_warp.wDir[1]) * (1.0 - overW) + (m_warp.pLip[1] + 0.72 * m_warp.wDir[1]) * overW,
         };
-        const double gz   = (m_warp.zg + 1.02) * wGr + (m_warp.zLip + 0.14) * wPu + (m_warp.zLip + 0.78) * wPr + (m_warp.zLip + 0.92) * wSt;
+        const double gz   = (m_warp.zg + 1.02) * wGr + (m_warp.zLip + 0.22) * wPu + (m_warp.zLip + 0.78) * wPr + (m_warp.zLip + 0.92) * wSt;
         const double gpit = 0.04 * wGr + 0.14 * wPu + 0.30 * wPr + 0.04 * wSt;
         m_rootPos[0] = gXY[0]; m_rootPos[1] = gXY[1]; m_rootPos[2] = (overW > 0.62) ? m_warp.zLip : m_warp.zg;
         const double vM = (overW > 0.5) ? 0.8 : 0.0;
@@ -4333,6 +4353,10 @@ bool PhysAnimV7Controller::stepTick(
     double zGrNow = 0.0, nGrMj[3] = {0.0, 0.0, 1.0};
     rayGroundNormal(m_d->xpos[3 * m_lfb + 0], m_d->xpos[3 * m_lfb + 1], m_d->qpos[2] + 0.50, zGlNow, nGlMj);
     rayGroundNormal(m_d->xpos[3 * m_rfb + 0], m_d->xpos[3 * m_rfb + 1], m_d->qpos[2] + 0.50, zGrNow, nGrMj);
+    if (m_state == State::Loco && !m_stairIk.active) {
+        zGlNow = clampd(zGlNow, zFloorNow - 0.18, zFloorNow + 0.22);
+        zGrNow = clampd(zGrNow, zFloorNow - 0.18, zFloorNow + 0.22);
+    }
     auto toSafeYUpNrm = [](const double nMj[3]) -> glm::vec3 {
         float nf[3] = {static_cast<float>(nMj[0]), static_cast<float>(nMj[1]), static_cast<float>(nMj[2])};
         glm::vec3 n = mjToYUpPos(nf);
