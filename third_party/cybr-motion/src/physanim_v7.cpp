@@ -1731,7 +1731,7 @@ void PhysAnimV7Controller::enterRagdoll(const double carryVel[3], double tripPit
 void PhysAnimV7Controller::enterRoll(const double startXY[2], double zg, const double wDir[2]) {
     m_state = State::Roll;
     m_actT = 0;
-    m_actDur = 32;
+    m_actDur = 38;
     m_bhopChain = 0; m_isSlideJump = false; m_bhopWindowT = 0.0;
     clearFootLocks();
     double dn = std::hypot(wDir[0], wDir[1]);
@@ -1938,7 +1938,8 @@ bool PhysAnimV7Controller::stepTick(
                 m_warp.wDir[0] = wInto[0]; m_warp.wDir[1] = wInto[1];
                 m_warp.zLip = obs.zTop; m_warp.zg = m_rootPos[2];
             } else if (obs.kind == State::Ladder && parkour) {
-                m_state = State::Ladder; m_actT = 0; m_actDur = 76; clearFootLocks();
+                m_state = State::Ladder; m_actT = 0; m_actDur = 112; clearFootLocks();
+                m_warp.p0[0] = m_rootPos[0]; m_warp.p0[1] = m_rootPos[1];
                 m_warp.pWall[0] = obs.hitPt[0]; m_warp.pWall[1] = obs.hitPt[1];
                 m_warp.pBack[0] = obs.exitPt[0]; m_warp.pBack[1] = obs.exitPt[1];
                 m_warp.wDir[0] = wInto[0]; m_warp.wDir[1] = wInto[1];
@@ -2556,15 +2557,15 @@ bool PhysAnimV7Controller::stepTick(
         if (tact == TacticalAction::DrawCarbine || tact == TacticalAction::HolsterCarbine) {
             const double uE = (tact == TacticalAction::DrawCarbine) ? actU : (1.0 - actU);
             const double wReach = std::sin(kPi * smoothstepd(0.0, 0.72, uE));
-            const double wFwd   = smoothstepd(0.42, 1.0, uE);
+            const double wFwd   = smoothstepd(0.36, 1.0, uE);
             poseTag = "tact_draw_carbine";
             std::array<double, kNDof> qUp = qR;
-            qUp[0] = 0.05; qUp[2] = -0.18 * wFwd + 0.14 * wReach; qUp[5] = -0.14 * wFwd + 0.16 * wReach;
-            // Right arm bends compactly to right shoulder/stock to unclip slung MK18 -> swings smoothly forward into ready!
-            qUp[18] = -1.68 * wReach - 0.92 * wFwd * (1.0 - wReach);
-            qUp[19] =  0.44 * wReach + 0.42 * wFwd * (1.0 - wReach);
-            qUp[20] = -0.28 * wReach - 0.24 * wFwd * (1.0 - wReach);
-            qUp[21] = -1.85 * wReach - 1.32 * wFwd * (1.0 - wReach);
+            qUp[0] = 0.05; qUp[2] = -0.18 * wFwd + 0.12 * wReach; qUp[5] = -0.14 * wFwd + 0.14 * wReach;
+            // Anatomical over-right-shoulder reach (agrees with post-retarget 2-bone IK -> ZERO shoulder whip!)
+            qUp[18] = -1.26 * wReach - 0.96 * wFwd * (1.0 - wReach);
+            qUp[19] =  0.34 * wReach + 0.42 * wFwd * (1.0 - wReach);
+            qUp[20] = -0.18 * wReach - 0.24 * wFwd * (1.0 - wReach);
+            qUp[21] = -1.36 * wReach - 1.32 * wFwd * (1.0 - wReach);
             // Left support arm rises smoothly to catch the angled foregrip
             qUp[11] = -0.22 * (1.0 - wFwd) - 1.04 * wFwd;
             qUp[12] =  0.18 * (1.0 - wFwd) - 0.10 * wFwd;
@@ -2626,18 +2627,25 @@ bool PhysAnimV7Controller::stepTick(
             for (int j = 0; j < 25; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 CYBER TERMINAL INTERACT";
         } else if (tact == TacticalAction::MeleeStrike) {
-            const double wWind = smoothstepd(0.0, 0.24, actU) * (1.0 - smoothstepd(0.24, 0.42, actU));
-            const double wKick = std::sin(kPi * clampd((actU - 0.18) / 0.58, 0.0, 1.0));
+            // Athletic weight-shifted push-kick: deep load-step -> explosive hip snap-kick -> grounded recoil recovery!
+            const double wLoad = smoothstepd(0.0, 0.26, actU) * (1.0 - smoothstepd(0.24, 0.42, actU));
+            const double wSnap = std::sin(kPi * clampd((actU - 0.18) / 0.56, 0.0, 1.0));
+            const double wEnv  = smoothstepd(0.0, 0.14, actU) * (1.0 - smoothstepd(0.76, 1.0, actU));
             poseTag = "tact_melee";
-            rzR  = 0.90 - 0.06 * wWind;
-            pitR = -0.22 * wKick + 0.12 * wWind;
-            qR[0] = 0.14 * wWind - 0.14 * wKick; qR[2] = -0.32 * wWind + 0.38 * wKick; qR[5] = -0.28 * wWind + 0.32 * wKick;
-            // Open combat guard elbows protecting chin
-            qR[11] = -1.10 * (wWind + wKick); qR[12] = 0.36; qR[14] = -1.65 * (wWind + wKick);
-            qR[18] = -0.95 * (wWind + wKick); qR[19] = 0.42; qR[21] = -1.55 * (wWind + wKick);
-            // Explosive right front push-kick!
-            qR[25] = -0.14 * wKick; qR[28] = 0.26 * wKick;
-            qR[32] = -1.68 * wKick - 0.45 * wWind; qR[35] = 0.22 * wKick + 1.45 * wWind; qR[36] = -0.22 * wKick;
+            rzR  = 0.90 - 0.05 * wLoad;
+            pitR = -0.24 * wSnap + 0.12 * wLoad;
+            qR[0] = 0.04 * wEnv + 0.14 * wLoad - 0.16 * wSnap;
+            qR[2] = -0.34 * wLoad + 0.42 * wSnap; qR[5] = -0.30 * wLoad + 0.36 * wSnap;
+            qR[8] = -0.40 * qR[5];
+            // Open combat guard elbows protecting chin + counter-swing on kick
+            qR[11] = (-1.12 - 0.25 * wSnap) * wEnv; qR[12] = 0.38 * wEnv + 0.12; qR[14] = -1.65 * wEnv;
+            qR[18] = (-0.98 + 0.38 * wSnap) * wEnv; qR[19] = 0.44 * wEnv + 0.12; qR[21] = -1.52 * wEnv;
+            // Left grounded pivot knee absorb + explosive right front push-kick!
+            qR[25] = -0.24 * wEnv - 0.16 * wSnap; qR[26] = 0.12; qR[28] = 0.44 * wEnv + 0.22 * wSnap; qR[29] = -0.20 * wEnv;
+            qR[32] = -1.72 * wSnap - 0.52 * wLoad - 0.08 * wEnv;
+            qR[33] = 0.10;
+            qR[35] = 0.24 * wSnap + 1.52 * wLoad + 0.16 * wEnv;
+            qR[36] = -0.24 * wSnap;
             for (int j = 0; j < kNDof; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 TACTICAL MELEE PUSH-KICK";
         } else if (isVehicleAct && cmd.hasInteractTarget) {
@@ -2680,34 +2688,40 @@ bool PhysAnimV7Controller::stepTick(
 
             if (tact == TacticalAction::EnterCar) {
                 poseTag = "tact_enter_car";
-                // Phase A (0.00..0.38): stand at pWait while door swings wide open 0 -> 68 deg cleanly in front of her!
-                // Phase B (0.28..0.88): full deep duck plateau BEFORE crossing doorway & until fully seated!
-                const double wToDoor = smoothstepd(0.36, 0.56, actU);
-                const double wToSeat = smoothstepd(0.54, 0.78, actU);
-                const double wDuck   = smoothstepd(0.28, 0.42, actU) * (1.0 - smoothstepd(0.76, 0.88, actU));
-                const double wSit    = smoothstepd(0.76, 0.94, actU);
+                // Natural sequenced boarding: open door -> step right foot into footwell -> duck head while lowering hips -> swing left leg in -> settle!
+                const double wToDoor = smoothstepd(0.32, 0.54, actU);
+                const double wToSeat = smoothstepd(0.52, 0.78, actU);
+                const double wDuck   = smoothstepd(0.26, 0.40, actU) * (1.0 - smoothstepd(0.76, 0.90, actU));
+                const double wSit    = smoothstepd(0.74, 0.94, actU);
+                const double wStep   = std::sin(kPi * clampd((actU - 0.32) / 0.32, 0.0, 1.0));
                 const double faceDoorYaw = wrapPi(carYaw - 0.5 * kPi);
                 const double dYaw = wrapPi(carYaw - faceDoorYaw);
-                tactYawTarget = wrapPi(faceDoorYaw + dYaw * smoothstepd(0.52, 0.84, actU));
+                tactYawTarget = wrapPi(faceDoorYaw + dYaw * smoothstepd(0.50, 0.84, actU));
                 useTactYawOverride = true;
                 double pTmp[3], tgtPel[3];
                 for (int k = 0; k < 3; ++k) pTmp[k]   = (1.0 - wToDoor) * pWait[k] + wToDoor * pDoor[k];
                 for (int k = 0; k < 3; ++k) tgtPel[k] = (1.0 - wToSeat) * pTmp[k] + wToSeat * seatPel[k];
-                tgtPel[2] -= 0.24 * wDuck;
+                tgtPel[2] -= 0.22 * wDuck;
                 if (wDuck > 0.25) tgtPel[2] = std::min(tgtPel[2], seatMj.z + 0.20);
                 for (int k = 0; k < 3; ++k) tactPelOverride[k] = (1.0 - wCarEntry) * m_tactStartPel[k] + wCarEntry * tgtPel[k];
                 useTactPelOverride = true;
-                tactPitOverride = 0.60 * wDuck - 0.20 * wSit;
-                tactRolOverride = 0.0;
+                tactPitOverride = 0.54 * wDuck - 0.20 * wSit;
+                tactRolOverride = -0.14 * wDuck; // subtle inward torso lean ducking under A-pillar!
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
-                qR[0] = 0.46 * wDuck + 0.06 * wSit; qR[3] = 0.36 * wDuck + 0.04 * wSit; qR[6] = 0.32 * wDuck + 0.10 * wSit;
-                const double wLegR = smoothstepd(0.46, 0.76, actU);
-                const double wLegL = smoothstepd(0.58, 0.84, actU);
-                qR[32] = -1.56 * wLegR - 0.45 * wDuck * (1.0 - wLegR); qR[35] = 0.92 * wLegR + 0.85 * wDuck * (1.0 - wLegR); qR[36] = 0.24 * wLegR;
-                qR[25] = -1.58 * wLegL - 0.45 * wDuck * (1.0 - wLegL); qR[28] = 0.96 * wLegL + 0.85 * wDuck * (1.0 - wLegL); qR[29] = 0.22 * wLegL;
-                qR[11] = -0.88 * wSit - 0.35 * (1.0 - wSit); qR[12] = 0.24; qR[14] = -0.78 * wSit - 0.45 * (1.0 - wSit);
-                qR[18] = -0.88 * wSit - 0.55 * (1.0 - wSit); qR[19] = 0.24; qR[21] = -0.78 * wSit - 0.45 * (1.0 - wSit);
+                qR[0] = 0.44 * wDuck + 0.06 * wSit; qR[3] = 0.34 * wDuck + 0.04 * wSit; qR[6] = 0.28 * wDuck + 0.10 * wSit;
+                const double wLegR = smoothstepd(0.40, 0.72, actU);
+                const double wLegL = smoothstepd(0.58, 0.86, actU);
+                // Right leg lifts first into footwell while left leg supports weight, then left leg follows cleanly!
+                qR[32] = -1.56 * wLegR - 0.52 * wStep - 0.35 * wDuck * (1.0 - wLegR);
+                qR[35] =  0.92 * wLegR + 1.05 * wStep + 0.65 * wDuck * (1.0 - wLegR);
+                qR[36] =  0.24 * wLegR;
+                qR[25] = -1.58 * wLegL - 0.42 * wDuck * (1.0 - wLegL);
+                qR[28] =  0.96 * wLegL + 0.82 * wDuck * (1.0 - wLegL);
+                qR[29] =  0.22 * wLegL;
+                // Natural hand-on-door-sill / roof-brace arms instead of limp hanging noodles!
+                qR[11] = -0.88 * wSit - 0.46 * (1.0 - wSit); qR[12] = 0.24 + 0.12 * wDuck; qR[14] = -0.78 * wSit - 0.72 * (1.0 - wSit);
+                qR[18] = -0.88 * wSit - 0.62 * (1.0 - wSit); qR[19] = 0.24 + 0.14 * wDuck; qR[21] = -0.78 * wSit - 0.84 * (1.0 - wSit);
                 m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1]; m_rootPos[2] = floorZ;
                 m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
                 phaseLabel = "V7 ENTERING 1969 DODGE CHARGER";
@@ -2734,11 +2748,12 @@ bool PhysAnimV7Controller::stepTick(
                 phaseLabel = "V7 DRIVING 1969 DODGE CHARGER";
             } else if (tact == TacticalAction::ExitCar) {
                 poseTag = "tact_exit_car";
-                // Exact mirror reverse: duck FIRST (0.14..0.26), stay low crossing doorway (0.24..0.68), ONLY stand upright AFTER clearing roofline!
+                // Natural sequential exit: left foot plants outside on tarmac first -> push hips up & clear doorframe -> stand smoothly & shut door!
                 const double wOutDoor = smoothstepd(0.24, 0.48, actU);
-                const double wOutWait = smoothstepd(0.44, 0.68, actU);
-                const double wDuck    = smoothstepd(0.14, 0.26, actU) * (1.0 - smoothstepd(0.68, 0.82, actU));
-                const double wSit     = 1.0 - smoothstepd(0.24, 0.60, actU);
+                const double wOutWait = smoothstepd(0.44, 0.70, actU);
+                const double wDuck    = smoothstepd(0.14, 0.26, actU) * (1.0 - smoothstepd(0.68, 0.84, actU));
+                const double wSit     = 1.0 - smoothstepd(0.22, 0.58, actU);
+                const double wStand   = smoothstepd(0.72, 1.00, actU);
                 const double faceDoorYaw = wrapPi(carYaw - 0.5 * kPi);
                 const double dYaw = wrapPi(faceDoorYaw - carYaw);
                 tactYawTarget = wrapPi(carYaw + dYaw * smoothstepd(0.20, 0.58, actU));
@@ -2746,101 +2761,109 @@ bool PhysAnimV7Controller::stepTick(
                 double pTmp[3];
                 for (int k = 0; k < 3; ++k) pTmp[k] = (1.0 - wOutDoor) * seatPel[k] + wOutDoor * pDoor[k];
                 for (int k = 0; k < 3; ++k) tactPelOverride[k] = (1.0 - wOutWait) * pTmp[k] + wOutWait * pWait[k];
-                tactPelOverride[2] -= 0.24 * wDuck;
+                tactPelOverride[2] -= 0.22 * wDuck;
                 if (wDuck > 0.25) tactPelOverride[2] = std::min(tactPelOverride[2], seatMj.z + 0.20);
                 useTactPelOverride = true;
-                tactPitOverride = 0.60 * wDuck - 0.20 * wSit;
-                tactRolOverride = 0.0;
+                tactPitOverride = 0.54 * wDuck - 0.20 * wSit;
+                tactRolOverride = +0.12 * wDuck;
                 useTactRotOverride = true;
                 qR.fill(0.0); qdR.fill(0.0);
-                qR[0] = 0.46 * wDuck + 0.06 * wSit; qR[3] = 0.36 * wDuck + 0.04 * wSit; qR[6] = 0.32 * wDuck + 0.12 * wSit;
-                qR[25] = -1.58 * wSit - 0.42 * wDuck * (1.0 - wSit); qR[28] = 0.96 * wSit + 0.80 * wDuck * (1.0 - wSit); qR[29] = 0.22 * wSit;
-                qR[32] = -1.54 * wSit - 0.42 * wDuck * (1.0 - wSit); qR[35] = 0.86 * wSit + 0.80 * wDuck * (1.0 - wSit); qR[36] = 0.28 * wSit;
-                qR[11] = -0.88 * wSit - 0.14 * (1.0 - wSit); qR[12] = 0.24; qR[14] = -0.78 * wSit - 0.28 * (1.0 - wSit);
-                qR[18] = -0.88 * wSit - 0.38 * (1.0 - wSit); qR[19] = 0.24; qR[21] = -0.78 * wSit - 0.36 * (1.0 - wSit);
+                qR[0] = 0.44 * wDuck + 0.06 * wSit; qR[3] = 0.34 * wDuck + 0.04 * wSit; qR[6] = 0.28 * wDuck + 0.12 * wSit;
+                const double wLegOutL = smoothstepd(0.20, 0.50, actU);
+                const double wLegOutR = smoothstepd(0.36, 0.68, actU);
+                qR[25] = -1.58 * (1.0 - wLegOutL) - 0.44 * wDuck * wLegOutL - 0.08 * (1.0 - wStand);
+                qR[28] =  0.96 * (1.0 - wLegOutL) + 0.84 * wDuck * wLegOutL + 0.16 * (1.0 - wStand);
+                qR[29] =  0.22 * (1.0 - wLegOutL);
+                qR[32] = -1.54 * (1.0 - wLegOutR) - 0.40 * wDuck * wLegOutR - 0.05 * (1.0 - wStand);
+                qR[35] =  0.86 * (1.0 - wLegOutR) + 0.78 * wDuck * wLegOutR + 0.12 * (1.0 - wStand);
+                qR[36] =  0.28 * (1.0 - wLegOutR);
+                qR[11] = -0.88 * wSit - 0.34 * wDuck; qR[12] = 0.24 + 0.10 * wDuck; qR[14] = -0.78 * wSit - 0.65 * wDuck - 0.20 * (1.0 - wStand);
+                qR[18] = -0.88 * wSit - 0.52 * wDuck; qR[19] = 0.24 + 0.12 * wDuck; qR[21] = -0.78 * wSit - 0.75 * wDuck - 0.20 * (1.0 - wStand);
                 m_rootPos[0] = tactPelOverride[0]; m_rootPos[1] = tactPelOverride[1]; m_rootPos[2] = floorZ;
                 m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
                 phaseLabel = "V7 EXITING 1969 DODGE CHARGER";
             }
-        } else if (tact == TacticalAction::EmoteWave) {
-            // Expressive friendly high wave: open raised right arm waving cleanly outside shoulder (ZERO head/hair clip!), gentle hip sway & head tilt!
-            const double w = smoothstepd(0.0, 0.16, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
-            const double wv = std::sin(2.0 * kPi * 3.0 * actU);
-            poseTag = "emote_wave";
-            qR.fill(0.0); qdR.fill(0.0);
-            rzR = 0.91;
-            qR[1] = -0.06 * w; qR[4] = -0.05 * w;
-            qR[6] = -0.04 * w; qR[7] = 0.14 * w; qR[8] = 0.12 * wv * w;
-            // Left hand rests naturally slightly wide of hip
-            qR[11] = 0.08 * w; qR[12] = 0.28 * w; qR[14] = -0.42 * w;
-            // Right arm raised high & wide, forearm waving smoothly left-right!
-            qR[18] = -2.25 * w; qR[19] = 0.68 * w + 0.18 * wv * w; qR[20] = -0.35 * w;
-            qR[21] = -1.15 * w + 0.36 * wv * w; qR[22] = -0.25 * w; qR[24] = 0.25 * wv * w;
-            qR[26] = 0.08; qR[33] = 0.08;
-            phaseLabel = "EMOTE: FRIENDLY WAVE";
-        } else if (tact == TacticalAction::EmoteSalute) {
-            // Crisp tactical military salute: elbow held high & wide (+0.95 abd), hand angled cleanly 6cm right of brow (ZERO head/hair clip!)
-            const double w = smoothstepd(0.0, 0.18, actU) * (1.0 - smoothstepd(0.82, 1.0, actU));
-            poseTag = "emote_salute";
-            qR.fill(0.0); qdR.fill(0.0);
-            rzR = 0.92;
-            qR[0] = -0.04 * w; qR[3] = -0.04 * w; qR[6] = -0.04 * w;
-            qR[11] = 0.04 * w; qR[12] = 0.22 * w; qR[14] = -0.24 * w;
-            qR[18] = -1.58 * w; qR[19] = 0.72 * w; qR[20] = -0.22 * w;
-            qR[21] = -2.08 * w; qR[22] = 0.72 * w;
-            qR[26] = 0.05; qR[33] = 0.05;
-            phaseLabel = "EMOTE: TACTICAL SALUTE";
-        } else if (tact == TacticalAction::EmoteDanceGroove) {
-            // Full-body rhythmic dance groove: syncopated knee bounce, hip sway, alternating shoulder pops & open groove arms!
-            const double w  = smoothstepd(0.0, 0.10, actU) * (1.0 - smoothstepd(0.90, 1.0, actU));
-            const double b1 = std::sin(2.0 * kPi * 4.0 * actU);
-            const double b2 = std::sin(2.0 * kPi * 2.0 * actU);
-            const double c2 = std::cos(2.0 * kPi * 2.0 * actU);
-            poseTag = "emote_dance";
-            qR.fill(0.0); qdR.fill(0.0);
-            rzR = 0.90 - 0.07 * (0.5 + 0.5 * b1) * w;
-            tactRolOverride = 0.10 * b2 * w;
-            tactPitOverride = 0.06 * w;
-            useTactRotOverride = true;
-            qR[0] = 0.08 * w; qR[1] = -0.14 * b2 * w; qR[2] = 0.26 * b2 * w;
-            qR[4] = -0.10 * b2 * w; qR[5] = 0.30 * b2 * w;
-            qR[6] = 0.08 * b1 * w; qR[7] = 0.14 * b2 * w; qR[8] = -0.24 * b2 * w;
-            // Open alternating rhythm arms (wide abduction >= 0.42 -> ZERO torso self-clip!)
-            qR[11] = (-0.85 + 0.55 * b2) * w; qR[12] = (0.55 + 0.30 * c2) * w; qR[14] = (-1.15 - 0.35 * b1) * w;
-            qR[18] = (-0.85 - 0.55 * b2) * w; qR[19] = (0.55 - 0.30 * c2) * w; qR[21] = (-1.15 + 0.35 * b1) * w;
-            // Grooving knees & alternating heel-pop steps!
-            qR[25] = (-0.34 - 0.24 * std::max(0.0,  b2)) * w; qR[26] = 0.12; qR[28] = (0.62 + 0.42 * std::max(0.0,  b2)) * w; qR[29] = -0.28 * w;
-            qR[32] = (-0.34 - 0.24 * std::max(0.0, -b2)) * w; qR[33] = 0.12; qR[35] = (0.62 + 0.42 * std::max(0.0, -b2)) * w; qR[36] = -0.28 * w;
-            phaseLabel = "EMOTE: CYBER GROOVE DANCE";
-        } else if (tact == TacticalAction::EmoteTauntBringIt) {
-            // Athletic martial-arts beckoning "Bring It" taunt: wide combat bounce, left arm guard, right arm beckoning twice!
-            const double w   = smoothstepd(0.0, 0.14, actU) * (1.0 - smoothstepd(0.86, 1.0, actU));
-            const double bck = 0.5 + 0.5 * std::sin(2.0 * kPi * 2.5 * actU);
-            poseTag = "emote_taunt";
-            qR.fill(0.0); qdR.fill(0.0);
-            rzR = 0.85 - 0.04 * bck * w;
-            qR[0] = 0.12 * w; qR[2] = -0.24 * w; qR[5] = -0.20 * w; qR[8] = 0.30 * w;
-            qR[11] = -0.82 * w; qR[12] = 0.42 * w; qR[14] = -1.25 * w;
-            qR[18] = -1.42 * w; qR[19] = 0.44 * w; qR[21] = (-0.42 - 0.88 * bck) * w; qR[22] = -0.85 * w;
-            qR[25] = -0.42 * w; qR[26] = 0.16; qR[28] = 0.72 * w; qR[29] = -0.26 * w;
-            qR[32] = -0.32 * w; qR[33] = 0.16; qR[35] = 0.58 * w; qR[36] = -0.22 * w;
-            phaseLabel = "EMOTE: BRING IT TAUNT";
-        } else if (tact == TacticalAction::EmoteVictoryCheer) {
-            // Explosive Victory Double Fist-Pump & Celebratory Hop!
-            const double wDip  = std::sin(kPi * clampd(actU / 0.22, 0.0, 1.0));
-            const double wAir  = std::sin(kPi * clampd((actU - 0.20) / 0.44, 0.0, 1.0));
-            const double wPump = smoothstepd(0.18, 0.34, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
-            const double pOsc  = std::sin(2.0 * kPi * 2.0 * clampd((actU - 0.20) / 0.65, 0.0, 1.0));
-            poseTag = "emote_victory";
-            qR.fill(0.0); qdR.fill(0.0);
-            rzR = 0.91 - 0.14 * wDip + 0.36 * wAir;
-            qR[0] = -0.08 * wPump + 0.14 * wDip; qR[6] = -0.16 * wPump;
-            // Both arms shoot skyward in wide V celebration (abd=0.58 -> ZERO head/torso clip!)
-            qR[11] = (-2.65 + 0.22 * pOsc) * wPump; qR[12] = 0.58 * wPump; qR[14] = (-0.35 - 0.28 * std::max(0.0, pOsc)) * wPump;
-            qR[18] = (-2.65 - 0.22 * pOsc) * wPump; qR[19] = 0.58 * wPump; qR[21] = (-0.35 - 0.28 * std::max(0.0, -pOsc)) * wPump;
-            qR[25] = -0.68 * wDip - 0.55 * wAir; qR[26] = 0.12; qR[28] = 1.25 * wDip + 1.05 * wAir; qR[29] = -0.40 * wDip + 0.25 * wAir;
-            qR[32] = -0.68 * wDip - 0.55 * wAir; qR[33] = 0.12; qR[35] = 1.25 * wDip + 1.05 * wAir; qR[36] = -0.40 * wDip + 0.25 * wAir;
-            phaseLabel = "EMOTE: VICTORY CHEER";
+        } else if (tact == TacticalAction::EmoteWave || tact == TacticalAction::EmoteSalute ||
+                   tact == TacticalAction::EmoteDanceGroove || tact == TacticalAction::EmoteTauntBringIt ||
+                   tact == TacticalAction::EmoteVictoryCheer) {
+            // Natural athletic contrapposto base (relaxed staggered stance, knee micro-flex, weight shift — ZERO robot T-pose!)
+            auto initGroundedStance = [&](double env, double hipSwayLat) {
+                qR.fill(0.0); qdR.fill(0.0);
+                qR[1] = -0.05 * hipSwayLat * env;
+                qR[25] = -0.10 * env; qR[26] = 0.09; qR[28] = 0.20 * env; qR[29] = -0.08 * env;
+                qR[32] = -0.06 * env; qR[33] = 0.09; qR[35] = 0.14 * env; qR[36] = -0.06 * env;
+            };
+            if (tact == TacticalAction::EmoteWave) {
+                const double w = smoothstepd(0.0, 0.18, actU) * (1.0 - smoothstepd(0.82, 1.0, actU));
+                const double wv = std::sin(2.0 * kPi * 2.5 * actU);
+                poseTag = "emote_wave";
+                initGroundedStance(w, 1.0);
+                rzR = 0.90;
+                qR[0] = -0.03 * w; qR[1] = -0.07 * w; qR[4] = -0.05 * w;
+                qR[6] = -0.04 * w; qR[7] = 0.14 * w; qR[8] = 0.10 * wv * w;
+                qR[11] = 0.06 * w; qR[12] = 0.26 * w; qR[14] = -0.44 * w;
+                qR[18] = -2.22 * w; qR[19] = 0.68 * w + 0.18 * wv * w; qR[20] = -0.35 * w;
+                qR[21] = -1.12 * w + 0.34 * wv * w; qR[22] = -0.25 * w; qR[24] = 0.22 * wv * w;
+                phaseLabel = "EMOTE: FRIENDLY WAVE";
+            } else if (tact == TacticalAction::EmoteSalute) {
+                const double w = smoothstepd(0.0, 0.20, actU) * (1.0 - smoothstepd(0.80, 1.0, actU));
+                poseTag = "emote_salute";
+                initGroundedStance(w, 0.4);
+                rzR = 0.91;
+                qR[0] = -0.04 * w; qR[3] = -0.04 * w; qR[6] = -0.04 * w;
+                qR[11] = 0.04 * w; qR[12] = 0.22 * w; qR[14] = -0.26 * w;
+                qR[18] = -1.58 * w; qR[19] = 0.72 * w; qR[20] = -0.22 * w;
+                qR[21] = -2.08 * w; qR[22] = 0.72 * w;
+                phaseLabel = "EMOTE: TACTICAL SALUTE";
+            } else if (tact == TacticalAction::EmoteDanceGroove) {
+                const double w  = smoothstepd(0.0, 0.12, actU) * (1.0 - smoothstepd(0.88, 1.0, actU));
+                const double b1 = std::sin(2.0 * kPi * 4.0 * actU);
+                const double b2 = std::sin(2.0 * kPi * 2.0 * actU);
+                const double c2 = std::cos(2.0 * kPi * 2.0 * actU);
+                poseTag = "emote_dance";
+                initGroundedStance(w, b2);
+                rzR = 0.90 - 0.07 * (0.5 + 0.5 * b1) * w;
+                tactRolOverride = 0.11 * b2 * w;
+                tactPitOverride = 0.06 * w;
+                useTactRotOverride = true;
+                qR[0] = 0.08 * w; qR[1] = -0.14 * b2 * w; qR[2] = 0.28 * b2 * w;
+                qR[4] = -0.10 * b2 * w; qR[5] = 0.30 * b2 * w;
+                qR[6] = 0.08 * b1 * w; qR[7] = 0.14 * b2 * w; qR[8] = -0.24 * b2 * w;
+                qR[11] = (-0.85 + 0.55 * b2) * w; qR[12] = (0.55 + 0.30 * c2) * w; qR[14] = (-1.15 - 0.35 * b1) * w;
+                qR[18] = (-0.85 - 0.55 * b2) * w; qR[19] = (0.55 - 0.30 * c2) * w; qR[21] = (-1.15 + 0.35 * b1) * w;
+                qR[25] = (-0.34 - 0.24 * std::max(0.0,  b2)) * w; qR[26] = 0.12; qR[28] = (0.62 + 0.42 * std::max(0.0,  b2)) * w; qR[29] = -0.28 * w;
+                qR[32] = (-0.34 - 0.24 * std::max(0.0, -b2)) * w; qR[33] = 0.12; qR[35] = (0.62 + 0.42 * std::max(0.0, -b2)) * w; qR[36] = -0.28 * w;
+                phaseLabel = "EMOTE: CYBER GROOVE DANCE";
+            } else if (tact == TacticalAction::EmoteTauntBringIt) {
+                const double w   = smoothstepd(0.0, 0.16, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
+                const double bck = 0.5 + 0.5 * std::sin(2.0 * kPi * 2.5 * actU);
+                poseTag = "emote_taunt";
+                initGroundedStance(w, -0.8);
+                rzR = 0.85 - 0.04 * bck * w;
+                qR[0] = 0.12 * w; qR[2] = -0.26 * w; qR[5] = -0.22 * w; qR[8] = 0.30 * w;
+                qR[11] = -0.82 * w; qR[12] = 0.42 * w; qR[14] = -1.25 * w;
+                qR[18] = -1.42 * w; qR[19] = 0.44 * w; qR[21] = (-0.42 - 0.88 * bck) * w; qR[22] = -0.85 * w;
+                qR[25] = -0.44 * w; qR[26] = 0.16; qR[28] = 0.74 * w; qR[29] = -0.26 * w;
+                qR[32] = -0.32 * w; qR[33] = 0.16; qR[35] = 0.58 * w; qR[36] = -0.22 * w;
+                phaseLabel = "EMOTE: BRING IT TAUNT";
+            } else {
+                // Newtonian Victory Hop (g = 9.81 -> 0.24m apex across 0.44s parabolic flight + cushioned knee absorb!)
+                const double wDip  = std::sin(kPi * clampd(actU / 0.22, 0.0, 1.0));
+                const double uAirV = clampd((actU - 0.20) / 0.24, 0.0, 1.0);
+                const double paraV = 4.0 * uAirV * (1.0 - uAirV);
+                const double wLandV = std::sin(kPi * clampd((actU - 0.42) / 0.18, 0.0, 1.0));
+                const double wPump = smoothstepd(0.16, 0.32, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
+                const double pOsc  = std::sin(2.0 * kPi * 2.0 * clampd((actU - 0.20) / 0.65, 0.0, 1.0));
+                poseTag = "emote_victory";
+                initGroundedStance(smoothstepd(0.0, 0.16, actU) * (1.0 - smoothstepd(0.86, 1.0, actU)), 0.0);
+                rzR = 0.90 - 0.14 * wDip - 0.14 * wLandV + 0.24 * paraV;
+                qR[0] = -0.08 * wPump + 0.14 * (wDip + wLandV); qR[6] = -0.16 * wPump;
+                qR[11] = (-2.65 + 0.22 * pOsc) * wPump; qR[12] = 0.58 * wPump; qR[14] = (-0.35 - 0.28 * std::max(0.0, pOsc)) * wPump;
+                qR[18] = (-2.65 - 0.22 * pOsc) * wPump; qR[19] = 0.58 * wPump; qR[21] = (-0.35 - 0.28 * std::max(0.0, -pOsc)) * wPump;
+                qR[25] = -0.72 * (wDip + wLandV) - 0.48 * paraV; qR[26] = 0.12; qR[28] = 1.32 * (wDip + wLandV) + 0.92 * paraV; qR[29] = -0.42 * (wDip + wLandV) + 0.22 * paraV;
+                qR[32] = -0.72 * (wDip + wLandV) - 0.48 * paraV; qR[33] = 0.12; qR[35] = 1.32 * (wDip + wLandV) + 0.92 * paraV; qR[36] = -0.42 * (wDip + wLandV) + 0.22 * paraV;
+                phaseLabel = "EMOTE: VICTORY CHEER";
+            }
         } else if (tact == TacticalAction::AcroBackFlip || tact == TacticalAction::AcroFrontFlip ||
                    tact == TacticalAction::AcroSideCartwheel || tact == TacticalAction::WallRunLeft ||
                    tact == TacticalAction::WallRunRight || tact == TacticalAction::LedgeHangMantle ||
@@ -2861,42 +2884,46 @@ bool PhysAnimV7Controller::stepTick(
                 tactYawTarget       = tr.yawTarget;
             }
         } else if (tact == TacticalAction::MeleeBoxingCombo) {
-            // Explosive 3-Hit Boxing Combo: Left Jab (0..0.33) -> Right Cross (0.33..0.66) -> Left Hook (0.66..1.00)!
-            const double w1 = std::sin(kPi * clampd(actU / 0.32, 0.0, 1.0));
-            const double w2 = std::sin(kPi * clampd((actU - 0.32) / 0.34, 0.0, 1.0));
-            const double w3 = std::sin(kPi * clampd((actU - 0.66) / 0.34, 0.0, 1.0));
+            // Explosive 3-Hit Boxing Combo with real weight transfer (Jab -> Cross -> Hook + Head Slip + Re-guard!)
+            const double wEnv = smoothstepd(0.0, 0.14, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
+            const double w1 = std::sin(kPi * clampd(actU / 0.30, 0.0, 1.0));
+            const double w2 = std::sin(kPi * clampd((actU - 0.30) / 0.34, 0.0, 1.0));
+            const double w3 = std::sin(kPi * clampd((actU - 0.64) / 0.34, 0.0, 1.0));
             poseTag = "melee_boxing";
             qR.fill(0.0); qdR.fill(0.0);
-            rzR = 0.87;
-            pitR = 0.10;
-            // Crisp hip/torso rotation driving power into each strike!
-            qR[0] = 0.12; qR[2] = -0.38 * w1 + 0.46 * w2 - 0.52 * w3; qR[5] = -0.36 * w1 + 0.44 * w2 - 0.50 * w3;
-            qR[8] = -0.55 * qR[5]; // Head stays locked on opponent!
-            // Guard baseline (open elbows abd=0.44 -> ZERO torso self-clip!) + crisp strikes!
-            qR[11] = -0.95 - 0.65 * w1 - 0.55 * w3; qR[12] = 0.44 + 0.52 * w3; qR[14] = -1.55 + 1.38 * w1 + 0.45 * w3;
-            qR[18] = -0.95 - 0.72 * w2;              qR[19] = 0.44;              qR[21] = -1.55 + 1.42 * w2;
-            qR[25] = -0.38; qR[26] = 0.14; qR[28] = 0.64; qR[29] = -0.24;
-            qR[32] = -0.26; qR[33] = 0.14; qR[35] = 0.48; qR[36] = -0.18;
+            rzR = 0.87 - 0.03 * (w1 + w2 + w3);
+            pitR = 0.10 * wEnv;
+            qR[0] = 0.14 * wEnv; qR[1] = (0.08 * w2 - 0.10 * w3) * wEnv;
+            qR[2] = -0.40 * w1 + 0.48 * w2 - 0.56 * w3; qR[5] = -0.38 * w1 + 0.46 * w2 - 0.52 * w3;
+            qR[8] = -0.55 * qR[5];
+            qR[11] = (-0.98 - 0.62 * w1 - 0.52 * w3) * wEnv; qR[12] = (0.44 + 0.52 * w3) * wEnv; qR[14] = (-1.58 + 1.40 * w1 + 0.44 * w3) * wEnv;
+            qR[18] = (-0.98 - 0.72 * w2) * wEnv;              qR[19] = 0.44 * wEnv;               qR[21] = (-1.58 + 1.44 * w2) * wEnv;
+            // Weight shift between lead/rear knee on strikes
+            qR[25] = (-0.38 - 0.14 * w1 + 0.12 * w2 - 0.16 * w3) * wEnv; qR[26] = 0.14; qR[28] = (0.64 + 0.22 * w1 - 0.14 * w2 + 0.22 * w3) * wEnv; qR[29] = -0.24 * wEnv;
+            qR[32] = (-0.28 + 0.10 * w1 - 0.16 * w2 + 0.10 * w3) * wEnv; qR[33] = 0.14; qR[35] = (0.50 - 0.12 * w1 + 0.24 * w2 - 0.12 * w3) * wEnv; qR[36] = -0.20 * wEnv;
             phaseLabel = "MELEE: 3-HIT BOXING COMBO";
         } else if (tact == TacticalAction::MeleeSpinKick) {
-            // Explosive 360-deg Spinning Tornado Roundhouse Kick (quaternion yaw spin + high extended right leg!)
-            const double uSp = clampd((actU - 0.08) / 0.78, 0.0, 1.0);
-            const double wK  = std::sin(kPi * clampd((actU - 0.24) / 0.52, 0.0, 1.0));
-            const double sSp = uSp * uSp * (3.0 - 2.0 * uSp);
+            // 360-deg Tornado Roundhouse Kick (angular-momentum spin curve + grounded jump parabola + clean recovery!)
+            const double wEnv = smoothstepd(0.0, 0.14, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
+            const double uSp  = clampd((actU - 0.10) / 0.74, 0.0, 1.0);
+            auto spInt = [](double u) { return u + 1.15 * (0.5 * u - std::sin(2.0 * kPi * u) / (4.0 * kPi)); };
+            const double sSp = spInt(uSp) / spInt(1.0);
+            const double uAirK = clampd((actU - 0.22) / 0.48, 0.0, 1.0);
+            const double paraK = 4.0 * uAirK * (1.0 - uAirK);
+            const double wK    = std::sin(kPi * clampd((actU - 0.22) / 0.52, 0.0, 1.0));
             poseTag = "melee_spinkick";
             qR.fill(0.0); qdR.fill(0.0);
             double qYaw[4], qSpin[4];
-            quatFromZyx(m_rootYaw, -0.18 * wK, -0.26 * wK, qYaw);
+            quatFromZyx(m_rootYaw, -0.18 * wK, -0.24 * wK, qYaw);
             const double axZ[3] = {0.0, 0.0, 1.0};
             quatAxisAngle(axZ, -2.0 * kPi * sSp, qSpin);
             quatMul(qSpin, qYaw, tactQuatOverride);
             useTactQuatOverride = true;
-            rzR = 0.90 + 0.26 * wK;
-            // Open martial-arts counterbalance arms (ZERO self-clip!)
-            qR[11] = -0.85 * wK; qR[12] = 0.68 * wK + 0.24; qR[14] = -1.35 * wK;
-            qR[18] = +0.35 * wK; qR[19] = 0.65 * wK + 0.24; qR[21] = -1.15 * wK;
-            qR[25] = -0.32 * wK; qR[26] = 0.10; qR[28] = 0.52 * wK;
-            qR[32] = -1.78 * wK; qR[33] = 0.52 * wK; qR[35] = 0.22 * wK; qR[36] = -0.25 * wK;
+            rzR = 0.90 - 0.10 * (1.0 - wK) * wEnv + 0.26 * paraK;
+            qR[11] = -0.88 * wEnv; qR[12] = 0.68 * wK + 0.24 * wEnv; qR[14] = -1.35 * wEnv;
+            qR[18] = +0.35 * wK - 0.30 * (1.0 - wK) * wEnv; qR[19] = 0.65 * wK + 0.24 * wEnv; qR[21] = -1.15 * wEnv;
+            qR[25] = -0.34 * wK - 0.22 * wEnv; qR[26] = 0.10; qR[28] = 0.56 * wK + 0.36 * wEnv;
+            qR[32] = -1.78 * wK - 0.16 * wEnv; qR[33] = 0.52 * wK; qR[35] = 0.22 * wK + 0.32 * wEnv; qR[36] = -0.25 * wK;
             phaseLabel = "MELEE: 360 SPINNING ROUNDHOUSE";
         }
 
@@ -2921,7 +2948,9 @@ bool PhysAnimV7Controller::stepTick(
         }
 
         std::array<double, kNDof> qIn{}, qdIn{};
-        const double tauLocoInert = (onStUp || onStDn) ? 0.115 : (useMm ? 0.135 : 0.090);
+        const double tauLocoInert = (tact != TacticalAction::None)
+            ? 0.165
+            : ((onStUp || onStDn) ? 0.115 : (useMm ? 0.145 : 0.125));
         inertialize(poseTag, qR, qdR, tauLocoInert, qIn, qdIn);
 
         const double rollBank    = clampd(-spdAct * yawRate / 12.0, -0.20, 0.20);
@@ -2954,7 +2983,7 @@ bool PhysAnimV7Controller::stepTick(
 
         if (useTactPelOverride || useTactQuatOverride) {
             // Vehicle boarding / flips / wall-run / rope / zipline / dive-shoot: smooth inertialized 6-DOF root!
-            const double tauRoot = useTactQuatOverride ? 0.095 : 0.095;
+            const double tauRoot = 0.155;
             inertializeRoot(poseTag, pelCand, m_rootVel, quatRaw, tauRoot, pelTargetPos, pelTargetVel, rootQuat);
             ikTag = poseTag;
         } else if (onStUp || onStDn) {
@@ -3203,7 +3232,7 @@ bool PhysAnimV7Controller::stepTick(
             ikTag = "tact_exit_ik";
         }
 
-        const double tauPostLoco = (ikTag == "loco_strafe" || ikTag == "loco_stair" || ikTag == "loco_stair_run") ? 0.055 : 0.095;
+        const double tauPostLoco = (tact != TacticalAction::None) ? 0.155 : ((ikTag == "loco_strafe" || ikTag == "loco_stair" || ikTag == "loco_stair_run") ? 0.055 : 0.125);
         inertializePost(ikTag, qIn, qdIn, tauPostLoco, qIn, qdIn);
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
         const double spMin = useMm ? -0.18 : -0.02;
@@ -3866,32 +3895,33 @@ bool PhysAnimV7Controller::stepTick(
         const double wYaw = std::atan2(m_warp.wDir[1], m_warp.wDir[0]);
         m_rootYaw = wrapPi(m_rootYaw + 0.35 * wrapPi(wYaw - m_rootYaw));
 
-        double wGr = 1.0 - smoothstepd(0.14, 0.26, u);
-        double wPu = smoothstepd(0.14, 0.26, u) * (1.0 - smoothstepd(0.46, 0.58, u));
-        double wPr = smoothstepd(0.46, 0.58, u) * (1.0 - smoothstepd(0.76, 0.88, u));
-        double wSt = smoothstepd(0.76, 0.88, u);
+        double wGr = 1.0 - smoothstepd(0.06, 0.36, u);
+        double wPu = smoothstepd(0.06, 0.36, u) * (1.0 - smoothstepd(0.36, 0.66, u));
+        double wPr = smoothstepd(0.36, 0.66, u) * (1.0 - smoothstepd(0.66, 0.90, u));
+        double wSt = smoothstepd(0.66, 0.90, u);
         const double ws = std::max(wGr + wPu + wPr + wSt, 1e-4);
         wGr /= ws; wPu /= ws; wPr /= ws; wSt /= ws;
 
         std::array<double, kNDof> qR{}, qZero{}, qIn{}, qdIn{};
-        qR[0] = 0.05 * wGr + 0.14 * wPu + 0.32 * wPr + 0.04 * wSt;
-        qR[3] = 0.04 * wGr + 0.10 * wPu + 0.20 * wPr + 0.03 * wSt;
-        qR[6] = 0.04 * wGr + 0.06 * wPu + 0.10 * wPr + 0.04 * wSt;
-        qR[25] = -0.18 * wGr + 0.08 * wPu - 1.25 * wPr - 0.08 * wSt; qR[28] = 0.55 * wGr + 0.72 * wPu + 1.80 * wPr + 0.14 * wSt;
-        qR[32] = -0.22 * wGr - 0.05 * wPu - 1.55 * wPr - 0.06 * wSt; qR[35] = 0.62 * wGr + 0.65 * wPu + 1.92 * wPr + 0.12 * wSt;
-        qR[11] = qR[18] = -2.20 * wGr - 1.25 * wPu - 0.55 * wPr - 0.10 * wSt;
-        qR[12] = qR[19] =  0.14;
-        qR[14] = qR[21] = -0.35 * wGr - 1.55 * wPu - 0.90 * wPr - 0.38 * wSt;
+        qR[0] = 0.08 * wGr + 0.34 * wPu + 0.44 * wPr + 0.06 * wSt;
+        qR[3] = 0.06 * wGr + 0.22 * wPu + 0.28 * wPr + 0.04 * wSt;
+        qR[6] = 0.04 * wGr + 0.10 * wPu + 0.12 * wPr + 0.04 * wSt;
+        // Authentic athletic knee drive & forward chest push-over (zero rigid plank hovering!)
+        qR[25] = -0.35 * wGr - 0.84 * wPu - 1.28 * wPr - 0.12 * wSt; qR[28] = 0.72 * wGr + 1.48 * wPu + 1.84 * wPr + 0.20 * wSt;
+        qR[32] = -0.45 * wGr - 1.38 * wPu - 1.64 * wPr - 0.10 * wSt; qR[35] = 0.82 * wGr + 1.86 * wPu + 1.98 * wPr + 0.18 * wSt;
+        qR[11] = qR[18] = -2.20 * wGr - 1.15 * wPu - 0.52 * wPr - 0.10 * wSt;
+        qR[12] = qR[19] =  0.18;
+        qR[14] = qR[21] = -0.42 * wGr - 1.65 * wPu - 0.96 * wPr - 0.38 * wSt;
         qR[15] = qR[22] = 1.18 * (wGr + wPu + wPr) + 0.16 * wSt;
         qR[16] = qR[23] = 0.25 * wGr - 0.45 * wPu - 1.15 * wPr;
 
-        const double overW = smoothstepd(0.46, 0.84, u);
+        const double overW = smoothstepd(0.36, 0.82, u);
         const double gXY[2] = {
-            (m_warp.pLip[0] - 0.38 * m_warp.wDir[0]) * (1.0 - overW) + (m_warp.pLip[0] + 0.72 * m_warp.wDir[0]) * overW,
-            (m_warp.pLip[1] - 0.38 * m_warp.wDir[1]) * (1.0 - overW) + (m_warp.pLip[1] + 0.72 * m_warp.wDir[1]) * overW,
+            (m_warp.pLip[0] - 0.28 * m_warp.wDir[0]) * (1.0 - overW) + (m_warp.pLip[0] + 0.72 * m_warp.wDir[0]) * overW,
+            (m_warp.pLip[1] - 0.28 * m_warp.wDir[1]) * (1.0 - overW) + (m_warp.pLip[1] + 0.72 * m_warp.wDir[1]) * overW,
         };
-        const double gz   = (m_warp.zg + 1.02) * wGr + (m_warp.zLip + 0.22) * wPu + (m_warp.zLip + 0.78) * wPr + (m_warp.zLip + 0.92) * wSt;
-        const double gpit = 0.04 * wGr + 0.14 * wPu + 0.30 * wPr + 0.04 * wSt;
+        const double gz   = (m_warp.zg + 0.94) * wGr + (m_warp.zLip + 0.16) * wPu + (m_warp.zLip + 0.74) * wPr + (m_warp.zLip + 0.92) * wSt;
+        const double gpit = 0.08 * wGr + 0.36 * wPu + 0.44 * wPr + 0.06 * wSt;
         m_rootPos[0] = gXY[0]; m_rootPos[1] = gXY[1]; m_rootPos[2] = (overW > 0.62) ? m_warp.zLip : m_warp.zg;
         const double vM = (overW > 0.5) ? 0.8 : 0.0;
         m_rootVel[0] = vM * m_warp.wDir[0]; m_rootVel[1] = vM * m_warp.wDir[1]; m_rootVel[2] = 0.0;
@@ -3938,8 +3968,8 @@ bool PhysAnimV7Controller::stepTick(
         m_rootYaw = wrapPi(m_rootYaw + 0.35 * wrapPi(wYaw - m_rootYaw));
         std::array<double, kNDof> qR{}, qZero{}, qIn{}, qdIn{};
 
-        if (u < 0.74) {
-            const double uc = u / 0.74;
+        if (u < 0.56) {
+            const double uc = u / 0.56;
             double zRungs[10];
             for (int ri = 0; ri < 10; ++ri) zRungs[ri] = std::min(m_warp.zTop - 0.10, m_warp.z0 + 0.23 + static_cast<double>(ri) * 0.32);
             const double cy = uc * 4.0;
@@ -3965,7 +3995,7 @@ bool PhysAnimV7Controller::stepTick(
                 lfOut = 0.08 * arcH; rfOut = 0.0;
                 swS = -1.0 + 2.0 * uS;
             }
-            const double zc = (m_warp.z0 + 0.90) + (m_warp.zTop - 0.52 - (m_warp.z0 + 0.90)) * uc;
+            const double zc = (m_warp.z0 + 0.90) + (m_warp.zTop - 0.34 - (m_warp.z0 + 0.90)) * uc;
             const double lUp = clampd((lZR - zc - 0.20) / 0.55, 0.0, 1.0);
             const double rUp = clampd((rZR - zc - 0.20) / 0.55, 0.0, 1.0);
             qR[0] = 0.08; qR[3] = 0.06; qR[6] = -0.06;
@@ -3974,12 +4004,18 @@ bool PhysAnimV7Controller::stepTick(
             qR[25] = -0.50 - 0.78 * rUp; qR[32] = -0.50 - 0.78 * lUp; qR[26] = qR[33] = 0.24;
             qR[28] = 0.75 + 0.95 * rUp;  qR[35] = 0.75 + 0.95 * lUp;
 
-            double pelRaw[3] = {m_warp.pWall[0] - 0.40 * m_warp.wDir[0] - 0.020 * swS * wLat[0],
-                                m_warp.pWall[1] - 0.40 * m_warp.wDir[1] - 0.020 * swS * wLat[1], zc};
-            double velRaw[3] = {0.0, 0.0, (m_warp.zTop - 0.52 - (m_warp.z0 + 0.90)) / std::max(0.74 * m_actDur * kDt, 0.1)};
-            double quatRaw[4]; quatFromZyx(m_rootYaw - 0.04 * swS, 0.05, 0.0, quatRaw);
-            inertializeRoot("ladder_climb", pelRaw, velRaw, quatRaw, 0.125, pelTargetPos, pelTargetVel, rootQuat);
-            inertialize("ladder_climb", qR, qZero, 0.120, qIn, qdIn);
+            const double wMount = smoothstepd(0.0, 0.16, uc);
+            const double ladderPelX = m_warp.pWall[0] - 0.45 * m_warp.wDir[0] - 0.020 * swS * wLat[0];
+            const double ladderPelY = m_warp.pWall[1] - 0.45 * m_warp.wDir[1] - 0.020 * swS * wLat[1];
+            double pelRaw[3] = {
+                (1.0 - wMount) * m_warp.p0[0] + wMount * ladderPelX,
+                (1.0 - wMount) * m_warp.p0[1] + wMount * ladderPelY,
+                zc
+            };
+            double velRaw[3] = {0.0, 0.0, (m_warp.zTop - 0.34 - (m_warp.z0 + 0.90)) / std::max(0.56 * m_actDur * kDt, 0.1)};
+            double quatRaw[4]; quatFromZyx(m_rootYaw - 0.04 * swS, 0.04, 0.0, quatRaw);
+            inertializeRoot("ladder_climb", pelRaw, velRaw, quatRaw, 0.155, pelTargetPos, pelTargetVel, rootQuat);
+            inertialize("ladder_climb", qR, qZero, 0.155, qIn, qdIn);
 
             armLockTgtL = 1.0; armLockTgtR = 1.0;
             const double lhT[3] = {m_warp.pWall[0] - (0.12 + lOut) * m_warp.wDir[0] + 0.22 * wLat[0],
@@ -3994,26 +4030,26 @@ bool PhysAnimV7Controller::stepTick(
             const double rfT[3] = {m_warp.pWall[0] - (0.12 + rfOut) * m_warp.wDir[0] - 0.17 * wLat[0],
                                    m_warp.pWall[1] - (0.12 + rfOut) * m_warp.wDir[1] - 0.17 * wLat[1], rfZR + 0.072};
             solveLegsIkFast(pelTargetPos, rootQuat, qIn, lfT, rfT, 7, qIn);
-            inertializePost("ladder_climb", qIn, qdIn, 0.105, qIn, qdIn);
+            inertializePost("ladder_climb", qIn, qdIn, 0.145, qIn, qdIn);
             phaseLabel = "V7 RUNG-LOCKED LADDER";
         } else {
-            const double ut  = (u - 0.74) / 0.26;
-            const double sOv = smoothstepd(0.0, 1.0, ut);
+            const double ut  = (u - 0.56) / 0.44;
+            const double sOv = smoothstepd(0.0, 0.94, ut);
             double pelRaw[3] = {
-                (m_warp.pWall[0] - 0.40 * m_warp.wDir[0]) * (1.0 - sOv) + (m_warp.pWall[0] + 0.42 * m_warp.wDir[0]) * sOv,
-                (m_warp.pWall[1] - 0.40 * m_warp.wDir[1]) * (1.0 - sOv) + (m_warp.pWall[1] + 0.42 * m_warp.wDir[1]) * sOv,
-                (m_warp.zTop - 0.52) * (1.0 - sOv) + (m_warp.zTop + 0.86) * sOv,
+                (m_warp.pWall[0] - 0.45 * m_warp.wDir[0]) * (1.0 - sOv) + (m_warp.pWall[0] + 0.55 * m_warp.wDir[0]) * sOv,
+                (m_warp.pWall[1] - 0.45 * m_warp.wDir[1]) * (1.0 - sOv) + (m_warp.pWall[1] + 0.55 * m_warp.wDir[1]) * sOv,
+                (m_warp.zTop - 0.34) * (1.0 - sOv) + (m_warp.zTop + 0.90) * sOv,
             };
-            double velRaw[3] = {0.8 * m_warp.wDir[0], 0.8 * m_warp.wDir[1], 0.0};
-            double quatRaw[4]; quatFromZyx(m_rootYaw, 0.28 * (1.0 - sOv) + 0.08 * sOv, 0.0, quatRaw);
+            double velRaw[3] = {0.85 * m_warp.wDir[0] * (1.0 - sOv), 0.85 * m_warp.wDir[1] * (1.0 - sOv), 1.10 * (1.0 - sOv)};
+            double quatRaw[4]; quatFromZyx(m_rootYaw, 0.28 * (1.0 - sOv) + 0.06 * sOv, 0.0, quatRaw);
             qR[0] = 0.28 * (1.0 - sOv) + 0.10 * sOv; qR[3] = 0.18 * (1.0 - sOv) + 0.06 * sOv; qR[6] = 0.10;
             qR[11] = qR[18] = -0.85 * (1.0 - sOv) - 0.20 * sOv;
             qR[14] = qR[21] = -0.95 * (1.0 - sOv) - 0.35 * sOv;
             qR[25] = -1.25 * (1.0 - sOv) - 0.18 * sOv; qR[28] = 1.65 * (1.0 - sOv) + 0.35 * sOv;
             qR[32] = -1.35 * (1.0 - sOv) - 0.15 * sOv; qR[35] = 1.70 * (1.0 - sOv) + 0.30 * sOv;
 
-            inertializeRoot("ladder_top", pelRaw, velRaw, quatRaw, 0.130, pelTargetPos, pelTargetVel, rootQuat);
-            inertialize("ladder_top", qR, qZero, 0.125, qIn, qdIn);
+            inertializeRoot("ladder_top", pelRaw, velRaw, quatRaw, 0.160, pelTargetPos, pelTargetVel, rootQuat);
+            inertialize("ladder_top", qR, qZero, 0.145, qIn, qdIn);
             const double wLip = 1.0 - smoothstepd(0.55, 0.92, ut);
             armLockTgtL = wLip; armLockTgtR = wLip;
             if (wLip > 0.05) {
@@ -4025,7 +4061,7 @@ bool PhysAnimV7Controller::stepTick(
                 solveArmsIkFast(pelTargetPos, rootQuat, qIn, lhT, rhT, nullptr, nullptr, nDn, nDn, fFw, fFw, 12, qIk);
                 for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wLip) * qIn[j] + wLip * qIk[j];
             }
-            inertializePost("ladder_top", qIn, qdIn, 0.115, qIn, qdIn);
+            inertializePost("ladder_top", qIn, qdIn, 0.150, qIn, qdIn);
             phaseLabel = "V7 LADDER TOP-OUT";
         }
         m_smoothPelZ = pelTargetPos[2]; m_smoothPit = 0.06; m_smoothRol = 0.0;
@@ -4056,21 +4092,22 @@ bool PhysAnimV7Controller::stepTick(
         qR[25] = -1.35 * wTd - 2.15 * wRl - 0.40 * wUp; qR[28] = 1.75 * wTd + 2.38 * wRl + 0.45 * wUp;
         qR[32] = -1.10 * wTd - 2.05 * wRl + 0.10 * wUp; qR[35] = 1.55 * wTd + 2.35 * wRl + 0.35 * wUp;
 
-        const double sRot    = smoothstepd(0.10, 0.74, u);
-        const double pitRoll = 0.45 + (2.0 * kPi - 0.38) * sRot;
+        const double sRot    = smoothstepd(0.12, 0.78, u);
+        const double wDropIn = smoothstepd(0.0, 0.16, u);
+        const double pitRoll = 0.45 * wDropIn + (2.0 * kPi - 0.38) * sRot;
         const double rolRoll = 0.42 * std::sin(kPi * sRot);
-        const double rzRoll  = 0.58 * wTd + 0.40 * wRl + 0.90 * wUp;
+        const double rzRoll  = (0.90 * (1.0 - wDropIn) + 0.56 * wDropIn) * wTd + 0.42 * wRl + 0.90 * wUp;
         const double pXY[2]  = {m_warp.p0[0] + (m_warp.distRoll * u) * m_warp.wDir[0],
                                 m_warp.p0[1] + (m_warp.distRoll * u) * m_warp.wDir[1]};
         const double vR      = m_warp.distRoll / std::max(static_cast<double>(m_actDur) * kDt, 0.1);
         double pelRaw[3]     = {pXY[0], pXY[1], m_warp.zg + rzRoll};
         double velRaw[3]     = {vR * m_warp.wDir[0], vR * m_warp.wDir[1], 0.0};
         double quatRaw[4]; quatFromZyx(m_rootYaw, pitRoll, rolRoll, quatRaw);
-        inertializeRoot("roll", pelRaw, velRaw, quatRaw, 0.090, pelTargetPos, pelTargetVel, rootQuat);
+        inertializeRoot("roll", pelRaw, velRaw, quatRaw, 0.145, pelTargetPos, pelTargetVel, rootQuat);
         m_rootPos[0] = pXY[0]; m_rootPos[1] = pXY[1]; m_rootPos[2] = m_warp.zg;
         m_rootVel[0] = 1.40 * m_warp.wDir[0]; m_rootVel[1] = 1.40 * m_warp.wDir[1]; m_rootVel[2] = 0.0;
-        inertialize("roll", qR, qZero, 0.115, qIn, qdIn);
-        inertializePost("roll", qIn, qdIn, 0.105, qIn, qdIn);
+        inertialize("roll", qR, qZero, 0.145, qIn, qdIn);
+        inertializePost("roll", qIn, qdIn, 0.135, qIn, qdIn);
         m_smoothPelZ = pelTargetPos[2]; m_smoothPit = 0.08; m_smoothRol = 0.0;
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
         qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);

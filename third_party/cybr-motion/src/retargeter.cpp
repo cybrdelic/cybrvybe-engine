@@ -570,13 +570,8 @@ bool HumanoidRetargeter::retarget(
         }
         const float maxLiftY = telemetry.isSliding ? 0.07f : 0.28f;
         targetLiftY = std::clamp(targetLiftY, -0.10f, maxLiftY);
-        if (targetLiftY > m_groundLiftSmooth && targetLiftY > 0.0f) {
-            // Instant upward clamp so boots/toes NEVER sink underground on fast crouches, jumps or cuts!
-            m_groundLiftSmooth = targetLiftY;
-        } else {
-            const float liftAlpha = (targetLiftY > m_groundLiftSmooth) ? expAlpha(0.019f) : expAlpha(0.060f);
-            m_groundLiftSmooth += (targetLiftY - m_groundLiftSmooth) * liftAlpha;
-        }
+        const float liftAlpha = (targetLiftY > m_groundLiftSmooth) ? expAlpha(0.018f) : expAlpha(0.065f);
+        m_groundLiftSmooth += (targetLiftY - m_groundLiftSmooth) * liftAlpha;
         if (m_hipsIdx >= 0 && std::abs(m_groundLiftSmooth) > 1e-4f) {
             const float hipsMeters = std::max(0.06f, localHipsY + m_groundLiftSmooth);
             outPose.joints[m_hipsIdx].localTranslation.y = hipsMeters / m_hipsParentScaleY;
@@ -720,7 +715,7 @@ bool HumanoidRetargeter::retarget(
             if (m_lToeIdx >= 0)  postMinErr = std::min(postMinErr, fkWorld[m_lToeIdx][3].y  - 0.030f);
             if (m_rToeIdx >= 0)  postMinErr = std::min(postMinErr, fkWorld[m_rToeIdx][3].y  - 0.030f);
             if (postMinErr < 0.0f) {
-                const float extraLift = std::clamp(-postMinErr, 0.0f, 0.35f);
+                const float extraLift = std::clamp(-postMinErr, 0.0f, 0.025f);
                 outPose.joints[m_hipsIdx].localTranslation.y += extraLift / m_hipsParentScaleY;
                 outPose.pelvisWorld.y += extraLift;
                 outPose.headWorld.y   += extraLift;

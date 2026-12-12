@@ -86,9 +86,9 @@ public:
     glm::vec3 velocity{0.0f};
     f32 charYawRad = -1.5707963f; // local +Z faces (sin(yaw), 0, cos(yaw))
     f32 camYawRad  = -1.5707963f; // direction camera looks in XZ
-    f32 camPitchRad = -0.14f;     // slightly looking down over shoulder
-    f32 springArmDist = 2.65f;
-    f32 currArmDist = 2.65f;
+    f32 camPitchRad = -0.045f;    // eye-level AAA 3rd-person action pitch
+    f32 springArmDist = 3.55f;
+    f32 currArmDist = 3.55f;
 
     f32 capsuleRadius = 0.34f;
     f32 capsuleHeight = 1.72f;
@@ -161,18 +161,24 @@ private:
                                   const glm::vec3& desiredPalmNormalW);
     void applyClaviclePreReach(SkeletonData& skel, const glm::mat4& charRootM,
                                bool isLeft, const glm::vec3& tgtPalmW, f32 maxWeight = 0.28f);
+    void solveTwoBoneLegFloorIK(SkeletonData& skel, const glm::mat4& charRootM,
+                                f32 leftFloorY, f32 rightFloorY, const glm::vec3& charFwdW);
+    void applyUniversalSkeletonInertializer(SkeletonData& skel, const glm::mat4& charRootM,
+                                            const std::string& curState,
+                                            bool isKo, bool isAirborne, f32 safeDt);
     void applyProceduralHandFingers(SkeletonData& skel, bool isLeft, HandFingerPreset preset, f32 triggerPull01 = 0.0f);
     void updateChargerArticulated(Scene& scene, const glm::mat4& carRootM, f32 doorOpenRad, f32 wheelSpinRad, bool updatePrev);
 
     f32 m_leanPitchRad = 0.0f;
     bool m_firstPose = true;
-    glm::vec3 m_camAnchorSmooth{0.0f, 1.48f, 0.0f};
+    glm::vec3 m_camAnchorSmooth{0.0f, 1.08f, 0.0f};
     bool m_camAnchorInit = false;
     f32 m_sprintZoomSmooth = 0.0f;
     f32 m_slideCamHold = 0.0f;
     f32 m_overheadCeilSmooth = 2.60f;
-    f32 m_camLiftSmooth = 0.14f;
-    f32 m_camShoulderSmooth = 0.32f;
+    f32 m_camLiftSmooth = 0.02f;
+    f32 m_camShoulderSmooth = 0.22f;
+    f32 m_camPitchSmooth = -0.045f;
     f32 m_camLotusLiftSmooth = 0.0f;
     glm::vec3 m_camPosSmooth{0.0f};
     bool m_camPosSmoothInit = false;
@@ -210,13 +216,24 @@ private:
     f32  m_ropeSimTime = 0.0f;
     f32  m_leftForegripSmooth = 1.0f;
     f32  m_rifleRightIkSmooth = 0.0f;
+    f32  m_rollRifleBlend = 0.0f;
+    f32  m_lowHidePoleBlend = 0.0f;
     f32  m_pistolIkSmooth = 0.0f;
     glm::mat4 m_rifleSmoothM{1.0f};
+    glm::vec3 m_prevRifleChestW{0.0f};
     bool m_hasRifleSmooth = false;
+    glm::vec3 m_prevBakedRifleRel{0.0f};
+    bool m_hasPrevBakedRifleRel = false;
+    glm::vec3 m_prevBakedPistolRel{0.0f};
+    bool m_hasPrevBakedPistolRel = false;
     glm::mat4 m_holsterStartRifleM{1.0f};
     bool m_hasHolsterStartRifle = false;
     glm::mat4 m_pistolSmoothM{1.0f};
     bool m_hasPistolSmooth = false;
+    glm::mat4 m_holsterStartPistolM{1.0f};
+    bool m_hasHolsterStartPistol = false;
+    glm::quat m_prevFingerRot[2][5][3]{};
+    bool m_hasPrevFingers = false;
     CollisionDebugger m_colDebug{};
 
     // Live 3D Weapon / Arm-IK / 30-Bone Finger Curl cached Mixamo joint indices
@@ -226,8 +243,36 @@ private:
     i32 m_headJoint   = -1;
     i32 m_lClavJoint  = -1;
     i32 m_rClavJoint  = -1;
+    i32 m_lUpLegJoint = -1;
+    i32 m_lLegJoint   = -1;
+    i32 m_lFootJoint  = -1;
+    i32 m_lToeJoint   = -1;
     i32 m_rUpLegJoint = -1;
     i32 m_rLegJoint   = -1;
+    i32 m_rFootJoint  = -1;
+    i32 m_rToeJoint   = -1;
+
+    struct JointInertialSlot {
+        i32 index = -1;
+        bool isShoulder = false;
+        glm::quat prevRot{1.0f, 0.0f, 0.0f, 0.0f};
+        glm::vec3 offAxis{0.0f, 1.0f, 0.0f};
+        f32 offAng = 0.0f;
+        f32 offVel = 0.0f;
+        f32 timer  = 0.0f;
+        f32 dur    = 0.14f;
+        bool hasPrev = false;
+    };
+    std::vector<JointInertialSlot> m_inertJoints;
+    std::string m_prevInertState;
+    glm::vec3 m_prevInertPelvisLocal{0.0f};
+    glm::vec3 m_prevInertPelvisDp{0.0f};
+    glm::vec3 m_pelvisInertOff{0.0f};
+    f32 m_pelvisInertTimer = 0.0f;
+    f32 m_pelvisInertDur   = 0.14f;
+    bool m_hasPrevInertPelvis = false;
+    bool m_hasPrevInertPelvisDp = false;
+    bool m_prevInertWasKo = false;
     SecondaryMotionRig m_secondary{};
     i32 m_rArmJoint   = -1;
     i32 m_rForeJoint  = -1;

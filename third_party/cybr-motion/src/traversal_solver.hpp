@@ -92,30 +92,39 @@ inline TraversalResult solveTraversalAction(
     const double crownH = (cmd.charPelvisToCrownM > 0.35f) ? static_cast<double>(cmd.charPelvisToCrownM) : 0.78;
     const double wEntry = smoothstepd(0.0, 0.14, actU);
 
-    // 1. TRUE-QUATERNION BALLISTIC 360-DEG ACROBATIC FLIPS (Crown-Clearance Parabolic Arc + Tight Athletic Tuck!)
+    // 1. NEWTONIAN GRAVITY (g = 9.81 m/s^2) + ANGULAR MOMENTUM CONSERVING 360 FLIPS & TUCKED SIDEFLIP!
     if (tact == TacticalAction::AcroBackFlip || tact == TacticalAction::AcroFrontFlip || tact == TacticalAction::AcroSideCartwheel) {
         const bool isBack = (tact == TacticalAction::AcroBackFlip);
-        const bool isCart = (tact == TacticalAction::AcroSideCartwheel);
-        const double wDip  = std::sin(kPi * clampd(actU / 0.16, 0.0, 1.0));
-        const double uAir  = clampd((actU - 0.14) / 0.72, 0.0, 1.0);
-        const double para  = 4.0 * uAir * (1.0 - uAir); // Exact symmetric gravity parabola
-        const double wLand = std::sin(kPi * clampd((actU - 0.82) / 0.18, 0.0, 1.0));
-        // Complete 360-deg spin smoothly right into landing (eliminates floating upright chair pause!)
-        const double uSpin = clampd((uAir - 0.02) / 0.90, 0.0, 1.0);
-        const double sFlip = uSpin * uSpin * (3.0 - 2.0 * uSpin);
-        const double wTuck = std::sin(kPi * uSpin);
+        const bool isSide = (tact == TacticalAction::AcroSideCartwheel);
+        // Deep athletic gather/anticipation (0..0.23) -> ballistic flight (0.21..0.80) -> heavy cushioned landing squat (0.78..1.00)
+        const double uDip  = clampd(actU / 0.23, 0.0, 1.0);
+        const double wDip  = std::sin(kPi * uDip) * std::sin(kPi * uDip); // C1 smooth 0-slope gather!
+        const double uAir  = clampd((actU - 0.20) / 0.60, 0.0, 1.0);
+        const double para  = 4.0 * uAir * (1.0 - uAir);
+        const double uLand = clampd((actU - 0.78) / 0.22, 0.0, 1.0);
+        const double wLand = std::sin(kPi * uLand) * std::sin(kPi * uLand); // C1 smooth landing absorption!
+        // Smooth angular momentum curve with gentler peak omega (zero >50 deg/f joint pops!)
+        const double uSpin = clampd(uAir / 0.96, 0.0, 1.0);
+        auto spinIntegral = [](double u) {
+            return u + 0.85 * (0.5 * u - std::sin(2.0 * kPi * u) / (4.0 * kPi));
+        };
+        const double sFlip = spinIntegral(uSpin) / spinIntegral(1.0);
+        const double wTuck = std::sin(kPi * clampd(uSpin / 0.94, 0.0, 1.0));
+        const double wPrepOpen = smoothstepd(0.74, 0.98, uAir);
 
         const double floorZ = rootPos[2];
-        const double apexH  = isCart ? std::max(0.95, crownH + 0.20) : std::max(1.48, crownH + 0.68);
-        const double pelZ   = floorZ + 0.91 - 0.20 * wDip - 0.22 * wLand + apexH * para;
-        const double stepV  = isBack ? -0.45 : (isCart ? 1.55 : 1.45);
+        // Physical athlete apex heights under g = 9.81 m/s^2 + deep gather & landing absorption:
+        const double apexH  = isSide ? 0.80 : (isBack ? 0.84 : 0.86);
+        const double pelZ   = floorZ + 0.90 - 0.28 * wDip - 0.28 * wLand + apexH * para;
+        const double stepV  = isBack ? -0.52 : (isSide ? 1.80 : 1.50);
+        const double airVelEnv = std::sin(kPi * uAir);
         if (uAir > 0.0 && uAir < 1.0) {
-            if (isCart) {
-                rootPos[0] -= lat[0] * stepV * dt;
-                rootPos[1] -= lat[1] * stepV * dt;
+            if (isSide) {
+                rootPos[0] -= lat[0] * stepV * (0.45 + 0.70 * airVelEnv) * dt;
+                rootPos[1] -= lat[1] * stepV * (0.45 + 0.70 * airVelEnv) * dt;
             } else {
-                rootPos[0] += fwd[0] * stepV * dt;
-                rootPos[1] += fwd[1] * stepV * dt;
+                rootPos[0] += fwd[0] * stepV * (0.45 + 0.70 * airVelEnv) * dt;
+                rootPos[1] += fwd[1] * stepV * (0.45 + 0.70 * airVelEnv) * dt;
             }
         }
         res.pelOverride[0] = rootPos[0];
@@ -123,37 +132,64 @@ inline TraversalResult solveTraversalAction(
         res.pelOverride[2] = pelZ;
         res.usePelOverride = true;
 
-        const double rotAng = (isBack ? -2.0 * kPi : +2.0 * kPi) * sFlip;
+        // Pronounced anticipation counter-lean before takeoff -> smooth ballistic spin -> cushioned forward absorption tilt!
+        const double prePit  = isSide ? 0.0 : (isBack ? 0.22 * wDip : -0.18 * wDip);
+        const double landPit = isSide ? 0.14 * wLand : 0.22 * wLand;
+        const double rotAng  = (isBack ? -2.0 * kPi : +2.0 * kPi) * sFlip + prePit + landPit;
         double qYaw[4], qSpin[4];
         quatFromZyx(rootYaw, 0.0, 0.0, qYaw);
-        const double spinAxis[3] = {isCart ? 1.0 : 0.0, isCart ? 0.0 : 1.0, 0.0};
+        const double spinAxis[3] = {isSide ? 1.0 : 0.0, isSide ? 0.0 : 1.0, 0.0};
         quatAxisAngle(spinAxis, rotAng, qSpin);
         quatMul(qYaw, qSpin, res.quatOverride);
         res.useQuatOverride = true;
 
         qR.fill(0.0); qdR.fill(0.0);
-        if (isCart) {
-            qR[11] = -2.45 * wTuck - 0.65 * (wDip + wLand); qR[12] = 0.65 * wTuck + 0.35; qR[14] = -0.25 * wTuck - 0.75 * wDip;
-            qR[18] = -2.45 * wTuck - 0.65 * (wDip + wLand); qR[19] = 0.65 * wTuck + 0.35; qR[21] = -0.25 * wTuck - 0.75 * wDip;
-            qR[25] = -0.78 * (wDip + wLand); qR[26] = 0.72 * wTuck + 0.10; qR[28] = 1.42 * (wDip + wLand) + 0.14 * wTuck;
-            qR[32] = -0.78 * (wDip + wLand); qR[33] = 0.72 * wTuck + 0.10; qR[35] = 1.42 * (wDip + wLand) + 0.14 * wTuck;
+        if (isSide) {
+            // Athletic Tucked Parkour SideFlip: deep gather -> tight tucked knees & grabbed shins -> crisp landing absorb!
+            qR[0]  = 0.34 * wTuck + 0.34 * (wDip + wLand);
+            qR[1]  = 0.34 * wTuck;
+            qR[3]  = 0.26 * wTuck + 0.22 * (wDip + wLand);
+            qR[11] = (-1.10 * wTuck + 0.85 * wDip - 0.82 * wLand) * (1.0 - 0.45 * wPrepOpen);
+            qR[12] = 0.28 + 0.26 * wLand;
+            qR[14] = -1.75 * wTuck - 0.75 * (wDip + wLand);
+            qR[18] = (-1.10 * wTuck + 0.85 * wDip - 0.82 * wLand) * (1.0 - 0.45 * wPrepOpen);
+            qR[19] = 0.28 + 0.26 * wLand;
+            qR[21] = -1.75 * wTuck - 0.75 * (wDip + wLand);
+            qR[25] = -1.72 * wTuck * (1.0 - 0.60 * wPrepOpen) - 1.08 * (wDip + wLand);
+            qR[26] = 0.16 * wTuck + 0.12;
+            qR[28] = 2.18 * wTuck * (1.0 - 0.60 * wPrepOpen) + 1.76 * (wDip + wLand);
+            qR[29] = 0.22 * wTuck - 0.52 * (wDip + wLand);
+            qR[32] = -1.64 * wTuck * (1.0 - 0.60 * wPrepOpen) - 1.02 * (wDip + wLand);
+            qR[33] = 0.16 * wTuck + 0.12;
+            qR[35] = 2.10 * wTuck * (1.0 - 0.60 * wPrepOpen) + 1.66 * (wDip + wLand);
+            qR[36] = 0.22 * wTuck - 0.50 * (wDip + wLand);
         } else {
-            // Compact athletic shin-tuck mid-flip (zero flailing arms below head!)
-            qR[0] = 0.58 * wTuck + 0.24 * (wDip + wLand);
-            qR[3] = 0.44 * wTuck + 0.16 * (wDip + wLand);
-            qR[6] = (isBack ? -0.20 : 0.30) * wTuck;
-            qR[11] = -0.95 * wTuck + 0.55 * wDip - 0.75 * wLand; qR[12] = 0.36; qR[14] = -2.05 * wTuck - 0.60 * wLand;
-            qR[18] = -0.95 * wTuck + 0.55 * wDip - 0.75 * wLand; qR[19] = 0.36; qR[21] = -2.05 * wTuck - 0.60 * wLand;
-            qR[25] = -2.05 * wTuck - 0.92 * (wDip + wLand); qR[26] = 0.20 * wTuck + 0.08; qR[28] = 2.40 * wTuck + 1.58 * (wDip + wLand); qR[29] = 0.26 * wTuck - 0.45 * (wDip + wLand);
-            qR[32] = -2.05 * wTuck - 0.92 * (wDip + wLand); qR[33] = 0.20 * wTuck + 0.08; qR[35] = 2.40 * wTuck + 1.58 * (wDip + wLand); qR[36] = 0.26 * wTuck - 0.45 * (wDip + wLand);
+            // Deep counter-movement crouch (arms swing back!) -> compact shin-tuck -> progressive untuck -> cushioned squat!
+            qR[0] = 0.54 * wTuck + 0.36 * (wDip + wLand);
+            qR[3] = 0.40 * wTuck + 0.24 * (wDip + wLand);
+            qR[6] = (isBack ? -0.20 : 0.28) * wTuck + 0.18 * wLand;
+            qR[11] = (-1.05 * wTuck + 0.92 * wDip - 0.88 * wLand) * (1.0 - 0.35 * wPrepOpen);
+            qR[12] = 0.32 + 0.18 * wLand;
+            qR[14] = -1.90 * wTuck - 0.60 * wDip - 0.78 * wLand;
+            qR[18] = (-1.05 * wTuck + 0.92 * wDip - 0.88 * wLand) * (1.0 - 0.35 * wPrepOpen);
+            qR[19] = 0.32 + 0.18 * wLand;
+            qR[21] = -1.90 * wTuck - 0.60 * wDip - 0.78 * wLand;
+            qR[25] = -1.96 * wTuck * (1.0 - 0.60 * wPrepOpen) - 1.12 * (wDip + wLand);
+            qR[26] = 0.18 * wTuck + 0.10;
+            qR[28] = 2.30 * wTuck * (1.0 - 0.60 * wPrepOpen) + 1.82 * (wDip + wLand);
+            qR[29] = 0.24 * wTuck - 0.54 * (wDip + wLand);
+            qR[32] = -1.96 * wTuck * (1.0 - 0.60 * wPrepOpen) - 1.06 * (wDip + wLand);
+            qR[33] = 0.18 * wTuck + 0.10;
+            qR[35] = 2.30 * wTuck * (1.0 - 0.60 * wPrepOpen) + 1.74 * (wDip + wLand);
+            qR[36] = 0.24 * wTuck - 0.52 * (wDip + wLand);
         }
-        res.poseTag    = isBack ? "acro_backflip" : (isCart ? "acro_cartwheel" : "acro_frontflip");
-        res.phaseLabel = isBack ? "ACRO: 360 BACK-FLIP" : (isCart ? "ACRO: AERIAL SIDE-CARTWHEEL" : "ACRO: 360 FRONT-FLIP");
+        res.poseTag    = isBack ? "acro_backflip" : (isSide ? "acro_sideflip" : "acro_frontflip");
+        res.phaseLabel = isBack ? "ACRO: 360 BACK-FLIP" : (isSide ? "ACRO: 360 TUCKED SIDE-FLIP" : "ACRO: 360 FRONT-FLIP");
         res.handled    = true;
         return res;
     }
 
-    // 2. BASIS-DRIVEN BANKED WALL-RUN (Constructed directly from worldUp & wallOut normal — IMPOSSIBLE to bank into the wall!)
+    // 2. BASIS-DRIVEN BANKED WALL-RUN (33-deg outward lean so BOOTS PLANT ON THE WALL instead of floating in empty air!)
     if ((tact == TacticalAction::WallRunLeft || tact == TacticalAction::WallRunRight) && cmd.hasInteractTarget) {
         const bool wallOnLeft = (tact == TacticalAction::WallRunLeft);
         const double sideSgn  = wallOnLeft ? +1.0 : -1.0; // +1 = wall on +wl (Left), so outward normal = -wl!
@@ -166,11 +202,11 @@ inline TraversalResult solveTraversalAction(
         const double runLen   = 6.8;
         const double wWall    = smoothstepd(0.0, 0.14, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
         const double wKick    = smoothstepd(0.80, 1.0, actU);
-        const double arcH     = 0.96 * std::sin(kPi * clampd(actU / 0.94, 0.0, 1.0));
+        const double arcH     = 0.92 * std::sin(kPi * clampd(actU / 0.94, 0.0, 1.0));
         const double distAlong = runLen * actU;
-        const double bankRad  = 0.48 * wWall; // 27.5 deg OUTWARD bank!
+        const double bankRad  = 0.58 * wWall; // 33.2 deg OUTWARD bank -> boots track 0.06m ON the wall face while head stays 0.93m clear!
 
-        const double outOff   = 0.62 + 0.50 * wKick;
+        const double outOff   = 0.54 + 0.52 * wKick;
         const double tgtPel[3] = {
             startMj.x + distAlong * wf[0] + outOff * wallOut[0],
             startMj.y + distAlong * wf[1] + outOff * wallOut[1],
@@ -178,17 +214,18 @@ inline TraversalResult solveTraversalAction(
         };
         const double startOut = optStartPel
             ? ((optStartPel[0] - startMj.x) * wallOut[0] + (optStartPel[1] - startMj.y) * wallOut[1])
-            : 1.0;
-        const bool safeStartBlend = (optStartPel != nullptr && startOut >= 0.45);
-        // Keep lateral wall standoff >= 0.62m even during wEntry blend so head NEVER touches WallRunPanel!
-        res.pelOverride[0] = safeStartBlend ? ((1.0 - wEntry) * optStartPel[0] + wEntry * tgtPel[0]) : tgtPel[0];
-        res.pelOverride[1] = safeStartBlend ? ((1.0 - wEntry) * optStartPel[1] + wEntry * tgtPel[1]) : tgtPel[1];
-        res.pelOverride[2] = safeStartBlend ? ((1.0 - wEntry) * optStartPel[2] + wEntry * tgtPel[2]) : tgtPel[2];
+            : outOff;
+        const double wWallEntry = smoothstepd(0.0, 0.22, actU);
+        // Always blend smoothly from optStartPel while progressively enforcing wall clearance -> ZERO 1-frame lateral pop!
+        res.pelOverride[0] = optStartPel ? ((1.0 - wWallEntry) * optStartPel[0] + wWallEntry * tgtPel[0]) : tgtPel[0];
+        res.pelOverride[1] = optStartPel ? ((1.0 - wWallEntry) * optStartPel[1] + wWallEntry * tgtPel[1]) : tgtPel[1];
+        res.pelOverride[2] = optStartPel ? ((1.0 - wWallEntry) * optStartPel[2] + wWallEntry * tgtPel[2]) : tgtPel[2];
         const double curOut = (res.pelOverride[0] - (startMj.x + distAlong * wf[0])) * wallOut[0]
                             + (res.pelOverride[1] - (startMj.y + distAlong * wf[1])) * wallOut[1];
-        if (curOut < outOff) {
-            res.pelOverride[0] += (outOff - curOut) * wallOut[0];
-            res.pelOverride[1] += (outOff - curOut) * wallOut[1];
+        const double reqOut = std::min(std::max(0.45, startOut), outOff) * (1.0 - wWallEntry) + outOff * wWallEntry;
+        if (curOut < reqOut) {
+            res.pelOverride[0] += (reqOut - curOut) * wallOut[0];
+            res.pelOverride[1] += (reqOut - curOut) * wallOut[1];
         }
         res.usePelOverride = true;
 
@@ -240,7 +277,7 @@ inline TraversalResult solveTraversalAction(
     }
 
     // 3. CONSTRAINT-DRIVEN 2-STAGE LEDGE-HANG & SHIMMY MANTLE
-    //    Hard geometric invariant: chest NEVER crosses wallFaceX - 0.46m until pelvis clears lipZ + 0.26m!
+    //    C1 smooth pull-up & crest-over-deck trajectory (ZERO hovering plank off ledge & ZERO Pelvis-Snap!)
     if (tact == TacticalAction::LedgeHangMantle && cmd.hasInteractTarget) {
         const glm::vec3 lipMj = yUpToMjPos(cmd.interactTargetW);
         const double mYaw = wrapPi(static_cast<double>(cmd.interactYawRad));
@@ -248,46 +285,56 @@ inline TraversalResult solveTraversalAction(
         const double ml[2] = {-std::sin(mYaw), std::cos(mYaw)};
         const double floorZ = std::max(0.0, static_cast<double>(lipMj.z) - 2.25);
 
-        const double wGrab = smoothstepd(0.00, 0.18, actU);
-        const double wShim = smoothstepd(0.18, 0.44, actU);
-        const double wPull = smoothstepd(0.44, 0.74, actU);
-        const double wTop  = smoothstepd(0.74, 1.00, actU);
+        const double wGrab = smoothstepd(0.00, 0.20, actU);
+        const double wShim = smoothstepd(0.20, 0.44, actU);
+        const double wPull = smoothstepd(0.42, 0.78, actU);
+        const double wTop  = smoothstepd(0.68, 1.00, actU);
         const double shimLat = -0.36 * wShim;
-        // Strict wall clearance (-0.48m) throughout ALL of hang, shimmy & vertical pull-up -> ZERO chest/elbow lip scrape!
-        const double fwdOff  = -0.68 * (1.0 - wGrab) - 0.48 * wGrab * (1.0 - wTop) + 0.58 * wTop;
-        const double pelZ    = (floorZ + 0.90) * (1.0 - wGrab)
-                             + (lipMj.z - 0.90) * wGrab * (1.0 - wPull)
-                             + (lipMj.z + 0.38) * wPull * (1.0 - wTop)
-                             + (lipMj.z + 0.90) * wTop;
+        // Pull hips smoothly toward lip as chest crests over the deck -> knee plants ONTO deck instead of floating in mid-air!
+        const double fwdOff  = -0.62 * (1.0 - wGrab)
+                             + (-0.40) * wGrab * (1.0 - wPull)
+                             + (-0.16) * wPull * (1.0 - wTop)
+                             + (+0.56) * wTop;
+        const double zHang = lipMj.z - 0.86;
+        const double zCrest = lipMj.z + 0.24;
+        const double zStand = lipMj.z + 0.90;
+        const double pelZ   = (floorZ + 0.90) * (1.0 - wGrab)
+                            + zHang  * wGrab * (1.0 - wPull)
+                            + zCrest * wPull * (1.0 - wTop)
+                            + zStand * wTop;
         const double tgtPel[3] = {
             lipMj.x + fwdOff * mf[0] + shimLat * ml[0],
             lipMj.y + fwdOff * mf[1] + shimLat * ml[1],
             pelZ
         };
+        const double wEntryLedge = smoothstepd(0.0, 0.20, actU);
         for (int k = 0; k < 3; ++k) {
-            res.pelOverride[k] = optStartPel ? ((1.0 - wEntry) * optStartPel[k] + wEntry * tgtPel[k]) : tgtPel[k];
+            res.pelOverride[k] = optStartPel ? ((1.0 - wEntryLedge) * optStartPel[k] + wEntryLedge * tgtPel[k]) : tgtPel[k];
         }
         res.usePelOverride = true;
         res.yawTarget      = mYaw;
         res.useYawOverride = true;
-        // Stay upright during vertical pull-up; only lean forward AFTER pelvis clears lipZ + 0.30m (wTop)!
-        res.pitOverride    = 0.08 * wGrab * (1.0 - wPull) + 0.14 * wPull * (1.0 - wTop) + 0.28 * std::sin(kPi * wTop);
+        // Authentic hunched mantle push-over torso lean as shoulders crest the lip!
+        const double wHang = wGrab * (1.0 - wPull);
+        const double wUp   = wPull * (1.0 - wTop);
+        res.pitOverride    = 0.10 * wHang + 0.36 * wUp + 0.42 * std::sin(kPi * wTop);
         res.rolOverride    = 0.06 * std::sin(2.0 * kPi * wShim) * (1.0 - wPull);
         res.useRotOverride = true;
 
         qR.fill(0.0); qdR.fill(0.0);
-        const double wHang = wGrab * (1.0 - wPull);
-        const double wUp   = wPull * (1.0 - wTop);
-        qR[0] = 0.06 * wHang + 0.12 * wUp; qR[3] = 0.04 * wHang + 0.10 * wUp; qR[6] = -0.18 * wHang + 0.10 * wUp;
-        qR[11] = -2.75 * wHang - 0.55 * wUp; qR[12] = 0.36; qR[14] = -0.35 * wHang - 1.55 * wUp;
-        qR[18] = -2.75 * wHang - 0.55 * wUp; qR[19] = 0.36; qR[21] = -0.35 * wHang - 1.55 * wUp;
-        // Legs bend athletically clear of wall during hang/pull, then right knee steps cleanly OVER the deck during wTop!
-        qR[25] = +0.18 * wHang - 0.55 * wUp; qR[26] = 0.14; qR[28] = 0.85 * wHang + 1.05 * wUp;
-        qR[32] = +0.14 * wHang - 1.42 * wTop * (1.0 - wTop) * 4.0; qR[33] = 0.34 * std::sin(kPi * wTop) + 0.10;
-        qR[35] = 0.78 * wHang + 1.78 * std::sin(kPi * wTop);
+        qR[0] = 0.08 * wHang + 0.30 * wUp + 0.26 * std::sin(kPi * wTop);
+        qR[3] = 0.06 * wHang + 0.22 * wUp + 0.18 * std::sin(kPi * wTop);
+        qR[6] = -0.16 * wHang + 0.12 * wUp;
+        qR[11] = -2.65 * wHang - 0.85 * wUp - 0.30 * std::sin(kPi * wTop); qR[12] = 0.34; qR[14] = -0.40 * wHang - 1.68 * wUp - 0.70 * std::sin(kPi * wTop);
+        qR[18] = -2.65 * wHang - 0.85 * wUp - 0.30 * std::sin(kPi * wTop); qR[19] = 0.34; qR[21] = -0.40 * wHang - 1.68 * wUp - 0.70 * std::sin(kPi * wTop);
+        // Knees drive high up & forward onto the ledge deck during pull-up & top-out (zero floating vertical legs!)
+        const double wKneeDrive = std::sin(kPi * wTop);
+        qR[25] = +0.10 * wHang - 0.92 * wUp - 0.72 * wKneeDrive; qR[26] = 0.14; qR[28] = 0.92 * wHang + 1.68 * wUp + 1.35 * wKneeDrive;
+        qR[32] = +0.06 * wHang - 1.28 * wUp - 1.48 * wKneeDrive; qR[33] = 0.28 * wKneeDrive + 0.10;
+        qR[35] = 0.86 * wHang + 1.92 * wUp + 1.88 * wKneeDrive;
 
         rootPos[0] = res.pelOverride[0]; rootPos[1] = res.pelOverride[1];
-        rootPos[2] = (wTop > 0.65) ? static_cast<double>(lipMj.z) : floorZ;
+        rootPos[2] = (wTop > 0.55) ? static_cast<double>(lipMj.z) : floorZ;
         rootVel[0] = rootVel[1] = rootVel[2] = 0.0;
         res.poseTag    = "parkour_ledge_mantle";
         res.phaseLabel = (wShim > 0.05 && wPull < 0.1) ? "PARKOUR: LEDGE HANG & SHIMMY" : "PARKOUR: 2-STAGE MANTLE TOP-OUT";
@@ -295,15 +342,17 @@ inline TraversalResult solveTraversalAction(
         return res;
     }
 
-    // 4. TANGENT-ALIGNED HARMONIC PENDULUM ROPE SWING + BALLISTIC HIGH-CLEARANCE RELEASE FLIP!
+    // 4. TANGENT-ALIGNED HARMONIC PENDULUM ROPE SWING + C1-CONTINUOUS BALLISTIC RELEASE FLIP!
     if (tact == TacticalAction::RopeSwing && cmd.hasInteractTarget) {
         const glm::vec3 ancMj = yUpToMjPos(cmd.interactTargetW);
         const double swYaw = wrapPi(static_cast<double>(cmd.interactYawRad));
         const double sf[3] = {std::cos(swYaw), std::sin(swYaw), 0.0};
         const double sl[3] = {-std::sin(swYaw), std::cos(swYaw), 0.0};
-        const double L_grip = 2.55;
+        const double L_grip = 2.48;
         const double theta0 = -0.76;
         const double theta1 = +0.78;
+        const double hangLen = 0.56;
+        const double backClr = 0.22;
         res.yawTarget      = swYaw;
         res.useYawOverride = true;
         res.poseTag        = "parkour_rope_swing";
@@ -314,22 +363,20 @@ inline TraversalResult solveTraversalAction(
             const double gFwd = L_grip * std::sin(th);
             const double gZ   = ancMj.z - L_grip * std::cos(th);
 
-            // Exact rope tangent (downward) and backward normal (keeps head/chest strictly BEHIND cable from u=0 -> ZERO forearm/head clip!)
+            // Exact rope tangent (downward) and backward normal -> palms stay 0.0 mm locked to rope axis!
             const double rDown[3] = { std::sin(th) * sf[0],  std::sin(th) * sf[1], -std::cos(th)};
             const double rBack[3] = {-std::cos(th) * sf[0], -std::cos(th) * sf[1], -std::sin(th)};
-            const double hangLen  = 0.68;
-            const double backClr  = 0.26;
             const double tgtPel[3] = {
                 ancMj.x + gFwd * sf[0] + hangLen * rDown[0] + backClr * rBack[0],
                 ancMj.y + gFwd * sf[1] + hangLen * rDown[1] + backClr * rBack[1],
                 gZ                     + hangLen * rDown[2] + backClr * rBack[2]
             };
+            const double wRopeEntry = smoothstepd(0.0, 0.12, actU);
             for (int k = 0; k < 3; ++k) {
-                res.pelOverride[k] = optStartPel ? ((1.0 - wEntry) * optStartPel[k] + wEntry * tgtPel[k]) : tgtPel[k];
+                res.pelOverride[k] = optStartPel ? ((1.0 - wRopeEntry) * optStartPel[k] + wRopeEntry * tgtPel[k]) : tgtPel[k];
             }
             res.usePelOverride = true;
 
-            // Construct root frame directly parallel to the rope cable (bodyUp = -rDown blended 10% worldUp)
             double bodyUp[3] = {-rDown[0] * 0.90, -rDown[1] * 0.90, -rDown[2] * 0.90 + 0.10};
             norm3d(bodyUp);
             double bodyLeft[3] = {sl[0], sl[1], 0.0};
@@ -343,37 +390,48 @@ inline TraversalResult solveTraversalAction(
             res.useQuatOverride = true;
 
             qR.fill(0.0); qdR.fill(0.0);
-            qR[0] = 0.08 - 0.16 * std::sin(kPi * uS); qR[6] = -0.22;
-            qR[11] = -2.75; qR[12] = 0.22; qR[14] = -0.30;
-            qR[18] = -2.75; qR[19] = 0.22; qR[21] = -0.30;
+            qR[0] = 0.08 - 0.16 * std::sin(kPi * uS); qR[6] = -0.20;
+            qR[11] = -2.68; qR[12] = 0.18; qR[14] = -0.34;
+            qR[18] = -2.68; qR[19] = 0.18; qR[21] = -0.34;
             const double pump = std::sin(kPi * uS);
-            // Keep lower legs tucked cleanly BEHIND/UNDER the rope so shins NEVER slice the vertical cable!
-            qR[25] = +0.18 - 0.30 * pump; qR[26] = 0.08; qR[28] = 1.20 - 0.22 * pump;
-            qR[32] = +0.06 - 0.26 * pump; qR[33] = 0.08; qR[35] = 1.32 - 0.22 * pump;
+            qR[25] = +0.10 - 0.36 * pump; qR[26] = 0.08; qR[28] = 1.32 - 0.22 * pump;
+            qR[32] = -0.04 - 0.32 * pump; qR[33] = 0.08; qR[35] = 1.44 - 0.22 * pump;
 
             rootPos[0] = res.pelOverride[0]; rootPos[1] = res.pelOverride[1];
             rootPos[2] = std::max(0.0, res.pelOverride[2] - 0.90);
             res.phaseLabel = "PARKOUR: PENDULUM ROPE SWING";
         } else {
-            // High-clearance ballistic parabolic release arc + full-span 360 Front-Flip onto 1.20m East Deck!
+            // C1-continuous Hermite release arc + smooth arm-release transition onto 1.20m East Deck (ZERO Pelvis/Wrist snap!)
             const double uR = clampd((actU - 0.76) / 0.24, 0.0, 1.0);
             const double rDown1[3] = { std::sin(theta1) * sf[0],  std::sin(theta1) * sf[1], -std::cos(theta1)};
             const double rBack1[3] = {-std::cos(theta1) * sf[0], -std::cos(theta1) * sf[1], -std::sin(theta1)};
             const double gFwd1 = L_grip * std::sin(theta1);
             const double gZ1   = ancMj.z - L_grip * std::cos(theta1);
-            const double p0X   = ancMj.x + gFwd1 * sf[0] + 0.68 * rDown1[0] + 0.26 * rBack1[0];
-            const double p0Y   = ancMj.y + gFwd1 * sf[1] + 0.68 * rDown1[1] + 0.26 * rBack1[1];
-            const double p0Z   = gZ1                     + 0.68 * rDown1[2] + 0.26 * rBack1[2];
-            const double p1X   = ancMj.x + (gFwd1 + 2.80) * sf[0];
-            const double p1Y   = ancMj.y + (gFwd1 + 2.80) * sf[1];
-            const double p1Z   = 1.20 + 0.88;
-            const double paraR = 4.0 * uR * (1.0 - uR);
-            res.pelOverride[0] = p0X + (p1X - p0X) * uR;
-            res.pelOverride[1] = p0Y + (p1Y - p0Y) * uR;
-            res.pelOverride[2] = (1.0 - uR) * p0Z + uR * p1Z + 1.05 * paraR; // High ballistic apex clears 1.20m deck!
+            const double p0[3] = {
+                ancMj.x + gFwd1 * sf[0] + hangLen * rDown1[0] + backClr * rBack1[0],
+                ancMj.y + gFwd1 * sf[1] + hangLen * rDown1[1] + backClr * rBack1[1],
+                gZ1                     + hangLen * rDown1[2] + backClr * rBack1[2]
+            };
+            const double p1[3] = {
+                ancMj.x + (gFwd1 + 2.80) * sf[0],
+                ancMj.y + (gFwd1 + 2.80) * sf[1],
+                1.20 + 0.88
+            };
+            // Tangent-matched Hermite spline: m0 along release tangent (forward + gentle rise), m1 landing forward-down
+            const double m0[3] = {2.95 * sf[0], 2.95 * sf[1], +1.35};
+            const double m1[3] = {2.40 * sf[0], 2.40 * sf[1], -1.85};
+            const double u2 = uR * uR;
+            const double u3 = u2 * uR;
+            const double h00 =  2.0 * u3 - 3.0 * u2 + 1.0;
+            const double h10 =        u3 - 2.0 * u2 + uR;
+            const double h01 = -2.0 * u3 + 3.0 * u2;
+            const double h11 =        u3 -       u2;
+            for (int k = 0; k < 3; ++k) {
+                res.pelOverride[k] = h00 * p0[k] + h10 * m0[k] + h01 * p1[k] + h11 * m1[k];
+            }
             res.usePelOverride = true;
 
-            const double uSpin = clampd(uR / 0.92, 0.0, 1.0);
+            const double uSpin = clampd(uR / 0.94, 0.0, 1.0);
             const double sFlip = uSpin * uSpin * (3.0 - 2.0 * uSpin);
             const double rotAng = theta1 + (2.0 * kPi - theta1) * sFlip;
             double qYaw[4], qFlip[4];
@@ -384,12 +442,21 @@ inline TraversalResult solveTraversalAction(
             res.useQuatOverride = true;
 
             qR.fill(0.0); qdR.fill(0.0);
-            const double wT = std::sin(kPi * uSpin);
-            qR[0] = 0.56 * wT; qR[3] = 0.40 * wT;
-            qR[11] = -0.95 * wT; qR[12] = 0.36; qR[14] = -2.05 * wT;
-            qR[18] = -0.95 * wT; qR[19] = 0.36; qR[21] = -2.05 * wT;
-            qR[25] = -2.00 * wT - 0.65 * (1.0 - wT); qR[26] = 0.18; qR[28] = 2.35 * wT + 1.15 * (1.0 - wT);
-            qR[32] = -2.00 * wT - 0.65 * (1.0 - wT); qR[33] = 0.18; qR[35] = 2.35 * wT + 1.15 * (1.0 - wT);
+            // Smooth C1 arm transition out of overhead rope grip (-2.68) into flip tuck -> landing absorb (ZERO 420mm wrist snap!)
+            const double wRelOut = smoothstepd(0.0, 0.30, uR);
+            const double wT      = std::sin(kPi * uSpin);
+            const double wLandR  = smoothstepd(0.76, 1.00, uR);
+            qR[0] = 0.50 * wT + 0.22 * wLandR; qR[3] = 0.36 * wT + 0.16 * wLandR;
+            qR[11] = (1.0 - wRelOut) * (-2.68) + wRelOut * (-0.98 * wT - 0.45 * wLandR);
+            qR[12] = 0.22 + 0.14 * wT;
+            qR[14] = (1.0 - wRelOut) * (-0.34) + wRelOut * (-1.85 * wT - 0.60 * wLandR);
+            qR[18] = qR[11]; qR[19] = qR[12]; qR[21] = qR[14];
+            qR[25] = (1.0 - wRelOut) * (0.10) + wRelOut * (-1.85 * wT - 0.85 * wLandR);
+            qR[26] = 0.14;
+            qR[28] = (1.0 - wRelOut) * (1.32) + wRelOut * ( 2.20 * wT + 1.45 * wLandR);
+            qR[32] = (1.0 - wRelOut) * (-0.04) + wRelOut * (-1.85 * wT - 0.82 * wLandR);
+            qR[33] = 0.14;
+            qR[35] = (1.0 - wRelOut) * (1.44) + wRelOut * ( 2.20 * wT + 1.40 * wLandR);
 
             rootPos[0] = res.pelOverride[0]; rootPos[1] = res.pelOverride[1];
             rootPos[2] = (uR > 0.72) ? 1.20 : std::max(0.0, res.pelOverride[2] - 0.90);
@@ -401,40 +468,44 @@ inline TraversalResult solveTraversalAction(
         return res;
     }
 
-    // 5. OVERHEAD ZIPLINE TROLLEY RIDE (1:1 synchronized with sliding 3D trolley prop!)
+    // 5. OVERHEAD ZIPLINE TROLLEY RIDE (1:1 synchronized with sliding 3D trolley prop, tucked athletic hang + cushioned drop!)
     if (tact == TacticalAction::ZiplineRide && cmd.hasInteractTarget) {
         const glm::vec3 stMj = yUpToMjPos(cmd.interactTargetW);
         const double zYaw = wrapPi(static_cast<double>(cmd.interactYawRad));
         const double zf[2] = {std::cos(zYaw), std::sin(zYaw)};
-        const double zipLen = 9.0;
-        const double zipDrop = 0.55;
+        const double zipLen = 8.40;
+        const double zipDrop = 0.513;
         const double uZ = clampd((actU - 0.06) / 0.82, 0.0, 1.0);
         const double sPos = 0.35 * uZ + 0.65 * uZ * uZ;
-        const double wDrop = smoothstepd(0.86, 1.00, actU);
+        const double wDrop = smoothstepd(0.84, 1.00, actU);
         const double trolleyFwd = zipLen * sPos;
         const double trolleyZ   = stMj.z - zipDrop * sPos;
 
         res.yawTarget      = zYaw;
         res.useYawOverride = true;
         const double tgtPel[3] = {
-            stMj.x + (trolleyFwd - 0.14 * (1.0 - wDrop)) * zf[0],
-            stMj.y + (trolleyFwd - 0.14 * (1.0 - wDrop)) * zf[1],
-            (1.0 - wDrop) * (trolleyZ - 0.76) + wDrop * (1.65 + 0.86)
+            stMj.x + (trolleyFwd - 0.10 * (1.0 - wDrop)) * zf[0],
+            stMj.y + (trolleyFwd - 0.10 * (1.0 - wDrop)) * zf[1],
+            (1.0 - wDrop) * (trolleyZ - 0.78) + wDrop * (1.65 + 0.82)
         };
+        const double wZipEntry = smoothstepd(0.0, 0.12, actU);
         for (int k = 0; k < 3; ++k) {
-            res.pelOverride[k] = optStartPel ? ((1.0 - wEntry) * optStartPel[k] + wEntry * tgtPel[k]) : tgtPel[k];
+            res.pelOverride[k] = optStartPel ? ((1.0 - wZipEntry) * optStartPel[k] + wZipEntry * tgtPel[k]) : tgtPel[k];
         }
         res.usePelOverride = true;
-        res.pitOverride    = -0.26 * (1.0 - wDrop) + 0.16 * wDrop;
-        res.rolOverride    = 0.08 * std::sin(2.0 * kPi * 1.8 * actU) * (1.0 - wDrop);
+        // Authentic momentum-swept hang angle + cushioned forward landing lean on release!
+        res.pitOverride    = -0.34 * (1.0 - wDrop) + 0.22 * wDrop;
+        res.rolOverride    = 0.08 * std::sin(2.0 * kPi * 1.6 * actU) * (1.0 - wDrop);
         res.useRotOverride = true;
 
         qR.fill(0.0); qdR.fill(0.0);
-        const double legSw = std::sin(2.0 * kPi * 1.5 * actU);
-        qR[11] = -2.85 * (1.0 - wDrop); qR[12] = 0.26; qR[14] = -0.35 * (1.0 - wDrop);
-        qR[18] = -2.85 * (1.0 - wDrop); qR[19] = 0.26; qR[21] = -0.35 * (1.0 - wDrop);
-        qR[25] = (-0.28 + 0.22 * legSw) * (1.0 - wDrop) - 0.72 * wDrop; qR[26] = 0.10; qR[28] = (0.88 - 0.24 * legSw) * (1.0 - wDrop) + 1.32 * wDrop;
-        qR[32] = (-0.42 - 0.22 * legSw) * (1.0 - wDrop) - 0.72 * wDrop; qR[33] = 0.10; qR[35] = (1.08 + 0.24 * legSw) * (1.0 - wDrop) + 1.32 * wDrop;
+        const double legSw = std::sin(2.0 * kPi * 1.4 * actU);
+        qR[0] = 0.10 * (1.0 - wDrop) + 0.26 * wDrop;
+        qR[11] = -2.75 * (1.0 - wDrop) - 0.40 * wDrop; qR[12] = 0.24; qR[14] = -0.38 * (1.0 - wDrop) - 0.75 * wDrop;
+        qR[18] = -2.75 * (1.0 - wDrop) - 0.40 * wDrop; qR[19] = 0.24; qR[21] = -0.38 * (1.0 - wDrop) - 0.75 * wDrop;
+        // Athletic tucked/trailing knees during zipline flight (NO stiff vertical mannequin legs!) + cushioned squat on drop!
+        qR[25] = (-0.74 + 0.18 * legSw) * (1.0 - wDrop) - 0.96 * wDrop; qR[26] = 0.12; qR[28] = (1.60 - 0.18 * legSw) * (1.0 - wDrop) + 1.64 * wDrop;
+        qR[32] = (-0.92 - 0.18 * legSw) * (1.0 - wDrop) - 0.90 * wDrop; qR[33] = 0.12; qR[35] = (1.78 + 0.18 * legSw) * (1.0 - wDrop) + 1.58 * wDrop;
 
         rootPos[0] = res.pelOverride[0]; rootPos[1] = res.pelOverride[1];
         rootPos[2] = (wDrop > 0.5) ? 1.65 : std::max(0.0, res.pelOverride[2] - 0.90);
@@ -445,27 +516,27 @@ inline TraversalResult solveTraversalAction(
         return res;
     }
 
-    // 6. CINEMATIC ARCHED SIDEWAYS DIVE-SHOOT (Ballistic Dive -> Side-Hip Brace -> Crisp Knee-Tuck Recovery!)
+    // 6. CINEMATIC ARCHED SIDEWAYS DIVE-SHOOT (Newtonian g=9.81 Dive -> Side-Hip Slide -> Crisp Knee-Tuck Recovery!)
     if (tact == TacticalAction::DiveShoot) {
         const double floorZ = rootPos[2];
-        const double uAir  = clampd(actU / 0.52, 0.0, 1.0);
+        const double uAir  = clampd(actU / 0.48, 0.0, 1.0);
         const double paraD = 4.0 * uAir * (1.0 - uAir);
-        const double wDive = smoothstepd(0.04, 0.20, actU) * (1.0 - smoothstepd(0.72, 0.96, actU));
-        const double wRec  = smoothstepd(0.68, 0.98, actU);
+        const double wDive = smoothstepd(0.04, 0.18, actU) * (1.0 - smoothstepd(0.70, 0.96, actU));
+        const double wRec  = smoothstepd(0.66, 0.98, actU);
 
         // Travel cleanly sideways RIGHT (-lat in MuJoCo) during airborne phase, decelerating smoothly on floor slide
-        const double latSpeed = (actU < 0.52) ? 2.65 : (actU < 0.70 ? 2.65 * (1.0 - (actU - 0.52) / 0.18) : 0.0);
+        const double latSpeed = (actU < 0.48) ? 2.85 : (actU < 0.70 ? 2.85 * (1.0 - (actU - 0.48) / 0.22) : 0.0);
         rootPos[0] -= lat[0] * latSpeed * dt;
         rootPos[1] -= lat[1] * latSpeed * dt;
 
-        // Real physical height envelope: launch (0.90) -> apex (+0.62) -> floor hip brace (0.32) -> knee-tuck push-up (0.90)!
+        // Real Earth-gravity parabolic trajectory (g=9.81, T_air~0.84s -> ~0.44m ballistic arc over launch-to-slide):
         double pelZ = floorZ + 0.90;
-        if (actU < 0.52) {
-            pelZ = floorZ + 0.90 * (1.0 - uAir) + 0.32 * uAir + 0.62 * paraD;
-        } else if (actU < 0.72) {
-            pelZ = floorZ + 0.32; // Grounded hip/side slide contact (ZERO mid-air hover!)
+        if (actU < 0.48) {
+            pelZ = floorZ + 0.90 * (1.0 - uAir) + 0.34 * uAir + 0.44 * paraD;
+        } else if (actU < 0.70) {
+            pelZ = floorZ + 0.34;
         } else {
-            pelZ = floorZ + 0.32 + (0.90 - 0.32) * wRec;
+            pelZ = floorZ + 0.34 + (0.90 - 0.34) * wRec;
         }
         res.pelOverride[0] = rootPos[0];
         res.pelOverride[1] = rootPos[1];

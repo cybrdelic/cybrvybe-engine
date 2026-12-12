@@ -297,11 +297,14 @@ public:
     CollisionViolationPeak handGripError{};
     CollisionViolationPeak headVsWorld{};
 
-    // Quantitative TemporalContinuityAuditor (catches 1-frame root/wrist/weapon/camera snaps!)
+    // Quantitative TemporalContinuityAuditor (catches 1-frame root/joint/shoulder/wrist/weapon/camera snaps!)
     CollisionViolationPeak pelvisSnap{};
     CollisionViolationPeak wristSnap{};
     CollisionViolationPeak weaponSnap{};
+    CollisionViolationPeak shoulderWhip{};
+    CollisionViolationPeak jointSnap{};
     CollisionViolationPeak camSnap{};
+    CollisionViolationPeak camCrop{};
     f32 maxCamYawStepDeg = 0.0f;
     u32 worstCamYawFrame = 0;
 
@@ -309,6 +312,7 @@ public:
     glm::vec3 prevPelvisW{0.0f};
     bool hasPrevPelvisDp = false;
     glm::vec3 prevPelvisDp{0.0f};
+    bool prevIsKo = false;
     bool hasPrevHands = false;
     glm::vec3 prevLHandRel{0.0f};
     glm::vec3 prevRHandRel{0.0f};
@@ -319,6 +323,16 @@ public:
     bool hasPrevCam = false;
     glm::vec3 prevCamPos{0.0f};
     f32 prevCamYawRad = 0.0f;
+
+    struct AuditJointSlot {
+        i32 index = -1;
+        bool isShoulder = false;
+        const char* label = "";
+        glm::quat prevRot{1.0f, 0.0f, 0.0f, 0.0f};
+        bool hasPrev = false;
+    };
+    std::vector<AuditJointSlot> auditJoints;
+    bool auditJointsResolved = false;
 
     void reset() {
         rig = {};
@@ -334,13 +348,88 @@ public:
         pelvisSnap = {};
         wristSnap = {};
         weaponSnap = {};
+        shoulderWhip = {};
+        jointSnap = {};
         camSnap = {};
+        camCrop = {};
         maxCamYawStepDeg = 0.0f;
         worstCamYawFrame = 0;
-        hasPrevPelvis = hasPrevPelvisDp = hasPrevHands = hasPrevRifle = hasPrevPistol = hasPrevCam = false;
+        hasPrevPelvis = hasPrevPelvisDp = prevIsKo = hasPrevHands = hasPrevRifle = hasPrevPistol = hasPrevCam = false;
+        auditJoints.clear();
+        auditJointsResolved = false;
     }
 
-    void recordCameraStep(const glm::vec3& camPos, f32 camYawRad, const std::string& stateName) {
+    void resolveAuditJoints(const SkeletonData& skel) {
+        if (auditJointsResolved) return;
+        auditJoints.clear();
+        auto addSlot = [&](const char* targetLower, bool isSh, const char* label) {
+            for (std::size_t i = 0; i < skel.joints.size(); ++i) {
+                std::string n = detail_col_toLower(skel.joints[i].name);
+                if (auto pos = n.rfind(':'); pos != std::string::npos) n = n.substr(pos + 1);
+                if (n == targetLower) {
+                    AuditJointSlot s{};
+                    s.index = static_cast<i32>(i);
+                    s.isShoulder = isSh;
+                    s.label = label;
+                    auditJoints.push_back(s);
+                    return;
+                }
+            }
+        };
+        addSlot("hips",          false, "Hips");
+        addSlot("spine2",        false, "Spine2");
+        addSlot("head",          false, "Head");
+        addSlot("leftshoulder",  true,  "L_Clavicle");
+        addSlot("rightshoulder", true,  "R_Clavicle");
+        addSlot("leftarm",       true,  "L_Shoulder");
+        addSlot("rightarm",      true,  "R_Shoulder");
+        addSlot("leftforearm",   false, "L_Elbow");
+        addSlot("rightforearm",  false, "R_Elbow");
+        addSlot("lefthand",      false, "L_Wrist");
+        addSlot("righthand",     false, "R_Wrist");
+        addSlot("leftupleg",     false, "L_Hip");
+        addSlot("rightupleg",    false, "R_Hip");
+        addSlot("leftleg",       false, "L_Knee");
+        addSlot("rightleg",      false, "R_Knee");
+        auditJointsResolved = true;
+    }
+
+    static std::string detail_col_toLower(std::string s) {
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    void auditSkeletonJointContinuity(const SkeletonData& skel, const std::string& stateName, bool isKo) {
+        resolveAuditJoints(skel);
+        const u32 fIdx = totalFrames + 1;
+        for (auto& slot : auditJoints) {
+            if (slot.index < 0 || static_cast<std::size_t>(slot.index) >= skel.joints.size()) continue;
+            const glm::quat qCur = glm::normalize(skel.joints[static_cast<std::size_t>(slot.index)].localRotation);
+            if (slot.hasPrev && !isKo) {
+                const f32 dotAbs = std::clamp(std::abs(glm::dot(slot.prevRot, qCur)), 0.0f, 1.0f);
+                const f32 angDeg = 2.0f * std::acos(dotAbs) * 57.2957795f;
+                if (slot.isShoulder && angDeg > 38.0f) {
+                    shoulderWhip.record(angDeg * 0.001f, fIdx, slot.label, stateName);
+                }
+                if (angDeg > 50.0f) {
+                    jointSnap.record(angDeg * 0.001f, fIdx, slot.label, stateName);
+                }
+            }
+            slot.prevRot = qCur;
+            slot.hasPrev = true;
+        }
+    }
+
+    void recordCameraStep(
+        const glm::vec3& camPos,
+        const glm::vec3& orbitTarget,
+        f32 camYawRad,
+        f32 fovYRad,
+        const glm::vec3& headW,
+        const glm::vec3& feetW,
+        bool isCloseOrVehicle,
+        const std::string& stateName)
+    {
         if (hasPrevCam) {
             const f32 dp = glm::length(camPos - prevCamPos);
             if (dp > 0.35f) {
@@ -355,8 +444,31 @@ public:
                 worstCamYawFrame = totalFrames;
             }
             if (deg > 9.0f) {
-                // Store excess yaw deg*0.01 in meters-equivalent field for summary breakdown
                 camSnap.record(deg * 0.01f, totalFrames, "CamYaw Whip", stateName);
+            }
+        }
+        if (!isCloseOrVehicle && fovYRad > 0.1f) {
+            const glm::vec3 camFwd = glm::normalize(orbitTarget - camPos);
+            const glm::vec3 worldUp(0.0f, 1.0f, 0.0f);
+            glm::vec3 camRight = glm::cross(camFwd, worldUp);
+            if (glm::length(camRight) > 1e-4f) {
+                camRight = glm::normalize(camRight);
+                const glm::vec3 camUp = glm::normalize(glm::cross(camRight, camFwd));
+                const f32 tanHalfFov = std::tan(fovYRad * 0.5f);
+                auto ndcY = [&](const glm::vec3& pW) -> f32 {
+                    const glm::vec3 d = pW - camPos;
+                    const f32 z = std::max(0.25f, glm::dot(d, camFwd));
+                    const f32 y = glm::dot(d, camUp);
+                    return y / (z * tanHalfFov);
+                };
+                const f32 yHead = ndcY(headW + glm::vec3(0.0f, 0.12f, 0.0f));
+                const f32 yFeet = ndcY(feetW);
+                const f32 cropHead = std::max(0.0f, yHead - 0.98f);
+                const f32 cropFeet = std::max(0.0f, -0.98f - yFeet);
+                const f32 cropMax = std::max(cropHead, cropFeet);
+                if (cropMax > 0.02f) {
+                    camCrop.record(cropMax, totalFrames, (cropFeet >= cropHead) ? "Feet_Cropped" : "Head_Cropped", stateName);
+                }
             }
         }
         prevCamPos = camPos;
@@ -592,16 +704,17 @@ public:
         checkWeaponWorld(rifleM,  rifleFm,  "MK18");
         checkWeaponWorld(pistolM, pistolFm, "2011");
 
-        // 3b. TemporalContinuityAuditor: track pelvis, wrist, and active weapon 1-frame discontinuities!
+        // 3b. TemporalContinuityAuditor: track ALL-FRAME pelvis, wrist, and active weapon 1-frame discontinuities (ZERO state exemptions!)
         if (rig.caps[CAP_PELVIS].valid) {
             const glm::vec3 pelW = 0.5f * (rig.caps[CAP_PELVIS].a + rig.caps[CAP_PELVIS].b);
-            if (!isSeatedOrAirborne && hasPrevPelvis) {
+            const bool isRagdollImpact = (stateName.find("RAGDOLL") != std::string::npos) && !prevIsKo;
+            if (hasPrevPelvis && !isRagdollImpact) {
                 const glm::vec3 dpVec = pelW - prevPelvisW;
-                if (std::abs(dpVec.y) > 0.16f) {
+                if (std::abs(dpVec.y) > 0.13f) {
                     pelvisSnap.record(std::abs(dpVec.y), totalFrames, "Pelvis_1Frame_YStep", stateName);
                 } else if (hasPrevPelvisDp) {
                     const f32 dVel = glm::length(dpVec - prevPelvisDp);
-                    if (dVel > 0.18f) {
+                    if (dVel > 0.14f) {
                         pelvisSnap.record(dVel, totalFrames, "Pelvis_1Frame_Step", stateName);
                     }
                 }
@@ -610,6 +723,7 @@ public:
             } else {
                 hasPrevPelvisDp = false;
             }
+            prevIsKo = (stateName.find("RAGDOLL") != std::string::npos);
             prevPelvisW = pelW;
             hasPrevPelvis = true;
 
@@ -715,12 +829,16 @@ public:
                     headVsWorld.maxPenMm, headVsWorld.framesOver5mm,
                     headVsWorld.worstPair.empty() ? "NONE" : headVsWorld.worstPair.c_str(),
                     headVsWorld.worstFrame, headVsWorld.worstState.c_str());
-        AETHER_INFO("CollisionDebug", "  Pelvis-Snap     : max=%.1fmm (>160mm=%u frames) | Wrist-Snap: max=%.1fmm (>180mm=%u f) | Weapon-Snap: max=%.1fmm (>140mm=%u f)",
+        AETHER_INFO("CollisionDebug", "  Pelvis-Snap     : max=%.1fmm (>130mm=%u frames) | Wrist-Snap: max=%.1fmm (>180mm=%u f) | Weapon-Snap: max=%.1fmm (>140mm=%u f)",
                     pelvisSnap.maxPenMm, pelvisSnap.framesOver5mm,
                     wristSnap.maxPenMm, wristSnap.framesOver5mm,
                     weaponSnap.maxPenMm, weaponSnap.framesOver5mm);
-        AETHER_INFO("CollisionDebug", "  Camera-Snap     : max=%.1fmm (>350mm/9deg=%u frames) | maxYawStep=%.2f deg @ f=%u",
-                    camSnap.maxPenMm, camSnap.framesOver5mm, maxCamYawStepDeg, worstCamYawFrame);
+        AETHER_INFO("CollisionDebug", "  Shoulder-Whip   : max=%.1fdeg/f (>38deg=%u frames) | Joint-Snap: max=%.1fdeg/f (>50deg=%u f)",
+                    shoulderWhip.maxPenMm, shoulderWhip.framesOver5mm,
+                    jointSnap.maxPenMm, jointSnap.framesOver5mm);
+        AETHER_INFO("CollisionDebug", "  Camera-Snap     : max=%.1fmm (>350mm/9deg=%u f) | maxYawStep=%.2f deg @ f=%u | Cam-Crop: max=%.2f NDC (%u f)",
+                    camSnap.maxPenMm, camSnap.framesOver5mm, maxCamYawStepDeg, worstCamYawFrame,
+                    camCrop.maxPenMm * 0.001f, camCrop.framesOver5mm);
         auto dumpBreakdown = [](const char* label, const CollisionViolationPeak& pk) {
             if (pk.perState.empty()) return;
             std::vector<std::tuple<f32, u32, std::string>> rows;
@@ -728,7 +846,7 @@ public:
             std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
             const std::size_t n = std::min<std::size_t>(rows.size(), 6u);
             for (std::size_t i = 0; i < n; ++i) {
-                AETHER_INFO("CollisionDebug", "    [%s #%zu] %-30s : max=%.1fmm (%u frames)",
+                AETHER_INFO("CollisionDebug", "    [%s #%zu] %-30s : max=%.1f (%u frames)",
                             label, i + 1, std::get<2>(rows[i]).c_str(), std::get<0>(rows[i]), std::get<1>(rows[i]));
             }
         };
@@ -741,7 +859,10 @@ public:
         dumpBreakdown("PelvSnap", pelvisSnap);
         dumpBreakdown("WrstSnap", wristSnap);
         dumpBreakdown("WeapSnap", weaponSnap);
+        dumpBreakdown("ShldWhip", shoulderWhip);
+        dumpBreakdown("JntSnap ", jointSnap);
         dumpBreakdown("CamSnap ", camSnap);
+        dumpBreakdown("CamCrop ", camCrop);
         AETHER_INFO("CollisionDebug", "=================================================================");
     }
 };

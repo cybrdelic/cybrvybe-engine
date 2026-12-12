@@ -22,7 +22,7 @@
   "startYawDeg": 90.0,
   "idleHoldSec": 0.15,
 
-  "camInitYawDeg": -136.0,
-  "camInitPitchRad": -0.10,
-  "camSpringArmDist": 2.75
+  "camInitYawDeg": -132.0,
+  "camInitPitchRad": -0.025,
+  "camSpringArmDist": 3.95
 }

@@ -255,13 +255,14 @@ public:
                 const glm::vec3 vel = (m_cagePosW[s][k] - m_cagePrevPosW[s][k]) * damp;
                 m_cagePrevPosW[s][k] = m_cagePosW[s][k];
                 const f32 uSeg = static_cast<f32>(k) / static_cast<f32>(HAIR_SEG_NODES - 1u);
-                const f32 styleK = glm::mix(28.0f, 9.0f, uSeg) * styleScale;
-                const glm::vec3 accel = gravityW * (0.42f + 0.58f * uSeg) + (worldRest[s][k] - m_cagePosW[s][k]) * styleK;
+                const f32 styleK = glm::mix(46.0f, 18.0f, uSeg) * styleScale;
+                const glm::vec3 accel = gravityW * (0.26f + 0.36f * uSeg) + (worldRest[s][k] - m_cagePosW[s][k]) * styleK;
                 m_cagePosW[s][k] += vel + accel * (dtClamped * dtClamped);
             }
         }
 
-        // XPBD distance + head/torso capsule collision solve (3 iterations; omits arm capsules to avoid armpit flare-outs)
+        // XPBD distance + head/torso capsule collision solve (prevents back strands from ever crossing into chest!)
+        const glm::vec3 hairBackAxisW = glm::normalize(glm::vec3(hairWorldM * glm::vec4(0.0f, 0.0f, -1.0f, 0.0f)));
         for (int iter = 0; iter < 3; ++iter) {
             for (u32 s = 0; s < HAIR_STRANDS; ++s) {
                 m_cagePosW[s][0] = worldRest[s][0];
@@ -280,25 +281,31 @@ public:
                     }
                     pushOutsideCap(rig.caps[CAP_HEAD], m_cagePosW[s][k], worldRest[s][k], 0.012f);
                     pushOutsideCap(rig.caps[CAP_CHEST], m_cagePosW[s][k], worldRest[s][k], 0.015f);
+                    if (m_cageRestLocal[s][k].z < 0.01f) {
+                        const f32 backBias = glm::dot(m_cagePosW[s][k] - worldRest[s][k], -hairBackAxisW);
+                        if (backBias > 0.01f) {
+                            m_cagePosW[s][k] += hairBackAxisW * backBias;
+                        }
+                    }
                 }
             }
         }
 
-        // Clamp world deviation & map back to hair-local space (keep back strands from pushing forward through chest/armpits!)
+        // Clamp world deviation & map back to hair-local space (strict posterior clamp eliminates chest hair blobs!)
         std::array<std::array<glm::vec3, HAIR_SEG_NODES>, HAIR_STRANDS> deltaLocal{};
         f32 maxDeltaLen = 0.0f;
         for (u32 s = 0; s < HAIR_STRANDS; ++s) {
             for (u32 k = 1; k < HAIR_SEG_NODES; ++k) {
                 const f32 uSeg = static_cast<f32>(k) / static_cast<f32>(HAIR_SEG_NODES - 1u);
-                const f32 maxDev = glm::mix(glm::mix(0.055f, 0.24f, uSeg), glm::mix(0.040f, 0.145f, uSeg), upness);
+                const f32 maxDev = glm::mix(glm::mix(0.038f, 0.135f, uSeg), glm::mix(0.030f, 0.095f, uSeg), upness);
                 const glm::vec3 dev = m_cagePosW[s][k] - worldRest[s][k];
                 const f32 devL = glm::length(dev);
                 if (devL > maxDev) {
                     m_cagePosW[s][k] = worldRest[s][k] + (dev / devL) * maxDev;
                 }
                 glm::vec3 posL = glm::vec3(invHairWorldM * glm::vec4(m_cagePosW[s][k], 1.0f));
-                if (m_cageRestLocal[s][k].z < -0.02f && posL.z > 0.02f) {
-                    posL.z = 0.02f;
+                if (m_cageRestLocal[s][k].z < 0.01f && posL.z > m_cageRestLocal[s][k].z + 0.015f) {
+                    posL.z = m_cageRestLocal[s][k].z + 0.015f;
                     m_cagePosW[s][k] = glm::vec3(hairWorldM * glm::vec4(posL, 1.0f));
                 }
                 deltaLocal[s][k] = posL - m_cageRestLocal[s][k];

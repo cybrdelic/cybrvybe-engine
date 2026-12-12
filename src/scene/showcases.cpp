@@ -1879,29 +1879,32 @@ void Scene::buildMotionSandbox() {
     placeNonCollidingBox("LedgeTopLedN",  emeraldGlowMat, {22.5f,  2.25f, 18.44f},{3.92f, 0.04f, 0.06f}, false);
     placeNonCollidingBox("LedgeTopLedS",  emeraldGlowMat, {22.5f,  2.25f, 22.36f},{3.92f, 0.04f, 0.06f}, false);
 
-    // Stage P3: Overhead Zipline Portals + Sloped Neon Cable (24.5, 4.16, 20.4) -> (33.5, 3.61, 20.4) + Articulated Trolley Handle!
-    placeBoxBottom("ZipWestPillarN", darkMat,      {24.4f, 2.25f, 18.55f}, {0.24f, 2.05f, 0.24f});
-    placeBoxBottom("ZipWestPillarS", darkMat,      {24.4f, 2.25f, 22.25f}, {0.24f, 2.05f, 0.24f});
-    placeNonCollidingBox("ZipWestBeam", metalTrimMat,  {24.4f, 4.18f, 20.4f}, {0.26f, 0.16f, 3.96f});
-    placeNonCollidingBox("ZipWestLed",  cyanBeaconMat, {24.4f, 4.15f, 20.4f}, {0.28f, 0.05f, 3.60f}, false);
+    // Stage P3: Overhead Zipline Portals + Sloped Neon Cable (24.75, 4.15, 20.4) -> (33.15, 3.637, 20.4) + Articulated Trolley Handle!
+    // Beams raised cleanly overhead (+0.45m clearance above trolley) with vertical mount struts so head/arms NEVER clip beams!
+    placeBoxBottom("ZipWestPillarN", darkMat,      {24.4f, 2.25f, 18.55f}, {0.24f, 2.50f, 0.24f});
+    placeBoxBottom("ZipWestPillarS", darkMat,      {24.4f, 2.25f, 22.25f}, {0.24f, 2.50f, 0.24f});
+    placeNonCollidingBox("ZipWestBeam", metalTrimMat,  {24.4f, 4.66f, 20.4f}, {0.26f, 0.16f, 3.96f});
+    placeNonCollidingBox("ZipWestLed",  cyanBeaconMat, {24.4f, 4.62f, 20.4f}, {0.28f, 0.05f, 3.60f}, false);
+    placeNonCollidingBox("ZipWestDrop", metalTrimMat,  {24.4f, 4.42f, 20.4f}, {0.06f, 0.48f, 0.06f}, false);
 
     // Rope Launch Deck (x in [32.5, 36.2], z in [18.4, 22.4], h = 1.65m — catches Zipline drop & launches Rope Swing!)
     placeBoxBottom("RopeLaunchBlock", darkMat,       {34.35f, 0.0f,   20.4f}, {3.70f, 1.65f, 4.00f});
     placeBoxBottom("RopeLaunchTop",   orangeMat,     {34.35f, 1.635f, 20.4f}, {3.68f, 0.015f,3.96f});
     placeNonCollidingBox("RopeLaunchLip",  orangeGlowMat, {36.18f, 1.63f, 20.4f}, {0.08f, 0.04f, 3.92f}, false);
-    placeBoxBottom("ZipEastPillarN", darkMat,      {33.6f, 1.65f, 18.55f}, {0.24f, 2.12f, 0.24f});
-    placeBoxBottom("ZipEastPillarS", darkMat,      {33.6f, 1.65f, 22.25f}, {0.24f, 2.12f, 0.24f});
-    placeNonCollidingBox("ZipEastBeam", metalTrimMat,  {33.6f, 3.65f, 20.4f}, {0.26f, 0.16f, 3.96f});
-    placeNonCollidingBox("ZipEastLed",  orangeGlowMat, {33.6f, 3.62f, 20.4f}, {0.28f, 0.05f, 3.60f}, false);
+    placeBoxBottom("ZipEastPillarN", darkMat,      {33.6f, 1.65f, 18.55f}, {0.24f, 2.60f, 0.24f});
+    placeBoxBottom("ZipEastPillarS", darkMat,      {33.6f, 1.65f, 22.25f}, {0.24f, 2.60f, 0.24f});
+    placeNonCollidingBox("ZipEastBeam", metalTrimMat,  {33.6f, 4.16f, 20.4f}, {0.26f, 0.16f, 3.96f});
+    placeNonCollidingBox("ZipEastLed",  orangeGlowMat, {33.6f, 4.12f, 20.4f}, {0.28f, 0.05f, 3.60f}, false);
+    placeNonCollidingBox("ZipEastDrop", metalTrimMat,  {33.6f, 3.90f, 20.4f}, {0.06f, 0.48f, 0.06f}, false);
 
-    // Sloped Zipline Cable from (24.5, 4.17, 20.4) to (33.5, 3.62, 20.4)
+    // Sloped Zipline Cable from (24.4, 4.22, 20.4) to (33.6, 3.66, 20.4)
     {
-        u32 cabMesh = addMesh(procedural::createBox({4.51f, 0.014f, 0.014f}));
+        u32 cabMesh = addMesh(procedural::createBox({4.61f, 0.014f, 0.014f}));
         m_meshes[cabMesh].name = "ZiplineCable";
         Entity e = m_registry.create();
         Transform tf{};
-        tf.position = {29.0f, 3.895f, 20.4f};
-        tf.rotation = glm::angleAxis(std::atan2(-0.55f, 9.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+        tf.position = {29.0f, 3.94f, 20.4f};
+        tf.rotation = glm::angleAxis(std::atan2(-0.56f, 9.2f), glm::vec3(0.0f, 0.0f, 1.0f));
         m_registry.emplace<Transform>(e, tf);
         m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
         m_registry.emplace<MeshRenderer>(e, MeshRenderer{cabMesh, cyanBeaconMat, true, false});
@@ -1928,7 +1931,7 @@ void Scene::buildMotionSandbox() {
         addPropBoxVis(m_actionZiplineProp, "ZipHandleBar",     orangeMat,     {0.0f, 0.000f,  0.0f},  {0.036f,0.036f,0.44f});
         addPropBoxVis(m_actionZiplineProp, "ZipCapL",          cyanBeaconMat, {0.0f, 0.000f, -0.225f},{0.042f,0.042f,0.025f}, false);
         addPropBoxVis(m_actionZiplineProp, "ZipCapR",          cyanBeaconMat, {0.0f, 0.000f, +0.225f},{0.042f,0.042f,0.025f}, false);
-        setDynamicPropTransform(m_actionZiplineProp, glm::translate(glm::mat4(1.0f), glm::vec3(24.5f, 4.10f, 20.4f)), true, false);
+        setDynamicPropTransform(m_actionZiplineProp, glm::translate(glm::mat4(1.0f), glm::vec3(24.75f, 4.15f, 20.4f)), true, false);
     }
 
     // Stage P4: High Pendulum Grapple Gantry (anchor at (39.0, 5.45, 20.4)) + Articulated 3.25m Braided Cyber Rope!
