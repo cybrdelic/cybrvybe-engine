@@ -2212,6 +2212,8 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     };
 
     SandboxParkourState sbState{};
+    glm::vec3 kinoCamPos(0.0f);
+    glm::vec3 kinoCamTgt(0.0f);
     if (camMotionMode == "photo-firebending-jungle" || camMotionMode == "photo-firebending-sponza") {
         simPhysics.raycast(scene, camera.position, glm::normalize(camera.orbitTarget - camera.position), 45.0f, true);
         simPhysics.raycast(scene, glm::vec3(-9.8f, 0.75f, -10.5f), glm::normalize(glm::vec3(-0.68f, 0.24f, -0.69f)), 45.0f, true);
@@ -2997,8 +2999,6 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                             // 2.15-3.95s: Sweeping 115-deg Low-Angle Hero Orbit around flank during Earth-gravity 360 Back-Flip!
                             // 3.95-5.70s: Asphalt-Skimming Low Crane (y=0.44m!) racing right across wet neon puddles on Parkour Roll!
                             // 5.70-10.0s: Intimate Low Front-3/4 Hero Tracking Push-In on Low Tactical Crouch-Walk Firing!
-                            static glm::vec3 sKinoPos(0.0f);
-                            static glm::vec3 sKinoTgt(0.0f);
                             auto sstep = [](f32 e0, f32 e1, f32 x) {
                                 f32 v = std::clamp((x - e0) / std::max(e1 - e0, 1e-4f), 0.0f, 1.0f);
                                 return v * v * (3.0f - 2.0f * v);
@@ -3056,13 +3056,13 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                                 desTgt = glm::vec3(cp.x + 0.35f, charFocusPos.y - 0.02f, cp.z);
                                 tgtFocal = 38.0f;
                             }
-                            if (f == 0) { sKinoPos = desPos; sKinoTgt = desTgt; }
+                            if (f == 0) { kinoCamPos = desPos; kinoCamTgt = desTgt; }
                             else {
-                                sKinoPos = glm::mix(sKinoPos, desPos, 0.14f);
-                                sKinoTgt = glm::mix(sKinoTgt, desTgt, 0.18f);
+                                kinoCamPos = glm::mix(kinoCamPos, desPos, 0.14f);
+                                kinoCamTgt = glm::mix(kinoCamTgt, desTgt, 0.18f);
                             }
-                            camera.position = sKinoPos;
-                            camera.orbitTarget = sKinoTgt;
+                            camera.position = kinoCamPos;
+                            camera.orbitTarget = kinoCamTgt;
                             const glm::vec3 fwdK = glm::normalize(camera.orbitTarget - camera.position);
                             camera.yawDeg = glm::degrees(std::atan2(fwdK.z, fwdK.x));
                             camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwdK.y, -0.99f, 0.99f)));

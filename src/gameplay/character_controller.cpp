@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <fstream>
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 
@@ -16,205 +14,6 @@ f32 wrapAnglePi(f32 a) {
     while (a < -glm::pi<f32>()) a += glm::two_pi<f32>();
     return a;
 }
-
-struct ProgrammaticSnapEvent {
-    u32 frame = 0;
-    const char* channel = "";
-    std::string detail;
-    std::string state;
-    f32 value = 0.0f;
-};
-
-struct ProgrammaticSnapProfiler {
-    u32 frame = 0;
-    bool hasPrevPos = false, hasPrevDp = false;
-    glm::vec3 prevPos{0.0f}, prevDp{0.0f};
-    bool hasPrevYaw = false, hasPrevDyaw = false;
-    f32 prevYaw = 0.0f, prevDyaw = 0.0f;
-
-    bool hasPrevCap[CAP_COUNT]{};
-    bool hasPrevCapDp[CAP_COUNT]{};
-    glm::vec3 prevCapMid[CAP_COUNT]{};
-    glm::vec3 prevCapDp[CAP_COUNT]{};
-    glm::vec3 prevCapDir[CAP_COUNT]{};
-    f32 prevCapAng[CAP_COUNT]{};
-
-    bool hasPrevRifle = false, hasPrevRifleDp = false;
-    glm::vec3 prevRiflePos{0.0f}, prevRifleDp{0.0f};
-    glm::quat prevRifleQ{1.0f, 0.0f, 0.0f, 0.0f};
-
-    bool hasPrevPistol = false, hasPrevPistolDp = false;
-    glm::vec3 prevPistolPos{0.0f}, prevPistolDp{0.0f};
-    glm::quat prevPistolQ{1.0f, 0.0f, 0.0f, 0.0f};
-
-    bool hasPrevCam = false, hasPrevCamDp = false;
-    glm::vec3 prevCamPos{0.0f}, prevCamDp{0.0f}, prevCamDir{0.0f, 0.0f, 1.0f};
-
-    u32 camOcclFrames = 0;
-    u32 rootYawSnaps = 0;
-    u32 rootPosJerks = 0;
-    u32 bonePosJerks = 0;
-    u32 boneRotSnaps = 0;
-    u32 propSnaps = 0;
-    u32 camJerks = 0;
-
-    std::vector<ProgrammaticSnapEvent> events;
-
-    void reset() {
-        *this = ProgrammaticSnapProfiler{};
-    }
-
-    void recordBody(const glm::vec3& pos, f32 yawRad, const CharacterCapsuleRig& rig,
-                    const glm::mat4* rifleM, const glm::mat4* pistolM,
-                    const std::string& state, bool isKo) {
-        ++frame;
-        if (isKo) {
-            hasPrevPos = hasPrevDp = hasPrevYaw = hasPrevDyaw = false;
-            hasPrevRifle = hasPrevRifleDp = hasPrevPistol = hasPrevPistolDp = false;
-            for (u32 i = 0; i < CAP_COUNT; ++i) { hasPrevCap[i] = hasPrevCapDp[i] = false; }
-            return;
-        }
-        // 1. Root pos jerk (mm)
-        if (hasPrevPos) {
-            const glm::vec3 dp = pos - prevPos;
-            if (hasPrevDp) {
-                const f32 jerkMm = glm::length(dp - prevDp) * 1000.0f;
-                if (jerkMm > 70.0f) {
-                    ++rootPosJerks;
-                    events.push_back({frame, "ROOT_POS_JERK_MM", "charRoot", state, jerkMm});
-                }
-            }
-            prevDp = dp; hasPrevDp = true;
-        }
-        prevPos = pos; hasPrevPos = true;
-
-        // 2. Root yaw snap (deg/f)
-        if (hasPrevYaw) {
-            const f32 dyDeg = std::abs(glm::degrees(wrapAnglePi(yawRad - prevYaw)));
-            if (dyDeg > 14.0f) {
-                ++rootYawSnaps;
-                events.push_back({frame, "ROOT_YAW_DEG", "charYawRad", state, dyDeg});
-            }
-            prevDyaw = dyDeg; hasPrevDyaw = true;
-        }
-        prevYaw = yawRad; hasPrevYaw = true;
-
-        // 3. World-space capsule midpoint jerk (mm) + capsule axis rotation snap (deg/f)
-        f32 worstBoneJerk = 0.0f; const char* worstBoneJerkName = "";
-        f32 worstBoneRot  = 0.0f; const char* worstBoneRotName  = "";
-        for (u32 i = 0; i < CAP_COUNT; ++i) {
-            const auto& c = rig.caps[i];
-            if (!c.valid) { hasPrevCap[i] = hasPrevCapDp[i] = false; continue; }
-            const glm::vec3 mid = 0.5f * (c.a + c.b);
-            const glm::vec3 dv = c.b - c.a;
-            const f32 dLen = glm::length(dv);
-            const glm::vec3 dir = (dLen > 1e-4f) ? (dv / dLen) : glm::vec3(0.0f, 1.0f, 0.0f);
-            if (hasPrevCap[i]) {
-                const glm::vec3 dp = mid - prevCapMid[i];
-                if (hasPrevCapDp[i]) {
-                    const f32 jMm = glm::length(dp - prevCapDp[i]) * 1000.0f;
-                    if (jMm > worstBoneJerk) { worstBoneJerk = jMm; worstBoneJerkName = c.name; }
-                }
-                prevCapDp[i] = dp; hasPrevCapDp[i] = true;
-                const f32 angDeg = glm::degrees(std::acos(std::clamp(glm::dot(prevCapDir[i], dir), -1.0f, 1.0f)));
-                if (angDeg > worstBoneRot) { worstBoneRot = angDeg; worstBoneRotName = c.name; }
-            }
-            prevCapMid[i] = mid;
-            prevCapDir[i] = dir;
-            hasPrevCap[i] = true;
-        }
-        if (worstBoneJerk > 110.0f) {
-            ++bonePosJerks;
-            events.push_back({frame, "BONE_POS_JERK_MM", worstBoneJerkName, state, worstBoneJerk});
-        }
-        if (worstBoneRot > 28.0f) {
-            ++boneRotSnaps;
-            events.push_back({frame, "BONE_ROT_SNAP_DEG", worstBoneRotName, state, worstBoneRot});
-        }
-
-        // 4. Prop pos jerk & rotation snap
-        auto checkProp = [&](const glm::mat4* m, const char* tag, bool& hp, bool& hdp, glm::vec3& pp, glm::vec3& pdp, glm::quat& pq) {
-            if (!m) { hp = hdp = false; return; }
-            const glm::vec3 p = glm::vec3((*m)[3]);
-            const glm::quat q = glm::normalize(glm::quat_cast(glm::mat3(*m)));
-            if (hp) {
-                const glm::vec3 dp = p - pp;
-                if (hdp) {
-                    const f32 jMm = glm::length(dp - pdp) * 1000.0f;
-                    if (jMm > 95.0f) {
-                        ++propSnaps;
-                        events.push_back({frame, "PROP_POS_JERK_MM", tag, state, jMm});
-                    }
-                }
-                const f32 rDeg = glm::degrees(2.0f * std::acos(std::clamp(std::abs(glm::dot(pq, q)), 0.0f, 1.0f)));
-                if (rDeg > 25.0f) {
-                    ++propSnaps;
-                    events.push_back({frame, "PROP_ROT_SNAP_DEG", tag, state, rDeg});
-                }
-                pdp = dp; hdp = true;
-            }
-            pp = p; pq = q; hp = true;
-        };
-        checkProp(rifleM,  "MK18", hasPrevRifle,  hasPrevRifleDp,  prevRiflePos,  prevRifleDp,  prevRifleQ);
-        checkProp(pistolM, "2011", hasPrevPistol, hasPrevPistolDp, prevPistolPos, prevPistolDp, prevPistolQ);
-    }
-
-    void recordCamera(const Scene& scene, const PhysicsWorld& physics, const glm::vec3& headAnchor,
-                      const glm::vec3& camPos, const glm::vec3& camTarget, const std::string& state) {
-        const glm::vec3 toCam = camPos - headAnchor;
-        const f32 dist = glm::length(toCam);
-        if (dist > 0.25f) {
-            const PhysicsRayHit h = physics.raycast(scene, headAnchor, toCam / dist, dist - 0.08f, true);
-            if (h.hit && h.distance < dist - 0.12f) {
-                ++camOcclFrames;
-                events.push_back({frame, "CAM_OCCLUDED_M", "WallBetweenCharAndCam", state, dist - h.distance});
-            }
-        }
-        const glm::vec3 dir = glm::normalize(camTarget - camPos);
-        if (hasPrevCam) {
-            const glm::vec3 dp = camPos - prevCamPos;
-            if (hasPrevCamDp) {
-                const f32 jMm = glm::length(dp - prevCamDp) * 1000.0f;
-                if (jMm > 90.0f) {
-                    ++camJerks;
-                    events.push_back({frame, "CAM_POS_JERK_MM", "CamPos", state, jMm});
-                }
-            }
-            const f32 aDeg = glm::degrees(std::acos(std::clamp(glm::dot(prevCamDir, dir), -1.0f, 1.0f)));
-            if (aDeg > 3.5f) {
-                ++camJerks;
-                events.push_back({frame, "CAM_LOOK_SNAP_DEG", "CamLook", state, aDeg});
-            }
-            prevCamDp = dp; hasPrevCamDp = true;
-        }
-        prevCamPos = camPos; prevCamDir = dir; hasPrevCam = true;
-    }
-
-    void dumpIfDone() const {
-        if (frame != 3560) return;
-        std::ofstream ofs("C:/Users/alexf/.gemini/antigravity-cli/brain/94c86659-4c70-4d5c-a24a-2e511beca255/scratch/snap_profiler_report.txt");
-        char buf[512];
-        std::snprintf(buf, sizeof(buf),
-            "=== PROGRAMMATIC 6-CHANNEL SNAP PROFILER (3560 frames) ===\n"
-            "  CAM_OCCLUDED   : %u frames (camera behind/inside wall/pillar!)\n"
-            "  CAM_JERK/SNAP  : %u frames\n"
-            "  ROOT_YAW_SNAP  : %u frames (>14 deg/f)\n"
-            "  ROOT_POS_JERK  : %u frames (>70 mm/f2)\n"
-            "  BONE_POS_JERK  : %u frames (>110 mm/f2 world)\n"
-            "  BONE_ROT_SNAP  : %u frames (>28 deg/f world)\n"
-            "  PROP_SNAP      : %u frames (>95mm jerk or >25 deg/f rot)\n",
-            camOcclFrames, camJerks, rootYawSnaps, rootPosJerks, bonePosJerks, boneRotSnaps, propSnaps);
-        AETHER_INFO("SnapProfiler", "\n%s", buf);
-        if (ofs) {
-            ofs << buf << "\n--- ALL EVENTS (chronological) ---\n";
-            for (const auto& e : events) {
-                ofs << "f=" << e.frame << " [" << e.channel << "] val=" << e.value
-                    << " (" << e.detail << ") @ " << e.state << "\n";
-            }
-        }
-    }
-};
-ProgrammaticSnapProfiler g_snapProf;
 
 struct SnapContinuityState {
     bool hasJointPrev2[128]{};
@@ -319,7 +118,6 @@ void PlayableCharacterController::reset() {
     m_hasHolsterStartPistol = false;
     m_hasPrevFingers = false;
     m_colDebug.reset();
-    g_snapProf.reset();
     g_snapState.reset();
     m_hipsJoint = m_spine2Joint = m_neckJoint = m_headJoint = m_lClavJoint = m_rClavJoint = -1;
     m_lUpLegJoint = m_lLegJoint = m_lFootJoint = m_lToeJoint = m_rUpLegJoint = m_rLegJoint = m_rFootJoint = m_rToeJoint = -1;
@@ -421,7 +219,6 @@ void PlayableCharacterController::attachToSkeleton(Scene& scene, u32 skelId, glm
     m_hasHolsterStartPistol = false;
     m_hasPrevFingers = false;
     m_colDebug.reset();
-    g_snapProf.reset();
     g_snapState.reset();
     m_hipsJoint = m_spine2Joint = m_neckJoint = m_headJoint = m_lClavJoint = m_rClavJoint = -1;
     m_lUpLegJoint = m_lLegJoint = m_lFootJoint = m_lToeJoint = m_rUpLegJoint = m_rLegJoint = m_rFootJoint = m_rToeJoint = -1;
@@ -571,7 +368,6 @@ bool PlayableCharacterController::startHeadlessPhysics(Scene& scene, glm::vec3 s
     m_hasHolsterStartPistol = false;
     m_hasPrevFingers = false;
     m_colDebug.reset();
-    g_snapProf.reset();
     g_snapState.reset();
     m_hipsJoint = m_spine2Joint = m_neckJoint = m_headJoint = m_lClavJoint = m_rClavJoint = -1;
     m_lUpLegJoint = m_lLegJoint = m_lFootJoint = m_lToeJoint = m_rUpLegJoint = m_rLegJoint = m_rFootJoint = m_rToeJoint = -1;
@@ -3536,11 +3332,6 @@ void PlayableCharacterController::updateActionProps(Scene& scene, const PhysicsW
             hasAuditRifle  ? &auditRifleM  : nullptr, &m_rifleMetrics,  auditRifleHasMag, auditRifleMask,
             hasAuditPistol ? &auditPistolM : nullptr, &m_pistolMetrics, auditPistolMask,
             isSeatedOrAir);
-        g_snapProf.recordBody(position, charYawRad, m_colDebug.rig,
-            hasAuditRifle  ? &auditRifleM  : nullptr,
-            hasAuditPistol ? &auditPistolM : nullptr,
-            stateLabel(), tel.isKo);
-        g_snapProf.dumpIfDone();
     } else if (headlessPhysics) {
         // Headless-physics fast quantitative audit directly from cybr::motion 19-body world pose!
         const auto& bpSnap = m_ragdoll->session().latestBodyPose();
@@ -4062,7 +3853,6 @@ void PlayableCharacterController::updateCameraRig(Scene& scene, const PhysicsWor
     const f32 fovYRad = 2.0f * std::atan(camera.sensorHeightMm / (2.0f * std::max(10.0f, camera.focalLengthMm)));
     const bool isCloseOrVeh = isInspectCam || isVehicleCam || firstPerson;
     m_colDebug.recordCameraStep(camera.position, camera.orbitTarget, camYawRad, fovYRad, headWorldPos, position, isCloseOrVeh, stateLabel());
-    g_snapProf.recordCamera(scene, physics, m_camAnchorSmooth, camera.position, camera.orbitTarget, stateLabel());
 }
 
 const char* PlayableCharacterController::stateLabel() const {

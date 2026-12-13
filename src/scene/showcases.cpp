@@ -2242,18 +2242,6 @@ void Scene::buildMotionSandbox() {
     // 7. ZONE 4 (SOUTH): CYBR ACTION MEGA-ARENA — Tactical Firing Bay + Lancia Stratos + Wall Mantle & Neon Ladder Tower + Lotus Seven Hood Vault + Live Moving 1969 Dodge Charger Boulevard!
     // (100% clear of the 120m East Parkour Lane z in [-2.5, +2.5] AND North Circle-Run Plaza (1.5, 0, -6.2)!)
     namespace fs = std::filesystem;
-    auto resolveActionFirearm = [](const std::string& relAsset, const std::string& relCybrGeo) -> fs::path {
-        std::vector<fs::path> cands = {
-            fs::path("assets/firearms") / relAsset,
-            fs::path(AETHER_SHADER_DIR).parent_path() / "assets/firearms" / relAsset,
-            fs::path(AETHER_SHADER_DIR).parent_path().parent_path() / "cybr-geo/demo_outputs" / relCybrGeo,
-            fs::path("C:/Users/alexf/.gemini/antigravity/scratch/cybr-geo/demo_outputs") / relCybrGeo
-        };
-        for (const auto& c : cands) {
-            if (fs::exists(c)) return c;
-        }
-        return {};
-    };
     auto resolveActionVehicle = [](const std::string& localAsset, const std::string& workshopRel, const std::string& fallbackAbs = "") -> fs::path {
         std::vector<fs::path> cands = {
             fs::path("assets/vehicles") / localAsset,
@@ -2378,74 +2366,8 @@ void Scene::buildMotionSandbox() {
         }
     }
 
-    // Attachable High-Poly CYBR-MK18 Carbine + Separate Detachable 3D FDE PMAG for live Tactical Magazine Reload!
-    // (MK18 local geometry: pistol_grip=(+0.022,-0.072,0), angled_foregrip=(+0.276,-0.042,0), PMAG center x in [0.10, 0.21] & y < -0.05, muzzle=(+0.501,0,0))
-    {
-        const glm::mat4 hideM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f));
-        captureDynamicGltfProp(
-            resolveActionFirearm("cybr_mk18_game_lod0.glb", "cybr_mk18_carbine/cybr_mk18_game_lod0.glb"),
-            m_actionRifleProp, hideM, false);
-        std::vector<DynamicPropGroup::Entry> mainEntries;
-        m_actionRifleMagProp.entries.clear();
-        for (const auto& entry : m_actionRifleProp.entries) {
-            bool isMag = false;
-            if (m_registry.has<MeshRenderer>(entry.entity)) {
-                u32 mid = m_registry.get<MeshRenderer>(entry.entity).meshId;
-                if (mid < m_meshes.size() && !m_meshes[mid].vertices.empty()) {
-                    glm::vec3 bmin( 1e9f), bmax(-1e9f);
-                    for (const auto& v : m_meshes[mid].vertices) {
-                        glm::vec3 p = glm::vec3(entry.localMatrix * glm::vec4(v.position, 1.0f));
-                        bmin = glm::min(bmin, p);
-                        bmax = glm::max(bmax, p);
-                    }
-                    glm::vec3 ctr = 0.5f * (bmin + bmax);
-                    if (ctr.x >= 0.095f && ctr.x <= 0.215f && ctr.y <= -0.048f) {
-                        isMag = true;
-                    }
-                }
-            }
-            if (isMag) m_actionRifleMagProp.entries.push_back(entry);
-            else       mainEntries.push_back(entry);
-        }
-        m_actionRifleProp.entries = std::move(mainEntries);
-        AETHER_INFO("Scene", "Articulated CYBR-MK18 Carbine: main=%zu pmag=%zu meshes",
-                    m_actionRifleProp.entries.size(), m_actionRifleMagProp.entries.size());
-        setDynamicPropTransform(m_actionRifleProp,    hideM, false, false);
-        setDynamicPropTransform(m_actionRifleMagProp, hideM, false, false);
-
-        // Attachable High-Poly CYBR-2011 Competition Pistol (loot pickup -> 360-deg inspect -> 2-hand ADS fire -> hip holster!)
-        captureDynamicGltfProp(
-            resolveActionFirearm("cybr_2011_game_lod0.glb", "cybr_2011_pistol/cybr_2011_game_lod0.glb"),
-            m_actionPistolProp, hideM, false);
-    }
-
-    // Procedural Emissive Muzzle Flash Starburst + High-Speed Glowing Orange Tracer Bolt (visible only on live shots!)
-    u32 muzzleCoreMat = addMaterial(materials::makeEmissive("MuzzleFlashCore", {1.00f, 0.86f, 0.42f}, 95000.0f));
-    u32 muzzleWingMat = addMaterial(materials::makeEmissive("MuzzleFlashWing", {1.00f, 0.48f, 0.08f}, 62000.0f));
-    {
-        auto addPropBox = [&](DynamicPropGroup& grp, const char* nm, u32 matId, glm::vec3 pos, glm::vec3 rotDeg, glm::vec3 size) {
-            u32 mid = addMesh(procedural::createBox(size * 0.5f));
-            m_meshes[mid].name = nm;
-            Entity e = m_registry.create();
-            Transform tf{};
-            tf.position = pos;
-            tf.rotation = glm::quat(glm::radians(rotDeg));
-            m_registry.emplace<Transform>(e, tf);
-            m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
-            m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, false, false});
-            RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
-            m_registry.emplace<RigidBody>(e, rb);
-            grp.entries.push_back({e, tf.matrix()});
-        };
-        addPropBox(m_muzzleFlashProp, "MuzzleCore",  muzzleCoreMat, {0.045f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.095f, 0.028f, 0.028f});
-        addPropBox(m_muzzleFlashProp, "MuzzleFinA",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, { 45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
-        addPropBox(m_muzzleFlashProp, "MuzzleFinB",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, {-45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
-        addPropBox(m_muzzleFlashProp, "MuzzleSpike", muzzleWingMat, {0.105f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.165f, 0.016f, 0.016f});
-        setDynamicPropTransform(m_muzzleFlashProp, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f)), false, false);
-
-        addPropBox(m_tracerBoltProp, "TracerBolt", muzzleCoreMat, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.65f, 0.018f, 0.018f});
-        setDynamicPropTransform(m_tracerBoltProp, glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f)), false, false);
-    }
+    // Attachable CYBR-MK18 Carbine (+ detachable PMAG), CYBR-2011 Pistol, Muzzle Flash & Tracer Bolt
+    ensureActionWeaponProps();
 
     // 7B. South Action Boulevard & Climbing Tower Complex (z = +13.4m, x in [-8.0, 62.0] — completely clear of z = +9.2m trusses!)
     placeBoxBottom("SouthBlvdLane", trackCyanMat,  {27.0f, 0.0f, 13.4f}, {70.0f, 0.005f, 5.2f});
@@ -2738,9 +2660,11 @@ void Scene::buildMotionSandbox() {
     addPointLight({ 30.5f, 5.4f, 20.4f}, {1.00f, 0.88f, 0.74f}, 28000.0f, 0.30f, 24.0f); // Overhead Zipline Runway key
     addPointLight({ 39.5f, 6.2f, 20.4f}, {0.86f, 0.94f, 1.00f}, 30000.0f, 0.32f, 26.0f); // High Pendulum Rope Swing & Landing Pad key
 
-    // Pre-allocated real-time dynamic light slots for MK18 muzzle flash & 1969 Dodge Charger twin headlights + taillights
-    m_muzzleLightIdx = static_cast<i32>(m_dynamicLights.size());
-    addPointLight({0.0f, -10.0f, 0.0f}, {1.00f, 0.62f, 0.16f}, 0.0f, 0.08f, 14.0f);
+    // Pre-allocated real-time dynamic light slots for 1969 Dodge Charger twin headlights + taillights (muzzle slot allocated in ensureActionWeaponProps)
+    if (m_muzzleLightIdx < 0) {
+        m_muzzleLightIdx = static_cast<i32>(m_dynamicLights.size());
+        addPointLight({0.0f, -10.0f, 0.0f}, {1.00f, 0.62f, 0.16f}, 0.0f, 0.08f, 14.0f);
+    }
 
     m_carHeadlightLIdx = static_cast<i32>(m_dynamicLights.size());
     addSpotLight({52.0f, 0.68f, 14.72f}, {-0.99f, -0.08f, 0.0f}, {1.00f, 0.95f, 0.86f}, 68000.0f, 16.0f, 34.0f, 0.07f, 28.0f);

@@ -1119,7 +1119,7 @@ void StudioUI::draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
         const char* viewStr = controller.character.firstPerson ? "1st-Person" : "3rd-Person";
         if (controller.character.isRagdollRunning()) {
             const auto tel = controller.character.ragdollTelemetry();
-            ImGui::Text("[%s | %s%s | Mus %.0f%% | GRF %.0fN]  WASD Move | Shift Sprint | Space Jump | Ctrl/C Slide | Q Strafe | Z Zero-Root | J Shove | K KO | V View | Tab Exit",
+            ImGui::Text("[%s | %s%s | Mus %.0f%% | GRF %.0fN]  WASD Move | Shift Sprint | Space Jump | Ctrl/C Slide | N Strafe | U Zero-Root | H Parkour | J Shove | K KO | V View | Tab Exit",
                 controller.character.stateLabel(), viewStr,
                 controller.character.strafeLock ? " Strafe" : "",
                 tel.muscleTorqueShare * 100.0f, tel.totalGrfN);
