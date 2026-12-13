@@ -469,10 +469,17 @@ bool DlssContext::evaluateRR(VkCommandBuffer cmd, const DlssRRInputs& in) {
     if (in.specHitDist) {
         resSpecHit = makeNgxImageRes(*in.specHitDist, false);
     }
+    NVSDK_NGX_Resource_VK resSpecMV{};
+    if (in.specMotionVectors) {
+        resSpecMV = makeNgxImageRes(*in.specMotionVectors, false);
+    }
 
-    // GLM is column-major (col-vector); pass row-vector/row-major matrices for NGX Vulkan RR
+    // GLM column-major col-vector memory layout matches NGX row-major row-vector layout;
+    // unflip Vulkan's negative Y projection scale (m_proj[1][1] < 0) so NGX clip-space (+Y up) matches world/view (+Y up).
     glm::mat4 w2v = in.worldToView;
     glm::mat4 v2c = in.viewToClip;
+    v2c[1][1] = std::abs(v2c[1][1]);
+    v2c[2][1] = -v2c[2][1];
 
     NVSDK_NGX_VK_DLSSD_Eval_Params ep{};
     ep.pInColor = &resColor;
@@ -485,6 +492,9 @@ bool DlssContext::evaluateRR(VkCommandBuffer cmd, const DlssRRInputs& in) {
     ep.pInRoughness = &resNormals; // Packed in normals.w (NVSDK_NGX_DLSS_Roughness_Mode_Packed)
     if (in.specHitDist) {
         ep.pInSpecularHitDistance = &resSpecHit;
+    }
+    if (in.specMotionVectors) {
+        ep.pInMotionVectorsReflections = &resSpecMV;
     }
     ep.pInWorldToViewMatrix = glm::value_ptr(w2v);
     ep.pInViewToClipMatrix = glm::value_ptr(v2c);
@@ -604,8 +614,8 @@ bool DlssContext::evaluateFG(VkCommandBuffer cmd, const DlssFGInputs& in) {
     opt.jitterOffset[1] = in.jitterOffsetY * 2.0f * invRH;
     opt.mvecScale[0] = invRW;
     opt.mvecScale[1] = invRH;
-    opt.cameraPinholeOffset[0] = 0.0f;
-    opt.cameraPinholeOffset[1] = 0.0f;
+    opt.cameraPinholeOffset[0] = in.pinholeOffsetX;
+    opt.cameraPinholeOffset[1] = in.pinholeOffsetY;
     opt.cameraPos[0] = in.camPos.x; opt.cameraPos[1] = in.camPos.y; opt.cameraPos[2] = in.camPos.z;
     opt.cameraUp[0]  = in.camUp.x;  opt.cameraUp[1]  = in.camUp.y;  opt.cameraUp[2]  = in.camUp.z;
     opt.cameraRight[0] = in.camRight.x; opt.cameraRight[1] = in.camRight.y; opt.cameraRight[2] = in.camRight.z;

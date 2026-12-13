@@ -143,20 +143,21 @@ struct alignas(16) GIReservoirGPU {
 };
 static_assert(sizeof(GIReservoirGPU) == 64, "GIReservoirGPU must be 64 bytes");
 
-// 48 bytes — World-Space Hash-Grid Radiance Cache Cell (NRC / RTXGI-style) with collision key tag
+// 64 bytes — Multi-Cascade World-Space L1-SH Hash-Grid Radiance Cache Cell (GPU L2 sector aligned)
 struct alignas(16) RadianceCacheCellGPU {
     u32 accumR = 0;
     u32 accumG = 0;
     u32 accumB = 0;
     u32 sampleCount = 0;
-    glm::vec4 resolvedRad{0.0f}; // rgb = EMA radiance, w = confidence
+    i32 accumShX = 0;
+    i32 accumShY = 0;
+    i32 accumShZ = 0;
     u32 keyTag = 0;
-    u32 pad0 = 0;
-    u32 pad1 = 0;
-    u32 pad2 = 0;
+    glm::vec4 resolvedRad{0.0f};   // rgb = EMA diffuse irradiance E_0/(pi*Lmax), w = confidence M/M_MAX
+    glm::vec4 resolvedShDir{0.0f}; // xyz = normalized L1 SH directional flux ratio G_1/E_0, w = pad
 };
-static_assert(sizeof(RadianceCacheCellGPU) == 48, "RadianceCacheCellGPU must be 48 bytes");
-constexpr u32 RADIANCE_CACHE_SIZE = 262144u; // 8 MB hash table
+static_assert(sizeof(RadianceCacheCellGPU) == 64, "RadianceCacheCellGPU must be 64 bytes");
+constexpr u32 RADIANCE_CACHE_SIZE = 262144u; // 16 MB 4-cascade L1-SH spatial hash table
 
 // 16 bytes — GPU Auto-Exposure Metering State
 struct alignas(16) ExposureStateGPU {
@@ -251,6 +252,35 @@ struct alignas(16) ParticleEmitterGPU {
 };
 static_assert(sizeof(ParticleEmitterGPU) == 64, "ParticleEmitterGPU must be 64 bytes");
 
+constexpr u32 MAX_WATER_IMPULSES = 128u;
+
+struct alignas(16) WaterImpulseGPU {
+    glm::vec4 posRadStrength{0.0f}; // x = worldX, y = worldZ, z = radiusM, w = signedStrength
+};
+static_assert(sizeof(WaterImpulseGPU) == 16, "WaterImpulseGPU must be 16 bytes");
+
+struct alignas(16) FxSimStateGPU {
+    glm::vec4 arenaBoxMinActive{0.0f};                       // xyz = Grid 1 world boxMin, w = >0.5 when Grid 1 active
+    glm::vec4 arenaBoxSizeVoxel{12.8f, 7.68f, 12.8f, 0.08f}; // xyz = Grid 1 world size, w = voxelSizeM
+    glm::ivec4 arenaScrollCount{0};                          // xyz = integer voxel scroll delta, w = waterImpulseCount
+    glm::vec4 waterSimParams{25.6f, 4.4f, 0.016f, 0.0f};     // x = coarseSpanM (25.6m), y = fineSpanM (4.4m), z = dt, w = simTime
+    glm::vec4 waterWorldOrigin{0.0f};                        // xy = coarse/state boxMinXZ, zw = fine boxMinXZ
+    glm::ivec4 waterScrollDelta{0};                          // xy = coarse/state integer texel scroll, zw = fine integer scroll
+    WaterImpulseGPU waterImpulses[MAX_WATER_IMPULSES]{};
+};
+static_assert(sizeof(FxSimStateGPU) == 96 + MAX_WATER_IMPULSES * 16, "FxSimStateGPU layout mismatch");
+
+constexpr u32 PYRO_CDF_MAX_CELLS = 2048u;
+struct alignas(16) PyroEmissiveCellGPU {
+    glm::vec4 posRad{0.0f};   // xyz = cell world center, w = halfExtentM (sign encodes hearth vs arena)
+    glm::vec4 powerCdf{0.0f}; // xyz = cell radiant intensity (cd), w = normalized prefix-sum CDF [0..1]
+};
+struct alignas(16) PyroEmissiveCdfBufferGPU {
+    glm::uvec4 header{0u};    // x = activeCellCount, y = pad, z = floatBitsToUint(totalPower), w = pad
+    PyroEmissiveCellGPU cells[PYRO_CDF_MAX_CELLS]{};
+};
+static_assert(sizeof(PyroEmissiveCdfBufferGPU) == 16 + PYRO_CDF_MAX_CELLS * 32, "PyroEmissiveCdfBufferGPU layout mismatch");
+
 enum RenderFlags : u32 {
     RF_DENOISER             = 1u << 0,
     RF_DOF                  = 1u << 1,
@@ -276,7 +306,9 @@ enum RenderFlags : u32 {
     RF_CACHE_WARMING        = 1u << 21,
     RF_CACHE_COLD           = 1u << 22,
     RF_POST_FX_HDR          = 1u << 23,
-    RF_POST_DOF_HDR         = 1u << 24
+    RF_POST_DOF_HDR         = 1u << 24,
+    RF_PYRO_VOL_ACTIVE      = 1u << 25,
+    RF_DYNAMIC_LIGHTING     = 1u << 26
 };
 
 } // namespace aether

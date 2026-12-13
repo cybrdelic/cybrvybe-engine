@@ -5,6 +5,13 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_nonuniform_qualifier : require
+#ifdef AETHER_USE_NV_SER
+#extension GL_NV_shader_invocation_reorder : enable
+#define AETHER_SER_REORDER(hint, bits) reorderThreadNV((hint), (bits))
+#else
+#define AETHER_SER_REORDER(hint, bits)
+#endif
 
 #define AETHER_THREAD_ID ivec2(gl_LaunchIDEXT.xy)
 #include "pathtrace_spec_body.glsl"
+

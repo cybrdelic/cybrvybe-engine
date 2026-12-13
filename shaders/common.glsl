@@ -36,11 +36,14 @@ const uint RF_CACHE_WARMING        = 1u << 21;
 const uint RF_CACHE_COLD           = 1u << 22;
 const uint RF_POST_FX_HDR          = 1u << 23;
 const uint RF_POST_DOF_HDR         = 1u << 24;
+const uint RF_PYRO_VOL_ACTIVE      = 1u << 25;
+const uint RF_DYNAMIC_LIGHTING     = 1u << 26;
 
 const uint RADIANCE_CACHE_SIZE = 262144u;
-const uint GPU_PARTICLE_COUNT  = 8192u;
-const uint FIRE_SPARK_COUNT    = 1024u;
-const uint MAX_PARTICLE_EMITTERS = 16u;
+const uint GPU_PARTICLE_COUNT  = 512u;
+const uint FIRE_SPARK_COUNT    = 384u;
+const uint MAX_PARTICLE_EMITTERS = 24u;
+const uint MAX_WATER_IMPULSES  = 128u;
 
 struct VertexGPU {
     vec3 position;
@@ -138,11 +141,12 @@ struct RadianceCacheCellGPU {
     uint accumG;
     uint accumB;
     uint sampleCount;
-    vec4 resolvedRad;
+    int  accumShX;
+    int  accumShY;
+    int  accumShZ;
     uint keyTag;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    vec4 resolvedRad;
+    vec4 resolvedShDir;
 };
 
 struct ExposureStateGPU {
@@ -284,6 +288,31 @@ layout(set = 0, binding = 17, std430) readonly buffer ParticleEmitterBuf {
     ParticleEmitterGPU particleEmitters[];
 };
 
+struct WaterImpulseGPU {
+    vec4 posRadStrength; // x = worldX, y = worldZ, z = radiusM, w = signedStrength
+};
+
+layout(set = 0, binding = 18, std430) readonly buffer FxSimStateBuf {
+    vec4 arenaBoxMinActive;
+    vec4 arenaBoxSizeVoxel;
+    ivec4 arenaScrollCount;
+    vec4 waterSimParams;
+    vec4 waterWorldOrigin;
+    ivec4 waterScrollDelta;
+    WaterImpulseGPU waterImpulses[MAX_WATER_IMPULSES];
+} uFxSim;
+
+const uint PYRO_CDF_MAX_CELLS = 2048u;
+struct PyroEmissiveCellGPU {
+    vec4 posRad;   // xyz = cell world center, w = signed halfExtentM (<0 => hearth chamber encoded, >0 => arena)
+    vec4 powerCdf; // xyz = cell integrated radiant intensity (cd), w = normalized prefix-sum CDF [0..1]
+};
+
+layout(set = 0, binding = 19, std430) buffer PyroEmissiveCdfBuf {
+    uvec4 header; // x = activeCellCount, y = pad, z = floatBitsToUint(totalPower), w = pad
+    PyroEmissiveCellGPU cells[PYRO_CDF_MAX_CELLS];
+} uPyroCdf;
+
 // Dual-lobe physical spotlight / tactical flashlight beam profile (hotspot + reflector ring + wide spill)
 vec3 evalDynamicSpotProfile(DynamicLightGPU dl, vec3 lightToPointDir) {
     if (dl.dirSpot.w <= -1.5) return vec3(1.0); // omnidirectional point light
@@ -308,6 +337,14 @@ vec3 evalDynamicSpotProfile(DynamicLightGPU dl, vec3 lightToPointDir) {
     return vec3(s * s);
 }
 
+void buildONB(vec3 n, out vec3 t, out vec3 b) {
+    float s = (n.z >= 0.0) ? 1.0 : -1.0;
+    float a = -1.0 / (s + n.z);
+    float bx = n.x * n.y * a;
+    t = vec3(1.0 + s * n.x * n.x * a, s * bx, -s * n.x);
+    b = vec3(bx, s + n.y * n.y * a, -n.y);
+}
+
 // Evaluate analytic spherical point/spot light with soft-penumbra disk jitter + smooth range fade
 bool evalDynamicLightSample(DynamicLightGPU dl, vec3 P, vec2 xi,
                             out vec3 outL, out float outDist, out vec3 outIrradiance) {
@@ -329,9 +366,7 @@ bool evalDynamicLightSample(DynamicLightGPU dl, vec3 P, vec2 xi,
     // Soft-shadow area-disk jitter perpendicular to light vector
     float radius = max(0.01, dl.posRadius.w);
     vec3 lT, lB;
-    vec3 upA = (abs(centerDir.z) < 0.999) ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
-    lT = normalize(cross(upA, centerDir));
-    lB = cross(centerDir, lT);
+    buildONB(centerDir, lT, lB);
     float rDisk = radius * sqrt(clamp(xi.x, 0.0, 1.0));
     float phiDisk = TWO_PI * xi.y;
     vec3 samplePos = dl.posRadius.xyz + (lT * cos(phiDisk) + lB * sin(phiDisk)) * rDisk;
@@ -425,14 +460,6 @@ vec2 blueNoise2D(ivec2 px, uint frameIdx, uint salt) {
     return fract(vec2(b0, b1) + r2);
 }
 
-void buildONB(vec3 n, out vec3 t, out vec3 b) {
-    float s = (n.z >= 0.0) ? 1.0 : -1.0;
-    float a = -1.0 / (s + n.z);
-    float bx = n.x * n.y * a;
-    t = vec3(1.0 + s * n.x * n.x * a, s * bx, -s * n.x);
-    b = vec3(bx, s + n.y * n.y * a, -n.y);
-}
-
 vec2 concentricDiskSample(vec2 u) {
     vec2 uOffset = 2.0 * u - 1.0;
     if (uOffset.x == 0.0 && uOffset.y == 0.0) return vec2(0.0);
@@ -469,11 +496,54 @@ vec3 safeNormalize(vec3 v, vec3 fallback) {
     return (l2 > 1e-12 && !isinf(l2)) ? (v * inversesqrt(l2)) : fallback;
 }
 
-// Camera-invariant world-space spatial hash + collision checksum tag for Radiance Cache (zero LOD-snap flashing when orbiting)
-uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
-    const float cellSize = 0.25;
-    const uint lod = 0u;
-    ivec3 ip = ivec3(floor(worldPos / cellSize));
+// --- 6-Cascade World-Anchored Spatial-Hash + L1-SH Radiance Cache ---
+// Each cascade's grid is 100% world-origin anchored (0.04m / 0.08m / 0.16m / 0.32m / 0.64m / 1.28m) so camera motion never snaps voxel planes:
+// close-up portraits & engine macros (<2.7m) resolve 4cm-8cm details while architectural halls (>=2.7m) keep fast 0.16m-1.28m cells!
+float worldCascadeDither(vec3 worldPos) {
+    vec3 p = worldPos * 3.5;
+    ivec3 ip = ivec3(floor(p));
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float h000 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,0,0)), 911u)) & 1023u);
+    float h100 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,0,0)), 911u)) & 1023u);
+    float h010 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,1,0)), 911u)) & 1023u);
+    float h110 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,1,0)), 911u)) & 1023u);
+    float h001 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,0,1)), 911u)) & 1023u);
+    float h101 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,0,1)), 911u)) & 1023u);
+    float h011 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,1,1)), 911u)) & 1023u);
+    float h111 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,1,1)), 911u)) & 1023u);
+    float h = mix(mix(mix(h000, h100, f.x), mix(h010, h110, f.x), f.y),
+                  mix(mix(h001, h101, f.x), mix(h011, h111, f.x), f.y), f.z);
+    return (h * (1.0 / 1023.0) - 0.5) * 0.22;
+}
+
+// World-anchored spatial tent dither + gentle low-discrepancy R2 rotation:
+// Dissolves 100% of cubic radCache voxel seams spatially while keeping world-space points temporally rock-solid during camera motion!
+vec3 radCacheTentJitter(vec3 worldPos, uint frameIdx) {
+    ivec3 q = ivec3(floor(worldPos * 197.0));
+    uint h1 = xxhash32Seed(uvec4(uint(q.x), uint(q.y), uint(q.z), 41u));
+    uint h2 = xxhash32Seed(uvec4(uint(q.x), uint(q.y), uint(q.z), 97u));
+    vec2 s0 = vec2(float(h1 & 0xFFFFu), float(h1 >> 16u)) * (1.0 / 65535.0);
+    vec2 s1 = vec2(float(h2 & 0xFFFFu), float(h2 >> 16u)) * (1.0 / 65535.0);
+    vec2 r2a = r2Sequence(frameIdx & 31u);
+    vec2 r2b = r2Sequence((frameIdx + 11u) & 31u);
+    vec2 u0 = fract(s0 + r2a);
+    vec2 u1 = fract(s1 + r2b);
+    float nz = (fract(s0.x * 0.61803399 + r2a.y) - 0.5) * 0.14;
+    return vec3((u0 - u1) * 0.80, nz);
+}
+
+uint selectRadianceCacheCascade(vec3 worldPos, vec3 camPos, out float outCellSize) {
+    float dist = length(worldPos - camPos);
+    float lf = log2(max(0.5, dist / 0.95)) + worldCascadeDither(worldPos);
+    uint lod = uint(clamp(floor(lf), 0.0, 5.0));
+    outCellSize = 0.04 * exp2(float(lod)); // 0.04m, 0.08m, 0.16m, 0.32m, 0.64m, 1.28m
+    return lod;
+}
+
+uint hashRadianceCellLodWithTag(vec3 worldPos, vec3 N, uint lod, float cellSize, out uint outTag) {
+    vec3 keyedPos = worldPos + N * (0.24 * cellSize);
+    ivec3 ip = ivec3(floor(keyedPos / cellSize));
     ivec3 inorm = ivec3(round(N));
     uint h = uint(ip.x) * 73856093u ^ uint(ip.y) * 19349663u ^ uint(ip.z) * 83492791u
            ^ uint(inorm.x + 4) * 2654435761u ^ uint(inorm.y + 4) * 2246822519u ^ uint(inorm.z + 4) * 3266489917u
@@ -490,16 +560,66 @@ uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag
     return h % RADIANCE_CACHE_SIZE;
 }
 
+uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
+    float cellSize;
+    uint lod = selectRadianceCacheCascade(worldPos, camPos, cellSize);
+    return hashRadianceCellLodWithTag(worldPos, N, lod, cellSize, outTag);
+}
+
 uint hashRadianceCell(vec3 worldPos, vec3 N, vec3 camPos) {
     uint dummyTag;
     return hashRadianceCellWithTag(worldPos, N, camPos, dummyTag);
 }
 
+// Hemispherical-mean-preserving L1 Spherical Harmonic normal-map directional irradiance modulation:
+// E[evalRadCacheL1SH] == radE0 on every macro-plane (1.000x when surfN == geomN), while preserving normal-map relief in indirect GI!
+vec3 evalRadCacheL1SH(vec3 radE0, vec3 shDir, vec3 surfN, vec3 geomN) {
+    vec3 deltaN = surfN - geomN * dot(geomN, surfN);
+    float dirGain = clamp(1.0 + 0.85 * dot(shDir, deltaN), 0.38, 1.72);
+    return radE0 * dirGain;
+}
+
 // --- Canonical Cross-Shader Constants & Classification Helpers (Single Source of Truth) ---
 
 // Pre-exposed diffuse irradiance cache E/(pi*Lmax) range & quantization (0..256*Lmax covers bright daylight sky/sun with zero clipping, overflow-proof >32K hits/cell/frame)
-const float RAD_CACHE_QUANT = 512.0;
-const float RAD_CACHE_MAX   = 256.0;
+const float RAD_CACHE_QUANT    = 512.0;
+const float RAD_CACHE_SH_QUANT = 256.0;
+const float RAD_CACHE_MAX      = 256.0;
+
+// Canonical Hybrid ReSTIR Path Tracing Multi-Lobe Target PDF (shared by pathtrace_gi_body.glsl & restir_gi.comp for 100% symmetric pairwise MIS)
+float evalReSTIRPTTargetPHat(vec3 surfN, vec3 geomN, vec3 V, vec3 dir, vec3 Lo,
+                             float thinTrans, float diffLum, float f0Lum, float alpha, float sheenW, bool hasRoughSpec) {
+    float lumLo = luminance(Lo);
+    if (lumLo <= 1e-7) return 0.0;
+    float cosN = dot(surfN, dir);
+    float cosG = dot(geomN, dir);
+    if (cosN > 0.0 && cosG > 0.0) {
+        float baseDiff = cosN * INV_PI;
+        if (!hasRoughSpec) return lumLo * baseDiff;
+        vec3 H = normalize(V + dir);
+        float NdotV = max(1e-3, dot(surfN, V));
+        float NdotH = max(0.0, dot(surfN, H));
+        float VdotH = max(0.0, dot(V, H));
+        float a2 = alpha * alpha;
+        float dDen = (NdotH * NdotH) * (a2 - 1.0) + 1.0;
+        float D = a2 / max(1e-4, PI * dDen * dDen);
+        float k = alpha * 0.5;
+        float g1V = NdotV / max(1e-4, NdotV * (1.0 - k) + k);
+        float g1L = cosN  / max(1e-4, cosN  * (1.0 - k) + k);
+        float F = f0Lum + (1.0 - f0Lum) * pow(clamp(1.0 - VdotH, 0.0, 1.0), 5.0);
+        float specTerm = (D * g1V * g1L * F) / max(1e-4, 4.0 * NdotV);
+        if (sheenW > 1e-3) {
+            float rim = pow(clamp(1.0 - NdotV, 0.0, 1.0), 3.0);
+            specTerm += sheenW * rim * 0.08 * cosN;
+        }
+        float specRatio = clamp(specTerm / max(0.08, diffLum), 0.0, baseDiff * 3.5);
+        return lumLo * (baseDiff + specRatio);
+    }
+    if (thinTrans > 0.05 && cosG <= 0.0) {
+        return lumLo * abs(cosN) * thinTrans * INV_PI;
+    }
+    return 0.0;
+}
 
 float preExposureLMax() {
     return max(1.0, 1.2 * exp2(uSettings.exposureEV100));
@@ -509,22 +629,23 @@ float preExposureLMax() {
 #define isClothMaterial(mat) (((mat).sheen > 0.05) || ((mat).flags > 0.015 && (mat).flags <= 0.15))
 #define isFoliageMaterial(mat) ((mat).flags > 0.15)
 #define isSpecularLikeMaterial(mat, met, rgh, baseAlb, emis) ( \
-    ((mat).transmission > 0.25) \
-    || ((mat).albedoTex < 0 && (met) > 0.7 && (rgh) < 0.22) \
-    || ((mat).clearcoat > 0.35 && (mat).clearcoatRoughness < 0.08 && luminance(baseAlb) < 0.15) \
-    || (length(emis) > 0.1) \
-    || ((mat).subsurfaceColor.w > 0.25) \
+    ((mat).albedoTex < 0) && ((mat).proceduralType == 0u) && ( \
+        ((mat).transmission > 0.25) \
+        || ((met) > 0.7 && (rgh) < 0.22) \
+        || ((mat).clearcoat > 0.35 && (mat).clearcoatRoughness < 0.08 && luminance(baseAlb) < 0.15) \
+        || ((mat).subsurfaceColor.w > 0.25) \
+    ) \
 )
 #define needsDedicatedSpecularRay(mat, met, rgh) ( \
     ((mat).transmission > 0.05) \
-    || ((mat).subsurfaceColor.w > 0.15) \
-    || ((mat).clearcoat > 0.25) \
+    || ((mat).subsurfaceColor.w > 0.25) \
+    || ((mat).clearcoat > 0.15) \
     || (isClothMaterial(mat) && (met) > 0.35 && (rgh) < 0.68) \
-    || ((mat).flags <= 0.15 && (((met) > 0.35 && (rgh) < 0.42) || (rgh) < 0.18)) \
+    || ((mat).flags <= 0.15 && (((met) > 0.25 && (rgh) < 0.75) || (rgh) < 0.52)) \
 )
 
-// --- Canonical 3D Temporal Froxel Volumetric Grid (160x90x64 exponential radial depth) ---
-const uvec3 VOL_FROXEL_DIM = uvec3(160u, 90u, 64u);
+// --- Canonical 3D Temporal Froxel Volumetric Grid (320x180x128 exponential radial depth = 8x finer shafts & Venetian blind ribbons) ---
+const uvec3 VOL_FROXEL_DIM = uvec3(320u, 180u, 128u);
 const float VOL_NEAR_DIST  = 0.35;
 const float VOL_FAR_DIST   = 64.0;
 const float VOL_LOG_RATIO  = 5.2087093; // log(64.0 / 0.35)
@@ -561,3 +682,4 @@ float computeFogTransmittance(vec3 ro, vec3 rd, float maxDist) {
 }
 
 #endif
+

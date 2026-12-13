@@ -8,6 +8,7 @@
 #include "gpu/render_graph.hpp"
 #include "gpu/dlss_context.hpp"
 #include "scene/scene.hpp"
+#include "physics/physics.hpp"
 #include "gameplay/camera.hpp"
 
 #include <array>
@@ -87,7 +88,7 @@ struct RendererSettings {
     f32 rainWetness = 0.0f;
     f32 puddleCoverage = 0.55f;
     f32 rainIntensity = 0.0f;
-    f32 waterCausticsStrength = 0.0f;
+    f32 waterCausticsStrength = 0.82f;
     bool fireParticlesEnabled = true;
 
     f32 fireflyClamp = 60.0f; // multiplier over Lmax (in physical white units)
@@ -125,6 +126,48 @@ struct RendererSettings {
         filmGrainEnabled = false;
         bloomStrength = 0.014f;
         sharpenStrength = 0.22f;
+    }
+
+    void applySceneEnvironmentFX(const SceneEnvironment& env) {
+        if (env.interactiveRenderScale > 0.0f && !offlineReference) {
+            renderScale = std::clamp(env.interactiveRenderScale, 0.50f, 1.00f);
+            maxBounces = std::max(maxBounces, 3u);
+        }
+        if (env.neutralAuthoredRadiance) {
+            applyCleanPostFxPreset();
+            volumetricEnabled = false;
+            rainWetness = 0.0f;
+            puddleCoverage = 0.0f;
+            rainIntensity = 0.0f;
+            dofEnabled = env.defaultDofEnabled;
+            bloomStrength = env.defaultBloomStrength;
+            if (env.defaultColorGrading) {
+                colorGradingEnabled = true;
+                colorTemperature = env.defaultColorTemp;
+                colorTint = env.defaultColorTint;
+                colorContrast = env.defaultColorContrast;
+                colorSaturation = env.defaultColorSaturation;
+            }
+            return;
+        }
+        volumetricEnabled = (env.fogDensity > 0.004f);
+        rainWetness = env.defaultRainWetness;
+        puddleCoverage = env.defaultPuddleCoverage;
+        rainIntensity = env.defaultRainIntensity;
+        waterCausticsStrength = env.defaultWaterCaustics;
+        dofEnabled = env.defaultDofEnabled;
+        lensFlareEnabled = env.defaultAnamorphicFlare;
+        lensFlareStrength = env.defaultFlareStrength;
+        vignetteEnabled = env.defaultVignette;
+        vignetteStrength = env.defaultVignetteStrength;
+        filmGrainEnabled = env.defaultFilmGrain;
+        filmGrainStrength = env.defaultGrainStrength;
+        colorGradingEnabled = env.defaultColorGrading;
+        colorTemperature = env.defaultColorTemp;
+        colorTint = env.defaultColorTint;
+        colorContrast = env.defaultColorContrast;
+        colorSaturation = env.defaultColorSaturation;
+        bloomStrength = env.defaultBloomStrength;
     }
 
     void applyQualityPreset(QualityPreset p) {
@@ -171,7 +214,10 @@ struct RendererSettings {
             upscalerMode = UpscalerMode::NativeTSR;
             renderScale = 0.58f;
         }
-        dlssFrameGenEnabled = dlssFGAvailable && (upscalerMode != UpscalerMode::NativeTSR);
+        // Default Frame Gen OFF in interactive Studio: DLSS 4.5 RR + Ada SER already runs ~90+ real FPS,
+        // whereas single-queue dual-present FG halves real loop rate on 60Hz DWM panels and triggers an nvoglv64 vkDestroyPipeline hang.
+        (void)dlssFGAvailable;
+        dlssFrameGenEnabled = false;
     }
 
     void applyUnbiasedReferencePreset() {
@@ -210,7 +256,7 @@ public:
 
     void resize(u32 width, u32 height);
     void syncSceneResources(Scene& scene);
-    bool reloadShaders();
+    bool reloadShaders(const std::function<void(u32 done, u32 total, const char* phase)>& onProgress = {});
 
     void resetAccumulation();
     void requestDlssReset() { m_dlssNeedsReset = true; }
@@ -258,26 +304,35 @@ public:
 
 private:
     static constexpr u32 BLOOM_MIPS = 4;
-    static constexpr u32 VOL_FROXEL_W = 160;
-    static constexpr u32 VOL_FROXEL_H = 90;
-    static constexpr u32 VOL_FROXEL_D = 64;
-    static constexpr u32 FLUID_W = 64;
-    static constexpr u32 FLUID_H = 96;
-    static constexpr u32 FLUID_D = 64;
-    static constexpr u32 GPU_PARTICLE_COUNT = 8192;
-    static constexpr u32 MAX_PARTICLE_EMITTERS = 16;
+    static constexpr u32 VOL_FROXEL_W = 320;
+    static constexpr u32 VOL_FROXEL_H = 180;
+    static constexpr u32 VOL_FROXEL_D = 128;
+    static constexpr u32 FLUID_W = 144;
+    static constexpr u32 FLUID_H = 136;
+    static constexpr u32 FLUID_D = 144;
+    static constexpr u32 ARENA_FLUID_W = 192;
+    static constexpr u32 ARENA_FLUID_H = 128;
+    static constexpr u32 ARENA_FLUID_D = 192;
+    static constexpr u32 WATER_WAVE_RES = 1024;
+    static constexpr u32 WATER_WAVE_LAYERS = 3;
+    static constexpr u32 GPU_PARTICLE_COUNT = 512;
+    static constexpr u32 MAX_PARTICLE_EMITTERS = 24;
 
     bool createDescriptorsAndPipelines();
     void destroyPipelines();
+    void persistPipelineCache();
+    bool ensurePathtraceRefPipeline();
+    bool ensureNonRrPipelines(bool needRestirGI);
     void createResolutionImages(u32 outW, u32 outH, f32 renderScale);
     void destroyResolutionImages();
     void recreateSwapchainSemaphores();
+    void stepFrameWeatherSim(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt);
     void updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt);
     void updateSet0Bindings();
     void updateStaticDescriptorBindings();
     void updateDynamicResolution(const RendererSettings& settings, f64 lastGpuMs);
     void prepareDlssFeature(const RendererSettings& settings);
-    void recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings);
+    void recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings, bool simOnly = false);
 
     VkContext m_ctx;
     VkSwapchain m_swapchain;
@@ -298,6 +353,9 @@ private:
     f32 m_lastSkyExposure = 0.0f;
     f32 m_lastEnvIntensity = 0.0f;
     f32 m_lastDynLightPower = 0.0f;
+    glm::vec3 m_lastDynLightMoment{0.0f};
+    u32 m_dynamicLightingHoldFrames = 0;
+    u32 m_radCacheFastFrames = 0;
     bool m_radCacheNeedsClear = false;
     u32 m_radCacheAge = 0;
     bool m_hasLastCamPose = false;
@@ -319,6 +377,24 @@ private:
     f32 m_lastSimTime = 0.0f;
     bool m_lightingCutThisFrame = false;
     bool m_fluidNeedsWarmup = true;
+    bool m_hasBrazierFluidThisFrame = false;
+    u32 m_activeBrazierCount = 0;
+    u32 m_prevBrazierCount = 0;
+    bool m_hasArenaFluidThisFrame = false;
+    bool m_hasWaterWaveThisFrame = false;
+    bool m_arenaFluidActive = false;
+    bool m_arenaNeedsClear = true;
+    u32 m_arenaResidualFrames = 0;
+    glm::vec3 m_arenaBoxMin{-6.4f, -0.32f, -6.4f};
+    glm::ivec3 m_arenaScrollDelta{0};
+    bool m_waterWaveNeedsClear = true;
+    bool m_hasWaterOrigin = false;
+    glm::vec2 m_waterCoarseMin{-12.8f, -12.8f};
+    glm::vec2 m_waterFineMin{-2.2f, -2.2f};
+    glm::ivec2 m_waterCoarseScroll{0};
+    glm::ivec2 m_waterFineScroll{0};
+    PhysicsWorld m_rainQueryPhysics{};
+    PhysicsWorld m_capturePhysics{};
     u32 m_drsCooldown = 0;
     u32 m_frameIndex = 0;
     u32 m_accumFrameCount = 1;
@@ -332,6 +408,7 @@ private:
     GpuImage m_envMap{};
     std::string m_loadedEnvMapPath{};
     bool m_loadedEnvPreservesRadiance = false;
+    bool m_envHasSolarPeak = false;
     float m_envStorageScale = 1.0f;
     glm::vec3 m_envPeakDirLocal{0.0f, 1.0f, 0.0f};
     u32 m_envMipLevels = 1;
@@ -346,6 +423,8 @@ private:
     GpuBuffer m_particleSSBO{};
     GpuBuffer m_projParticleSSBO{};
     GpuBuffer m_particleEmitterSSBO{};
+    GpuBuffer m_fxSimStateSSBO{};
+    GpuBuffer m_pyroEmissiveCdfSSBO{};
     GpuBuffer m_diReservoirCurr{};
     GpuBuffer m_diReservoirPrev{};
     GpuBuffer m_giReservoirCurr{};
@@ -396,13 +475,31 @@ private:
     GpuImage m_volFroxelPrev{};
     GpuImage m_volFroxelAccum{};
 
-    // Real-Time GPU 3D Navier-Stokes Fire & Smoke Fluid Grid (64x96x64)
+    // Real-Time GPU 3D Navier-Stokes Fire & Smoke Fluid Grids:
+    // Grid 0: High-Detail Hearth Brazier Solver (96x144x96)
     GpuImage m_fluidVelA{};
     GpuImage m_fluidVelB{};
     GpuImage m_fluidFieldA{};
     GpuImage m_fluidFieldB{};
     GpuImage m_fluidPressA{};
     GpuImage m_fluidPressB{};
+    GpuImage m_fluidSolidMask{};
+    // Grid 1: World-Anchored Action Arena Solver (192x128x192)
+    GpuImage m_arenaVelA{};
+    GpuImage m_arenaVelB{};
+    GpuImage m_arenaFieldA{};
+    GpuImage m_arenaFieldB{};
+    GpuImage m_arenaPressA{};
+    GpuImage m_arenaPressB{};
+    GpuImage m_arenaSolidMask{};
+
+    // Real-Time GPU 2D Shallow-Water Gravity-Capillary Wave PDE (1024x1024x2 cascades)
+    GpuImage m_waterWaveA{};
+    GpuImage m_waterWaveB{};
+
+    // Pre-DLSS Path-Traced Heterogeneous Volumetric Fire/Smoke Buffers (internal render resolution)
+    GpuImage m_pyroVolRadTrans{};
+    GpuImage m_pyroVolMotionDepth{};
 
     // Pre-Tonemap Post-DLSS Linear HDR FX & Physical Bokeh DoF buffers (full output resolution)
     GpuImage m_fxHDR{};
@@ -416,6 +513,7 @@ private:
     GpuImage m_dlssSpecAlbedo{};
     GpuImage m_dlssNormalsRough{};
     GpuImage m_dlssSpecHitDist{};
+    GpuImage m_dlssSpecMotion{};
     GpuImage m_dlssOutput{};
     GpuImage m_dlssgInterp{};
 
@@ -426,12 +524,15 @@ private:
     VkDescriptorSetLayout m_set2Layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_dlssPrepSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_fluidSetLayout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout m_waterWaveSetLayout = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_set0{};
     std::array<VkDescriptorSet, 2> m_set1{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomDownSets{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomUpSets{};
     VkDescriptorSet m_dlssPrepSet = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_fluidSet{};
+    std::array<VkDescriptorSet, 2> m_arenaFluidSet{};
+    std::array<VkDescriptorSet, 2> m_waterWaveSet{};
 
     // Compute Pipelines
     VkPipelineCache m_pipelineCache = VK_NULL_HANDLE;
@@ -441,6 +542,7 @@ private:
     VkPipelineLayout m_bloomPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_dlssPrepPipeLayout = VK_NULL_HANDLE;
     VkPipelineLayout m_fluidPipeLayout = VK_NULL_HANDLE;
+    VkPipelineLayout m_waterWavePipeLayout = VK_NULL_HANDLE;
 
     struct RtRayGenPass {
         VkPipeline pipe = VK_NULL_HANDLE;
@@ -473,6 +575,9 @@ private:
     VkPipeline m_dlssPrepPipe = VK_NULL_HANDLE;
     VkPipeline m_particlesSimPipe = VK_NULL_HANDLE;
     VkPipeline m_fireFluidPipe = VK_NULL_HANDLE;
+    VkPipeline m_pyroCdfPipe = VK_NULL_HANDLE;
+    VkPipeline m_waterWavePipe = VK_NULL_HANDLE;
+    VkPipeline m_volPyroRtPipe = VK_NULL_HANDLE;
     VkPipeline m_sceneFxPrepPipe = VK_NULL_HANDLE;
     VkPipeline m_dofBokehPipe = VK_NULL_HANDLE;
     u32 m_activeParticleEmitterCount = 0;

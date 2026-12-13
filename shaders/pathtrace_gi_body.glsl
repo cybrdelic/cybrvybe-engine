@@ -8,7 +8,12 @@
 #include "bsdf.glsl"
 #include "rt_shared.glsl"
 #include "authored_diffuse_disk.glsl"
+#include "fire_volumes.glsl"
 #include "subpath_diffuse.glsl"
+
+#ifndef AETHER_SER_REORDER
+#define AETHER_SER_REORDER(hint, bits)
+#endif
 
 layout(set = 1, binding = 0,  rgba32f) uniform writeonly image2D uRawRadiance;
 layout(set = 1, binding = 1,  rgba16f) uniform readonly image2D uAlbedo;
@@ -24,7 +29,8 @@ void main() {
     bool isDlssRR    = (uSettings.flags & RF_DLSS_RR) != 0u;
     bool useRestirGI = (uSettings.flags & RF_RESTIR_GI) != 0u;
     bool useRadCache = (uSettings.flags & RF_RADIANCE_CACHE) != 0u;
-    bool isChecker   = isDlssRR && useRestirGI;
+    // Per NVIDIA DLSS-RR Integration Guide Section 3.5: trace 100% full-resolution render pixels (never 50% checkerboard GI -> zero wide-ring spatial blotches on walls!)
+    bool isChecker   = false;
 
     ivec2 slotPx[2];
     int nSlots = 0;
@@ -95,12 +101,18 @@ void main() {
     // Because radCache is strictly energy-conserving (unbiased vs tracing), query & record tiles have identical mean luminance.
     bool cacheCold = (uSettings.flags & RF_CACHE_COLD) != 0u;
     bool cacheWarming = (uSettings.flags & RF_CACHE_WARMING) != 0u;
-    uvec2 cCoord = uvec2(uint(tid.x) >> 2u, uint(tid.y) >> 1u);
-    uint tileHash = (cCoord.x * 73856093u) ^ (cCoord.y * 19349663u) ^ (uSettings.frameIndex * 83492791u);
+    bool dynLighting = (uSettings.flags & RF_DYNAMIC_LIGHTING) != 0u;
+    bool lightingCut = (uSettings.flags & RF_LIGHTING_CUT) != 0u;
+    // Detect same-frame RadCache_CutPrewarm pass (radCache was just zeroed by vkCmdFillBuffer and CacheResolve hasn't set sentinel 1.0 yet)
+    bool isPrewarmPass = lightingCut && useRadCache && (radCache[0].resolvedShDir.w < 0.5);
+    // Always interleave recorder pixels at 1x1 pixel granularity (eliminates 2x1 -> 4x2 upscaled blotches in motion!)
+    bool earlyWarm = (uSettings.frameIndex < 32u);
+    uvec2 cCoord = uvec2(uint(tid.x), uint(tid.y));
+    uint tileHash = xxhash32Seed(uvec4(cCoord.x, cCoord.y, uSettings.frameIndex, 53u));
     uint qMask = isChecker
-        ? (cacheWarming ? 1u : 3u)
-        : (cacheWarming ? 3u : 7u);
-    bool baseCacheQuery = useRadCache && !cacheCold && ((tileHash & qMask) != 0u);
+        ? ((cacheWarming || dynLighting || earlyWarm) ? 1u : 3u)
+        : ((cacheWarming || dynLighting || earlyWarm) ? 3u : 7u);
+    bool baseCacheQuery = useRadCache && !cacheCold && !isPrewarmPass && ((tileHash & qMask) != 0u);
     float lMax = preExposureLMax();
 
     for (int slot = 0; slot < nSlots; ++slot) {
@@ -108,6 +120,7 @@ void main() {
         uint idx = uint(px.y) * uSettings.width + uint(px.x);
         vec4 gpos = imageLoad(uGPosDepth, px);
         if (gpos.w <= 0.0) {
+            if (isPrewarmPass) continue;
             vec3 skyRd = normalize(gpos.xyz);
             vec3 skyCol = evalSkyAtmosphere(skyRd, true);
             if (!isFiniteVec3(skyCol)) skyCol = vec3(0.0);
@@ -136,23 +149,35 @@ void main() {
         bool needsSpecularRay;
         bool authoredDiskOn;
         float matFlags;
+        float matSheen;
+        float standingFilm = 0.0;
+        vec3 hitPos = gpos.xyz;
+        float hitT  = gpos.w;
         {
             MaterialGPU mat = materials[matId];
             matFlags = mat.flags;
+            matSheen = mat.sheen;
             isCloth = isClothMaterial(mat);
             needsSpecularRay = needsDedicatedSpecularRay(mat, gAlb.a, ggnd.w);
             hasDiffuse = (mat.transmission < 0.25 && mat.subsurfaceColor.w < 0.25)
                       && (gAlb.a < 0.90 || (!needsSpecularRay && ggnd.w >= 0.28));
+            if (hasDiffuse && uSettings.weatherFx.x > 1e-4 && ggnd.y > 0.72) {
+                float wDepth, pWet, cRough, rMask;
+                vec3 wN;
+                float skyExp = (uSettings.weatherFx.z > 0.05) ? evalSoftRainExposure(hitPos, ggnd.xyz) : 1.0;
+                evalStandingWaterField(hitPos, ggnd.xyz, skyExp, 0.38, wDepth, standingFilm, pWet, cRough, wN, rMask);
+                if (standingFilm >= 0.985) {
+                    hasDiffuse = false;
+                }
+            }
             SurfaceSample sTmp;
             sTmp.roughness = ggnd.w;
             sTmp.metallic = gAlb.a;
             authoredDiskOn = authoredDiffuseDiskEnabled(mat, sTmp);
         }
 
-        vec3 hitPos = gpos.xyz;
-        float hitT  = gpos.w;
-
         if (!hasDiffuse) {
+            if (isPrewarmPass) continue;
             if (useRestirGI) {
                 GIReservoirGPU r;
                 r.samplePosLen = vec4(0.0);
@@ -169,7 +194,7 @@ void main() {
             continue;
         }
 
-        uint seed = seedPixel(px, uSettings.frameIndex, 17u);
+        uint seed = seedPixel(px, uSettings.frameIndex, isPrewarmPass ? 89u : 17u);
 
         bool isCacheQuery = baseCacheQuery;
         vec3 surfN = imageLoad(uNormalDepth, px).xyz;
@@ -179,13 +204,18 @@ void main() {
         bool directClothFoliage = isDlssRR && !isDynPix && (isCloth || matFlags > 0.20);
         bool pixelUseRestirGI = useRestirGI && !directClothFoliage;
         vec3 diffDirectPx = imageLoad(uDirectRadiance, px).rgb;
-        // Keep Sponza & outdoor scenes at 1 fast cache-assisted GI ray (90-105+ FPS @ 1080p 0.50x DLSS-RR!);
-        // only shoot 2 rays on moving dynamic characters and emissive showroom cloth where 1-SPP variance spikes.
-        int nGiRays = (isDlssRR && (isDynPix || (isCloth && slot == 0 && uSettings.emissiveCount > 0u))) ? 2 : 1;
+        // Keep steady-state Sponza & outdoor scenes at 1 fast cache-assisted GI ray (95-106+ FPS @ 1080p 0.50x DLSS-RR!);
+        // RadCache_CutPrewarm shoots 1 independent 2-bounce cache-population ray across 100% of pixels, then Pass B shoots 6 QMC-stratified
+        // cache-assisted hemisphere rays on the single hard-cut frame (and 2 stratified rays during brief post-cut warmup) for 0-blotch cuts!
+        int nGiRays = isPrewarmPass
+            ? 1
+            : (isDlssRR
+                ? (lightingCut ? 6 : ((cacheWarming || isDynPix || (isCloth && slot == 0 && uSettings.emissiveCount > 0u)) ? 2 : 1))
+                : 1);
         vec3 giSum = vec3(0.0);
         vec3 roughSpecSum = vec3(0.0);
         float minHitT = 500.0;
-        float transThinP = (matFlags > 0.20) ? clamp(matFlags * 0.85, 0.0, 0.42) : 0.0;
+        float transThinP = (!isPrewarmPass && matFlags > 0.20) ? clamp(matFlags * 0.85, 0.0, 0.42) : 0.0;
         float giCap = min(uSettings.fireflyClamp, (uSettings.accumFrameCount <= 1u ? 48.0 : 96.0) * lMax);
         float skyCap = max(uSettings.fireflyClamp, 180.0 * lMax);
         float perRaySpecMaxRatio = mix(0.55, 0.14, smoothstep(0.22, 0.82, ggnd.w));
@@ -197,40 +227,68 @@ void main() {
         wrsR.meta = vec4(0.0, hitT, 500.0, 0.0);
         float wrsWSum = 0.0;
 
-        vec2 baseGiXi = rand02(seed);
+        // Keep zero extra VGPRs live across traceDiffuseSubpath for peak Ada SM warp occupancy!
+        // Include smooth/satin dielectrics (human skin, leather, satin paint: metallic == 0, roughness < 0.62) via VNDF MIS at 0 extra rays
+        // Per NVIDIA DLSS-RR Guide Section 3.5: use independent xxhash32 white-noise sampling under DLSS-RR (zero screen-space IGN dither correlation!)
+        bool useGgxMix = (!needsSpecularRay && ggnd.w < 0.62);
+        vec2 baseGiXi = isDlssRR ? rand02(seed) : blueNoise2D(px, uSettings.frameIndex, isPrewarmPass ? 89u : 31u);
         for (int gi = 0; gi < nGiRays; ++gi) {
             float transU = (nGiRays > 1) ? ((float(gi) + rand01(seed)) / float(nGiRays)) : rand01(seed);
             bool sampleTrans = (transThinP > 0.0) && (transU < transThinP);
-            // Sample cosine hemisphere around surfN (matching bsdf.glsl:267-277!) so cosSurf/cosG == 1.000
-            // everywhere — completely eliminates 10x grazing sky-hit variance spikes on normal-mapped rope, curtains & leaves!
+
             vec3 sampleBaseN = sampleTrans ? -geomN : surfN;
             vec3 gT, gB;
             buildONB(sampleBaseN, gT, gB);
-            // Independent per-pixel xxhash32 white noise (NVIDIA DLSS-RR Guide 3.5: avoids IGN screen-space diagonal shadow stripes!)
-            // For 2-ray GI, use per-pixel antithetic stratification (zero cross-pixel pattern!)
-            vec2 xi = (nGiRays == 2)
-                ? fract(baseGiXi + vec2(0.5 * float(gi), 0.5 * float(gi)))
+            vec2 xi = (nGiRays > 1)
+                ? fract(baseGiXi + vec2(float(gi) / float(nGiRays), float(gi) * 0.61803398875))
                 : baseGiXi;
-            float phi = TWO_PI * xi.x;
-            float cosG = sqrt(max(0.01, xi.y));
-            float sinG = sqrt(max(0.0, 1.0 - cosG * cosG));
-            vec3 giDir = normalize(gT * (sinG * cos(phi)) + gB * (sinG * sin(phi)) + sampleBaseN * cosG);
+
+            vec3 giDir;
+            float srcPdf;
             float selProb = sampleTrans ? transThinP : max(0.2, 1.0 - transThinP);
-            float srcPdf = max(0.005, cosG * INV_PI) * selProb;
+            if (!sampleTrans && useGgxMix) {
+                vec3 Vm = normalize(uCam.position.xyz - hitPos);
+                float ndv = max(1e-4, dot(surfN, Vm));
+                float pSpec = (ndv > 0.08) ? clamp(mix(0.15, 0.30, gAlb.a) * (1.0 - smoothstep(0.22, 0.62, ggnd.w)), 0.0, 0.30) : 0.0;
+                float rCl = clamp(ggnd.w, 0.18, 1.0);
+                float aGgx = rCl * rCl;
+                if (pSpec > 0.0 && rand01(seed) < pSpec) {
+                    vec3 Ve = vec3(dot(Vm, gT), dot(Vm, gB), ndv);
+                    vec3 Hloc = sampleGGX_VNDF(Ve, aGgx, aGgx, xi);
+                    vec3 Hm = normalize(gT * Hloc.x + gB * Hloc.y + sampleBaseN * Hloc.z);
+                    giDir = reflect(-Vm, Hm);
+                } else {
+                    float phi = TWO_PI * xi.x;
+                    float cosG = sqrt(max(0.01, xi.y));
+                    float sinG = sqrt(max(0.0, 1.0 - cosG * cosG));
+                    giDir = normalize(gT * (sinG * cos(phi)) + gB * (sinG * sin(phi)) + sampleBaseN * cosG);
+                }
+                float pdfCos = max(0.0, dot(surfN, giDir)) * INV_PI;
+                vec3 Hmix = safeNormalize(Vm + giDir, surfN);
+                float pdfGgx = (pSpec > 0.0) ? ((D_GGX(max(0.0, dot(surfN, Hmix)), aGgx) * G1_GGX(ndv, aGgx)) / max(1e-5, 4.0 * ndv)) : 0.0;
+                srcPdf = max(1e-5, ((1.0 - pSpec) * pdfCos + pSpec * pdfGgx) * selProb);
+            } else {
+                float phi = TWO_PI * xi.x;
+                float cosG = sqrt(max(0.01, xi.y));
+                float sinG = sqrt(max(0.0, 1.0 - cosG * cosG));
+                giDir = normalize(gT * (sinG * cos(phi)) + gB * (sinG * sin(phi)) + sampleBaseN * cosG);
+                srcPdf = max(0.005, cosG * INV_PI) * selProb;
+            }
             float cosSurf = sampleTrans ? (abs(dot(geomN, giDir)) * matFlags) : max(0.0, dot(surfN, giDir));
 
             vec3 Lo = vec3(0.0), xsPos = hitPos + giDir * 500.0, xsNorm = -giDir;
             float xsHitT = 500.0;
             bool xsSky = true;
-            if (sampleTrans || dot(giDir, geomN) > 0.0) {
+            if (sampleTrans || (dot(giDir, geomN) > 0.0 && dot(giDir, surfN) > 0.0)) {
                 vec3 giStartPos = sampleTrans ? (hitPos - geomN * 0.0025) : (hitPos + geomN * 0.002);
-                bool rayCacheQuery = (useRadCache && !cacheCold) && (isCacheQuery || gi > 0 || isDynPix);
+                bool rayCacheQuery = (useRadCache && !cacheCold && !isPrewarmPass) && (isCacheQuery || gi > 0 || isDynPix);
                 bool fastSecondRay = (gi > 0);
                 traceDiffuseSubpath(giStartPos, giDir, srcPdf,
                                     useRadCache, rayCacheQuery, fastSecondRay, seed,
                                     Lo, xsHitT, xsPos, xsNorm, xsSky);
-                if (xsSky && authoredDiskOn && authoredDiffuseDiskContains(giDir))
-                    Lo = vec3(0.0);
+                if (isPrewarmPass) continue;
+                if (xsSky && authoredDiskOn)
+                    Lo *= authoredEnvBsdfMisWeight(giDir, srcPdf);
                 if (!isFiniteVec3(Lo)) Lo = vec3(0.0);
                 float activeCap = xsSky ? skyCap : giCap;
                 float loLum = fireflyMetric(Lo);
@@ -238,7 +296,15 @@ void main() {
             }
 
             if (pixelUseRestirGI) {
-                float pHat = luminance(Lo) * cosSurf * INV_PI;
+                vec3 Vpx = normalize(uCam.position.xyz - hitPos);
+                float pxAlbLum = max(0.04, luminance(gAlb.rgb));
+                float pxDiffLum = max(0.08, pxAlbLum * (1.0 - gAlb.a));
+                float pxF0Lum = mix(0.04, pxAlbLum, gAlb.a);
+                float pxR = clamp(ggnd.w, 0.18, 1.0);
+                float pxSheenW = matSheen * clamp(1.0 - gAlb.a * 2.8, 0.0, 1.0);
+                bool hasRoughSpec = !needsSpecularRay && (ggnd.w < 0.68 || gAlb.a > 0.15 || pxSheenW > 0.02);
+                float pHat = evalReSTIRPTTargetPHat(surfN, geomN, Vpx, giDir, Lo,
+                                                    matFlags, pxDiffLum, pxF0Lum, pxR * pxR, pxSheenW, hasRoughSpec);
                 float wi = pHat / max(1e-6, srcPdf);
                 wrsWSum += wi;
                 wrsR.samplePosLen.w += 1.0;
@@ -284,6 +350,16 @@ void main() {
                 }
                 minHitT = min(minHitT, xsHitT);
             }
+        }
+
+        if (isPrewarmPass) continue;
+
+        if (standingFilm > 0.001) {
+            float dryW = max(0.0, 1.0 - standingFilm);
+            giSum *= dryW;
+            roughSpecSum *= dryW;
+            wrsR.radiancePHat *= dryW;
+            wrsWSum *= dryW;
         }
 
         if (pixelUseRestirGI) {

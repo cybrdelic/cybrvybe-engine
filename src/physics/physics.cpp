@@ -1,7 +1,16 @@
 #include "physics/physics.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
 
 namespace aether {
 
@@ -25,6 +34,25 @@ void PhysicsWorld::snapshotPrevTransforms(Scene& scene) {
 bool PhysicsWorld::step(Scene& scene, f32 dt, f32 totalTime) {
     snapshotPrevTransforms(scene);
     if (paused) return false;
+
+    // Step firebending projectile ray-swept collisions against static BVHs, rigid bodies & floors -> detonation shockwaves
+    f32 hitDt = std::min(dt, 0.05f);
+    for (auto& fp : scene.fireProjectiles()) {
+        if (!fp.alive || hitDt <= 1e-5f) continue;
+        glm::vec3 stepVec = fp.vel * hitDt;
+        f32 stepDist = glm::length(stepVec);
+        glm::vec3 dir = (stepDist > 1e-5f) ? (stepVec / stepDist) : glm::vec3(0.0f, -1.0f, 0.0f);
+        PhysicsRayHit hit = raycast(scene, fp.pos - dir * 0.05f, dir, stepDist + fp.radius + 0.08f, true);
+        if (hit.hit) {
+            fp.pos = hit.point;
+            fp.alive = false;
+            scene.triggerFireExplosion(hit.point, hit.normal, 28.0f);
+        } else if (fp.pos.y <= 0.16f && scene.activeShowcase() != ShowcaseSceneId::JungleRuins) {
+            fp.pos.y = 0.16f;
+            fp.alive = false;
+            scene.triggerFireExplosion(fp.pos, glm::vec3(0.0f, 1.0f, 0.0f), 28.0f);
+        }
+    }
 
     m_accumulator += std::min(dt, 0.05f);
     int substeps = 0;
@@ -139,16 +167,21 @@ static bool rayAABB(const glm::vec3& ro, const glm::vec3& invD, f32 tMax, const 
 
 void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
     const auto& meshes = scene.meshes();
-    if (m_cachedTexVersion == scene.textureVersion() && m_cachedMeshCount == meshes.size()) {
+    const auto& reg = scene.registry();
+    const std::size_t mrCount = reg.view<MeshRenderer>().size();
+    if (m_cachedClearVersion == scene.clearVersion() &&
+        m_cachedTopoVersion == scene.topologyVersion() &&
+        m_cachedTransformVersion == scene.transformVersion() &&
+        m_cachedTexVersion == scene.textureVersion() &&
+        m_cachedMeshCount == meshes.size()) {
         return;
     }
-    if (m_cachedTexVersion != scene.textureVersion() || meshes.size() < m_meshBvhs.size()) {
+    if (m_cachedClearVersion != scene.clearVersion() || meshes.size() < m_meshBvhs.size()) {
         m_meshBvhs.clear();
     }
     m_meshBvhs.resize(meshes.size());
     m_staticInstances.clear();
 
-    const auto& reg = scene.registry();
     const auto& mats = scene.materials();
     auto isPassThroughName = [](const std::string& raw) -> bool {
         if (raw.empty()) return false;
@@ -165,18 +198,46 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
         }
         return false;
     };
-    for (Entity e : reg.view<MeshRenderer>()) {
-        if (reg.has<RigidBody>(e) || reg.has<ClothBody>(e) || reg.has<SkinnedMesh>(e) || reg.has<AnimatedNode>(e)) continue;
-        const auto& mr = reg.get<MeshRenderer>(e);
-        if (!mr.visible || mr.meshId >= meshes.size()) continue;
-        const MeshData& mesh = meshes[mr.meshId];
-        if (mesh.indices.size() < 3 || mesh.alphaTested || mesh.dynamic) continue;
-        if (isPassThroughName(mesh.name)) continue;
-        if (mr.materialId < mats.size()) {
-            const auto& g = mats[mr.materialId].gpu;
-            if (g.flags > 0.10f || g.transmission > 0.10f || g.gltfAlphaMode >= 2u || g.subsurfaceColor.a > 0.05f || g.baseColor.a < -0.001f || (g.baseColor.a > 0.01f && g.baseColor.a < 0.99f)) continue;
-            if (isPassThroughName(mats[mr.materialId].name)) continue;
+
+    // Precompute pass-through flags once per unique mesh & material (470 checks vs 178,072 in 89k-entity scenes!)
+    // Note: MeshData::alphaTested is also set on solid refractive glTF glass (for non-opaque ray-query shadow transmittance),
+    // so only reject alphaTested meshes when their material is NOT solid opaque/transmissive glass!
+    std::vector<u8> meshSkip(meshes.size(), 0u);
+    for (std::size_t mi = 0; mi < meshes.size(); ++mi) {
+        const MeshData& m = meshes[mi];
+        if (m.indices.size() < 3 || m.dynamic || isPassThroughName(m.name)) {
+            meshSkip[mi] = 1u;
         }
+    }
+    std::vector<u8> matSkip(mats.size(), 0u);
+    std::vector<u8> matSolidGlass(mats.size(), 0u);
+    for (std::size_t mati = 0; mati < mats.size(); ++mati) {
+        const auto& g = mats[mati].gpu;
+        const bool isSolidGlass = (g.transmission > 0.35f && g.gltfAlphaMode <= 1u && g.baseColor.a >= -0.001f);
+        if (isSolidGlass && !isPassThroughName(mats[mati].name)) {
+            matSolidGlass[mati] = 1u;
+        }
+        if (g.flags > 0.10f || g.gltfAlphaMode >= 2u ||
+            g.baseColor.a < -0.001f || (g.baseColor.a > 0.01f && g.baseColor.a < 0.99f && g.transmission < 0.10f) ||
+            isPassThroughName(mats[mati].name)) {
+            matSkip[mati] = 1u;
+        }
+    }
+
+    m_staticInstances.reserve(mrCount);
+    for (Entity e : reg.view<MeshRenderer>()) {
+        if (reg.has<RigidBody>(e) || reg.has<ClothBody>(e) || reg.has<SkinnedMesh>(e)) continue;
+        if (reg.has<AnimatedNode>(e) && reg.get<AnimatedNode>(e).playing) continue;
+        const auto& mr = reg.get<MeshRenderer>(e);
+        // Invisible shadow-only cinema gobos (!mr.primaryVisible, e.g. Venetian blind) must NEVER act as invisible solid walls!
+        // Solid glTF transmissive glass (matSolidGlass) & subsurface materials ARE solid physical colliders.
+        const bool allowGlassCollider = (mr.materialId < mats.size() && matSolidGlass[mr.materialId]);
+        if (!mr.visible || !mr.primaryVisible || (!mr.castShadows && !allowGlassCollider) || mr.meshId >= meshes.size()) continue;
+        if (meshSkip[mr.meshId]) continue;
+        if (meshes[mr.meshId].alphaTested && !allowGlassCollider) continue;
+        if (mr.materialId < mats.size() && matSkip[mr.materialId]) continue;
+        const MeshData& mesh = meshes[mr.meshId];
+
         glm::mat4 world = reg.has<Transform>(e) ? reg.get<Transform>(e).matrix() : glm::mat4(1.0f);
         f32 sx = glm::length(glm::vec3(world[0]));
         f32 sy = glm::length(glm::vec3(world[1]));
@@ -208,78 +269,305 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
         m_staticInstances.push_back(inst);
     }
 
+    m_cachedClearVersion = scene.clearVersion();
+    m_cachedTopoVersion = scene.topologyVersion();
+    m_cachedTransformVersion = scene.transformVersion();
     m_cachedTexVersion = scene.textureVersion();
     m_cachedMeshCount = meshes.size();
 }
 
-void PhysicsWorld::ensureMeshBVH(const Scene& scene, u32 meshId) const {
-    if (meshId >= m_meshBvhs.size()) return;
-    StaticMeshBVH& bvh = m_meshBvhs[meshId];
-    if (bvh.built) return;
-    bvh.built = true;
+namespace {
 
-    const MeshData& mesh = scene.meshes()[meshId];
-    u32 nTris = static_cast<u32>(mesh.indices.size() / 3);
-    if (nTris == 0) return;
+static_assert(sizeof(TriBVHNode) == 32, "TriBVHNode must remain 32 bytes for AETHBVH1 disk cache serialization");
 
-    bvh.triIndices.resize(nTris);
-    std::vector<glm::vec3> centroids(nTris);
-    for (u32 i = 0; i < nTris; ++i) {
-        bvh.triIndices[i] = i;
-        const glm::vec3& p0 = mesh.vertices[mesh.indices[i * 3 + 0]].position;
-        const glm::vec3& p1 = mesh.vertices[mesh.indices[i * 3 + 1]].position;
-        const glm::vec3& p2 = mesh.vertices[mesh.indices[i * 3 + 2]].position;
-        centroids[i] = (p0 + p1 + p2) * (1.0f / 3.0f);
+struct BvhCacheHeader {
+    char magic[8]; // "AETHBVH1"
+    u64 keyHash;
+    u32 nTris;
+    u32 nodeCount;
+};
+
+u64 hashMeshBvhKey(const MeshData& mesh, u32 nTris) {
+    auto fnv = [](u64 h, const void* p, std::size_t n) -> u64 {
+        const auto* b = static_cast<const u8*>(p);
+        for (std::size_t i = 0; i < n; ++i) {
+            h ^= static_cast<u64>(b[i]);
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+    u64 h = 14695981039346656037ull;
+    const u32 counts[2] = { nTris, static_cast<u32>(mesh.vertices.size()) };
+    h = fnv(h, counts, sizeof(counts));
+    h = fnv(h, &mesh.aabbMin, sizeof(mesh.aabbMin));
+    h = fnv(h, &mesh.aabbMax, sizeof(mesh.aabbMax));
+    if (!mesh.indices.empty()) {
+        const std::size_t nIdx = mesh.indices.size();
+        const std::size_t step = std::max<std::size_t>(1u, nIdx / 4096u);
+        for (std::size_t i = 0; i < nIdx; i += step) {
+            h = fnv(h, &mesh.indices[i], sizeof(u32));
+        }
+        h = fnv(h, &mesh.indices[nIdx - 1u], sizeof(u32));
     }
+    if (!mesh.vertices.empty()) {
+        const std::size_t nVert = mesh.vertices.size();
+        const std::size_t step = std::max<std::size_t>(1u, nVert / 4096u);
+        for (std::size_t i = 0; i < nVert; i += step) {
+            h = fnv(h, &mesh.vertices[i].position, sizeof(glm::vec3));
+        }
+        h = fnv(h, &mesh.vertices[nVert - 1u].position, sizeof(glm::vec3));
+    }
+    return h;
+}
 
-    bvh.nodes.reserve(nTris * 2u);
-    bvh.nodes.push_back(TriBVHNode{});
+std::filesystem::path bvhCachePathFor(u64 keyHash) {
+    std::error_code ec;
+    std::filesystem::path dir = std::filesystem::temp_directory_path(ec) / "aether_bvh";
+    if (ec) dir = std::filesystem::current_path() / ".bvh_cache";
+    std::filesystem::create_directories(dir, ec);
+    std::ostringstream ss;
+    ss << std::hex << std::setfill('0') << std::setw(16) << keyHash << ".bvh";
+    return dir / ss.str();
+}
 
-    auto updateBounds = [&](u32 nodeIdx, u32 first, u32 count) {
+void buildBvhSubtree(const MeshData& mesh, const glm::vec3* centroids, u32* triIndices,
+                     u32 rootFirst, u32 rootCount, u32 rootDepth, std::vector<TriBVHNode>& nodesOut) {
+    nodesOut.clear();
+    nodesOut.reserve(static_cast<std::size_t>(rootCount) * 2u);
+    nodesOut.push_back(TriBVHNode{});
+
+    auto computeBounds = [&](u32 first, u32 count, glm::vec3& outMin, glm::vec3& outMax) {
         glm::vec3 mn(std::numeric_limits<f32>::max());
         glm::vec3 mx(-std::numeric_limits<f32>::max());
         for (u32 k = 0; k < count; ++k) {
-            u32 ti = bvh.triIndices[first + k];
-            for (u32 j = 0; j < 3; ++j) {
-                const glm::vec3& vp = mesh.vertices[mesh.indices[ti * 3 + j]].position;
-                mn = glm::min(mn, vp);
-                mx = glm::max(mx, vp);
-            }
+            const u32 ti = triIndices[first + k];
+            const glm::vec3& p0 = mesh.vertices[mesh.indices[ti * 3u + 0u]].position;
+            const glm::vec3& p1 = mesh.vertices[mesh.indices[ti * 3u + 1u]].position;
+            const glm::vec3& p2 = mesh.vertices[mesh.indices[ti * 3u + 2u]].position;
+            mn = glm::min(mn, glm::min(p0, glm::min(p1, p2)));
+            mx = glm::max(mx, glm::max(p0, glm::max(p1, p2)));
         }
-        bvh.nodes[nodeIdx].bmin = mn - glm::vec3(1e-4f);
-        bvh.nodes[nodeIdx].bmax = mx + glm::vec3(1e-4f);
+        outMin = mn - glm::vec3(1e-4f);
+        outMax = mx + glm::vec3(1e-4f);
     };
 
     struct BuildTask { u32 nodeIdx, first, count, depth; };
-    std::vector<BuildTask> stack{{0u, 0u, nTris, 0u}};
+    std::vector<BuildTask> stack;
+    stack.reserve(64);
+    stack.push_back({0u, rootFirst, rootCount, rootDepth});
     while (!stack.empty()) {
         BuildTask t = stack.back();
         stack.pop_back();
-        updateBounds(t.nodeIdx, t.first, t.count);
+        computeBounds(t.first, t.count, nodesOut[t.nodeIdx].bmin, nodesOut[t.nodeIdx].bmax);
         if (t.count <= 8u || t.depth >= 26u) {
-            bvh.nodes[t.nodeIdx].leftFirst = t.first;
-            bvh.nodes[t.nodeIdx].triCount = t.count;
+            nodesOut[t.nodeIdx].leftFirst = t.first;
+            nodesOut[t.nodeIdx].triCount = t.count;
             continue;
         }
-        glm::vec3 ext = bvh.nodes[t.nodeIdx].bmax - bvh.nodes[t.nodeIdx].bmin;
+        const glm::vec3 ext = nodesOut[t.nodeIdx].bmax - nodesOut[t.nodeIdx].bmin;
         int axis = 0;
         if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
         else if (ext.z > ext.x && ext.z >= ext.y) axis = 2;
 
-        u32 mid = t.first + t.count / 2u;
-        std::nth_element(bvh.triIndices.begin() + t.first, bvh.triIndices.begin() + mid, bvh.triIndices.begin() + t.first + t.count,
-            [&](u32 a, u32 b) { return centroids[a][axis] < centroids[b][axis]; });
+        const u32 mid = t.first + t.count / 2u;
+        std::nth_element(triIndices + t.first, triIndices + mid, triIndices + t.first + t.count,
+            [centroids, axis](u32 a, u32 b) { return centroids[a][axis] < centroids[b][axis]; });
 
-        u32 leftIdx = static_cast<u32>(bvh.nodes.size());
-        bvh.nodes.push_back(TriBVHNode{});
-        u32 rightIdx = static_cast<u32>(bvh.nodes.size());
-        bvh.nodes.push_back(TriBVHNode{});
-        bvh.nodes[t.nodeIdx].leftFirst = leftIdx;
-        bvh.nodes[t.nodeIdx].triCount = 0u;
+        const u32 leftIdx = static_cast<u32>(nodesOut.size());
+        nodesOut.push_back(TriBVHNode{});
+        const u32 rightIdx = static_cast<u32>(nodesOut.size());
+        nodesOut.push_back(TriBVHNode{});
+        nodesOut[t.nodeIdx].leftFirst = leftIdx;
+        nodesOut[t.nodeIdx].triCount = 0u;
 
         stack.push_back({rightIdx, mid, t.first + t.count - mid, t.depth + 1u});
         stack.push_back({leftIdx, t.first, mid - t.first, t.depth + 1u});
     }
+}
+
+} // namespace
+
+void PhysicsWorld::ensureMeshBVH(const Scene& scene, u32 meshId) const {
+    if (meshId >= m_meshBvhs.size()) return;
+    if (m_meshBvhs[meshId]) return;
+
+    static const auto s_emptyBvh = std::make_shared<StaticMeshBVH>();
+    const MeshData& mesh = scene.meshes()[meshId];
+    const u32 nTris = static_cast<u32>(mesh.indices.size() / 3u);
+    if (nTris == 0u) {
+        m_meshBvhs[meshId] = s_emptyBvh;
+        return;
+    }
+
+    static std::mutex s_cacheMtx;
+    static std::unordered_map<u64, std::shared_ptr<const StaticMeshBVH>> s_memCache;
+
+    const bool useCache = (nTris >= 512u) && !mesh.dynamic;
+    const u64 bvhKey = useCache ? hashMeshBvhKey(mesh, nTris) : 0ull;
+    if (useCache) {
+        std::lock_guard<std::mutex> lk(s_cacheMtx);
+        auto it = s_memCache.find(bvhKey);
+        if (it != s_memCache.end()) {
+            m_meshBvhs[meshId] = it->second;
+            return;
+        }
+    }
+
+    const bool useDiskCache = (nTris >= 2048u) && !mesh.dynamic;
+    std::filesystem::path diskPath;
+    if (useDiskCache) {
+        diskPath = bvhCachePathFor(bvhKey);
+        std::ifstream ifs(diskPath, std::ios::binary);
+        BvhCacheHeader hdr{};
+        if (ifs && ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr)) &&
+            std::memcmp(hdr.magic, "AETHBVH1", 8) == 0 &&
+            hdr.keyHash == bvhKey && hdr.nTris == nTris &&
+            hdr.nodeCount > 0u && hdr.nodeCount <= nTris * 2u + 4u) {
+            auto loaded = std::make_shared<StaticMeshBVH>();
+            loaded->built = true;
+            loaded->nodes.resize(hdr.nodeCount);
+            loaded->triIndices.resize(nTris);
+            const std::streamsize nodeBytes = static_cast<std::streamsize>(hdr.nodeCount) * static_cast<std::streamsize>(sizeof(TriBVHNode));
+            const std::streamsize idxBytes = static_cast<std::streamsize>(nTris) * static_cast<std::streamsize>(sizeof(u32));
+            if (ifs.read(reinterpret_cast<char*>(loaded->nodes.data()), nodeBytes) &&
+                ifs.read(reinterpret_cast<char*>(loaded->triIndices.data()), idxBytes)) {
+                {
+                    std::lock_guard<std::mutex> lk(s_cacheMtx);
+                    s_memCache[bvhKey] = loaded;
+                }
+                m_meshBvhs[meshId] = std::move(loaded);
+                return;
+            }
+        }
+    }
+
+    auto built = std::make_shared<StaticMeshBVH>();
+    built->built = true;
+    built->triIndices.resize(nTris);
+    std::vector<glm::vec3> centroids(nTris);
+    for (u32 i = 0; i < nTris; ++i) {
+        built->triIndices[i] = i;
+        const glm::vec3& p0 = mesh.vertices[mesh.indices[i * 3u + 0u]].position;
+        const glm::vec3& p1 = mesh.vertices[mesh.indices[i * 3u + 1u]].position;
+        const glm::vec3& p2 = mesh.vertices[mesh.indices[i * 3u + 2u]].position;
+        centroids[i] = (p0 + p1 + p2) * (1.0f / 3.0f);
+    }
+
+    if (nTris < 32768u) {
+        buildBvhSubtree(mesh, centroids.data(), built->triIndices.data(), 0u, nTris, 0u, built->nodes);
+    } else {
+        // 4-way parallel depth-2 subtree split for multi-million-triangle architectural meshes (Sponza / Jungle)
+        built->nodes.reserve(static_cast<std::size_t>(nTris) * 2u);
+        built->nodes.push_back(TriBVHNode{});
+
+        auto splitOneNode = [&](u32 nodeIdx, u32 first, u32 count, u32& outL, u32& outR, u32& outMid) -> bool {
+            glm::vec3 mn(std::numeric_limits<f32>::max());
+            glm::vec3 mx(-std::numeric_limits<f32>::max());
+            for (u32 k = 0; k < count; ++k) {
+                const u32 ti = built->triIndices[first + k];
+                const glm::vec3& p0 = mesh.vertices[mesh.indices[ti * 3u + 0u]].position;
+                const glm::vec3& p1 = mesh.vertices[mesh.indices[ti * 3u + 1u]].position;
+                const glm::vec3& p2 = mesh.vertices[mesh.indices[ti * 3u + 2u]].position;
+                mn = glm::min(mn, glm::min(p0, glm::min(p1, p2)));
+                mx = glm::max(mx, glm::max(p0, glm::max(p1, p2)));
+            }
+            built->nodes[nodeIdx].bmin = mn - glm::vec3(1e-4f);
+            built->nodes[nodeIdx].bmax = mx + glm::vec3(1e-4f);
+            if (count <= 8u) {
+                built->nodes[nodeIdx].leftFirst = first;
+                built->nodes[nodeIdx].triCount = count;
+                return false;
+            }
+            const glm::vec3 ext = built->nodes[nodeIdx].bmax - built->nodes[nodeIdx].bmin;
+            int axis = 0;
+            if (ext.y > ext.x && ext.y >= ext.z) axis = 1;
+            else if (ext.z > ext.x && ext.z >= ext.y) axis = 2;
+
+            outMid = first + count / 2u;
+            std::nth_element(built->triIndices.data() + first, built->triIndices.data() + outMid,
+                built->triIndices.data() + first + count,
+                [&](u32 a, u32 b) { return centroids[a][axis] < centroids[b][axis]; });
+
+            outL = static_cast<u32>(built->nodes.size());
+            built->nodes.push_back(TriBVHNode{});
+            outR = static_cast<u32>(built->nodes.size());
+            built->nodes.push_back(TriBVHNode{});
+            built->nodes[nodeIdx].leftFirst = outL;
+            built->nodes[nodeIdx].triCount = 0u;
+            return true;
+        };
+
+        struct SubJob { u32 dstNodeIdx, first, count, depth; };
+        std::vector<SubJob> jobs;
+        u32 l0 = 0, r0 = 0, m0 = 0;
+        if (splitOneNode(0u, 0u, nTris, l0, r0, m0)) {
+            u32 ll = 0, lr = 0, ml = 0;
+            if (splitOneNode(l0, 0u, m0, ll, lr, ml)) {
+                jobs.push_back({ll, 0u, ml, 2u});
+                jobs.push_back({lr, ml, m0 - ml, 2u});
+            }
+            u32 rl = 0, rr = 0, mr = 0;
+            if (splitOneNode(r0, m0, nTris - m0, rl, rr, mr)) {
+                jobs.push_back({rl, m0, mr - m0, 2u});
+                jobs.push_back({rr, mr, nTris - mr, 2u});
+            }
+        }
+
+        std::vector<std::vector<TriBVHNode>> subTrees(jobs.size());
+        std::vector<std::thread> workers;
+        workers.reserve(jobs.size());
+        for (std::size_t ji = 0; ji < jobs.size(); ++ji) {
+            workers.emplace_back([&, ji]() {
+                buildBvhSubtree(mesh, centroids.data(), built->triIndices.data(),
+                                jobs[ji].first, jobs[ji].count, jobs[ji].depth, subTrees[ji]);
+            });
+        }
+        for (auto& w : workers) w.join();
+
+        for (std::size_t ji = 0; ji < jobs.size(); ++ji) {
+            auto& sub = subTrees[ji];
+            if (sub.empty()) continue;
+            const u32 appendBase = static_cast<u32>(built->nodes.size());
+            const u32 delta = appendBase - 1u;
+            for (auto& nd : sub) {
+                if (nd.triCount == 0u) nd.leftFirst += delta;
+            }
+            built->nodes[jobs[ji].dstNodeIdx] = sub[0];
+            if (sub.size() > 1u) {
+                built->nodes.insert(built->nodes.end(), sub.begin() + 1, sub.end());
+            }
+        }
+    }
+
+    if (useDiskCache) {
+        BvhCacheHeader hdr{};
+        std::memcpy(hdr.magic, "AETHBVH1", 8);
+        hdr.keyHash = bvhKey;
+        hdr.nTris = nTris;
+        hdr.nodeCount = static_cast<u32>(built->nodes.size());
+        std::error_code ec;
+        std::filesystem::path tmpP = diskPath;
+        tmpP += "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".tmp";
+        std::ofstream ofs(tmpP, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+            ofs.write(reinterpret_cast<const char*>(built->nodes.data()),
+                      static_cast<std::streamsize>(built->nodes.size() * sizeof(TriBVHNode)));
+            ofs.write(reinterpret_cast<const char*>(built->triIndices.data()),
+                      static_cast<std::streamsize>(built->triIndices.size() * sizeof(u32)));
+            ofs.close();
+            if (ofs) {
+                std::filesystem::rename(tmpP, diskPath, ec);
+                if (ec) std::filesystem::remove(tmpP, ec);
+            }
+        }
+    }
+
+    if (useCache) {
+        std::lock_guard<std::mutex> lk(s_cacheMtx);
+        s_memCache[bvhKey] = built;
+    }
+    m_meshBvhs[meshId] = std::move(built);
 }
 
 struct StaticSphereContact {
@@ -391,6 +679,57 @@ static void resolveContactVelocity(Registry& reg, const Contact& c) {
     }
 }
 
+static glm::vec3 evalFireForcesAccelAt(const Scene& scene, glm::vec3 p) {
+    const auto& forces = scene.fireForces();
+    if (forces.empty()) return glm::vec3(0.0f);
+    glm::vec3 totalAccel(0.0f);
+    for (const auto& ff : forces) {
+        f32 lifeFrac = std::clamp(ff.age / std::max(0.05f, ff.maxLife), 0.0f, 1.0f);
+        glm::vec3 d = p - ff.origin;
+        f32 dist = glm::length(d);
+        if (ff.type == Scene::FireForceType::Explosion) {
+            if (dist < ff.radius && dist > 1e-4f) {
+                f32 falloff = 1.0f - dist / ff.radius;
+                f32 pulse = std::pow(1.0f - lifeFrac, 1.2f);
+                glm::vec3 radial = d / dist;
+                totalAccel += (radial + glm::vec3(0.0f, 0.55f, 0.0f)) * (ff.strength * falloff * pulse * 2.2f);
+            }
+        } else if (ff.type == Scene::FireForceType::Jet) {
+            f32 along = glm::dot(d, ff.dir);
+            if (along > -0.2f && along < ff.radius) {
+                glm::vec3 perp = d - ff.dir * along;
+                f32 coneR = 0.35f + along * 0.28f;
+                f32 perpDist = glm::length(perp);
+                if (perpDist < coneR) {
+                    f32 w = (1.0f - perpDist / coneR) * (1.0f - along / ff.radius);
+                    totalAccel += (ff.dir + glm::vec3(0.0f, 0.25f, 0.0f)) * (ff.strength * w * 1.8f);
+                }
+            }
+        } else if (ff.type == Scene::FireForceType::Nova) {
+            f32 ringR = glm::mix(0.35f, ff.radius, std::pow(lifeFrac, 0.72f));
+            f32 band = std::abs(dist - ringR);
+            if (band < 1.15f && dist > 1e-4f) {
+                f32 w = (1.0f - band / 1.15f) * (1.0f - lifeFrac * 0.6f);
+                glm::vec3 outDir = glm::vec3(d.x, 0.0f, d.z);
+                f32 odL = glm::length(outDir);
+                outDir = (odL > 1e-4f) ? (outDir / odL) : glm::vec3(0.0f, 0.0f, 1.0f);
+                totalAccel += (outDir + glm::vec3(0.0f, 0.75f, 0.0f)) * (ff.strength * w * 1.9f);
+            }
+        } else if (ff.type == Scene::FireForceType::Vortex) {
+            f32 horizDist = glm::length(glm::vec2(d.x, d.z));
+            if (horizDist < ff.radius * 1.8f && d.y > -0.4f && d.y < 3.4f) {
+                f32 w = 1.0f - horizDist / (ff.radius * 1.8f);
+                glm::vec2 radialXZ = (horizDist > 1e-4f) ? (glm::vec2(d.x, d.z) / horizDist) : glm::vec2(1.0f, 0.0f);
+                glm::vec2 tangXZ(-radialXZ.y, radialXZ.x);
+                glm::vec3 pull(-radialXZ.x * 0.45f, 0.65f, -radialXZ.y * 0.45f);
+                glm::vec3 swirl(tangXZ.x, 0.0f, tangXZ.y);
+                totalAccel += (pull + swirl * 1.45f) * (ff.strength * w * 1.35f);
+            }
+        }
+    }
+    return totalAccel;
+}
+
 void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
     auto& reg = scene.registry();
     const auto& bodies = reg.view<RigidBody>();
@@ -400,7 +739,7 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
         if (rb.isStatic || rb.isKinematic || rb.invMass <= 0.0f) continue;
         auto& tf = reg.get<Transform>(e);
 
-        rb.velocity += gravity * subDt;
+        rb.velocity += (gravity + evalFireForcesAccelAt(scene, tf.position)) * subDt;
         rb.velocity *= std::max(0.0f, 1.0f - rb.linearDamping * subDt);
         rb.angularVelocity *= std::max(0.0f, 1.0f - rb.angularDamping * subDt);
 
@@ -434,20 +773,61 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
     const auto checkPlane = [&](Entity ePlane, const Collider& cPlane, Entity eBody, const Collider& cBody, const Transform& tfBody) {
         glm::vec3 n = glm::normalize(cPlane.planeNormal);
         if (cBody.shape == ColliderShape::Sphere) {
+            const f32 sMax = std::max({std::abs(tfBody.scale.x), std::abs(tfBody.scale.y), std::abs(tfBody.scale.z)});
+            const f32 r = cBody.radius * sMax;
             f32 dist = glm::dot(tfBody.position, n) - cPlane.planeOffset;
-            if (dist < cBody.radius) {
-                contacts.push_back({ePlane, eBody, tfBody.position - n * dist, n, cBody.radius - dist});
+            if (dist < r) {
+                contacts.push_back({ePlane, eBody, tfBody.position - n * dist, n, r - dist});
             }
         } else if (cBody.shape == ColliderShape::Box) {
             glm::mat3 R = glm::mat3_cast(tfBody.rotation);
-            f32 effR = std::abs(glm::dot(n, R[0])) * cBody.halfExtents.x
-                     + std::abs(glm::dot(n, R[1])) * cBody.halfExtents.y
-                     + std::abs(glm::dot(n, R[2])) * cBody.halfExtents.z;
+            glm::vec3 he = cBody.halfExtents * glm::abs(tfBody.scale);
+            f32 effR = std::abs(glm::dot(n, R[0])) * he.x
+                     + std::abs(glm::dot(n, R[1])) * he.y
+                     + std::abs(glm::dot(n, R[2])) * he.z;
             f32 dist = glm::dot(tfBody.position, n) - cPlane.planeOffset;
             if (dist < effR) {
                 contacts.push_back({ePlane, eBody, tfBody.position - n * dist, n, effR - dist});
             }
         }
+    };
+
+    const auto checkOBBvsOBB = [&](Entity eA, const Transform& tA, glm::vec3 heA,
+                                   Entity eB, const Transform& tB, glm::vec3 heB) {
+        const glm::mat3 RA = glm::mat3_cast(tA.rotation);
+        const glm::mat3 RB = glm::mat3_cast(tB.rotation);
+        const glm::vec3 d = tB.position - tA.position;
+        f32 minPen = 1e9f;
+        glm::vec3 bestAxis(0.0f, 1.0f, 0.0f);
+
+        auto testAxis = [&](glm::vec3 axis) -> bool {
+            f32 len2 = glm::dot(axis, axis);
+            if (len2 < 1e-8f) return true;
+            axis *= (1.0f / std::sqrt(len2));
+            f32 rA = std::abs(glm::dot(axis, RA[0])) * heA.x
+                   + std::abs(glm::dot(axis, RA[1])) * heA.y
+                   + std::abs(glm::dot(axis, RA[2])) * heA.z;
+            f32 rB = std::abs(glm::dot(axis, RB[0])) * heB.x
+                   + std::abs(glm::dot(axis, RB[1])) * heB.y
+                   + std::abs(glm::dot(axis, RB[2])) * heB.z;
+            f32 dist = std::abs(glm::dot(d, axis));
+            f32 pen = (rA + rB) - dist;
+            if (pen <= 0.0f) return false;
+            if (pen < minPen) {
+                minPen = pen;
+                bestAxis = (glm::dot(d, axis) >= 0.0f) ? axis : -axis;
+            }
+            return true;
+        };
+
+        for (int i = 0; i < 3; ++i) { if (!testAxis(RA[i])) return; }
+        for (int i = 0; i < 3; ++i) { if (!testAxis(RB[i])) return; }
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                if (!testAxis(glm::cross(RA[i], RB[j]))) return;
+            }
+        }
+        contacts.push_back({eA, eB, tA.position + d * 0.5f, bestAxis, minPen});
     };
 
     if (bodies.size() > 64u) {
@@ -558,24 +938,8 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
                 } else if (colNS2.shape == ColliderShape::Plane && colNS.shape != ColliderShape::Plane) {
                     checkPlane(eNS2, colNS2, eNS, colNS, tfNS);
                 } else if (colNS.shape == ColliderShape::Box && colNS2.shape == ColliderShape::Box) {
-                    glm::vec3 d = tfNS2.position - tfNS.position;
-                    glm::vec3 sumH = colNS.halfExtents + colNS2.halfExtents;
-                    glm::vec3 overlap = sumH - glm::abs(d);
-                    if (overlap.x > 0 && overlap.y > 0 && overlap.z > 0) {
-                        glm::vec3 n(0.0f);
-                        f32 pen = overlap.x;
-                        if (overlap.x <= overlap.y && overlap.x <= overlap.z) {
-                            n = glm::vec3(d.x >= 0 ? 1.0f : -1.0f, 0, 0);
-                            pen = overlap.x;
-                        } else if (overlap.y <= overlap.x && overlap.y <= overlap.z) {
-                            n = glm::vec3(0, d.y >= 0 ? 1.0f : -1.0f, 0);
-                            pen = overlap.y;
-                        } else {
-                            n = glm::vec3(0, 0, d.z >= 0 ? 1.0f : -1.0f);
-                            pen = overlap.z;
-                        }
-                        contacts.push_back({eNS, eNS2, tfNS.position + d * 0.5f, n, pen});
-                    }
+                    checkOBBvsOBB(eNS, tfNS, colNS.halfExtents * glm::abs(tfNS.scale),
+                                  eNS2, tfNS2, colNS2.halfExtents * glm::abs(tfNS2.scale));
                 }
             }
         }
@@ -635,25 +999,8 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
                     contacts.push_back({eBox, eS, worldClosest, n, cS.radius - dist});
                 }
             } else if (colA.shape == ColliderShape::Box && colB.shape == ColliderShape::Box) {
-                // Sphere-approximated or AABB-in-world overlap for stacked cubes
-                glm::vec3 d = tfB.position - tfA.position;
-                glm::vec3 sumH = colA.halfExtents + colB.halfExtents;
-                glm::vec3 overlap = sumH - glm::abs(d);
-                if (overlap.x > 0 && overlap.y > 0 && overlap.z > 0) {
-                    glm::vec3 n(0.0f);
-                    f32 pen = overlap.x;
-                    if (overlap.x <= overlap.y && overlap.x <= overlap.z) {
-                        n = glm::vec3(d.x >= 0 ? 1.0f : -1.0f, 0, 0);
-                        pen = overlap.x;
-                    } else if (overlap.y <= overlap.x && overlap.y <= overlap.z) {
-                        n = glm::vec3(0, d.y >= 0 ? 1.0f : -1.0f, 0);
-                        pen = overlap.y;
-                    } else {
-                        n = glm::vec3(0, 0, d.z >= 0 ? 1.0f : -1.0f);
-                        pen = overlap.z;
-                    }
-                    contacts.push_back({ea, eb, tfA.position + d * 0.5f, n, pen});
-                }
+                checkOBBvsOBB(ea, tfA, colA.halfExtents * glm::abs(tfA.scale),
+                              eb, tfB, colB.halfExtents * glm::abs(tfB.scale));
             }
         }
     }
@@ -685,7 +1032,8 @@ void PhysicsWorld::stepRigidBodies(Scene& scene, f32 subDt) {
             for (const auto& inst : m_staticInstances) {
                 if (!sphereOverlapAABB(sp, rad, inst.worldMin, inst.worldMax)) continue;
                 ensureMeshBVH(scene, inst.meshId);
-                const StaticMeshBVH& bvh = m_meshBvhs[inst.meshId];
+                if (!m_meshBvhs[inst.meshId]) continue;
+                const StaticMeshBVH& bvh = *m_meshBvhs[inst.meshId];
                 if (bvh.nodes.empty()) continue;
 
                 const MeshData& mesh = meshes[inst.meshId];
@@ -754,7 +1102,8 @@ void PhysicsWorld::stepCloth(Scene& scene, f32 subDt, f32 totalTime) {
         const std::size_t n = cloth.positions.size();
         if (n == 0) return;
 
-        // Predict positions under gravity + procedural curl/sinusoidal wind
+        // Predict positions under gravity + storm-coupled curl wind + interactive firebending force fields
+        const f32 stormMul = windStrength * (1.0f + scene.runtimeRainIntensity() * 1.15f);
         for (std::size_t i = 0; i < n; ++i) {
             if (cloth.invMasses[i] <= 0.0f) continue;
             glm::vec3 p = cloth.positions[i];
@@ -763,12 +1112,13 @@ void PhysicsWorld::stepCloth(Scene& scene, f32 subDt, f32 totalTime) {
             f32 gust = std::sin(totalTime * 2.1f + p.x * 2.3f + p.y * 1.1f) * 0.75f
                      + std::cos(totalTime * 3.4f - p.x * 3.1f + p.y * 0.7f) * 0.45f;
             glm::vec3 windForce(
-                1.35f * windStrength * std::sin(totalTime * 1.3f + p.y * 1.2f + p.x * 0.8f),
-                0.35f * windStrength * std::cos(totalTime * 2.3f + p.x * 1.7f),
-                (2.8f + 2.4f * gust) * windStrength
+                1.35f * stormMul * std::sin(totalTime * 1.3f + p.y * 1.2f + p.x * 0.8f),
+                0.35f * stormMul * std::cos(totalTime * 2.3f + p.x * 1.7f),
+                (2.8f + 2.4f * gust) * stormMul
             );
+            glm::vec3 fireAccel = evalFireForcesAccelAt(scene, p) * 0.65f;
 
-            vel += (gravity + windForce * cloth.windScale) * subDt;
+            vel += (gravity + windForce * cloth.windScale + fireAccel) * subDt;
             cloth.prevPositions[i] = p;
             cloth.positions[i] = p + vel * subDt;
         }
@@ -805,13 +1155,23 @@ void PhysicsWorld::stepCloth(Scene& scene, f32 subDt, f32 totalTime) {
     });
 }
 
-PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::vec3 dir, f32 maxDist, bool includeStaticMeshes) const {
+PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::vec3 dir, f32 maxDist,
+                                    bool includeStaticMeshes, const Entity* ignoreEntities, std::size_t ignoreCount) const {
     PhysicsRayHit best{};
     best.distance = maxDist;
     const auto& reg = scene.registry();
     glm::vec3 d = glm::normalize(dir);
 
+    auto isIgnored = [&](Entity e) -> bool {
+        if (!ignoreEntities || ignoreCount == 0) return false;
+        for (std::size_t ii = 0; ii < ignoreCount; ++ii) {
+            if (ignoreEntities[ii] == e) return true;
+        }
+        return false;
+    };
+
     for (Entity e : reg.view<Collider>()) {
+        if (isIgnored(e)) continue;
         if (!reg.has<RigidBody>(e) || !reg.has<Transform>(e)) continue;
         const auto& rb = reg.get<RigidBody>(e);
         if (rb.isStatic) continue;
@@ -820,9 +1180,11 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
         const auto& tf = reg.get<Transform>(e);
 
         if (col.shape == ColliderShape::Sphere) {
+            const f32 sMax = std::max({std::abs(tf.scale.x), std::abs(tf.scale.y), std::abs(tf.scale.z)});
+            const f32 rad = col.radius * sMax;
             glm::vec3 oc = origin - tf.position;
             f32 b = glm::dot(oc, d);
-            f32 c = glm::dot(oc, oc) - col.radius * col.radius;
+            f32 c = glm::dot(oc, oc) - rad * rad;
             f32 disc = b * b - c;
             if (disc >= 0.0f) {
                 f32 t = -b - std::sqrt(disc);
@@ -836,6 +1198,7 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
             }
         } else if (col.shape == ColliderShape::Box) {
             glm::mat3 R = glm::mat3_cast(tf.rotation);
+            glm::vec3 he = col.halfExtents * glm::abs(tf.scale);
             glm::vec3 ro = glm::transpose(R) * (origin - tf.position);
             glm::vec3 rd = glm::transpose(R) * d;
             f32 tmin = 0.01f, tmax = best.distance;
@@ -843,11 +1206,11 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
             bool ok = true;
             for (int a = 0; a < 3; ++a) {
                 if (std::abs(rd[a]) < 1e-6f) {
-                    if (ro[a] < -col.halfExtents[a] || ro[a] > col.halfExtents[a]) { ok = false; break; }
+                    if (ro[a] < -he[a] || ro[a] > he[a]) { ok = false; break; }
                 } else {
                     f32 invD = 1.0f / rd[a];
-                    f32 t1 = (-col.halfExtents[a] - ro[a]) * invD;
-                    f32 t2 = ( col.halfExtents[a] - ro[a]) * invD;
+                    f32 t1 = (-he[a] - ro[a]) * invD;
+                    f32 t2 = ( he[a] - ro[a]) * invD;
                     f32 s = -1.0f;
                     if (t1 > t2) { std::swap(t1, t2); s = 1.0f; }
                     if (t1 > tmin) {
@@ -876,9 +1239,11 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
                        std::abs(d.y) > 1e-8f ? 1.0f / d.y : 1e8f,
                        std::abs(d.z) > 1e-8f ? 1.0f / d.z : 1e8f);
         for (const auto& inst : m_staticInstances) {
+            if (isIgnored(inst.entity)) continue;
             if (!rayAABB(origin, invW, best.distance, inst.worldMin, inst.worldMax)) continue;
             ensureMeshBVH(scene, inst.meshId);
-            const StaticMeshBVH& bvh = m_meshBvhs[inst.meshId];
+            if (!m_meshBvhs[inst.meshId]) continue;
+            const StaticMeshBVH& bvh = *m_meshBvhs[inst.meshId];
             if (bvh.nodes.empty()) continue;
 
             const MeshData& mesh = meshes[inst.meshId];
@@ -888,47 +1253,91 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
                             std::abs(rd.y) > 1e-8f ? 1.0f / rd.y : 1e8f,
                             std::abs(rd.z) > 1e-8f ? 1.0f / rd.z : 1e8f);
 
+            const f32 detSign = (glm::determinant(glm::mat3(inst.world)) < 0.0f) ? -1.0f : 1.0f;
             u32 stack[64];
             u32 spIdx = 0;
             stack[spIdx++] = 0u;
             while (spIdx > 0u) {
                 const TriBVHNode& node = bvh.nodes[stack[--spIdx]];
-                if (!rayAABB(ro, invRd, best.distance * inst.maxInvScale + 1.0f, node.bmin, node.bmax)) continue;
+                // Since rd = invWorld * d (unnormalized) and |d| == 1, tLocal is already exact world-space meters!
+                if (!rayAABB(ro, invRd, best.distance + 1e-3f, node.bmin, node.bmax)) continue;
                 if (node.triCount > 0u) {
                     for (u32 k = 0; k < node.triCount; ++k) {
                         u32 ti = bvh.triIndices[node.leftFirst + k];
                         const glm::vec3& a = mesh.vertices[mesh.indices[ti * 3 + 0]].position;
                         const glm::vec3& b = mesh.vertices[mesh.indices[ti * 3 + 1]].position;
                         const glm::vec3& c = mesh.vertices[mesh.indices[ti * 3 + 2]].position;
-                        glm::vec3 e1 = b - a, e2 = c - a;
+                        // Pre-scale edges by 256.0 so sub-millimeter sculpted triangles never underflow det!
+                        glm::vec3 e1 = (b - a) * 256.0f, e2 = (c - a) * 256.0f;
                         glm::vec3 pvec = glm::cross(rd, e2);
                         f32 det = glm::dot(e1, pvec);
-                        if (std::abs(det) < 1e-7f) continue;
+                        if (std::abs(det) < 1e-8f) continue;
                         f32 invDet = 1.0f / det;
-                        glm::vec3 tvec = ro - a;
+                        glm::vec3 tvec = (ro - a) * 256.0f;
                         f32 u = glm::dot(tvec, pvec) * invDet;
                         if (u < 0.0f || u > 1.0f) continue;
                         glm::vec3 qvec = glm::cross(tvec, e1);
                         f32 v = glm::dot(rd, qvec) * invDet;
                         if (v < 0.0f || u + v > 1.0f) continue;
-                        f32 tLocal = glm::dot(e2, qvec) * invDet;
-                        if (tLocal > 0.005f) {
-                            glm::vec3 pW = glm::vec3(inst.world * glm::vec4(ro + rd * tLocal, 1.0f));
-                            f32 distW = glm::length(pW - origin);
-                            if (distW < best.distance) {
-                                best.hit = true;
-                                best.entity = inst.entity;
-                                best.distance = distW;
-                                best.point = pW;
-                                glm::vec3 nL = glm::normalize(glm::cross(e1, e2));
-                                best.normal = glm::normalize(glm::transpose(glm::mat3(inst.invWorld)) * nL);
-                            }
+                        f32 tLocal = glm::dot(e2, qvec) * invDet * (1.0f / 256.0f);
+                        if (tLocal > 1e-3f && tLocal < best.distance) {
+                            glm::vec3 pW = origin + d * tLocal;
+                            best.hit = true;
+                            best.entity = inst.entity;
+                            best.distance = tLocal;
+                            best.point = pW;
+                            glm::vec3 nL = glm::normalize(glm::cross(e1, e2)) * detSign;
+                            glm::vec3 nW = glm::normalize(glm::transpose(glm::mat3(inst.invWorld)) * nL);
+                            if (glm::dot(nW, d) > 0.0f) nW = -nW;
+                            best.normal = nW;
                         }
                     }
                 } else if (spIdx + 2u < 64u) {
                     stack[spIdx++] = node.leftFirst;
                     stack[spIdx++] = node.leftFirst + 1u;
                 }
+            }
+        }
+
+        // Coarse OBB raycast against visible SkinnedMesh entities so camera Autofocus & picking hit rigged characters!
+        for (Entity e : reg.view<SkinnedMesh>()) {
+            if (isIgnored(e) || !reg.has<MeshRenderer>(e) || !reg.has<Transform>(e)) continue;
+            const auto& mr = reg.get<MeshRenderer>(e);
+            if (!mr.visible || !mr.primaryVisible || mr.meshId >= meshes.size()) continue;
+            const MeshData& mesh = meshes[mr.meshId];
+            const glm::mat4 wMat = reg.get<Transform>(e).matrix();
+            const glm::mat4 invWMat = glm::inverse(wMat);
+            const glm::vec3 ro = glm::vec3(invWMat * glm::vec4(origin, 1.0f));
+            const glm::vec3 rd = glm::vec3(invWMat * glm::vec4(d, 0.0f));
+            f32 tmin = 0.01f, tmax = best.distance;
+            glm::vec3 hitN(0.0f, 1.0f, 0.0f);
+            bool ok = true;
+            for (int a = 0; a < 3; ++a) {
+                if (std::abs(rd[a]) < 1e-7f) {
+                    if (ro[a] < mesh.aabbMin[a] || ro[a] > mesh.aabbMax[a]) { ok = false; break; }
+                } else {
+                    f32 invD = 1.0f / rd[a];
+                    f32 t1 = (mesh.aabbMin[a] - ro[a]) * invD;
+                    f32 t2 = (mesh.aabbMax[a] - ro[a]) * invD;
+                    f32 s = -1.0f;
+                    if (t1 > t2) { std::swap(t1, t2); s = 1.0f; }
+                    if (t1 > tmin) {
+                        tmin = t1;
+                        hitN = glm::vec3(0.0f);
+                        hitN[a] = s;
+                    }
+                    tmax = std::min(tmax, t2);
+                    if (tmin > tmax) { ok = false; break; }
+                }
+            }
+            if (ok && tmin < best.distance) {
+                best.hit = true;
+                best.entity = e;
+                best.distance = tmin;
+                best.point = origin + d * tmin;
+                glm::vec3 nW = glm::normalize(glm::transpose(glm::mat3(invWMat)) * hitN);
+                if (glm::dot(nW, d) > 0.0f) nW = -nW;
+                best.normal = nW;
             }
         }
     }
@@ -955,7 +1364,8 @@ void PhysicsWorld::moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm:
                 for (const auto& inst : m_staticInstances) {
                     if (!sphereOverlapAABB(sp, radius, inst.worldMin, inst.worldMax)) continue;
                     ensureMeshBVH(scene, inst.meshId);
-                    const StaticMeshBVH& bvh = m_meshBvhs[inst.meshId];
+                    if (!m_meshBvhs[inst.meshId]) continue;
+                    const StaticMeshBVH& bvh = *m_meshBvhs[inst.meshId];
                     if (bvh.nodes.empty()) continue;
 
                     const MeshData& mesh = meshes[inst.meshId];

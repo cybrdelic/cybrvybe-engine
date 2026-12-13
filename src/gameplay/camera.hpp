@@ -25,6 +25,7 @@ public:
     glm::vec3 position{0.0f, 2.45f, 9.0f};
     f32 yawDeg = -90.0f;
     f32 pitchDeg = -7.5f;
+    f32 rollDeg = 0.0f;
 
     // Orbit target & damped interpolation state
     glm::vec3 orbitTarget{0.0f, 1.35f, -0.3f};
@@ -48,6 +49,7 @@ public:
     // Calibrated ISO 2720 Photography Parameters
     f32 focalLengthMm = 36.0f;
     f32 sensorHeightMm = 24.0f;
+    f32 defaultSensorHeightMm = 24.0f;
     f32 lensShiftUpNdc = 0.0f; // positive slides the central ray along camera up
     SensorFormat sensorFormat = SensorFormat::FullFrame35mm;
     f32 fStop = 5.6f;            // Aperture f-number

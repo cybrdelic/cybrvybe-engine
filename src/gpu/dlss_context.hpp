@@ -41,6 +41,7 @@ struct DlssRRInputs {
     const GpuImage* specularAlbedo = nullptr; // EnvBRDFApprox2 specular albedo (renderW x renderH, RGBA16F)
     const GpuImage* normalsRough = nullptr;   // world normal.xyz + linear roughness in .w (RGBA16F)
     const GpuImage* specHitDist = nullptr;    // specular ray hit distance (R16F, 65504 for sky)
+    const GpuImage* specMotionVectors = nullptr; // curvature-corrected virtual reflection MVs (RG16F)
     glm::mat4 worldToView{1.0f};
     glm::mat4 viewToClip{1.0f};
     u32 renderWidth = 0;
@@ -74,6 +75,8 @@ struct DlssFGInputs {
     f32 camAspect = 16.0f / 9.0f;
     f32 jitterOffsetX = 0.0f;
     f32 jitterOffsetY = 0.0f;
+    f32 pinholeOffsetX = 0.0f;
+    f32 pinholeOffsetY = 0.0f;
     u64 frameId = 0;
     bool reset = false;
     bool isHdr = false;

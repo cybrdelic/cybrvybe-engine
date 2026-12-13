@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
+#include "procedural_materials.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -17,11 +18,14 @@ layout(set = 1, binding = 7,  rgba16f) uniform readonly image2D uDenoisePong;
 layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image2D uGGeomNormal;
 layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth;
+layout(set = 1, binding = 14, rgba32f) uniform readonly image2D uDirectRadiance;
 layout(set = 1, binding = 17, rgba32f) uniform readonly image2D uSpecRaw;
 layout(set = 1, binding = 18, rgba32f) uniform writeonly image2D uVolHistoryWrite;
 layout(set = 1, binding = 20, rgba16f) uniform image2D uSpecPong;
 layout(set = 1, binding = 27, rgba32f) uniform readonly image2D uVolHistoryRead;
 layout(set = 1, binding = 29, rgba32f) uniform writeonly image2D uCurrNormalDepthOut;
+layout(set = 1, binding = 44, rgba16f) uniform readonly image2D uPyroVolRadTrans;
+layout(set = 1, binding = 45, rgba16f) uniform readonly image2D uPyroVolMotionDepth;
 
 // Set 2: Packed DLSS inputs
 layout(set = 2, binding = 0, rgba16f) uniform writeonly image2D uDlssColor;
@@ -31,6 +35,7 @@ layout(set = 2, binding = 3, rgba16f) uniform writeonly image2D uDlssDiffAlbedo;
 layout(set = 2, binding = 4, rgba16f) uniform writeonly image2D uDlssSpecAlbedo;
 layout(set = 2, binding = 5, rgba16f) uniform writeonly image2D uDlssNormalsRough;
 layout(set = 2, binding = 6, r16f)    uniform writeonly image2D uDlssSpecHitDist;
+layout(set = 2, binding = 7, rg16f)   uniform writeonly image2D uDlssSpecMotion;
 
 // Official NVIDIA DLSS-RR Appendix Specular Albedo (Ray Tracing Gems Ch. 32)
 vec3 envBRDFApprox2(vec3 specularColor, float alpha, float NoV) {
@@ -71,9 +76,11 @@ void main() {
 
     float lMax = preExposureLMax();
     float invLMax = 1.0 / lMax;
+    int dlssMode = pc.mode & 0xFF;
+    int cutStabStep = (pc.mode >> 8) & 0xFF;
 
     vec3 colorHDR;
-    if (pc.mode == 1) {
+    if (dlssMode == 1) {
         // DLSS Ray Reconstruction: feed raw noisy 1-SPP pre-exposed linear HDR with 3x3 2nd-order firefly suppression
         // (prevents isolated 1-px path-tracing spikes from blooming into multi-pixel Transformer blotches)
         vec4 rawD = imageLoad(uRawRadiance, px);
@@ -90,11 +97,14 @@ void main() {
                                   || (length(materials[cMatId].emissive.rgb) * materials[cMatId].emissive.w > 1.0)
                                   || (alb4.a > 0.35 && cRough < 0.42)
                                   || (cRough < 0.26)
-                                  || (materials[cMatId].clearcoat > 0.20);
+                                  || (materials[cMatId].clearcoat > 0.20)
+                                  || (uSettings.weatherFx.x > 0.05 && gnd.y > 0.72);
 
             float dSum = 0.0, dMax1 = 0.0, dMax2 = 0.0;
             float sSum = 0.0, sMax1 = 0.0, sMax2 = 0.0;
             float nbW = 0.0;
+            bool isDynLight = (uSettings.flags & RF_DYNAMIC_LIGHTING) != 0u;
+            bool needGiStab = (cutStabStep > 0 || isDynLight) && (rawD.w < 99.5);
             for (int dy = -1; dy <= 1; ++dy) {
                 for (int dx = -1; dx <= 1; ++dx) {
                     if (dx == 0 && dy == 0) continue;
@@ -125,8 +135,19 @@ void main() {
                 // while local emissive/point-light 1/dist^2 interior fireflies are suppressed before DLSS-RR!
                 float dTrim = (dSum - dMax1) / max(1.0, nbW - 1.0);
                 bool hasLocalLights = (uSettings.emissiveCount > 0u) || (uSettings.dynamicLightCount > 0u);
-                float dFloor = (!hasLocalLights || rawD.w >= 490.0) ? (44.0 + 0.50 * dTrim) : (6.5 + 0.25 * dTrim);
-                float dCap = max(dTrim * 10.0 + dFloor, dMax2 * 2.5 + dFloor);
+                bool isCutOrCold = (uSettings.flags & (RF_LIGHTING_CUT | RF_CACHE_COLD)) != 0u;
+                float dFloor;
+                float dCap;
+                if (isCutOrCold) {
+                    dFloor = 1.25 + 0.35 * dTrim;
+                    dCap = max(dTrim * 4.5 + dFloor, dMax2 * 1.75 + dFloor);
+                } else if (isDynLight) {
+                    dFloor = 1.8 + 0.30 * dTrim;
+                    dCap = max(dTrim * 5.5 + dFloor, dMax2 * 1.85 + dFloor);
+                } else {
+                    dFloor = (!hasLocalLights || rawD.w >= 490.0) ? (44.0 + 0.50 * dTrim) : (6.5 + 0.25 * dTrim);
+                    dCap = max(dTrim * 10.0 + dFloor, dMax2 * 2.5 + dFloor);
+                }
                 float cdL = fireflyMetric(cDiff);
                 if (cdL > dCap) cDiff *= (dCap / cdL);
 
@@ -138,20 +159,95 @@ void main() {
                     float csL = fireflyMetric(cSpec);
                     if (csL > gCap) cSpec *= (gCap / csL);
                 } else if (preserveSharpSpec) {
-                    // High-ceiling outlier guard for metallic/clearcoat specular: preserves softbox & chrome reflections
-                    // without ever crushing legitimate grazing hits to zero (fixes violent flickering on anodized stands!)
+                    // High-ceiling outlier guard for metallic/clearcoat/emissive specular: preserves 1-2px moving chrome & softbox
+                    // edges across sub-pixel motion without strobing, while still catching isolated 1-px numerical outliers
                     float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
-                    float pCap = max(sTrim * 6.0 + 3.0, sMax2 * 2.5 + 3.0);
+                    float pCap = max(sTrim * 7.0 + 10.0, max(sMax2 * 2.5 + 10.0, sMax1 * 1.15 + 6.0));
                     float csL = fireflyMetric(cSpec);
                     if (csL > pCap) cSpec *= (pCap / csL);
                 } else {
                     float sTrim = (sSum - sMax1) / max(1.0, nbW - 1.0);
-                    // Non-zero floor prevents dark metallic/matte-black surfaces (dTrim==0) from chaotic on/off clipping
-                    float sFloor = max(0.06, 0.14 * dTrim);
-                    float sCap = max(sTrim * 2.2 + sFloor, min(sMax2 * 1.25 + sFloor, sTrim * 3.5 + sFloor * 1.8));
+                    // Preserve crisp dielectric micro-pore, stubble, satin paint & olive-drab specular glints up to AgX highlight rolloff
+                    float sFloor = max(1.85, 0.55 * dTrim);
+                    float sCap = max(sTrim * 5.5 + sFloor, min(sMax2 * 2.2 + sFloor, sTrim * 7.5 + sFloor * 2.0));
                     float csL = fireflyMetric(cSpec);
                     if (csL > sCap) cSpec *= (sCap / csL);
                 }
+            }
+            // Post-cut DLSS-RR history-reset & fast-whip indirect GI stabilizer (0.00ms in steady state!):
+            // Separates razor-sharp ReSTIR direct illumination (uDirectRadiance) and pixel-exact surface albedo from demodulated diffuse indirect GI,
+            // and performs the IGN-rotated Vogel-spiral 3D-coplanar + normal + minHitT-contact gather in exact bijective Karis luminance-compressed space
+            // (c / (1 + L/s) <-> y / (1 - L_y/s)): C^inf smooth on grazing floors & folded curtains while bounding 100x sky-slit outliers so 0 polka-dots form!
+            if (needGiStab) {
+                const float KARIS_S = 0.28;
+                vec3 cDirect = imageLoad(uDirectRadiance, px).rgb * invLMax;
+                if (!isFiniteVec3(cDirect)) cDirect = vec3(0.0);
+                vec3 demodDiv = max(vec3(0.025), alb4.rgb);
+                vec3 giDemodCenter = min(vec3(32.0), max(vec3(0.0), cDiff - cDirect) / demodDiv);
+                vec3 yCenter = giDemodCenter / (1.0 + luminance(giDemodCenter) / KARIS_S);
+
+                float stepT = (cutStabStep > 0) ? clamp(float(cutStabStep) / 12.0, 0.0, 1.0) : 0.0;
+                float contactScale = clamp(rawD.w / 1.25, 0.22, 1.0);
+                float maxRadiusPx = ((cutStabStep > 0) ? mix(2.5, 11.0, stepT) : 4.5) * contactScale;
+                float blendAmt = (cutStabStep > 0) ? mix(0.22, 0.92, stepT) : 0.55;
+                int tapCount = (cutStabStep > 0) ? 24 : 12;
+                bool cIsClothOrFoliage = (materials[cMatId].flags > 0.015) || (materials[cMatId].sheen > 0.05);
+                float sigmaPlane = max(0.018, 0.014 * gpos.w);
+
+                float ign = fract(52.9829189 * fract(0.06711056 * float(px.x) + 0.00583715 * float(px.y) + float(uSettings.frameIndex & 7u) * 0.381966));
+                float baseAng = ign * TWO_PI;
+
+                vec3 yAcc = yCenter;
+                float wAcc = 1.0;
+                const float GOLDEN_ANGLE = 2.39996323;
+                for (int ti = 0; ti < tapCount; ++ti) {
+                    float rFrac = sqrt((float(ti) + 0.5) / float(tapCount));
+                    float rPx = maxRadiusPx * rFrac;
+                    if (rPx < 0.75) continue;
+                    float ang = baseAng + float(ti) * GOLDEN_ANGLE;
+                    ivec2 q = px + ivec2(round(vec2(cos(ang), sin(ang)) * rPx));
+                    if (q == px || q.x < 0 || q.y < 0 || q.x >= int(uSettings.width) || q.y >= int(uSettings.height)) continue;
+
+                    vec4 qPos = imageLoad(uGPosDepth, q);
+                    if (qPos.w <= 0.0) continue;
+                    vec4 qGnd = imageLoad(uGGeomNormal, q);
+                    float gDot = dot(gnd.xyz, qGnd.xyz);
+                    if (gDot < 0.72) continue;
+
+                    vec3 dP = qPos.xyz - gpos.xyz;
+                    float planeDist = max(abs(dot(gnd.xyz, dP)), abs(dot(qGnd.xyz, dP)));
+                    if (planeDist > sigmaPlane * 2.5) continue;
+
+                    vec4 qRawD = imageLoad(uRawRadiance, q);
+                    if (qRawD.w >= 99.5 || !isFiniteVec3(qRawD.rgb)) continue;
+
+                    uint qMatId = floatBitsToUint(imageLoad(uMotionId, q).w) & 0x7FFFFFFFu;
+                    bool qIsClothOrFoliage = (materials[qMatId].flags > 0.015) || (materials[qMatId].sheen > 0.05);
+                    if (qIsClothOrFoliage != cIsClothOrFoliage) continue;
+
+                    vec4 qNd = imageLoad(uNormalDepth, q);
+                    float sDot = max(0.0, dot(nd.xyz, qNd.xyz));
+                    float wPlane = exp(-(planeDist * planeDist) / max(1e-6, 2.0 * sigmaPlane * sigmaPlane));
+                    float wNorm = pow(gDot, 20.0) * (0.20 + 0.80 * pow(sDot, 6.0));
+                    float minContact = min(rawD.w, qRawD.w);
+                    float wContact = (minContact < 0.45) ? exp(-dot(dP, dP) / max(0.004, minContact * minContact * 1.5)) : 1.0;
+                    float wSpatial = exp(-1.35 * rFrac * rFrac);
+                    float wTap = wPlane * wNorm * wContact * wSpatial;
+                    if (wTap < 1e-3) continue;
+
+                    vec3 qAlb = imageLoad(uAlbedo, q).rgb;
+                    vec3 qDirect = imageLoad(uDirectRadiance, q).rgb * invLMax;
+                    if (!isFiniteVec3(qDirect)) qDirect = vec3(0.0);
+                    vec3 qDiff = qRawD.rgb * qAlb * invLMax;
+                    vec3 qGiDemod = min(vec3(32.0), max(vec3(0.0), qDiff - qDirect) / max(vec3(0.025), qAlb));
+                    vec3 yTap = qGiDemod / (1.0 + luminance(qGiDemod) / KARIS_S);
+                    yAcc += yTap * wTap;
+                    wAcc += wTap;
+                }
+                vec3 yFiltered = (wAcc > 1.02) ? (yAcc / wAcc) : yCenter;
+                vec3 yBlended = mix(yCenter, yFiltered, blendAmt);
+                vec3 giBlended = yBlended / max(1e-3, 1.0 - luminance(yBlended) / KARIS_S);
+                cDiff = min(cDirect, cDiff) + giBlended * demodDiv;
             }
             colorHDR = cDiff + cSpec;
         }
@@ -177,23 +273,163 @@ void main() {
     if (!isSky) {
         vec4 clipP = uCam.proj * (uCam.view * vec4(gpos.xyz, 1.0));
         hwDepth = clamp(clipP.z / max(1e-6, clipP.w), 0.0, 1.0);
+        // Sub-aperture 3D falling raindrop pass-through guide stabilization: prevents 9 m/s falling droplet MVs from
+        // dragging dark ceiling/wall pixels down into stationary bright neon fog inside DLSS-RR temporal history!
+        if (dlssMode == 1 && gpos.w < 16.0) {
+            uint dMatId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
+            MaterialGPU dMat = materials[dMatId];
+            if (dMat.transmission > 0.5 && dMat.ior < 1.38 && dMat.absorptionSigma.w < 0.012) {
+                float pupilMmD = max(2.0, uCam.position.w / clamp(uCam.forward.w, 1.0, 22.0));
+                if (pupilMmD > 5.0) {
+                    float bgSpecT = clamp(imageLoad(uSpecRaw, px).w, 0.0, 400.0);
+                    if (bgSpecT <= 0.05) {
+                        ivec2 gLim = ivec2(int(uSettings.width), int(uSettings.height)) - 1;
+                        const ivec2 rOff[4] = ivec2[4](ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3));
+                        float maxNbD = gpos.w;
+                        for (int rk = 0; rk < 4; ++rk) {
+                            float nd = imageLoad(uGPosDepth, clamp(px + rOff[rk], ivec2(0), gLim)).w;
+                            maxNbD = max(maxNbD, (nd <= 0.0) ? 400.0 : nd);
+                        }
+                        bgSpecT = max(bgSpecT, maxNbD - gpos.w);
+                    }
+                    if (bgSpecT > 0.05) {
+                        vec3 vDirD = safeNormalize(gpos.xyz - uCam.position.xyz, uCam.forward.xyz);
+                        vec3 bgWorld = uCam.position.xyz + vDirD * min(450.0, gpos.w + bgSpecT);
+                        vec4 cNow  = uCam.proj * (uCam.view * vec4(bgWorld, 1.0));
+                        vec4 cPrev = uCam.prevViewProj * vec4(bgWorld, 1.0);
+                        if (cNow.w > 1e-4 && cPrev.w > 1e-4) {
+                            hwDepth = clamp(cNow.z / cNow.w, 0.0, 1.0);
+                            vec2 uvNow  = (cNow.xy / cNow.w) * 0.5 + 0.5;
+                            vec2 uvPrev = (cPrev.xy / cPrev.w) * 0.5 + 0.5;
+                            mvPx = (uvPrev - uvNow) * vec2(float(uSettings.width), float(uSettings.height));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pre-DLSS Path-Traced Heterogeneous Volumetric Fire & Multi-Scattered Smoke Composition + Spatially-Filtered 3D Fluid Guides
+    float volT   = 1.0;
+    float volOp  = 0.0;
+    float volDom = 0.0;
+    float volOpSmooth  = 0.0;
+    float volDomSmooth = 0.0;
+    vec3  volViewDir = vec3(0.0, 0.0, -1.0);
+    vec3  volGuideRad = vec3(0.0);
+    if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+        vec4 pyroRT0 = imageLoad(uPyroVolRadTrans, px);
+        vec3 cRad0 = isFiniteVec3(pyroRT0.rgb) ? max(vec3(0.0), pyroRT0.rgb) : vec3(0.0);
+        float cT0  = (!isnan(pyroRT0.a) && !isinf(pyroRT0.a)) ? clamp(pyroRT0.a, 0.0, 1.0) : 1.0;
+
+        // 3x3 edge-aware spatial moments & guide filter: eliminates isolated 1-px volumetric Monte Carlo outliers
+        // AND keeps DLSS motion-vector / surface-albedo / normal guides spatially smooth across thin flame wisps!
+        vec3 radMean = vec3(0.0);
+        vec3 radM2   = vec3(0.0);
+        float tSum   = 0.0;
+        float wSum   = 0.0;
+        vec2 mvVolAcc = vec2(0.0);
+        float dVolAcc = 0.0;
+        float wMvAcc  = 0.0;
+        float domAcc  = 0.0;
+        float opAcc   = 0.0;
+        float wDomAcc = 0.0;
+        float centerD = isSky ? 500.0 : gpos.w;
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+                float kw = (dx == 0 && dy == 0) ? 0.28 : ((dx == 0 || dy == 0) ? 0.11 : 0.07);
+                float qRawD = imageLoad(uGPosDepth, q).w;
+                float qD = (qRawD <= 0.0) ? 500.0 : qRawD;
+                float dW = exp(-abs(qD - centerD) / max(0.18, centerD * 0.12));
+                float w = kw * (0.15 + 0.85 * dW);
+
+                vec4 qRT = imageLoad(uPyroVolRadTrans, q);
+                vec3 qRad = isFiniteVec3(qRT.rgb) ? max(vec3(0.0), qRT.rgb) : vec3(0.0);
+                float qT  = (!isnan(qRT.a) && !isinf(qRT.a)) ? clamp(qRT.a, 0.0, 1.0) : 1.0;
+                radMean += qRad * w;
+                radM2   += qRad * qRad * w;
+                tSum    += qT * w;
+                wSum    += w;
+
+                vec4 qMD = imageLoad(uPyroVolMotionDepth, q);
+                float qOp = 1.0 - qT;
+                opAcc   += qOp * kw;
+                domAcc  += clamp(qMD.w, 0.0, 1.0) * kw;
+                wDomAcc += kw;
+                if (qMD.w > 0.03 && qMD.z < 900.0 && !any(isnan(qMD.xy)) && !any(isinf(qMD.xy))) {
+                    float mw = kw * qMD.w;
+                    mvVolAcc += qMD.xy * mw;
+                    dVolAcc  += qMD.z * mw;
+                    wMvAcc   += mw;
+                }
+            }
+        }
+
+        radMean /= max(1e-5, wSum);
+        vec3 radStd = sqrt(max(vec3(0.0), radM2 / max(1e-5, wSum) - radMean * radMean));
+        // Adaptive 3x3 filter: silky-smooth denoising on tenuous low-emission smoke wisps (0.42), anti-Moiré sub-step smoothing on incandescent flame ribbons (0.18)!
+        float rawFlameLum = luminance(cRad0);
+        float smokeSmooth = mix(0.42, 0.18, smoothstep(0.18, 1.10, rawFlameLum));
+        vec3 clampedRad = clamp(cRad0, max(vec3(0.0), radMean - radStd * 1.45), radMean + radStd * 1.45 + vec3(0.025));
+        vec3 volRad = mix(clampedRad, radMean, smokeSmooth);
+        volT  = mix(cT0, tSum / max(1e-5, wSum), mix(0.32, 0.10, smoothstep(0.18, 1.10, rawFlameLum)));
+        volOp = 1.0 - volT;
+        volOpSmooth = clamp(opAcc / max(1e-5, wDomAcc), 0.0, 1.0);
+
+        float baseLum = luminance(colorHDR * volT);
+        float volLum  = luminance(volRad);
+        volDom = clamp(max(volOp, volLum / max(0.04, baseLum + volLum + 0.04)), 0.0, 1.0);
+        volDomSmooth = clamp(max(volOpSmooth, mix(volDom, domAcc / max(1e-5, wDomAcc), 0.55)), 0.0, 1.0);
+        volGuideRad = radMean;
+        // Kirchhoff-consistent Hottel-Broughton Rayleigh soot spectral transmittance T(lambda) = volT^((lambda_0/lambda)^1.39):
+        // Sub-micron incandescent soot absorbs short-wavelength blue/green sky & wall light 1.35x-1.95x more strongly than red (eliminates pastel sky washout while 1.0^p == 1.0 gives zero border!):
+        float sootChrom = clamp((volRad.r - volRad.g * 1.15) / max(1e-4, volRad.r), 0.0, 1.0) * smoothstep(0.01, 0.18, volLum);
+        vec3 spectralVolT = mix(vec3(volT), pow(vec3(max(1e-4, volT)), vec3(0.74, 1.32, 1.95)), sootChrom);
+        colorHDR = clamp(colorHDR * spectralVolT + volRad, vec3(0.0), vec3(65000.0));
+
+        // Only blend motion/depth toward 3D fluid motion when physical smoke OPACITY dominates (volOpSmooth > 0.24):
+        // Stationary cars, stone pillars, and foliage seen THROUGH optically-thin (volT ~ 0.88..0.97) flames keep 100% crisp surface motion & depth guides!
+        if (volOpSmooth > 0.24 && wMvAcc > 1e-4) {
+            vec2 mvVolSmooth = mvVolAcc / wMvAcc;
+            float dVolSmooth = dVolAcc / wMvAcc;
+            float mvBlend = smoothstep(0.24, 0.76, volOpSmooth);
+            mvPx = mix(mvPx, mvVolSmooth, mvBlend);
+            volViewDir = isSky ? normalize(gpos.xyz) : safeNormalize(gpos.xyz - uCam.position.xyz, uCam.forward.xyz);
+            vec3 volPos = uCam.position.xyz + volViewDir * dVolSmooth;
+            vec4 clipV = uCam.proj * (uCam.view * vec4(volPos, 1.0));
+            if (clipV.w > 1e-4 && volOpSmooth > 0.28) {
+                float volHwD = clamp(clipV.z / clipV.w, 0.0, 1.0);
+                hwDepth = mix(hwDepth, min(hwDepth, volHwD), smoothstep(0.28, 0.78, volOpSmooth));
+            }
+        }
     }
 
     imageStore(uDlssColor,  px, vec4(colorHDR, 1.0));
     imageStore(uDlssMotion, px, vec4(mvPx, 0.0, 0.0));
     imageStore(uDlssDepth,  px, vec4(hwDepth, 0.0, 0.0, 0.0));
 
-    if (pc.mode == 1) {
+    if (dlssMode == 1) {
         // Keep ReSTIR DI/GI temporal reprojection buffer updated when TemporalSVGF is bypassed by DLSS-RR
         vec3 matchN = ((uSettings.flags & RF_RESTIR_DI) != 0u) ? gnd.xyz : normalize(nd.xyz);
         imageStore(uCurrNormalDepthOut, px, vec4(matchN, nd.w));
 
+        // Smooth silhouette-preserving volumetric albedo guide for DLSS-RR gated on true physical opacity (preserves crisp background guides behind translucent fire!):
+        float dispEvG = ((uSettings.flags & RF_AUTO_EXPOSURE) != 0u) ? uExposure.adaptedEV100 : uSettings.exposureEV100;
+        float dispGainG = (preExposureLMax() / max(1e-4, 1.2 * exp2(dispEvG))) * clamp(exp2(uSettings.exposureCompensation), 0.25, 8.0);
+        vec3 meanDisp = volGuideRad * dispGainG;
+        vec3 pyroStructAlb = mix(vec3(0.26), clamp(meanDisp / (meanDisp + vec3(1.10)), vec3(0.10), vec3(0.82)), 0.60);
+        float pyroGuideW   = smoothstep(0.22, 0.76, volOpSmooth);
+
         if (isSky) {
-            // NVIDIA DLSS-RR Integration Guide 3.4.1: default sky diffuse albedo = (0.5, 0.5, 0.5)
-            imageStore(uDlssDiffAlbedo,   px, vec4(0.5, 0.5, 0.5, 1.0));
+            vec4 skyNrmRough = (volOp > 0.25) ? vec4(-volViewDir, 1.0) : vec4(0.0);
+            vec3 skyAlb = mix(vec3(0.5), pyroStructAlb, pyroGuideW);
+            imageStore(uDlssDiffAlbedo,   px, vec4(skyAlb, 1.0));
             imageStore(uDlssSpecAlbedo,   px, vec4(0.0));
-            imageStore(uDlssNormalsRough, px, vec4(0.0));
+            imageStore(uDlssNormalsRough, px, skyNrmRough);
             imageStore(uDlssSpecHitDist,  px, vec4(65504.0, 0.0, 0.0, 0.0));
+            imageStore(uDlssSpecMotion,   px, vec4(mvPx, 0.0, 0.0));
         } else {
             float metallic = clamp(alb4.a, 0.0, 1.0);
             float rough    = clamp(gnd.w, 0.02, 1.0);
@@ -204,27 +440,135 @@ void main() {
             uint matId = floatBitsToUint(mot.w) & 0x7FFFFFFFu;
             MaterialGPU mat = materials[matId];
             bool isGlass = (mat.transmission > 0.25);
+            bool isSubsurface = (!isGlass && mat.subsurfaceColor.w > 0.25);
             bool isSpecLike = isSpecularLikeMaterial(mat, metallic, rough, mat.baseColor.rgb, mat.emissive.rgb * mat.emissive.w);
             vec3 baseAlb = clamp(isSpecLike ? mat.baseColor.rgb : alb4.rgb, vec3(0.0), vec3(1.0));
             vec3 diffAlb = isGlass ? vec3(0.0) : (baseAlb * (1.0 - metallic));
             float f0Diel = pow((mat.ior - 1.0) / max(1.01, mat.ior + 1.0), 2.0);
             vec3 f0      = isGlass ? vec3(0.95) : mix(vec3(f0Diel), baseAlb, metallic);
             vec3 specAlb = isGlass ? vec3(0.95) : clamp(envBRDFApprox2(f0, rough * rough, NoV), vec3(0.0), vec3(1.0));
-            float guideRough = rough;
-            if (!isGlass && mat.clearcoat > 0.05) {
-                float coatR = clamp(mat.clearcoatRoughness, 0.02, 1.0);
-                vec3 coatAlb = envBRDFApprox2(vec3(0.04), coatR * coatR, NoV) * (0.25 * mat.clearcoat);
-                specAlb = clamp(specAlb + coatAlb, vec3(0.0), vec3(1.0));
-                guideRough = mix(rough, min(rough, coatR), clamp(mat.clearcoat * 0.65, 0.0, 0.75));
+            float guideRough = isSubsurface ? max(rough, mix(0.38, 0.72, mat.subsurfaceColor.w)) : rough;
+            float coatWeight = mat.clearcoat;
+            float coatR = clamp(mat.clearcoatRoughness, 0.02, 1.0);
+            float coatF0 = 0.04;
+            if (!isGlass && uSettings.weatherFx.x > 1e-4 && gnd.y > -0.15 && rough < 0.75) {
+                float dynPuddle, dynWetCoat, dynCoatRough, capHalo, rivMask;
+                vec3 dynWaterN; vec2 menGrad;
+                evalDynamicWaterSurface(gpos.xyz, gnd.xyz, 1.0, 0.38,
+                                        dynPuddle, dynWetCoat, dynCoatRough, dynWaterN, capHalo, rivMask, menGrad);
+                // Detect active dual-layer ray-traced standing water pool (where PathTrace_GI handed energy over to PathTrace_Spec)
+                vec3 rawDiffCheck = imageLoad(uRawRadiance, px).rgb;
+                vec4 rawSpecCheck = imageLoad(uSpecRaw, px);
+                bool dualLayerPool = (gnd.y > 0.72) && (dynPuddle > 0.15)
+                                  && (dot(rawDiffCheck, vec3(1.0)) < 1e-4)
+                                  && (rawSpecCheck.w > 0.0 || dot(rawSpecCheck.rgb, vec3(1.0)) > 1e-4);
+                if (dualLayerPool) {
+                    diffAlb = vec3(0.0);
+                    specAlb = vec3(0.92);
+                    guideRough = clamp(dynCoatRough, 0.005, 0.08);
+                    surfN = normalize(dynWaterN);
+                    coatWeight = 0.0;
+                } else if (dynWetCoat > coatWeight) {
+                    coatWeight = dynWetCoat;
+                    coatR = clamp(dynCoatRough, 0.015, 0.18);
+                    coatF0 = 0.02;
+                }
+            }
+            if (!isGlass && coatWeight > 0.05) {
+                vec3 coatAlb = clamp(envBRDFApprox2(vec3(coatF0), coatR * coatR, NoV) * coatWeight, vec3(0.0), vec3(1.0));
+                specAlb = clamp(specAlb * (vec3(1.0) - coatAlb) + coatAlb, vec3(0.0), vec3(1.0));
+                if (!isSubsurface) {
+                    // True 4% clearcoat (automotive lacquer) tracks sharp reflection roughness (0.90), while a thin 2%-F0 rain film over
+                    // 98%-diffuse tires, stripes & masonry keeps surface-locked roughness so DLSS-RR never smears surface textures at 12m mirror parallax!
+                    float coatRoughBlend = (coatF0 >= 0.035)
+                        ? clamp(coatWeight * 0.90, 0.0, 0.96)
+                        : clamp(coatWeight * 0.22, 0.0, 0.25);
+                    guideRough = mix(rough, min(rough, coatR), coatRoughBlend);
+                }
             }
             float specHitT = clamp(imageLoad(uSpecRaw, px).w, 0.0, 65504.0);
+            if (isSubsurface) {
+                specHitT = max(specHitT, 1.5);
+            }
+            // Thin sub-centimeter refractive covers over textured substrates (e.g. human cornea 0.3-3mm over radial iris & pupil, or lens/gauge covers):
+            // pin specHitT to 0.0 with near-zero roughness so DLSS-RR's cone blur footprint (specHitT * tan(cone)) is 0.0 px —
+            // keeping the pitch-black pupil edge, radial iris fibres, and 1-px corneal catchlight tack-sharp!
+            if (isGlass && specHitT > 0.00001 && specHitT < 0.025) {
+                specHitT = 0.0;
+                guideRough = min(guideRough, 0.015);
+            } else if (isGlass && mat.absorptionSigma.w > 0.015 && gpos.w < 12.0) {
+                // High-dispersion internal-TIR crystal gems: lock virtual specular depth close to the gem facets so Halton jitter never flickers TIR facets!
+                specHitT = min(specHitT, 0.25);
+            }
+
+            // Curvature-corrected virtual reflection motion vectors (pInMotionVectorsReflections / GBuffer.SpecularMvec):
+            // Prevents 500m infinite-HDRI reflections on curved car fenders, engine castings, chrome pipes & foreheads from
+            // reprojecting at planar sky parallax (~70 px/frame) instead of physical curved-surface highlight speed (~3.5 px/frame)!
+            vec2 specMvPx = mvPx;
+            if (mot.z >= 0.0 && specHitT > 0.005 && guideRough < 0.56) {
+                float kappaSum = 0.0;
+                float kappaW   = 0.0;
+                ivec2 maxPx = ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1);
+                const ivec2 axisOff[2] = ivec2[2](ivec2(2, 0), ivec2(0, 2));
+                for (int ax = 0; ax < 2; ++ax) {
+                    ivec2 qM = clamp(px - axisOff[ax], ivec2(0), maxPx);
+                    ivec2 qP = clamp(px + axisOff[ax], ivec2(0), maxPx);
+                    vec4 pM = imageLoad(uGPosDepth, qM);
+                    vec4 pP = imageLoad(uGPosDepth, qP);
+                    if (pM.w > 0.0 && pP.w > 0.0
+                        && abs(pM.w - gpos.w) < max(0.18, gpos.w * 0.10)
+                        && abs(pP.w - gpos.w) < max(0.18, gpos.w * 0.10)) {
+                        vec3 gnM = imageLoad(uGGeomNormal, qM).xyz;
+                        vec3 gnP = imageLoad(uGGeomNormal, qP).xyz;
+                        if (dot(gnd.xyz, gnM) > 0.65 && dot(gnd.xyz, gnP) > 0.65) {
+                            vec3 dP = pP.xyz - pM.xyz;
+                            float dP2 = dot(dP, dP);
+                            if (dP2 > 1e-8) {
+                                vec3 nM = normalize(imageLoad(uNormalDepth, qM).xyz);
+                                vec3 nP = normalize(imageLoad(uNormalDepth, qP).xyz);
+                                float kAxis = abs(dot(nP - nM, dP)) / dP2;
+                                kappaSum += clamp(kAxis, 0.0, 32.0);
+                                kappaW += 1.0;
+                            }
+                        }
+                    }
+                }
+                float kappa = (kappaW > 0.0) ? (kappaSum / kappaW) : 0.0;
+                float cappedSpecT = min(specHitT, 500.0);
+                float dVirt = cappedSpecT / (1.0 + (2.0 * kappa * cappedSpecT) / max(0.18, NoV));
+                vec3 vRayDir = safeNormalize(gpos.xyz - uCam.position.xyz, uCam.forward.xyz);
+                vec3 qVirt = gpos.xyz + vRayDir * dVirt;
+                vec4 cNow  = uCam.proj * (uCam.view * vec4(qVirt, 1.0));
+                vec4 cPrev = uCam.prevViewProj * vec4(qVirt, 1.0);
+                if (cNow.w > 1e-4 && cPrev.w > 1e-4) {
+                    vec2 uvNow  = (cNow.xy / cNow.w) * 0.5 + 0.5;
+                    vec2 uvPrev = (cPrev.xy / cPrev.w) * 0.5 + 0.5;
+                    vec2 virtMv = (uvPrev - uvNow) * vec2(float(uSettings.width), float(uSettings.height));
+                    if (!any(isnan(virtMv)) && !any(isinf(virtMv))) {
+                        float roughLock = smoothstep(0.16, 0.54, guideRough);
+                        specMvPx = mix(virtMv, mvPx, roughLock);
+                    }
+                }
+            }
+
+            float guideVolStrength = clamp(volOp * 1.15 + volDom * 0.16, 0.0, 1.0);
+            if (guideVolStrength > 0.24) {
+                // Blend toward volumetric diffuse guide ONLY when physical smoke/flame opacity occludes the surface:
+                // keeps car paint clearcoat, Sponza column normals, and Mayan stone razor-sharp THROUGH translucent (volT ~ 0.90) flames!
+                float gBlend = smoothstep(0.24, 0.78, guideVolStrength);
+                diffAlb    = mix(diffAlb, pyroStructAlb, gBlend);
+                specAlb   *= (1.0 - gBlend);
+                guideRough = mix(guideRough, 1.0, gBlend);
+                surfN      = normalize(mix(surfN, V, gBlend * 0.90));
+                specHitT   = mix(specHitT, 65504.0, gBlend);
+                specMvPx   = mix(specMvPx, mvPx, gBlend);
+            }
 
             imageStore(uDlssDiffAlbedo,   px, vec4(diffAlb, 1.0));
             imageStore(uDlssSpecAlbedo,   px, vec4(specAlb, 1.0));
             imageStore(uDlssNormalsRough, px, vec4(surfN, guideRough));
             imageStore(uDlssSpecHitDist,  px, vec4(specHitT, 0.0, 0.0, 0.0));
+            imageStore(uDlssSpecMotion,   px, vec4(specMvPx, 0.0, 0.0));
         }
-        // Volumetric fog is now computed via the 3D Temporal Froxel Grid (vol_inject + vol_integrate)
-        // and composited at full display resolution with exact per-pixel depth in tonemap.comp & bloom_down.comp.
     }
 }

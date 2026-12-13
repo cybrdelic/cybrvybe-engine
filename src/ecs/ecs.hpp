@@ -38,6 +38,8 @@ struct MeshRenderer {
     u32 materialId = 0;
     bool visible = true;
     bool castShadows = true;
+    bool primaryVisible = true;   // false = shadow-only gobo card (invisible to 0x08 primary camera rays)
+    bool secondaryVisible = true; // false = camera-only backdrop/practical card (invisible to 0x01/0x04 bounce rays & NEE)
 };
 
 struct RigidBody {
@@ -139,6 +141,37 @@ public:
 template <typename T>
 class SparsePool final : public ISparsePool {
 public:
+    void reserve(u32 maxEntityIdPlusOne, std::size_t denseCount) {
+        if (maxEntityIdPlusOne > m_sparse.size()) {
+            m_sparse.resize(maxEntityIdPlusOne, INVALID_ENTITY);
+        }
+        if (denseCount > m_dense.capacity()) {
+            m_dense.reserve(denseCount);
+            m_data.reserve(denseCount);
+        }
+    }
+
+    template <typename Fn>
+    void appendContiguous(Entity firstId, u32 count, Fn&& gen) {
+        if (count == 0) return;
+        const std::size_t baseDense = m_dense.size();
+        const std::size_t neededSparse = static_cast<std::size_t>(firstId) + count;
+        if (neededSparse > m_sparse.size()) {
+            m_sparse.resize(neededSparse, INVALID_ENTITY);
+        }
+        m_dense.resize(baseDense + count);
+        m_data.resize(baseDense + count);
+        u32* sparsePtr = m_sparse.data() + firstId;
+        Entity* densePtr = m_dense.data() + baseDense;
+        T* dataPtr = m_data.data() + baseDense;
+        for (u32 i = 0; i < count; ++i) {
+            Entity e = firstId + i;
+            sparsePtr[i] = static_cast<u32>(baseDense + i);
+            densePtr[i] = e;
+            dataPtr[i] = gen(i, e);
+        }
+    }
+
     void insert(Entity e, T value) {
         if (has(e)) {
             m_data[m_sparse[e]] = std::move(value);
@@ -192,10 +225,38 @@ private:
 
 class Registry {
 public:
+    void reserveEntities(std::size_t addCount) {
+        m_alive.reserve(m_alive.size() + addCount);
+    }
+
+    template <typename T>
+    void reservePool(std::size_t addCount) {
+        auto& p = pool<T>();
+        p.reserve(static_cast<u32>(m_nextId + addCount), p.entities().size() + addCount);
+    }
+
     Entity create() {
         Entity e = m_nextId++;
         m_alive.push_back(e);
         return e;
+    }
+
+    Entity createContiguous(u32 count) {
+        if (count == 0) return m_nextId;
+        const Entity first = m_nextId;
+        m_nextId += count;
+        const std::size_t oldSz = m_alive.size();
+        m_alive.resize(oldSz + count);
+        Entity* dst = m_alive.data() + oldSz;
+        for (u32 i = 0; i < count; ++i) {
+            dst[i] = first + i;
+        }
+        return first;
+    }
+
+    template <typename T, typename Fn>
+    void emplaceContiguous(Entity firstId, u32 count, Fn&& gen) {
+        pool<T>().appendContiguous(firstId, count, std::forward<Fn>(gen));
     }
 
     void clear() {

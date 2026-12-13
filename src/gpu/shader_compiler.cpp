@@ -5,10 +5,17 @@
 #include <glslang/Public/ResourceLimits.h>
 #include <SPIRV/GlslangToSpv.h>
 
+#include <atomic>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace aether {
 
@@ -91,28 +98,44 @@ private:
     std::filesystem::path m_root;
 };
 
-static int g_glslangRefCount = 0;
+static std::atomic<int> g_glslangRefCount{0};
+static std::mutex g_glslangInitMutex;
+static std::mutex g_spvCacheMutex;
 
 ShaderCompiler::ShaderCompiler() {
-    if (g_glslangRefCount++ == 0) {
-        glslang::InitializeProcess();
+    {
+        std::lock_guard<std::mutex> lk(g_glslangInitMutex);
+        if (g_glslangRefCount.fetch_add(1) == 0) {
+            glslang::InitializeProcess();
+        }
     }
     m_shaderDir = locateShaderDir();
 }
 
 ShaderCompiler::~ShaderCompiler() {
-    if (--g_glslangRefCount == 0) {
+    std::lock_guard<std::mutex> lk(g_glslangInitMutex);
+    if (g_glslangRefCount.fetch_sub(1) == 1) {
         glslang::FinalizeProcess();
     }
 }
 
 std::filesystem::path ShaderCompiler::locateShaderDir() {
-    std::filesystem::path cwdShaders = std::filesystem::current_path() / "shaders";
-    if (std::filesystem::exists(cwdShaders)) return cwdShaders;
+    std::error_code ec;
+    std::filesystem::path cwdShaders = std::filesystem::current_path(ec) / "shaders";
+    if (std::filesystem::exists(cwdShaders / "common.glsl", ec)) return cwdShaders;
+#ifdef _WIN32
+    wchar_t exeBuf[MAX_PATH]{};
+    DWORD len = GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::filesystem::path exeShaders = std::filesystem::path(exeBuf).parent_path() / "shaders";
+        if (std::filesystem::exists(exeShaders / "common.glsl", ec)) return exeShaders;
+    }
+#endif
 #ifdef AETHER_SHADER_DIR
     std::filesystem::path defShaders(AETHER_SHADER_DIR);
-    if (std::filesystem::exists(defShaders)) return defShaders;
+    if (std::filesystem::exists(defShaders / "common.glsl", ec)) return defShaders;
 #endif
+    if (std::filesystem::exists(cwdShaders, ec)) return cwdShaders;
     return cwdShaders;
 }
 
@@ -129,19 +152,21 @@ static EShLanguage toGlslangStage(VkShaderStageFlagBits stage) {
     }
 }
 
-u64 ShaderCompiler::computeShaderHash(const std::string& filename, VkShaderStageFlagBits stage) const {
+u64 ShaderCompiler::computeShaderHash(const std::string& filename, VkShaderStageFlagBits stage, bool enableNvSer) const {
     std::filesystem::path fullPath = m_shaderDir / filename;
     u64 contentHash = 14695981039346656037ull;
-    const char* versionSalt = "AETHER_SPV_V1_VK13_SPV16";
+    const char* versionSalt = "AETHER_SPV_V2_VK13_SPV16_SER";
     contentHash = fnv1a64(contentHash, versionSalt, std::strlen(versionSalt));
     u32 stageTag = static_cast<u32>(stage);
     contentHash = fnv1a64(contentHash, &stageTag, sizeof(stageTag));
+    const u8 serByte = (enableNvSer && stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) ? 1u : 0u;
+    contentHash = fnv1a64(contentHash, &serByte, sizeof(serByte));
     std::unordered_set<std::string> visited;
     hashShaderRecursive(fullPath, m_shaderDir, visited, contentHash);
     return contentHash;
 }
 
-bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError) const {
+bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError, bool enableNvSer) const {
     const EShLanguage lang = toGlslangStage(stage);
     std::filesystem::path fullPath = m_shaderDir / filename;
     std::ifstream ifs(fullPath, std::ios::binary);
@@ -153,26 +178,42 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
     ss << ifs.rdbuf();
     std::string source = ss.str();
 
-    // Content-addressed disk SPIR-V cache (tracks main shader + all recursive #include headers + stage)
-    const u64 contentHash = computeShaderHash(filename, stage);
+    // Content-addressed disk SPIR-V cache (tracks main shader + all recursive #include headers + stage + SER macro)
+    const u64 contentHash = computeShaderHash(filename, stage, enableNvSer);
     std::ostringstream hexHash;
     hexHash << std::hex << std::setfill('0') << std::setw(16) << contentHash;
     std::filesystem::path cacheDir = m_shaderDir / ".cache";
-    std::filesystem::path cachePath = cacheDir / (filename + "." + hexHash.str() + ".spv");
+    const std::string cacheFile = filename + "." + hexHash.str() + ".spv";
+    std::filesystem::path cachePath = cacheDir / cacheFile;
 
-    if (std::filesystem::exists(cachePath)) {
-        std::ifstream cfs(cachePath, std::ios::binary | std::ios::ate);
-        if (cfs) {
-            std::streamsize sz = cfs.tellg();
-            if (sz >= 20 && (sz % 4 == 0)) {
-                cfs.seekg(0, std::ios::beg);
-                outSpirv.resize(static_cast<std::size_t>(sz / 4));
-                if (cfs.read(reinterpret_cast<char*>(outSpirv.data()), sz) && outSpirv[0] == 0x07230203u) {
-                    return true;
-                }
+    auto tryLoadCachedSpv = [&](const std::filesystem::path& p) -> bool {
+        std::error_code ec;
+        if (!std::filesystem::exists(p, ec)) return false;
+        std::ifstream cfs(p, std::ios::binary | std::ios::ate);
+        if (!cfs) return false;
+        std::streamsize sz = cfs.tellg();
+        if (sz >= 20 && (sz % 4 == 0)) {
+            cfs.seekg(0, std::ios::beg);
+            outSpirv.resize(static_cast<std::size_t>(sz / 4));
+            if (cfs.read(reinterpret_cast<char*>(outSpirv.data()), sz) && outSpirv[0] == 0x07230203u) {
+                return true;
             }
         }
+        outSpirv.clear();
+        return false;
+    };
+
+    if (tryLoadCachedSpv(cachePath)) {
+        return true;
     }
+#ifdef AETHER_SHADER_DIR
+    {
+        std::filesystem::path repoCachePath = std::filesystem::path(AETHER_SHADER_DIR) / ".cache" / cacheFile;
+        if (repoCachePath != cachePath && tryLoadCachedSpv(repoCachePath)) {
+            return true;
+        }
+    }
+#endif
 
     glslang::TShader shader(lang);
     std::string fullPathStr = fullPath.string();
@@ -180,6 +221,9 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
     const char* namePtr = fullPathStr.c_str();
     int len = static_cast<int>(source.size());
     shader.setStringsWithLengthsAndNames(&srcPtr, &len, &namePtr, 1);
+    if (enableNvSer && stage == VK_SHADER_STAGE_RAYGEN_BIT_KHR) {
+        shader.setPreamble("#define AETHER_USE_NV_SER 1\n");
+    }
     shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientVulkan, 130);
     shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_3);
     shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_6);
@@ -208,9 +252,10 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
 
     if (!outSpirv.empty()) {
         std::error_code ec;
+        std::lock_guard<std::mutex> lk(g_spvCacheMutex);
         std::filesystem::create_directories(cacheDir, ec);
         std::filesystem::path tmpPath = cachePath;
-        tmpPath += "." + std::to_string(reinterpret_cast<std::uintptr_t>(&outSpirv)) + ".tmp";
+        tmpPath += "." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())) + ".tmp";
         std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
         if (ofs) {
             ofs.write(reinterpret_cast<const char*>(outSpirv.data()),
@@ -237,10 +282,10 @@ bool ShaderCompiler::compileToSpirv(const std::string& filename, VkShaderStageFl
     return !outSpirv.empty();
 }
 
-VkShaderModule ShaderCompiler::createShaderModule(VkDevice device, const std::string& filename, VkShaderStageFlagBits stage) const {
+VkShaderModule ShaderCompiler::createShaderModule(VkDevice device, const std::string& filename, VkShaderStageFlagBits stage, bool enableNvSer) const {
     std::vector<u32> spv;
     std::string err;
-    if (!compileToSpirv(filename, stage, spv, err)) {
+    if (!compileToSpirv(filename, stage, spv, err, enableNvSer)) {
         AETHER_ERROR("Shader", "%s", err.c_str());
         return VK_NULL_HANDLE;
     }

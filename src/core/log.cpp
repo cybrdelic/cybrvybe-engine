@@ -4,6 +4,9 @@
 #include <cstdarg>
 #include <ctime>
 #include <mutex>
+#ifdef _WIN32
+#include <share.h>
+#endif
 
 namespace aether {
 
@@ -18,7 +21,7 @@ void setLogFile(const char* path) {
     }
     if (path && path[0] != '\0') {
 #ifdef _WIN32
-        fopen_s(&g_logFile, path, "w");
+        g_logFile = _fsopen(path, "w", _SH_DENYNO);
 #else
         g_logFile = std::fopen(path, "w");
 #endif

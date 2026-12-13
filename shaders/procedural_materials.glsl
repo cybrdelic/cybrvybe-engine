@@ -1,6 +1,11 @@
-// 3D Procedural Micro-Surface PBR Materials & Surface-Projected Analytical Micro-Normals
+// 3D Procedural Micro-Surface PBR Materials & Physical 2D Wave-PDE Dual-Layer Water
 #ifndef AETHER_PROCEDURAL_GLSL
 #define AETHER_PROCEDURAL_GLSL
+
+#ifndef AETHER_HAS_WATER_WAVE_SAMPLER
+#define AETHER_HAS_WATER_WAVE_SAMPLER
+layout(set = 1, binding = 43) uniform sampler2DArray uWaterWaveSampler;
+#endif
 
 struct SurfaceSample {
     vec3 albedo;
@@ -77,212 +82,333 @@ float waterHeightField(vec3 p, float t) {
     return h;
 }
 
-// Multi-scale physical expanding concentric raindrop impact ripples (vivid 15-40 cm wave rings + fresh impact dimples)
-vec2 evalRainRippleGrad(vec2 xz, float t, float rainAmt) {
-    vec2 grad = vec2(0.0);
-    if (rainAmt <= 0.01) return grad;
-    const float scales[3] = float[3](1.20, 2.15, 3.65);
-    const float speeds[3] = float[3](0.95, 1.35, 1.85);
-    const float weights[3] = float[3](1.10, 0.88, 0.65);
-    for (int layer = 0; layer < 3; ++layer) {
-        vec2 p = xz * scales[layer] + vec2(float(layer) * 19.3, float(layer) * 11.7);
-        vec2 id = floor(p);
-        vec2 f = fract(p);
-        float h1 = hash21(id + vec2(float(layer) * 31.1, 17.3));
-        float h2 = hash21(id + vec2(53.7, float(layer) * 19.9));
-        float h3 = hash21(id * 1.37 + vec2(7.1, 29.4));
-        float activeDrop = hash21(id + vec2(91.7, float(layer) * 41.3));
-        if (activeDrop > mix(0.38, 0.98, rainAmt)) continue;
-        vec2 center = vec2(0.24 + 0.52 * h1, 0.24 + 0.52 * h2);
-        float age = fract(t * speeds[layer] + h3);
-        vec2 delta = f - center;
-        float dist = length(delta);
-        float rWave = age * 0.45;
-        float ringDist = dist - rWave;
-        // Expanding double-crest concentric wave packet + brief fresh central splash dimple
-        float env = exp(-abs(ringDist) * 10.5) * pow(1.0 - age, 1.15)
-                  * smoothstep(0.0, 0.04, age) * smoothstep(0.47, 0.24, dist);
-        float centerPop = exp(-dist * dist * 160.0) * smoothstep(0.14, 0.0, age) * 1.4;
-        float dh = sin(ringDist * 44.0) * env - centerPop;
-        grad += (delta / max(1e-4, dist)) * dh * weights[layer];
-    }
-    return grad * rainAmt;
+// Sample live World-Anchored 2D GPU Shallow-Water Gravity-Capillary Wave PDE
+// Layer 0: 25.6m courtyard window @ 2.5cm texels (uFxSim.waterWorldOrigin.xy)
+// Layer 1:  4.4m close-up window @ 4.3mm texels  (uFxSim.waterWorldOrigin.zw)
+// ZERO periodic toroidal tiling, ZERO fineRot wrap seams!
+void sampleWaterWavePDE(vec2 xz, float camDist, out float outEtaM, out vec2 outSlopeXZ) {
+    float coarseSpan = max(2.0, uFxSim.waterSimParams.x);
+    float fineSpan   = max(0.5, uFxSim.waterSimParams.y);
+
+    vec2 uv0 = (xz - uFxSim.waterWorldOrigin.xy) / coarseSpan;
+    vec2 uv1 = (xz - uFxSim.waterWorldOrigin.zw) / fineSpan;
+
+    float win0 = smoothstep(0.0, 0.04, uv0.x) * smoothstep(1.0, 0.96, uv0.x)
+               * smoothstep(0.0, 0.04, uv0.y) * smoothstep(1.0, 0.96, uv0.y)
+               * smoothstep(42.0, 4.0, camDist);
+    float win1 = smoothstep(0.0, 0.05, uv1.x) * smoothstep(1.0, 0.95, uv1.x)
+               * smoothstep(0.0, 0.05, uv1.y) * smoothstep(1.0, 0.95, uv1.y)
+               * smoothstep(14.0, 1.6, camDist);
+
+    vec4 w0 = (win0 > 0.005) ? textureLod(uWaterWaveSampler, vec3(uv0, 0.0), 0.0) : vec4(0.0);
+    vec4 w1 = (win1 > 0.005) ? textureLod(uWaterWaveSampler, vec3(uv1, 1.0), 0.0) : vec4(0.0);
+    if (any(isnan(w0)) || any(isinf(w0))) w0 = vec4(0.0);
+    if (any(isnan(w1)) || any(isinf(w1))) w1 = vec4(0.0);
+
+    outEtaM = (w0.x * win0 + w1.x * win1 * 0.82) * 0.001;
+    outSlopeXZ = w0.zw * (win0 * 1.30) + w1.zw * (win1 * 1.44);
+    float sMag = length(outSlopeXZ);
+    if (sMag > 0.28) outSlopeXZ *= (0.28 / sMag);
 }
 
-// True animated Cellular Worley / Voronoi ridge-distance caustic network (razor-sharp refracted web filaments!)
-float voronoiCausticLayer(vec2 p, float t) {
-    vec2 ip = floor(p);
-    vec2 fp = fract(p);
-    float d1 = 8.0;
-    float d2 = 8.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            vec2 g = vec2(float(x), float(y));
-            vec2 cell = ip + g;
-            float rx = hash21(cell + vec2(17.1, 31.7));
-            float ry = hash21(cell + vec2(47.3, 11.9));
-            vec2 o = 0.5 + 0.42 * sin(vec2(rx, ry) * 6.2831853 + vec2(t * 1.15, -t * 0.95));
-            vec2 r = g + o - fp;
-            float d = dot(r, r);
-            if (d < d1) {
-                d2 = d1;
-                d1 = d;
-            } else if (d < d2) {
-                d2 = d;
-            }
+// Physical Wave-PDE focal curvature caustics: -div(grad(eta)) evaluated at Snell back-projected water entry point
+vec3 evalWavePdeCausticsRGB(vec2 bedXZ, vec3 lightDir, float waterDepthM) {
+    if (waterDepthM <= 0.00015) return vec3(1.0);
+    float fineSpan   = max(0.5, uFxSim.waterSimParams.y);
+    float coarseSpan = max(2.0, uFxSim.waterSimParams.x);
+
+    vec3 inc = -normalize(lightDir);
+    vec3 refrG = refract(inc, vec3(0.0, 1.0, 0.0), 1.0 / 1.333);
+    vec2 baseSurfXZ = bedXZ - refrG.xz * (waterDepthM / max(0.25, abs(refrG.y)));
+    vec2 dispDir = (dot(inc.xz, inc.xz) > 1e-5) ? normalize(inc.xz) : vec2(0.707, 0.707);
+    float dispM = clamp(waterDepthM * 0.16, 0.0004, 0.0045);
+
+    vec2 uv0Base = (baseSurfXZ - uFxSim.waterWorldOrigin.xy) / coarseSpan;
+    float win0 = smoothstep(0.0, 0.04, uv0Base.x) * smoothstep(1.0, 0.96, uv0Base.x)
+               * smoothstep(0.0, 0.04, uv0Base.y) * smoothstep(1.0, 0.96, uv0Base.y);
+    if (win0 <= 0.005) return vec3(1.0);
+
+    vec2 uv1Base = (baseSurfXZ - uFxSim.waterWorldOrigin.zw) / fineSpan;
+    float win1 = smoothstep(0.0, 0.05, uv1Base.x) * smoothstep(1.0, 0.95, uv1Base.x)
+               * smoothstep(0.0, 0.05, uv1Base.y) * smoothstep(1.0, 0.95, uv1Base.y);
+
+    const float chShift[3] = float[3](-1.0, 0.0, 1.0);
+    vec3 focusRGB = vec3(1.0);
+    float epsF = fineSpan   / 512.0;
+    float epsC = coarseSpan / 512.0;
+    float focalDist = clamp(waterDepthM * 18.0, 0.03, 0.65);
+    float shoalDamp = smoothstep(0.00025, 0.0024, waterDepthM);
+
+    for (int c = 0; c < 3; ++c) {
+        vec2 sxz = baseSurfXZ + dispDir * (chShift[c] * dispM);
+        vec2 uvC = (sxz - uFxSim.waterWorldOrigin.xy) / coarseSpan;
+        vec2 duC = vec2(epsC / coarseSpan);
+        float dCdx = (textureLod(uWaterWaveSampler, vec3(uvC + vec2(duC.x, 0.0), 0.0), 0.0).z
+                    - textureLod(uWaterWaveSampler, vec3(uvC - vec2(duC.x, 0.0), 0.0), 0.0).z) / (2.0 * epsC);
+        float dCdz = (textureLod(uWaterWaveSampler, vec3(uvC + vec2(0.0, duC.y), 0.0), 0.0).w
+                    - textureLod(uWaterWaveSampler, vec3(uvC - vec2(0.0, duC.y), 0.0), 0.0).w) / (2.0 * epsC);
+
+        float dFdx = 0.0, dFdz = 0.0;
+        if (win1 > 0.01) {
+            vec2 uvF = (sxz - uFxSim.waterWorldOrigin.zw) / fineSpan;
+            vec2 duF = vec2(epsF / fineSpan);
+            dFdx = (textureLod(uWaterWaveSampler, vec3(uvF + vec2(duF.x, 0.0), 1.0), 0.0).z
+                  - textureLod(uWaterWaveSampler, vec3(uvF - vec2(duF.x, 0.0), 1.0), 0.0).z) / (2.0 * epsF);
+            dFdz = (textureLod(uWaterWaveSampler, vec3(uvF + vec2(0.0, duF.y), 1.0), 0.0).w
+                  - textureLod(uWaterWaveSampler, vec3(uvF - vec2(0.0, duF.y), 1.0), 0.0).w) / (2.0 * epsF);
         }
+
+        float curvature = (-(dFdx + dFdz) * (0.64 * win1) - (dCdx + dCdz) * (0.86 * win0)) * shoalDamp;
+        float jac = 1.0 - clamp(focalDist * curvature, -0.75, 0.68);
+        focusRGB[c] = clamp(1.0 / max(0.32, jac), 0.42, 2.95);
     }
-    float edge = sqrt(d2) - sqrt(d1);
-    return exp(-edge * 13.5);
+    return focusRGB;
 }
 
-float evalWaterCaustics(vec2 xz, float t) {
-    float c1 = voronoiCausticLayer(xz * 1.75 + vec2(t * 0.14, -t * 0.11), t);
-    float c2 = voronoiCausticLayer(xz * 2.55 + vec2(-t * 0.12, t * 0.16), t * 1.15 + 2.3);
-    return clamp(max(c1, c2 * 0.82) * 1.15 + (c1 * c2) * 0.85, 0.0, 1.8);
+// Sample Layer 2 (25.6m world-anchored GPU Shallow-Water Runoff + Hardware-TLAS Bed/Roof State + Fire Evaporation)
+// Evaluates per-corner overhead-shelter & obstacle indicators across the 2x2 texel quad BEFORE bilinear blending
+// -> zero phantom z_bed height averaging AND zero 2.5cm square sawtooth staircases under cars & balcony eaves!
+bool sampleLayer2WaterState(vec3 worldPos, out float outHmm, out float outUnderSlabFrac, out float outObsFrac, out float outRoofExp, out float outWinW) {
+    float coarseSpan = max(2.0, uFxSim.waterSimParams.x);
+    vec2 uv2 = (worldPos.xz - uFxSim.waterWorldOrigin.xy) / coarseSpan;
+    outWinW = smoothstep(0.0, 0.035, uv2.x) * smoothstep(1.0, 0.965, uv2.x)
+            * smoothstep(0.0, 0.035, uv2.y) * smoothstep(1.0, 0.965, uv2.y);
+    if (outWinW <= 0.001) {
+        outHmm = 0.0; outUnderSlabFrac = 0.0; outObsFrac = 0.0; outRoofExp = 1.0;
+        return false;
+    }
+    ivec2 res2 = textureSize(uWaterWaveSampler, 0).xy;
+    vec2 fpos = uv2 * vec2(res2) - 0.5;
+    ivec2 i0 = clamp(ivec2(floor(fpos)), ivec2(0), res2 - 1);
+    ivec2 i1 = clamp(i0 + ivec2(1, 1),   ivec2(0), res2 - 1);
+    vec2 f = clamp(fpos - floor(fpos), vec2(0.0), vec2(1.0));
+
+    vec4 s00 = texelFetch(uWaterWaveSampler, ivec3(i0.x, i0.y, 2), 0);
+    vec4 s10 = texelFetch(uWaterWaveSampler, ivec3(i1.x, i0.y, 2), 0);
+    vec4 s01 = texelFetch(uWaterWaveSampler, ivec3(i0.x, i1.y, 2), 0);
+    vec4 s11 = texelFetch(uWaterWaveSampler, ivec3(i1.x, i1.y, 2), 0);
+
+    // 3-state vertical separation:
+    //   dz <= 0.22: same ground/surface measured by Layer 2
+    //   0.22 < dz < 1.80: low prop / vehicle chassis occluding Layer 2's top-down ray (hand off smoothly to continuous street runoff!)
+    //   dz >= 1.80: genuine elevated architectural roof / colonnade ceiling (dry indoor shelter!)
+    float dz00 = s00.g - worldPos.y;
+    float dz10 = s10.g - worldPos.y;
+    float dz01 = s01.g - worldPos.y;
+    float dz11 = s11.g - worldPos.y;
+
+    float u00 = (dz00 >= 1.80) ? 1.0 : 0.0;
+    float u10 = (dz10 >= 1.80) ? 1.0 : 0.0;
+    float u01 = (dz01 >= 1.80) ? 1.0 : 0.0;
+    float u11 = (dz11 >= 1.80) ? 1.0 : 0.0;
+    outUnderSlabFrac = mix(mix(u00, u10, f.x), mix(u01, u11, f.x), f.y);
+
+    float lp00 = (dz00 > 0.22 && dz00 < 1.80) ? 1.0 : 0.0;
+    float lp10 = (dz10 > 0.22 && dz10 < 1.80) ? 1.0 : 0.0;
+    float lp01 = (dz01 > 0.22 && dz01 < 1.80) ? 1.0 : 0.0;
+    float lp11 = (dz11 > 0.22 && dz11 < 1.80) ? 1.0 : 0.0;
+    float lowPropFrac = mix(mix(lp00, lp10, f.x), mix(lp01, lp11, f.x), f.y);
+
+    float o00 = (s00.b < -0.25 && lp00 < 0.5) ? 1.0 : 0.0;
+    float o10 = (s10.b < -0.25 && lp10 < 0.5) ? 1.0 : 0.0;
+    float o01 = (s01.b < -0.25 && lp01 < 0.5) ? 1.0 : 0.0;
+    float o11 = (s11.b < -0.25 && lp11 < 0.5) ? 1.0 : 0.0;
+    outObsFrac = mix(mix(o00, o10, f.x), mix(o01, o11, f.x), f.y);
+
+    // Bilinearly blend standing water depth ONLY across texels that actually sampled this ground plane
+    float w00 = (1.0 - u00) * (1.0 - lp00) * (1.0 - o00) * (1.0 - f.x) * (1.0 - f.y);
+    float w10 = (1.0 - u10) * (1.0 - lp10) * (1.0 - o10) * f.x         * (1.0 - f.y);
+    float w01 = (1.0 - u01) * (1.0 - lp01) * (1.0 - o01) * (1.0 - f.x) * f.y;
+    float w11 = (1.0 - u11) * (1.0 - lp11) * (1.0 - o11) * f.x         * f.y;
+    float wSum = w00 + w10 + w01 + w11;
+    outHmm     = (wSum > 1e-4) ? max(0.0, (s00.r * w00 + s10.r * w10 + s01.r * w01 + s11.r * w11) / wSum) : 0.0;
+    outRoofExp = (wSum > 1e-4) ? clamp((s00.a * w00 + s10.a * w10 + s01.a * w01 + s11.a * w11) / wSum, 0.0, 1.0) : 1.0;
+    // Smoothly fade Layer-2 override to 0 under low vehicle bodies so continuous street runoff governs with zero rectangular car cutout!
+    outWinW *= (1.0 - smoothstep(0.02, 0.85, lowPropFrac));
+    return true;
 }
 
-vec3 evalWaterCausticsRGB(vec2 xz, float t) {
-    // Subtle optical chromatic dispersion at sharp caustic web cusps (realistic RGB refractive split)
-    vec2 disp = vec2(0.018, -0.012);
-    float r = evalWaterCaustics(xz + disp, t);
-    float g = evalWaterCaustics(xz, t);
-    float b = evalWaterCaustics(xz - disp, t);
-    return vec3(r, g, b);
+// True 3D Steepest-Descent Gravity-Tangent Rivulet Field + Finite-Difference Convex Meniscus Normal Gradient (R-W4)!
+void evalGravityTangentRivulets3D(vec3 worldPos, vec3 geomN, float rainEff, float wetness,
+                                  out float outRivuletMask, out vec3 outMeniscusGrad3D) {
+    outRivuletMask = 0.0;
+    outMeniscusGrad3D = vec3(0.0);
+    if (rainEff <= 0.015 || wetness <= 1e-3) return;
+
+    // Active on vertical walls/columns AND sloped car windshields, hoods & fenders (-0.12 < Ny < 0.965)!
+    float slopeActive = smoothstep(-0.14, 0.12, geomN.y) * (1.0 - smoothstep(0.86, 0.975, geomN.y));
+    if (slopeActive <= 0.005) return;
+
+    const vec3 gVec = vec3(0.0, -1.0, 0.0);
+    vec3 gTang = gVec - geomN * dot(gVec, geomN);
+    float gLen = length(gTang);
+    if (gLen <= 1e-4) return;
+    vec3 tDown   = gTang / gLen; // exact 3D steepest-descent downhill flow vector on ANY surface orientation!
+    vec3 bAcross = normalize(cross(geomN, tDown));
+
+    float uAcross = dot(worldPos, bAcross);
+    float vDown   = dot(worldPos, tDown);
+    // Flow speed scales physically with tangential gravity component sin(theta) = gLen!
+    float flowSpeed = (0.85 + 1.05 * gLen) * uSettings.time;
+
+    // Sample rivulet channel profile + lateral finite difference du for genuine 3D convex water-bead meniscus curvature!
+    const float du = 0.0035; // 3.5 mm lateral meniscus gradient step
+    const float dv = 0.0080;
+
+    float meander0 = (valueNoise2D(vec2(uAcross * 5.2, vDown * 1.4 - flowSpeed * 0.25)) - 0.5) * 0.032;
+    float u0 = uAcross + meander0;
+    float sA0 = valueNoise2D(vec2(u0 * 16.5, vDown * 1.30 - flowSpeed));
+    float sB0 = valueNoise2D(vec2(u0 * 34.0 + 11.3, vDown * 2.35 - flowSpeed * 1.32));
+    float bead0 = smoothstep(0.58, 0.86, sA0 * 0.62 + sB0 * 0.38);
+
+    float uPlus = (uAcross + du) + meander0;
+    float sAp = valueNoise2D(vec2(uPlus * 16.5, vDown * 1.30 - flowSpeed));
+    float sBp = valueNoise2D(vec2(uPlus * 34.0 + 11.3, vDown * 2.35 - flowSpeed * 1.32));
+    float beadU = smoothstep(0.58, 0.86, sAp * 0.62 + sBp * 0.38);
+
+    float sAv = valueNoise2D(vec2(u0 * 16.5, (vDown + dv) * 1.30 - flowSpeed));
+    float sBv = valueNoise2D(vec2(u0 * 34.0 + 11.3, (vDown + dv) * 2.35 - flowSpeed * 1.32));
+    float beadV = smoothstep(0.58, 0.86, sAv * 0.62 + sBv * 0.38);
+
+    float amp = slopeActive * rainEff * wetness;
+    outRivuletMask = clamp(bead0 * amp, 0.0, 1.0);
+
+    // Physical convex meniscus height ~ 0.45 mm -> finite-difference 3D surface gradient
+    float hScale = 0.00048 * amp;
+    float dHdu = ((beadU - bead0) / du) * hScale;
+    float dHdv = ((beadV - bead0) / dv) * hScale * 0.45;
+    outMeniscusGrad3D = clamp(bAcross * dHdu + tDown * dHdv, vec3(-0.32), vec3(0.32));
 }
 
-// Dynamic Grout- & Height-Aware Wet Rain Puddles + Fine Concentric Ripples + Cellular Caustics
-// (Zero cost when weatherFx.x == 0 & weatherFx.w == 0!)
-void applyDynamicWetnessAndPuddles(vec3 worldPos, vec3 geomN, float transmission, inout SurfaceSample surf) {
+// Live GPU Layer-2 Shallow-Water Runoff + 2D Wave PDE Heightfield (ZERO albedo heightProxy puddles, ZERO puddles on tilted car hoods!)
+void evalStandingWaterFieldEx(vec3 worldPos, vec3 geomN, float skyExposed,
+                              out float outWaterDepthM, out float outStandingFilm, out float outPorousWet,
+                              out float outCoatRough, out vec3 outWaterN, out float outRivulets, out vec3 outMeniscusGrad3D) {
+    outWaterDepthM    = 0.0;
+    outStandingFilm   = 0.0;
+    outPorousWet      = 0.0;
+    outCoatRough      = 0.08;
+    outWaterN         = geomN;
+    outRivulets       = 0.0;
+    outMeniscusGrad3D = vec3(0.0);
+
     float wetness = uSettings.weatherFx.x;
-    float causticsAmt = uSettings.weatherFx.w;
-    if (wetness <= 1e-4 && causticsAmt <= 1e-4) return;
-    if (transmission > 0.25) return;
+    if (wetness <= 1e-4) return;
 
-    float upMask = smoothstep(0.72, 0.95, geomN.y);
-    float puddle = 0.0;
-    if (wetness > 1e-4) {
-        float puddleCov = clamp(uSettings.weatherFx.y, 0.0, 1.0);
-        float rainAmt = clamp(uSettings.weatherFx.z, 0.0, 1.0);
+    float puddleCov = clamp(uSettings.weatherFx.y, 0.0, 1.0);
+    float rainAmt   = clamp(uSettings.weatherFx.z, 0.0, 1.0);
+    vec2  pXZ       = worldPos.xz;
 
-        // Micro-topography awareness: darker stone mortar seams & tilted micro-crevices pool water FIRST!
-        float albLum = dot(surf.albedo, vec3(0.2126, 0.7152, 0.0722));
-        float normCrevice = clamp((1.0 - max(0.0, dot(surf.normal, geomN))) * 2.8, 0.0, 0.42);
-        float heightProxy = clamp(albLum * 0.90 - normCrevice * 0.65, 0.0, 1.0);
+    float b1 = valueNoise2D(pXZ * 0.075 + vec2(0.23, 0.47));
+    float b2 = valueNoise2D(pXZ * 0.21  + vec2(3.7, -2.1));
+    float b3 = valueNoise2D(pXZ * 0.58  + vec2(-1.4, 4.3));
+    float microReliefM = (1.0 - (b1 * 0.62 + b2 * 0.26 + b3 * 0.12)) * 0.0044;
 
-        // Multi-scale organic rainwater basins (broad natural courtyard pools + mortar-seam inlets!)
-        vec2 pXZ = worldPos.xz;
-        float b1 = valueNoise2D(pXZ * 0.19 + vec2(0.17, 0.41));
-        float b2 = valueNoise2D(pXZ * 0.58 + vec2(4.3, -2.7));
-        float b3 = valueNoise2D(pXZ * 1.65 + vec2(-1.9, 6.1));
-        float basin = b1 * 0.56 + b2 * 0.28 + b3 * 0.16 - (heightProxy - 0.30) * 0.30;
-        float thresh = mix(0.72, 0.24, puddleCov);
+    float hMm2, underSlabFrac, obsFrac, roofExp2, win2;
+    bool hasL2 = sampleLayer2WaterState(worldPos, hMm2, underSlabFrac, obsFrac, roofExp2, win2);
+    // Organic drip-line transition at car chassis / balcony eave boundaries (eliminates hard geometric polygon step!)
+    float dripNoise = (valueNoise2D(pXZ * 5.8 + vec2(1.7, -3.1)) - 0.5) * 0.28;
+    float openSlabMask = hasL2 ? (1.0 - smoothstep(0.22, 0.78, underSlabFrac + dripNoise * underSlabFrac * (1.0 - underSlabFrac) * 4.0)) : 1.0;
 
-        // Crisp liquid shoreline + porous capillary wet soak halo around every puddle!
-        puddle = smoothstep(thresh - 0.014, thresh + 0.022, basin) * upMask * wetness;
-        float capillaryHalo = smoothstep(thresh - 0.16, thresh - 0.004, basin) * upMask * wetness;
-        float wallUpSlope = smoothstep(-0.15, 0.32, geomN.y);
-        float lowerWall = (1.0 - upMask) * wallUpSlope * smoothstep(2.2, 0.0, worldPos.y) * wetness * 0.42;
-        float baseSplash = (1.0 - upMask) * smoothstep(0.85, 0.0, worldPos.y) * wetness * 0.65;
-
-        // Vertical trickling rainwater rivulets running down columns, arches & temple walls (zero cost when rainAmt ~ 0)
-        float rivuletMask = 0.0;
-        if (rainAmt > 0.02 && upMask < 0.85) {
-            float hCoord = worldPos.x * 4.8 + worldPos.z * 4.8;
-            float rTime = uSettings.time * 1.35;
-            float streak1 = valueNoise2D(vec2(hCoord, worldPos.y * 1.35 + rTime));
-            float streak2 = valueNoise2D(vec2(hCoord * 2.15 + 11.3, worldPos.y * 2.40 + rTime * 1.35));
-            float rivRaw = smoothstep(0.50, 0.78, streak1 * 0.62 + streak2 * 0.38);
-            rivuletMask = (1.0 - upMask) * smoothstep(-0.15, 0.30, geomN.y) * rivRaw * rainAmt * wetness;
-        }
-
-        // Physically based wet porous darkening:
-        // - Raised damp stone stays matte & textured (NO uniform waxed plastic look!)
-        // - Capillary wet ring & vertical rain runoff streaks soak deeply into porous stone
-        // - Base splash zone at wall bottom shows heavy spray darkening from pounding floor rain
-        float porosity = (1.0 - surf.metallic) * smoothstep(0.06, 0.38, surf.roughness);
-        float wetDark = clamp(wetness * upMask * 0.22 + capillaryHalo * 0.28 + puddle * 0.24
-                            + lowerWall * 0.32 + baseSplash * 0.44 + rivuletMask * 0.42, 0.0, 0.72) * porosity;
-        surf.albedo *= mix(vec3(1.0 - wetDark), vec3(0.42, 0.45, 0.48), puddle * 0.42 * porosity);
-
-        // HIGH-CONTRAST roughness: rough damp matte stone OUTSIDE puddles/rivulets vs razor-glass liquid mirror (0.004) INSIDE puddles & wet streaks!
-        float dampRough = mix(surf.roughness, clamp(surf.roughness * (0.64 + 0.20 * heightProxy), 0.38, 0.72),
-                              clamp(wetness * upMask * 0.75 + capillaryHalo * 0.55 + lowerWall * 0.45, 0.0, 1.0));
-        dampRough = mix(dampRough, clamp(surf.roughness * 0.28, 0.14, 0.28), baseSplash);
-        dampRough = mix(dampRough, mix(0.07, 0.16, heightProxy), rivuletMask);
-        surf.roughness = mix(dampRough, 0.004, puddle);
-
-        // Standing water levels underlying stone completely + physical shoreline meniscus edge + vivid concentric raindrop ripples!
-        if (puddle > 0.01) {
-            vec3 flatN = normalize(mix(surf.normal, geomN, puddle * 0.992));
-
-            // Analytical surface-tension meniscus bevel along puddle shoreline
-            float meniscusBand = puddle * (1.0 - puddle) * 4.0;
-            vec2 meniscusGrad = vec2(0.0);
-            if (meniscusBand > 0.05) {
-                float epsM = 0.025;
-                float bx = valueNoise2D((pXZ + vec2(epsM, 0.0)) * 0.19 + vec2(0.17, 0.41)) * 0.56
-                         + valueNoise2D((pXZ + vec2(epsM, 0.0)) * 0.58 + vec2(4.3, -2.7)) * 0.28
-                         + valueNoise2D((pXZ + vec2(epsM, 0.0)) * 1.65 + vec2(-1.9, 6.1)) * 0.16;
-                float bz = valueNoise2D((pXZ + vec2(0.0, epsM)) * 0.19 + vec2(0.17, 0.41)) * 0.56
-                         + valueNoise2D((pXZ + vec2(0.0, epsM)) * 0.58 + vec2(4.3, -2.7)) * 0.28
-                         + valueNoise2D((pXZ + vec2(0.0, epsM)) * 1.65 + vec2(-1.9, 6.1)) * 0.16;
-                float b0 = b1 * 0.56 + b2 * 0.28 + b3 * 0.16;
-                meniscusGrad = clamp(vec2(bx - b0, bz - b0) / epsM, vec2(-1.5), vec2(1.5)) * (0.14 * meniscusBand);
-            }
-
-            // Smooth camera-distance anti-aliased concentric raindrop splash ripples + gentle wind micro-shimmer!
-            float camDist = length(worldPos - uCam.position.xyz);
-            float rippleAA = smoothstep(32.0, 3.5, camDist);
-            vec2 rGrad = evalRainRippleGrad(pXZ, uSettings.time, rainAmt) * (0.98 * rippleAA);
-            // Very subtle wind capillary micro-wave so standing water feels alive even between drops
-            float windT = uSettings.time * 1.6;
-            vec2 wGrad = vec2(
-                cos(pXZ.x * 7.5 + pXZ.y * 3.2 + windT),
-                sin(pXZ.y * 6.8 - pXZ.x * 2.9 + windT * 0.85)
-            ) * (0.012 * rippleAA * (0.4 + 0.6 * rainAmt));
-
-            surf.normal = normalize(flatN + vec3(rGrad.x + wGrad.x - meniscusGrad.x, 0.0, rGrad.y + wGrad.y - meniscusGrad.y) * puddle);
-        }
+    // Combine local uTLAS skyExposed with Layer 2 storm-cone roofExposure (strictly 0 standing water under balconies/roofs/cars!)
+    float effSkyExp = skyExposed;
+    if (hasL2) {
+        float l2Exp = roofExp2 * openSlabMask;
+        effSkyExp = mix(skyExposed, min(skyExposed, max(l2Exp, skyExposed * mix(0.20, 1.0, openSlabMask))), win2);
     }
 
-    // Sharp refractive Cellular Voronoi caustics with subtle RGB dispersion on shallow water / wet stone
-    if (causticsAmt > 1e-4) {
-        float submergedMask = upMask * smoothstep(0.005, 0.035, worldPos.y) * smoothstep(0.16, 0.10, worldPos.y);
-        float caustMask = clamp(max(submergedMask, puddle * 0.85), 0.0, 1.0);
-        if (caustMask > 0.02) {
-            vec3 caustRGB = evalWaterCausticsRGB(worldPos.xz, uSettings.time) * (causticsAmt * caustMask);
-            vec3 sunCol = uSettings.sunColorTurbidity.rgb;
-            float sunBoost = clamp(uSettings.sunDirIntensity.w * 0.000018, 0.25, 1.65);
-            surf.albedo = clamp(surf.albedo * (1.0 + sunCol * caustRGB * (0.90 * sunBoost)) + sunCol * caustRGB * (0.18 * sunBoost), vec3(0.0), vec3(0.96));
+    float edgeBand   = effSkyExp * (1.0 - effSkyExp) * 4.0;
+    float organicExp = clamp(effSkyExp + ((b1 - 0.5) * 0.18 + (b2 - 0.5) * 0.12) * edgeBand, 0.0, 1.0);
+    float dampGrad   = smoothstep(0.02, 0.72, organicExp);
+    float rainEff    = rainAmt * dampGrad;
+
+    // Standing pools require genuinely flat horizontal basins (Ny > 0.965 -> tilted car hoods/windshields/ramps hold ZERO pools!)
+    float flatPoolMask = smoothstep(0.955, 0.992, geomN.y);
+    float upWetMask    = smoothstep(0.65, 0.94, geomN.y);
+
+    // Distant fallback (>12.8m from camera outside Layer-2 window) uses identical albedo-free micro-relief + flatPoolMask
+    float shelterOpen = smoothstep(0.36, 0.80, organicExp);
+    float fallbackDepthM = max(0.0, mix(-0.0008, 0.0106, puddleCov) * wetness * shelterOpen * flatPoolMask - microReliefM);
+
+    float baseDepthM = fallbackDepthM;
+    if (hasL2) {
+        float l2DepthM = hMm2 * 0.001 * openSlabMask * (1.0 - smoothstep(0.45, 0.95, obsFrac)) * flatPoolMask;
+        baseDepthM = mix(fallbackDepthM, l2DepthM, win2);
+    }
+
+    float camDist = length(worldPos - uCam.position.xyz);
+    float etaM = 0.0;
+    vec2 waveSlope = vec2(0.0);
+    if (flatPoolMask > 0.01 && baseDepthM > 0.00004) {
+        sampleWaterWavePDE(pXZ, camDist, etaM, waveSlope);
+    }
+
+    float shoalWave = smoothstep(0.00005, 0.0026, baseDepthM);
+    outWaterDepthM  = max(0.0, baseDepthM + etaM * shoalWave) * flatPoolMask;
+    outStandingFilm = smoothstep(0.00006, 0.00320, outWaterDepthM);
+
+    // Porous stone/asphalt capillary wetting (wicks gently ~1m inside dry arch borders while keeping deep interiors dry)
+    float shelterCapillary = smoothstep(0.02, 0.44, organicExp);
+    float shoreDistM = baseDepthM - 0.0001;
+    float capillaryShore = smoothstep(-0.0085, 0.0, shoreDistM) * upWetMask * wetness * shelterCapillary;
+    outPorousWet = clamp(max(outStandingFilm, max(capillaryShore, wetness * mix(0.04, 0.96, shelterCapillary) * upWetMask)), 0.0, 1.0);
+    if (hasL2 && underSlabFrac > 0.65 && skyExposed < 0.05) {
+        outPorousWet *= 0.12;
+    }
+
+    // True 3D steepest-descent gravity-tangent rivulets + 3D convex meniscus gradient on vertical & sloped surfaces!
+    evalGravityTangentRivulets3D(worldPos, geomN, rainEff, wetness, outRivulets, outMeniscusGrad3D);
+
+    outCoatRough = (outStandingFilm > 0.01)
+        ? mix(0.24, 0.0045, smoothstep(0.00040, 0.00400, outWaterDepthM))
+        : mix(0.22, 0.035, clamp(outRivulets * 1.25, 0.0, 1.0));
+
+    if (outStandingFilm > 0.005) {
+        float shoreBand = outStandingFilm * (1.0 - outStandingFilm) * 4.0;
+        vec2 menGrad = vec2(0.0);
+        if (shoreBand > 0.04) {
+            float epsM = 0.045;
+            vec2 px1 = pXZ + vec2(epsM, 0.0);
+            vec2 pz1 = pXZ + vec2(0.0, epsM);
+            float bx = (1.0 - (valueNoise2D(px1 * 0.075 + vec2(0.23, 0.47)) * 0.62
+                             + valueNoise2D(px1 * 0.21  + vec2(3.7, -2.1)) * 0.26
+                             + valueNoise2D(px1 * 0.58  + vec2(-1.4, 4.3)) * 0.12)) * 0.0044;
+            float bz = (1.0 - (valueNoise2D(pz1 * 0.075 + vec2(0.23, 0.47)) * 0.62
+                             + valueNoise2D(pz1 * 0.21  + vec2(3.7, -2.1)) * 0.26
+                             + valueNoise2D(pz1 * 0.58  + vec2(-1.4, 4.3)) * 0.12)) * 0.0044;
+            menGrad = clamp(vec2(bx - microReliefM, bz - microReliefM) / epsM, vec2(-0.10), vec2(0.10)) * (0.22 * shoreBand);
+            outMeniscusGrad3D = vec3(menGrad.x, 0.0, menGrad.y);
         }
+        float depthCalm = smoothstep(0.00020, 0.0024, outWaterDepthM);
+        vec2 slope = waveSlope * depthCalm + menGrad;
+        outWaterN = normalize(vec3(-slope.x, 1.0, -slope.y));
+        if (dot(outWaterN, geomN) < 0.5) outWaterN = normalize(mix(geomN, outWaterN, 0.5));
+    } else if (outRivulets > 0.01) {
+        vec3 menTang = outMeniscusGrad3D - geomN * dot(outMeniscusGrad3D, geomN);
+        outWaterN = normalize(geomN - menTang * 1.35);
     }
 }
 
-// Ultra-lean secondary-bounce wetness & pool-floor caustics (keeps RT RayGen register count & compile time fast!)
-void applyDynamicWetnessIndirect(vec3 worldPos, vec3 geomN, float transmission, inout SurfaceSample surf) {
-    float wetness = uSettings.weatherFx.x;
-    float causticsAmt = uSettings.weatherFx.w;
-    if (wetness <= 1e-4 && causticsAmt <= 1e-4) return;
-    if (transmission > 0.25) return;
-    float upMask = smoothstep(0.68, 0.94, geomN.y);
-    if (wetness > 1e-4) {
-        float lowerWall = (1.0 - upMask) * smoothstep(3.0, 0.0, worldPos.y) * 0.30;
-        float w = (upMask * 0.44 + lowerWall) * wetness * (1.0 - surf.metallic);
-        surf.albedo *= (1.0 - w * smoothstep(0.08, 0.42, surf.roughness));
-        surf.roughness = mix(surf.roughness, max(0.06, surf.roughness * 0.35), clamp(upMask * wetness, 0.0, 1.0));
-    }
-    if (causticsAmt > 1e-4 && upMask > 0.4 && worldPos.y > 0.005 && worldPos.y < 0.16) {
-        // Ultra-lean analytic shimmer for indirect bounces (full 2-layer Cellular Voronoi RGB runs in primary GBuffer)
-        vec2 cp = worldPos.xz * 2.9;
-        float t = uSettings.time * 1.15;
-        float w1 = abs(sin(cp.x * 1.7 + t + sin(cp.y * 1.9 - t * 0.8) * 1.1));
-        float w2 = abs(sin(cp.y * 2.1 - t * 0.9 + sin(cp.x * 1.6 + t * 0.7) * 1.1));
-        float caust = (pow(1.0 - min(w1, w2), 4.0) * 1.25) * causticsAmt;
-        vec3 sunCol = uSettings.sunColorTurbidity.rgb;
-        float sunBoost = clamp(uSettings.sunDirIntensity.w * 0.000018, 0.25, 1.65);
-        surf.albedo = clamp(surf.albedo * (1.0 + sunCol * (caust * 0.85 * sunBoost)) + sunCol * (caust * 0.28 * sunBoost), vec3(0.0), vec3(0.96));
-    }
+void evalStandingWaterField(vec3 worldPos, vec3 geomN, float skyExposed, float unusedHeightProxy,
+                            out float outWaterDepthM, out float outStandingFilm, out float outPorousWet,
+                            out float outCoatRough, out vec3 outWaterN, out float outRivulets) {
+    vec3 unusedMen3D;
+    evalStandingWaterFieldEx(worldPos, geomN, skyExposed,
+                             outWaterDepthM, outStandingFilm, outPorousWet, outCoatRough, outWaterN, outRivulets, unusedMen3D);
+}
+
+// Compatibility wrapper used by PathTrace_Spec_RT and DLSS-RR Guides (now outputs true non-zero outMeniscusGrad!)
+void evalDynamicWaterSurface(vec3 worldPos, vec3 geomN, float skyExposed, float unusedHeightProxy,
+                             out float outPuddle, out float outWetCoat, out float outCoatRough,
+                             out vec3 outWaterN, out float outCapHalo, out float outRivulets, out vec2 outMeniscusGrad) {
+    float waterDepthM, porousWet;
+    vec3 men3D;
+    evalStandingWaterFieldEx(worldPos, geomN, skyExposed,
+                             waterDepthM, outPuddle, porousWet, outCoatRough, outWaterN, outRivulets, men3D);
+    outCapHalo = porousWet;
+    outMeniscusGrad = men3D.xz;
+    // Only standing liquid water (outPuddle > 0) or active 3D gravity rivulets create a free dielectric water-coat interface!
+    outWetCoat = clamp(max(outPuddle, outRivulets * 0.48), 0.0, 1.0);
 }
 
 // Project 3D height-field gradient onto tangent plane so surface normals never tilt into geometry
@@ -293,6 +419,63 @@ void applySurfaceGradientNormal(inout vec3 N, vec3 grad3D, float strength) {
         surfGrad *= (1.5 / gLen);
     }
     N = normalize(N - surfGrad * strength);
+}
+
+// Index-matched porous stone wetting (Lekner-Dorfman internal reflection reduction) + 3D gravity-rivulet meniscus normals
+void applyDynamicWetnessAndPuddles(vec3 worldPos, vec3 geomN, float transmission, float skyExposed, inout SurfaceSample surf) {
+    float wetness = uSettings.weatherFx.x;
+    if (wetness <= 1e-4 || transmission > 0.25) return;
+
+    float upMask = smoothstep(0.72, 0.95, geomN.y);
+    float waterDepthM, standingFilm, porousWet, coatRough, rivuletMask;
+    vec3 waterN, menGrad3D;
+    evalStandingWaterFieldEx(worldPos, geomN, skyExposed,
+                             waterDepthM, standingFilm, porousWet, coatRough, waterN, rivuletMask, menGrad3D);
+
+    float wallSplash = (1.0 - upMask) * smoothstep(-0.15, 0.35, geomN.y) * smoothstep(1.15, 0.0, worldPos.y)
+                     * wetness * smoothstep(0.08, 0.65, skyExposed) * 0.44;
+    float totalWet = clamp(max(porousWet, max(wallSplash, rivuletMask * 0.88)), 0.0, 1.0);
+
+    // 1. Lekner-Dorfman index-matched porous stone darkening (only on genuinely porous rough dielectrics; metallic/clearcoat car paint porosity == 0!)
+    float porosity = (1.0 - surf.metallic) * smoothstep(0.12, 0.46, surf.roughness);
+    float poreSat = totalWet * porosity;
+    if (poreSat > 0.002) {
+        vec3 richWet = pow(max(surf.albedo, vec3(1e-4)), vec3(1.36)) * 0.56;
+        surf.albedo = mix(surf.albedo, richWet, poreSat);
+    }
+
+    // 2. Damp porous stone stays physically rough; active 3D rivulets create smooth glossy convex water streams with real meniscus normals!
+    float dampRough = mix(surf.roughness, clamp(surf.roughness * 0.70, 0.30, 0.72), poreSat);
+    dampRough = mix(dampRough, 0.08, rivuletMask);
+    surf.roughness = mix(dampRough, max(0.32, dampRough), standingFilm);
+
+    if (rivuletMask > 0.01 && standingFilm < 0.05) {
+        applySurfaceGradientNormal(surf.normal, menGrad3D, 1.25);
+    }
+    if (standingFilm > 0.01) {
+        surf.normal = normalize(mix(surf.normal, geomN, standingFilm * 0.25));
+    }
+}
+
+// Shelter-consistent secondary-bounce porous stone wetting (reads Layer 2 z_bed & roofExposure -> ZERO wet indoor floors in reflections! R-W5)
+void applyDynamicWetnessIndirect(vec3 worldPos, vec3 geomN, float transmission, inout SurfaceSample surf) {
+    float wetness = uSettings.weatherFx.x;
+    if (wetness <= 1e-4 || transmission > 0.25) return;
+
+    float hMm2, underSlabFrac, obsFrac, roofExp2, win2;
+    float shelter = 1.0;
+    if (sampleLayer2WaterState(worldPos, hMm2, underSlabFrac, obsFrac, roofExp2, win2)) {
+        float l2Shelter = (1.0 - smoothstep(0.25, 0.80, underSlabFrac)) * smoothstep(0.05, 0.55, roofExp2);
+        shelter = mix(1.0, l2Shelter, win2);
+    }
+    if (shelter <= 0.005) return;
+
+    float upMask = smoothstep(0.68, 0.94, geomN.y);
+    float lowerWall = (1.0 - upMask) * smoothstep(1.4, 0.0, worldPos.y) * 0.24;
+    float poreSat = clamp((upMask * 0.78 + lowerWall) * wetness * shelter, 0.0, 1.0)
+                  * (1.0 - surf.metallic) * smoothstep(0.12, 0.46, surf.roughness);
+    surf.albedo = pow(max(surf.albedo, vec3(1e-4)), vec3(1.0 + 0.28 * poreSat)) * (1.0 - 0.38 * poreSat);
+    surf.roughness = mix(surf.roughness, max(0.28, surf.roughness * 0.68), poreSat);
 }
 
 void evaluateProceduralSurface(MaterialGPU mat, vec3 worldPos, vec2 uv, vec3 T, vec3 B, inout SurfaceSample surf) {
@@ -383,17 +566,20 @@ void evaluateProceduralSurface(MaterialGPU mat, vec3 worldPos, vec2 uv, vec3 T, 
         vec3 grad3D = vec3(hx - h0, hy - h0, hz - h0) / eps;
         applySurfaceGradientNormal(surf.normal, grad3D, 0.015 * mat.normalStrength);
     } else if (ptype == 5u) {
-        // 5: Smooth Wind-Rippled Water (+ live raindrop ripples when raining!)
-        float eps = 0.03;
-        float h0 = waterHeightField(p, uSettings.time);
-        float hx = waterHeightField(p + vec3(eps, 0.0, 0.0), uSettings.time);
-        float hz = waterHeightField(p + vec3(0.0, 0.0, eps), uSettings.time);
-        vec3 grad3D = vec3(hx - h0, 0.0, hz - h0) / eps;
-        if (uSettings.weatherFx.z > 0.01) {
-            vec2 rg = evalRainRippleGrad(worldPos.xz, uSettings.time, uSettings.weatherFx.z);
-            grad3D.xz += rg * 0.18;
+        // 5: Smooth Wind-Rippled Reflecting Pool Water (+ live 2D Wave PDE surface slopes & cross-capillary breeze!)
+        float eps = 0.022;
+        float tW = uSettings.time;
+        float h0 = waterHeightField(p, tW) + 0.0032 * sin(worldPos.x * 4.6 + worldPos.z * 3.1 - tW * 1.45) * cos(worldPos.z * 5.3 - worldPos.x * 2.4 + tW * 1.15);
+        float hx = waterHeightField(p + vec3(eps, 0.0, 0.0), tW) + 0.0032 * sin((worldPos.x + eps) * 4.6 + worldPos.z * 3.1 - tW * 1.45) * cos(worldPos.z * 5.3 - (worldPos.x + eps) * 2.4 + tW * 1.15);
+        float hz = waterHeightField(p + vec3(0.0, 0.0, eps), tW) + 0.0032 * sin(worldPos.x * 4.6 + (worldPos.z + eps) * 3.1 - tW * 1.45) * cos((worldPos.z + eps) * 5.3 - worldPos.x * 2.4 + tW * 1.15);
+        vec3 grad3D = vec3(hx - h0, 0.0, hz - h0) * (3.2 / eps);
+        if (uFxSim.waterSimParams.x > 1.0) {
+            float etaM;
+            vec2 pdeSlope;
+            sampleWaterWavePDE(worldPos.xz, length(worldPos - uCam.position.xyz), etaM, pdeSlope);
+            grad3D.xz += pdeSlope * 1.45;
         }
-        applySurfaceGradientNormal(surf.normal, grad3D, mat.normalStrength);
+        applySurfaceGradientNormal(surf.normal, grad3D, max(0.38, mat.normalStrength));
     } else if (ptype == 6u) {
         // 6: Velvet Cloth weave (preserves deep saturated dye)
         float weaveX = sin(uv.x * 180.0 * scale);
@@ -426,15 +612,15 @@ void evaluateProceduralSurface(MaterialGPU mat, vec3 worldPos, vec2 uv, vec3 T, 
         surf.roughness = mix(0.99, 0.92, charCell);
         surf.metallic = 0.0;
 
-        // Realistic glowing red-orange coal incandescence: hottest deep in recessed char fissures & lower heat-bed!
-        float deepFissure = smoothstep(0.42, 0.16, barkRidge) * smoothstep(0.30, 0.78, charCell);
-        float heatBedMask = smoothstep(1.30, 1.13, worldPos.y); // glowing coal heap & lower burning underside of logs!
-        float pulse = 0.72 + 0.28 * sin(uSettings.time * 3.8 + worldPos.x * 9.0 + worldPos.z * 7.5 + barkRidge * 4.0);
-        float emberHeat = clamp(deepFissure * (0.28 + 1.15 * heatBedMask) + heatBedMask * smoothstep(0.50, 0.92, charCell) * 0.55, 0.0, 1.0);
-        vec3 deepRed  = vec3(0.75, 0.045, 0.002);
-        vec3 hotOrg   = vec3(1.00, 0.28, 0.012);
+        // Realistic glowing red-orange coal incandescence: 80% dark carbon/ash crust interlaced with glowing char fissures (never white marshmallows!)
+        float deepFissure = smoothstep(0.46, 0.14, barkRidge) * smoothstep(0.36, 0.84, charCell);
+        float heatBedMask = smoothstep(1.27, 1.13, worldPos.y);
+        float pulse = 0.78 + 0.22 * sin(uSettings.time * 3.8 + worldPos.x * 9.0 + worldPos.z * 7.5 + barkRidge * 4.0);
+        float emberHeat = clamp(deepFissure * (0.35 + 1.05 * heatBedMask) + heatBedMask * smoothstep(0.68, 0.96, charCell) * 0.36, 0.0, 1.0);
+        vec3 deepRed  = vec3(0.72, 0.032, 0.001);
+        vec3 hotOrg   = vec3(1.00, 0.22, 0.008);
         vec3 coalGlow = mix(deepRed, hotOrg, emberHeat * emberHeat);
-        surf.emissive = coalGlow * (mat.emissive.w * emberHeat * emberHeat * pulse * 0.12);
+        surf.emissive = coalGlow * min(950.0, mat.emissive.w * emberHeat * emberHeat * pulse * 0.065);
     }
 }
 

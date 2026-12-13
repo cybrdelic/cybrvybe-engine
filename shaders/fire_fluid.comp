@@ -1,13 +1,17 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
 
 #include "common.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
 
+layout(set = 0, binding = 5) uniform accelerationStructureEXT uTLAS;
+
 layout(push_constant) uniform FluidPC {
-    int stage;   // 0=advectVel+buoyancy, 1=vorticity+div, 2=jacobiPress, 3=projectVel+advectField, 4=copyVel+injectCombust
-    int stepIdx; // warmup reset flag on stage 0 (1 = clear initial state), Jacobi iter on stage 2
+    int stage;   // -1=voxelizeSolids, 0=advectVel+forces, 1=vorticity+baroclinic+expansionDiv, 2=RedBlackSORPoisson, 3=projectVel+advectField, 4=copyVel+SmagorinskyFlameletCombust
+    int stepIdx; // 1=clear/reset, 2=apply arena integer scroll on substep 0; iterIdx on stage 2
+    int gridId;  // 0=4-Chamber Isotropic Hearth Grid (144x136x144 @ 1.44cm), 1=World-Anchored Action Arena Grid (192x128x192 @ 4.80cm)
     float dt;
     float simTime;
 } pc;
@@ -18,9 +22,22 @@ layout(set = 1, binding = 2) uniform sampler3D uFieldRead;
 layout(set = 1, binding = 3, rgba16f) uniform writeonly image3D uFieldWrite;
 layout(set = 1, binding = 4) uniform sampler3D uPressRead;
 layout(set = 1, binding = 5, rg16f) uniform writeonly image3D uPressWrite;
+layout(set = 1, binding = 6, r8ui) uniform coherent uimage3D uSolidMask;
 
-const ivec3 GRID_N = ivec3(64, 96, 64);
-const vec3 DOMAIN_SIZE = vec3(1.35, 2.55, 1.35);
+// 4-Chamber Isotropic 1.440 cm cubic voxels (144x136x144 = 2x2 XZ chambers of 71x136x71 each):
+// Chambers occupy x in [0..70] or [73..143], z in [0..70] or [73..143], with 2-voxel no-flow septums at x in {71, 72} and z in {71, 72}.
+// Each 71x136x71 chamber spans 1.0224m x 1.9584m x 1.0224m (dx = dy = dz = 0.0144m exact!).
+const ivec3 HEARTH_N    = ivec3(144, 136, 144);
+const vec3  HEARTH_DOM  = vec3(2.0736, 1.9584, 2.0736);
+const vec3  CHAMBER_DOM = vec3(1.0224, 1.9584, 1.0224);
+const ivec3 ARENA_N     = ivec3(192, 128, 192);
+
+// 10x10x10 shared-memory tiles for 2-sweep Red-Black Gauss-Seidel SOR Pressure-Poisson with exact 3D Neumann obstacle boundaries
+shared float sP[10][10][10];
+shared uint  sSolid[10][10][10];
+shared float sDiv[8][8][8];
+shared uint  sColCross[8][8];
+shared uint  sColSolid[8][8];
 
 float fHash31(vec3 p) {
     p = fract(p * 0.1031);
@@ -47,177 +64,807 @@ float fNoise3D(vec3 p) {
     );
 }
 
-vec3 fetchVelClamp(ivec3 p) {
-    return texelFetch(uVelRead, clamp(p, ivec3(0), GRID_N - 1), 0).xyz;
+ivec3 gridDim() {
+    return (pc.gridId == 0) ? HEARTH_N : ARENA_N;
 }
 
-float fetchPressBoundary(ivec3 p) {
-    // Open outflow top (y >= N.y): Dirichlet p = 0 so smoke escapes cleanly without ceiling reflection!
-    if (p.y >= GRID_N.y) return 0.0;
-    return texelFetch(uPressRead, clamp(p, ivec3(0), GRID_N - 1), 0).r;
+vec3 domainSize() {
+    return (pc.gridId == 0) ? HEARTH_DOM : max(vec3(1.0), uFxSim.arenaBoxSizeVoxel.xyz);
 }
 
-vec3 computeCurl(ivec3 p) {
-    vec3 vR = fetchVelClamp(p + ivec3(1, 0, 0));
-    vec3 vL = fetchVelClamp(p - ivec3(1, 0, 0));
-    vec3 vU = fetchVelClamp(p + ivec3(0, 1, 0));
-    vec3 vD = fetchVelClamp(p - ivec3(0, 1, 0));
-    vec3 vF = fetchVelClamp(p + ivec3(0, 0, 1));
-    vec3 vB = fetchVelClamp(p - ivec3(0, 0, 1));
-    float dw_dy = 0.5 * (vU.z - vD.z);
-    float dv_dz = 0.5 * (vF.y - vB.y);
-    float du_dz = 0.5 * (vF.x - vB.x);
-    float dw_dx = 0.5 * (vR.z - vL.z);
-    float dv_dx = 0.5 * (vR.y - vL.y);
-    float du_dy = 0.5 * (vU.x - vD.x);
-    return vec3(dw_dy - dv_dz, du_dz - dw_dx, dv_dx - du_dy);
+bool inBounds(ivec3 p, ivec3 N) {
+    return all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, N));
+}
+
+bool isHearthSeptum(ivec3 p) {
+    return (pc.gridId == 0) && (p.x == 71 || p.x == 72 || p.z == 71 || p.z == 72);
+}
+
+int chamberFromVoxel(ivec3 p) {
+    if (pc.gridId != 0) return 0;
+    return ((p.x >= 73) ? 1 : 0) + ((p.z >= 73) ? 2 : 0);
+}
+
+void chamberBoundsXZ(int chamber, out int xLo, out int xHi, out int zLo, out int zHi) {
+    xLo = ((chamber & 1) == 0) ? 0 : 73;
+    xHi = ((chamber & 1) == 0) ? 70 : 143;
+    zLo = ((chamber & 2) == 0) ? 0 : 73;
+    zHi = ((chamber & 2) == 0) ? 70 : 143;
+}
+
+bool isSolidCell(ivec3 q, ivec3 N) {
+    if (q.y < 0) return true;
+    if (q.y >= N.y || q.x < 0 || q.x >= N.x || q.z < 0 || q.z >= N.z) return false;
+    if (isHearthSeptum(q)) return true;
+    return imageLoad(uSolidMask, q).r != 0u;
+}
+
+vec3 clampAtlasUvw(vec3 uvw, ivec3 N, int chamber) {
+    vec3 invN = 1.0 / vec3(N);
+    if (pc.gridId == 0) {
+        int xLo, xHi, zLo, zHi;
+        chamberBoundsXZ(chamber, xLo, xHi, zLo, zHi);
+        return vec3(
+            clamp(uvw.x, (float(xLo) + 0.5) * invN.x, (float(xHi) + 0.5) * invN.x),
+            clamp(uvw.y, 0.5 * invN.y, 1.0 - 0.5 * invN.y),
+            clamp(uvw.z, (float(zLo) + 0.5) * invN.z, (float(zHi) + 0.5) * invN.z)
+        );
+    }
+    return clamp(uvw, invN * 0.5, 1.0 - invN * 0.5);
+}
+
+ivec3 clampNeighborCoord(ivec3 q, ivec3 N, int chamber) {
+    if (pc.gridId == 0) {
+        int xLo, xHi, zLo, zHi;
+        chamberBoundsXZ(chamber, xLo, xHi, zLo, zHi);
+        return ivec3(clamp(q.x, xLo, xHi), clamp(q.y, 0, N.y - 1), clamp(q.z, zLo, zHi));
+    }
+    return clamp(q, ivec3(0), N - 1);
+}
+
+vec3 fetchVelScrolled(ivec3 p, ivec3 N, ivec3 scroll) {
+    ivec3 q = p + scroll;
+    if (!inBounds(q, N) || isHearthSeptum(q)) return vec3(0.0);
+    return texelFetch(uVelRead, q, 0).xyz;
+}
+
+vec4 fetchFieldScrolled(ivec3 p, ivec3 N, ivec3 scroll) {
+    ivec3 q = p + scroll;
+    if (!inBounds(q, N) || isHearthSeptum(q)) return vec4(0.0);
+    return texelFetch(uFieldRead, q, 0);
+}
+
+vec3 fetchVelChamber(ivec3 p, ivec3 N, int chamber) {
+    if (isHearthSeptum(p)) return vec3(0.0);
+    if (pc.gridId == 0) {
+        int xLo, xHi, zLo, zHi;
+        chamberBoundsXZ(chamber, xLo, xHi, zLo, zHi);
+        if (p.x < xLo || p.x > xHi || p.z < zLo || p.z > zHi || p.y >= N.y || p.y < 0) return vec3(0.0);
+        if (imageLoad(uSolidMask, p).r != 0u) return vec3(0.0);
+        return texelFetch(uVelRead, p, 0).xyz;
+    }
+    if (!inBounds(p, N)) return vec3(0.0);
+    if (imageLoad(uSolidMask, p).r != 0u) return vec3(0.0);
+    return texelFetch(uVelRead, p, 0).xyz;
+}
+
+float fetchPressBoundary(ivec3 p, ivec3 N) {
+    // Open atmosphere Dirichlet p = 0 at top outflow AND open lateral faces; solid obstacles use Neumann dp/dn = 0 via sSolid
+    if (p.y >= N.y || p.x < 0 || p.x >= N.x || p.z < 0 || p.z >= N.z) return 0.0;
+    if (p.y < 0 || isHearthSeptum(p)) return 0.0;
+    return texelFetch(uPressRead, p, 0).r;
+}
+
+vec3 computeCurl(ivec3 p, ivec3 N, int chamber) {
+    vec3 vR = fetchVelChamber(p + ivec3(1, 0, 0), N, chamber);
+    vec3 vL = fetchVelChamber(p - ivec3(1, 0, 0), N, chamber);
+    vec3 vU = fetchVelChamber(p + ivec3(0, 1, 0), N, chamber);
+    vec3 vD = fetchVelChamber(p - ivec3(0, 1, 0), N, chamber);
+    vec3 vF = fetchVelChamber(p + ivec3(0, 0, 1), N, chamber);
+    vec3 vB = fetchVelChamber(p - ivec3(0, 0, 1), N, chamber);
+    return 0.5 * vec3(
+        (vU.z - vD.z) - (vF.y - vB.y),
+        (vF.x - vB.x) - (vR.z - vL.z),
+        (vR.y - vL.y) - (vU.x - vD.x)
+    );
+}
+
+float distToSegment(vec3 wp, vec3 a, vec3 b, out float outU, out vec3 outClosest) {
+    vec3 ab = b - a;
+    float len2 = dot(ab, ab);
+    outU = (len2 > 1e-6) ? clamp(dot(wp - a, ab) / len2, 0.0, 1.0) : 0.0;
+    outClosest = a + ab * outU;
+    return length(wp - outClosest);
+}
+
+// Trace true solid opaque architecture & car bodies in hardware RT (skips porous alpha-cutout foliage cards when skipFoliage=true!)
+bool traceSolidProbe(vec3 ro, vec3 rd, float tMax, bool skipFoliage, out float outT, out bool outFrontFace, out vec3 outGeomN) {
+    outT = tMax;
+    outFrontFace = true;
+    outGeomN = -rd;
+    float tMinCur = 0.0008;
+    uint rqFlags = skipFoliage ? gl_RayFlagsCullNoOpaqueEXT : gl_RayFlagsOpaqueEXT;
+
+    for (int hop = 0; hop < 4; ++hop) {
+        if (tMinCur >= tMax) return false;
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, uTLAS, rqFlags, 0x02u, ro, tMinCur, rd, tMax);
+        rayQueryProceedEXT(rq);
+        if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+            return false;
+        }
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+        // Ada OMM promotes opaque micro-triangles of leaf cards to HW-opaque; skip alpha-tested foliage materials cleanly in Grid 1!
+        if (skipFoliage && materials[instances[instIdx].materialId].gltfAlphaMode != 0u) {
+            tMinCur = hitT + 0.006;
+            continue;
+        }
+        outT = hitT;
+        outFrontFace = rayQueryGetIntersectionFrontFaceEXT(rq, true);
+        if (!outFrontFace) {
+            uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+            VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+            IndexBuffer  ib = IndexBuffer(instances[instIdx].indexAddress);
+            vec3 p0 = vb.v[ib.i[primIdx * 3u + 0u]].position;
+            vec3 p1 = vb.v[ib.i[primIdx * 3u + 1u]].position;
+            vec3 p2 = vb.v[ib.i[primIdx * 3u + 2u]].position;
+            mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+            vec3 nW = cross(mat3(o2w) * (p1 - p0), mat3(o2w) * (p2 - p0));
+            float nLen = length(nW);
+            outGeomN = (nLen > 1e-8) ? (nW / nLen) : (-rd);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool traceSkyRainExposed(vec3 wp) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0x02u, wp + vec3(0.0, 0.03, 0.0), 0.005, normalize(vec3(0.048, 0.998, -0.036)), 12.0);
+    rayQueryProceedEXT(rq);
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+bool findChamberBrazierEmitter(int chamber, uint emCount, out ParticleEmitterGPU outEm) {
+    int found = 0;
+    for (uint ei = 0u; ei < emCount; ++ei) {
+        if (particleEmitters[ei].params.x < 0.5) {
+            if (found == chamber) {
+                outEm = particleEmitters[ei];
+                return true;
+            }
+            found++;
+        }
+    }
+    return false;
 }
 
 void main() {
+    ivec3 N = gridDim();
+    vec3 DOM = domainSize();
     ivec3 p = ivec3(gl_GlobalInvocationID.xyz);
-    if (any(greaterThanEqual(p, GRID_N))) return;
+    ivec3 lid = ivec3(gl_LocalInvocationID.xyz);
+    int chamber = chamberFromVoxel(p);
 
-    vec3 uvw = (vec3(p) + 0.5) / vec3(GRID_N);
-    float dt = clamp(pc.dt, 0.005, 0.045);
+    // Stage -1: Fast Cooperative 8-Voxel-Column + Bidirectional Hardware-TLAS 3D Solid Voxelizer into r8ui uSolidMask (R-F4)
+    // Culls 95%+ empty open-air columns with just 2 vertical rays per 8-voxel column (~20x faster than 6 rays/voxel!)
+    if (pc.stage == -1) {
+        uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+        vec3 voxSz = (pc.gridId == 0) ? (CHAMBER_DOM / vec3(71.0, 136.0, 71.0)) : (DOM / vec3(N));
+        float shellEps = (pc.gridId == 0) ? 0.0 : (voxSz.x * 0.92);
+        float maxProbe = (pc.gridId == 0) ? 0.36 : 0.96;
+        bool skipFol   = (pc.gridId == 1);
+
+        if (lid.y == 0) {
+            bool colValid = (p.x < N.x && p.z < N.z) && !isHearthSeptum(ivec3(p.x, 0, p.z));
+            vec3 bzMin = vec3(0.0);
+            int xLoC = 0, xHiC = 0, zLoC = 0, zHiC = 0;
+            if (colValid && pc.gridId == 0) {
+                ParticleEmitterGPU bzEm;
+                if (!findChamberBrazierEmitter(chamber, emCount, bzEm)) {
+                    colValid = false;
+                } else {
+                    chamberBoundsXZ(chamber, xLoC, xHiC, zLoC, zHiC);
+                    bzMin = bzEm.posRadius.xyz - vec3(CHAMBER_DOM.x * 0.5, 0.06, CHAMBER_DOM.z * 0.5);
+                }
+            }
+
+            if (!colValid) {
+                sColCross[lid.z][lid.x] = 0u;
+                sColSolid[lid.z][lid.x] = isHearthSeptum(ivec3(p.x, 0, p.z)) ? 1u : 0u;
+            } else {
+                int y0 = int(gl_WorkGroupID.y) * 8;
+                int y1 = min(N.y - 1, y0 + 7);
+                vec3 wpBot, wpTop;
+                if (pc.gridId == 0) {
+                    wpBot = bzMin + vec3((float(p.x - xLoC) + 0.5) / 71.0, (float(y0) + 0.5) / 136.0, (float(p.z - zLoC) + 0.5) / 71.0) * CHAMBER_DOM;
+                    wpTop = bzMin + vec3((float(p.x - xLoC) + 0.5) / 71.0, (float(y1) + 0.5) / 136.0, (float(p.z - zLoC) + 0.5) / 71.0) * CHAMBER_DOM;
+                } else {
+                    wpBot = uFxSim.arenaBoxMinActive.xyz + vec3((float(p.x) + 0.5) / float(N.x), (float(y0) + 0.5) / float(N.y), (float(p.z) + 0.5) / float(N.z)) * DOM;
+                    wpTop = uFxSim.arenaBoxMinActive.xyz + vec3((float(p.x) + 0.5) / float(N.x), (float(y1) + 0.5) / float(N.y), (float(p.z) + 0.5) / float(N.z)) * DOM;
+                }
+                float slabSpan = (wpTop.y - wpBot.y) + 2.0 * shellEps + 0.02;
+                float tDown, tUp;
+                bool ffDown, ffUp;
+                vec3 gNDown, gNUp;
+                float downProbe = (pc.gridId == 0) ? max(slabSpan, maxProbe) : max(slabSpan, 6.20);
+                float upProbe   = (pc.gridId == 0) ? max(slabSpan, maxProbe) : max(slabSpan, 1.90);
+                bool hitDown = traceSolidProbe(wpTop + vec3(0.0, shellEps + 0.01, 0.0), vec3(0.0, -1.0, 0.0), downProbe, skipFol, tDown, ffDown, gNDown);
+                bool hitUp   = traceSolidProbe(wpBot - vec3(0.0, shellEps + 0.01, 0.0), vec3(0.0,  1.0, 0.0), upProbe,   skipFol, tUp,   ffUp,   gNUp);
+
+                bool crossesSlab = (hitDown && tDown <= slabSpan) || (hitUp && tUp <= slabSpan);
+                sColCross[lid.z][lid.x] = crossesSlab ? 1u : 0u;
+
+                if (!crossesSlab) {
+                    // Entire 8-voxel column shares one uniform inside/outside state!
+                    bool uniformSolid = false;
+                    if (pc.gridId == 1 && y1 < 36 && hitUp && tUp < 1.85 && !ffUp && gNUp.y > 0.52 && !hitDown) {
+                        uniformSolid = true; // Strictly sub-terrain floor slab (never mid-air under Jungle stairs/foliage!)
+                    } else if ((!ffDown && hitDown && tDown <= maxProbe) || (!ffUp && hitUp && tUp <= maxProbe)) {
+                        vec3 wpMid = 0.5 * (wpBot + wpTop);
+                        int bHits = ((!ffDown && hitDown && tDown <= maxProbe) ? 1 : 0)
+                                  + ((!ffUp   && hitUp   && tUp   <= maxProbe) ? 1 : 0);
+                        if (bHits == 2) {
+                            float tH; bool ffH; vec3 gNH;
+                            if (traceSolidProbe(wpMid, vec3( 1.0, 0.0, 0.0), maxProbe, skipFol, tH, ffH, gNH) && !ffH) bHits++;
+                            if (traceSolidProbe(wpMid, vec3(-1.0, 0.0, 0.0), maxProbe, skipFol, tH, ffH, gNH) && !ffH) bHits++;
+                            if (traceSolidProbe(wpMid, vec3( 0.0, 0.0, 1.0), maxProbe, skipFol, tH, ffH, gNH) && !ffH) bHits++;
+                            if (traceSolidProbe(wpMid, vec3( 0.0, 0.0,-1.0), maxProbe, skipFol, tH, ffH, gNH) && !ffH) bHits++;
+                        }
+                        uniformSolid = (bHits >= 6);
+                    }
+                    sColSolid[lid.z][lid.x] = uniformSolid ? 1u : 0u;
+                } else {
+                    sColSolid[lid.z][lid.x] = 0u;
+                }
+            }
+        }
+        barrier();
+
+        if (!inBounds(p, N)) return;
+        if (sColCross[lid.z][lid.x] == 0u) {
+            imageStore(uSolidMask, p, uvec4(sColSolid[lid.z][lid.x], 0u, 0u, 0u));
+            return;
+        }
+
+        // Only columns that actually intersect a 3D surface (<5% of workgroup columns!) run exact per-voxel shell/interior probes
+        vec3 wp;
+        vec3 chUvw0 = vec3(0.5);
+        if (pc.gridId == 0) {
+            ParticleEmitterGPU bzEm;
+            findChamberBrazierEmitter(chamber, emCount, bzEm);
+            int xLoC, xHiC, zLoC, zHiC;
+            chamberBoundsXZ(chamber, xLoC, xHiC, zLoC, zHiC);
+            chUvw0 = vec3((float(p.x - xLoC) + 0.5) / 71.0, (float(p.y) + 0.5) / 136.0, (float(p.z - zLoC) + 0.5) / 71.0);
+            wp = (bzEm.posRadius.xyz - vec3(CHAMBER_DOM.x * 0.5, 0.06, CHAMBER_DOM.z * 0.5)) + chUvw0 * CHAMBER_DOM;
+        } else {
+            wp = uFxSim.arenaBoxMinActive.xyz + ((vec3(p) + 0.5) / vec3(N)) * DOM;
+        }
+
+        const vec3 dirs[6] = vec3[6](
+            vec3( 0.0,  1.0,  0.0), vec3( 0.0, -1.0,  0.0),
+            vec3( 1.0,  0.0,  0.0), vec3(-1.0,  0.0,  0.0),
+            vec3( 0.0,  0.0,  1.0), vec3( 0.0,  0.0, -1.0)
+        );
+        bool solid = (pc.gridId == 0 && chUvw0.y < 0.032 && length((chUvw0.xz - 0.5) * CHAMBER_DOM.xz) < 0.34);
+        int backHits = 0;
+        bool hitUpBackFloor = false;
+        bool hitDownAny = false;
+        if (!solid) {
+            for (int d = 0; d < 6; ++d) {
+                float hitT; bool ff; vec3 gN;
+                float dMax = (d == 1 && pc.gridId == 1) ? 6.20 : ((d == 0 && pc.gridId == 1) ? 1.90 : maxProbe);
+                if (traceSolidProbe(wp, dirs[d], dMax, skipFol, hitT, ff, gN)) {
+                    if (d == 1) hitDownAny = true;
+                    if (shellEps > 0.0 && hitT <= shellEps) { solid = true; break; }
+                    if (!ff) {
+                        if (hitT <= maxProbe) backHits++;
+                        if (d == 0 && gN.y > 0.52 && hitT < 1.85) hitUpBackFloor = true;
+                    }
+                }
+            }
+            if (backHits >= 6 || (pc.gridId == 1 && p.y < 36 && hitUpBackFloor && !hitDownAny)) solid = true;
+        }
+        imageStore(uSolidMask, p, uvec4(solid ? 1u : 0u, 0u, 0u, 0u));
+        return;
+    }
+
+    // Stage 2: 2-Sweep Red-Black Gauss-Seidel SOR in 10x10x10 shared memory with exact 3D Neumann dp/dn = 0 obstacle boundaries!
+    if (pc.stage == 2) {
+        ivec3 baseP = ivec3(gl_WorkGroupID.xyz) * 8 - ivec3(1);
+        uint flatId = gl_LocalInvocationIndex;
+
+        for (uint k = flatId; k < 1000u; k += 512u) {
+            int tz = int(k / 100u);
+            int rem = int(k - uint(tz * 100));
+            int ty = rem / 10;
+            int tx = rem - ty * 10;
+            ivec3 gp = baseP + ivec3(tx, ty, tz);
+            bool sol = isSolidCell(gp, N);
+            sSolid[tz][ty][tx] = sol ? 1u : 0u;
+            sP[tz][ty][tx] = sol ? 0.0 : fetchPressBoundary(gp, N);
+        }
+
+        int sx = lid.x + 1;
+        int sy = lid.y + 1;
+        int sz = lid.z + 1;
+        barrier();
+
+        bool activeCell = inBounds(p, N) && (sSolid[sz][sy][sx] == 0u);
+        float myDiv = activeCell ? texelFetch(uPressRead, p, 0).g : 0.0;
+        sDiv[lid.z][lid.y][lid.x] = myDiv;
+        barrier();
+
+        int parity = (p.x + p.y + p.z) & 1;
+        bool innerTile = (lid.x >= 1 && lid.x <= 6 && lid.y >= 1 && lid.y <= 6 && lid.z >= 1 && lid.z <= 6);
+
+        // Sweep 1 Red (substitutes center pressure pC for solid neighbors -> exact Neumann dp/dn = 0!)
+        if (parity == 0) {
+            if (activeCell) {
+                float pC = sP[sz][sy][sx];
+                float pL = (sSolid[sz][sy][sx - 1] != 0u) ? pC : sP[sz][sy][sx - 1];
+                float pR = (sSolid[sz][sy][sx + 1] != 0u) ? pC : sP[sz][sy][sx + 1];
+                float pD = (sSolid[sz][sy - 1][sx] != 0u) ? pC : sP[sz][sy - 1][sx];
+                float pU = (sSolid[sz][sy + 1][sx] != 0u) ? pC : sP[sz][sy + 1][sx];
+                float pB = (sSolid[sz - 1][sy][sx] != 0u) ? pC : sP[sz - 1][sy][sx];
+                float pF = (sSolid[sz + 1][sy][sx] != 0u) ? pC : sP[sz + 1][sy][sx];
+                float pGS = ((pL + pR + pD + pU + pB + pF) - myDiv) * (1.0 / 6.0);
+                sP[sz][sy][sx] = mix(pC, pGS, innerTile ? 1.22 : 1.06);
+            } else {
+                sP[sz][sy][sx] = 0.0;
+            }
+        }
+        barrier();
+
+        // Sweep 1 Black
+        if (parity == 1) {
+            if (activeCell) {
+                float pC = sP[sz][sy][sx];
+                float pL = (sSolid[sz][sy][sx - 1] != 0u) ? pC : sP[sz][sy][sx - 1];
+                float pR = (sSolid[sz][sy][sx + 1] != 0u) ? pC : sP[sz][sy][sx + 1];
+                float pD = (sSolid[sz][sy - 1][sx] != 0u) ? pC : sP[sz][sy - 1][sx];
+                float pU = (sSolid[sz][sy + 1][sx] != 0u) ? pC : sP[sz][sy + 1][sx];
+                float pB = (sSolid[sz - 1][sy][sx] != 0u) ? pC : sP[sz - 1][sy][sx];
+                float pF = (sSolid[sz + 1][sy][sx] != 0u) ? pC : sP[sz + 1][sy][sx];
+                float pGS = ((pL + pR + pD + pU + pB + pF) - myDiv) * (1.0 / 6.0);
+                sP[sz][sy][sx] = mix(pC, pGS, innerTile ? 1.22 : 1.06);
+            } else {
+                sP[sz][sy][sx] = 0.0;
+            }
+        }
+        barrier();
+
+        // Sweep 2 Red
+        if (parity == 0 && innerTile && activeCell) {
+            float pC = sP[sz][sy][sx];
+            float pL = (sSolid[sz][sy][sx - 1] != 0u) ? pC : sP[sz][sy][sx - 1];
+            float pR = (sSolid[sz][sy][sx + 1] != 0u) ? pC : sP[sz][sy][sx + 1];
+            float pD = (sSolid[sz][sy - 1][sx] != 0u) ? pC : sP[sz][sy - 1][sx];
+            float pU = (sSolid[sz][sy + 1][sx] != 0u) ? pC : sP[sz][sy + 1][sx];
+            float pB = (sSolid[sz - 1][sy][sx] != 0u) ? pC : sP[sz - 1][sy][sx];
+            float pF = (sSolid[sz + 1][sy][sx] != 0u) ? pC : sP[sz + 1][sy][sx];
+            float pGS = ((pL + pR + pD + pU + pB + pF) - myDiv) * (1.0 / 6.0);
+            sP[sz][sy][sx] = mix(pC, pGS, 1.18);
+        }
+        barrier();
+
+        // Sweep 2 Black
+        if (parity == 1 && innerTile && activeCell) {
+            float pC = sP[sz][sy][sx];
+            float pL = (sSolid[sz][sy][sx - 1] != 0u) ? pC : sP[sz][sy][sx - 1];
+            float pR = (sSolid[sz][sy][sx + 1] != 0u) ? pC : sP[sz][sy][sx + 1];
+            float pD = (sSolid[sz][sy - 1][sx] != 0u) ? pC : sP[sz][sy - 1][sx];
+            float pU = (sSolid[sz][sy + 1][sx] != 0u) ? pC : sP[sz][sy + 1][sx];
+            float pB = (sSolid[sz - 1][sy][sx] != 0u) ? pC : sP[sz - 1][sy][sx];
+            float pF = (sSolid[sz + 1][sy][sx] != 0u) ? pC : sP[sz + 1][sy][sx];
+            float pGS = ((pL + pR + pD + pU + pB + pF) - myDiv) * (1.0 / 6.0);
+            sP[sz][sy][sx] = mix(pC, pGS, 1.18);
+        }
+        barrier();
+
+        if (inBounds(p, N)) {
+            float pOut = activeCell ? clamp(sP[sz][sy][sx], -42.0, 42.0) : 0.0;
+            imageStore(uPressWrite, p, vec4(pOut, myDiv, 0.0, 0.0));
+        }
+        return;
+    }
+
+    if (!inBounds(p, N)) return;
+
+    bool mySolid = isHearthSeptum(p) || (imageLoad(uSolidMask, p).r != 0u);
+    if (mySolid) {
+        if (pc.stage == 0 || pc.stage == 1) {
+            imageStore(uVelWrite, p, vec4(0.0));
+            if (pc.stage == 1) imageStore(uPressWrite, p, vec4(0.0));
+        } else if (pc.stage == 3 || pc.stage == 4) {
+            imageStore(uVelWrite, p, vec4(0.0));
+            imageStore(uFieldWrite, p, vec4(0.0));
+        }
+        return;
+    }
+
+    vec3 invN = 1.0 / vec3(N);
+    vec3 uvw = (vec3(p) + 0.5) * invN;
+    int xLo = 0, xHi = N.x - 1, zLo = 0, zHi = N.z - 1;
+    if (pc.gridId == 0) {
+        chamberBoundsXZ(chamber, xLo, xHi, zLo, zHi);
+    }
+    vec3 chUvw = (pc.gridId == 0)
+        ? vec3((float(p.x - xLo) + 0.5) / 71.0, (float(p.y) + 0.5) / 136.0, (float(p.z - zLo) + 0.5) / 71.0)
+        : uvw;
+    float dt = clamp(pc.dt, 0.003, 0.035);
+    ivec3 scroll = (pc.gridId == 1 && pc.stepIdx == 2) ? uFxSim.arenaScrollCount.xyz : ivec3(0);
+    vec3 scrollUvw = vec3(scroll) * invN;
 
     if (pc.stage == 0) {
-        // Stage 0 (Read=A -> Write=B): Semi-Lagrangian Velocity Advection + Thermal Buoyancy + Log Swirl + Breeze
+        // Stage 0 (Read=A -> Write=B): 2nd-Order Clamped MacCormack Velocity Advection + Buoyancy + Boundary Momentum Injection
         if (pc.stepIdx == 1) {
             imageStore(uVelWrite, p, vec4(0.0));
             return;
         }
-        vec3 curV = texelFetch(uVelRead, p, 0).xyz;
-        vec3 prevUvw = clamp(uvw - curV * (dt / DOMAIN_SIZE), vec3(0.004), vec3(0.996));
-        vec3 v = texture(uVelRead, prevUvw).xyz;
-
-        vec4 fld = texture(uFieldRead, uvw);
-        float temp = max(0.0, fld.x);
-        float smoke = max(0.0, fld.z);
-
-        // Erratic chaotic wind/thermal surges: flames visibly duck, surge, and whip haphazardly!
-        float gustSurge = 0.65 + 0.70 * fNoise3D(vec3(pc.simTime * 2.1, pc.simTime * 0.85, 3.7))
-                        + 0.35 * sin(pc.simTime * 7.3) * cos(pc.simTime * 4.1);
-        float flareSurge = clamp(gustSurge, 0.38, 1.55);
-
-        // Buoyancy with irregular flare-ups: flames rise cleanly ~0.70-0.95m + smoke to 2.4m
-        v.y += (4.40 * flareSurge * temp - 0.18 * smoke) * dt;
-
-        // Time-varying haphazard courtyard draft curving the smoke & flame tips organically
-        float breezeMask = smoothstep(0.06, 0.34, uvw.y);
-        vec2 breeze = vec2(
-            -0.30 + 0.34 * sin(pc.simTime * 1.45) + 0.22 * (fNoise3D(vec3(pc.simTime * 2.7, uvw.y * 3.0, 1.3)) - 0.5),
-            -0.14 + 0.28 * cos(pc.simTime * 1.15) + 0.20 * (fNoise3D(vec3(pc.simTime * 2.3, uvw.x * 3.0, 9.1)) - 0.5)
-        ) * clamp(0.70 + 0.60 * gustSurge, 0.45, 1.65);
-        v.xz += breeze * (breezeMask * dt);
-
-        // Buoyancy-driven radial air entrainment (flame necking & tapering right above the log bed!)
-        vec2 relXZ = (uvw.xz - 0.5) * DOMAIN_SIZE.xz;
-        float neckMask = smoothstep(0.05, 0.18, uvw.y) * smoothstep(0.45, 0.20, uvw.y);
-        v.xz -= relXZ * (2.2 * neckMask * dt);
-
-        // Turbulent swirling cross-eddies + gentle initial updraft at the log bed so tongues twist & climb
-        float rad = length(relXZ);
-        if (uvw.y < 0.32 && rad < 0.32) {
-            float jetMask = (1.0 - uvw.y / 0.32) * smoothstep(0.32, 0.03, rad);
-            float nX = fNoise3D(vec3(relXZ * 14.5, pc.simTime * 4.8 + uvw.y * 8.0)) - 0.5;
-            float nZ = fNoise3D(vec3(relXZ * 14.5 + 19.3, pc.simTime * 4.8 - uvw.y * 7.0)) - 0.5;
-            float swirl = (fNoise3D(vec3(relXZ * 8.0 + 7.1, pc.simTime * 3.6)) - 0.48) * 3.2;
-            vec2 tang = (rad > 1e-4) ? vec2(-relXZ.y, relXZ.x) / rad : vec2(0.0);
-            v.xz += (vec2(nX, nZ) * 3.8 + tang * swirl) * (jetMask * dt);
-            v.y  += (0.95 + abs(nX - nZ) * 1.4) * jetMask * dt;
+        vec3 uvwSrc = uvw + scrollUvw;
+        if (any(lessThan(uvwSrc, vec3(0.0))) || any(greaterThan(uvwSrc, vec3(1.0)))) {
+            imageStore(uVelWrite, p, vec4(0.0));
+            return;
         }
 
-        // Open sides gentle damping + solid bottom floor (y=0)
-        float edgeDamp = smoothstep(0.0, 0.08, uvw.x) * smoothstep(1.0, 0.92, uvw.x)
-                       * smoothstep(0.0, 0.08, uvw.z) * smoothstep(1.0, 0.92, uvw.z);
-        v *= mix(0.65, 1.0, edgeDamp);
-        if (p.y == 0) v.y = max(0.0, v.y);
+        vec3 v0 = fetchVelScrolled(p, N, scroll);
+        vec3 backUvw = clampAtlasUvw(uvwSrc - v0 * (dt / DOM), N, chamber);
+        vec3 v1 = texture(uVelRead, backUvw).xyz;
+        vec3 fwdUvw = clampAtlasUvw(backUvw + v1 * (dt / DOM), N, chamber);
+        vec3 v2 = texture(uVelRead, fwdUvw).xyz;
+        vec3 vSharp = v1 + 0.40 * (v0 - v2);
 
-        float spd = length(v);
-        if (spd > 6.5) v *= (6.5 / spd);
+        vec3 posTex = backUvw * vec3(N) - 0.5;
+        ivec3 i0 = ivec3(clamp(int(floor(posTex.x)), xLo, max(xLo, xHi - 1)),
+                         clamp(int(floor(posTex.y)), 0, N.y - 2),
+                         clamp(int(floor(posTex.z)), zLo, max(zLo, zHi - 1)));
+        vec3 c000 = texelFetch(uVelRead, i0 + ivec3(0,0,0), 0).xyz;
+        vec3 c100 = texelFetch(uVelRead, i0 + ivec3(1,0,0), 0).xyz;
+        vec3 c010 = texelFetch(uVelRead, i0 + ivec3(0,1,0), 0).xyz;
+        vec3 c110 = texelFetch(uVelRead, i0 + ivec3(1,1,0), 0).xyz;
+        vec3 c001 = texelFetch(uVelRead, i0 + ivec3(0,0,1), 0).xyz;
+        vec3 c101 = texelFetch(uVelRead, i0 + ivec3(1,0,1), 0).xyz;
+        vec3 c011 = texelFetch(uVelRead, i0 + ivec3(0,1,1), 0).xyz;
+        vec3 c111 = texelFetch(uVelRead, i0 + ivec3(1,1,1), 0).xyz;
+        vec3 vLo = min(min(min(c000, c100), min(c010, c110)), min(min(c001, c101), min(c011, c111)));
+        vec3 vHi = max(max(max(c000, c100), max(c010, c110)), max(max(c001, c101), max(c011, c111)));
+        vec3 v = clamp(vSharp, vLo, vHi);
+
+        vec4 fld = texture(uFieldRead, uvwSrc);
+        float temp  = max(0.0, fld.x);
+        float smoke = max(0.0, fld.z);
+
+        uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+
+        if (pc.gridId == 0) {
+            ParticleEmitterGPU bzEm;
+            bool hasBz = findChamberBrazierEmitter(chamber, emCount, bzEm);
+            if (!hasBz) {
+                imageStore(uVelWrite, p, vec4(0.0));
+                return;
+            }
+            float liveDrive = clamp(bzEm.extra.y, 0.35, 1.85);
+            float phaseT = pc.simTime + float(chamber) * 19.41;
+            float draftSurge = 0.76 + 0.48 * fNoise3D(vec3(phaseT * 1.8, phaseT * 0.75, 3.7 + float(chamber) * 6.3));
+            float flareSurge = clamp(draftSurge * mix(0.74, 1.30, (liveDrive - 0.35) / 1.50), 0.48, 1.68);
+
+            // Physical Boussinesq thermal buoyancy + soot negative buoyancy
+            v.y += (7.35 * flareSurge * temp - 0.18 * max(0.0, v.y) - 0.18 * smoke) * dt;
+
+            // External dynamic colliders & nearby blast pressure waves evaluated at THIS chamber's world position
+            if (emCount > 1u) {
+                vec3 bzMin = bzEm.posRadius.xyz - vec3(CHAMBER_DOM.x * 0.5, 0.06, CHAMBER_DOM.z * 0.5);
+                vec3 wp = bzMin + chUvw * CHAMBER_DOM;
+                for (uint ei = 0u; ei < emCount; ++ei) {
+                    ParticleEmitterGPU em = particleEmitters[ei];
+                    float emType = em.params.x;
+                    if (emType < 2.5) continue;
+                    vec3 d = wp - em.posRadius.xyz;
+                    float dist = length(d);
+                    if (emType > 5.5) {
+                        float cRad = em.posRadius.w + 0.35;
+                        if (dist < cRad && dist > 1e-3) {
+                            v += ((d / dist) * 5.5 + em.extra.xyz * 0.85) * ((1.0 - dist / cRad) * dt);
+                        }
+                    } else {
+                        float fRad = max(1.2, em.posRadius.w + 1.1);
+                        if (dist < fRad && dist > 1e-3) {
+                            v += normalize(d + vec3(0.0, 0.35, 0.0)) * (8.2 * (1.0 - dist / fRad) * dt);
+                        }
+                    }
+                }
+            }
+
+            // Consistent ambient courtyard cross-wind across all 4 independent chambers
+            float breezeMask = smoothstep(0.08, 0.38, chUvw.y);
+            vec2 worldWind = vec2(
+                -0.20 + 0.24 * sin(pc.simTime * 1.15),
+                -0.09 + 0.20 * cos(pc.simTime * 0.98)
+            );
+            v.xz += worldWind * (clamp(0.75 + 0.45 * draftSurge, 0.48, 1.45) * breezeMask * dt);
+
+            // Boundary pyrolysis outgassing jets angled through 7 distinct inter-log crevices (chUvw.y < 0.22):
+            // Colliding inclined crevice jets drive genuine Navier-Stokes shear & forked whipping wood-fire tongues (zero laminar candle cone!)
+            vec2 relXZ = (chUvw.xz - 0.5) * CHAMBER_DOM.xz;
+            float rad = length(relXZ);
+            if (chUvw.y < 0.22 && rad < 0.30) {
+                const vec2 kJetPos[7] = vec2[7](
+                    vec2( 0.00,  0.00), vec2( 0.11,  0.04), vec2(-0.10,  0.06),
+                    vec2( 0.08, -0.09), vec2(-0.09, -0.08), vec2( 0.02,  0.12), vec2(-0.03, -0.12)
+                );
+                const vec2 kJetTilt[7] = vec2[7](
+                    vec2( 0.25, -0.20), vec2(-0.85,  0.45), vec2( 0.78, -0.52),
+                    vec2(-0.55,  0.80), vec2( 0.65,  0.72), vec2( 0.42, -0.88), vec2(-0.48,  0.84)
+                );
+                for (int ji = 0; ji < 7; ++ji) {
+                    vec2 dJ = relXZ - kJetPos[ji];
+                    float r2J = dot(dJ, dJ) / (0.058 * 0.058);
+                    if (r2J < 1.0) {
+                        float jPulse = 0.45 + 1.15 * pow(0.5 + 0.5 * sin(phaseT * (5.2 + float(ji) * 1.37) + float(ji) * 2.4), 1.4);
+                        float jW = (1.0 - r2J) * (1.0 - chUvw.y / 0.22) * jPulse;
+                        vec2 tilt = kJetTilt[ji] + 0.55 * vec2(sin(phaseT * 6.8 + float(ji) * 1.9), cos(phaseT * 6.1 - float(ji) * 2.3));
+                        v += vec3(tilt.x * 2.15, 2.85, tilt.y * 2.15) * (jW * dt);
+                    }
+                }
+            }
+
+            float edgeDamp = smoothstep(0.0, 0.07, chUvw.x) * smoothstep(1.0, 0.93, chUvw.x)
+                           * smoothstep(0.0, 0.07, chUvw.z) * smoothstep(1.0, 0.93, chUvw.z);
+            v *= mix(0.74, 1.0, edgeDamp);
+            if (p.y == 0) v.y = max(0.0, v.y);
+            float spd = length(v);
+            if (spd > 4.25) v *= (4.25 / spd);
+        } else {
+            // Grid 1: World-Anchored Action Arena 3D Navier-Stokes Momentum & Boundary Nozzle / Blast Injection (ZERO interior curl-noise overwrite!)
+            vec3 wp = uFxSim.arenaBoxMinActive.xyz + uvw * DOM;
+            v.y += (8.65 * temp - 0.22 * smoke) * dt;
+
+            float windH = smoothstep(0.8, 4.5, wp.y - uFxSim.arenaBoxMinActive.y);
+            v.xz += vec2(0.38 * sin(pc.simTime * 0.65 + wp.y * 0.30) - 0.22,
+                         0.30 * cos(pc.simTime * 0.55 + wp.x * 0.22) - 0.14) * (windH * dt);
+
+            for (uint ei = 0u; ei < emCount; ++ei) {
+                ParticleEmitterGPU em = particleEmitters[ei];
+                float emType = em.params.x;
+                if (emType < 2.5) continue;
+
+                if (emType < 3.5) {
+                    // Ballistic Fireball: wake drag momentum coupling from moving projectile core
+                    vec3 fbVel = em.extra.xyz;
+                    vec3 pB = em.posRadius.xyz;
+                    vec3 pA = pB - fbVel * (dt * 1.40);
+                    float segU; vec3 cPt;
+                    float dSeg = distToSegment(wp, pA, pB, segU, cPt);
+                    float rad = max(0.16, em.posRadius.w);
+                    if (dSeg < rad * 1.85) {
+                        float w = smoothstep(rad * 1.85, rad * 0.15, dSeg);
+                        vec3 vDir = (dot(fbVel, fbVel) > 0.01) ? normalize(fbVel) : vec3(-1.0, 0.0, 0.0);
+                        vec3 swirl = cross(vDir, wp - cPt);
+                        v += ((fbVel * 0.62 + vec3(0.0, 2.4, 0.0) + swirl * 4.2) - v) * clamp(w * 9.5 * dt, 0.0, 0.72);
+                    }
+                } else if (emType < 4.5) {
+                    // Pressurized Nozzle Jet: momentum injected strictly at the nozzle exit cone (segU < 0.34); downstream plume evolves purely by Navier-Stokes!
+                    vec3 p0 = em.posRadius.xyz;
+                    vec3 jVec = em.extra.xyz;
+                    float jLen = max(0.8, length(jVec));
+                    vec3 jDir = jVec / jLen;
+                    float segU; vec3 cPt;
+                    float dSeg = distToSegment(wp, p0, p0 + jVec * 0.34, segU, cPt);
+                    float coneR = mix(0.13, 0.30, segU);
+                    if (dSeg < coneR * 1.35) {
+                        float w = smoothstep(coneR * 1.35, coneR * 0.12, dSeg) * smoothstep(1.0, 0.05, segU);
+                        vec3 targetV = jDir * 14.5 + vec3(0.0, 1.4 * segU, 0.0);
+                        v += (targetV - v) * clamp(w * 15.0 * dt, 0.0, 0.82);
+                    }
+                } else if (emType < 5.5) {
+                    float subKind = em.params.w;
+                    float lifeFrac = clamp(em.extra.w, 0.0, 1.0);
+                    if (subKind < 1.5) {
+                        // Detonation Blast: impulsive central overpressure during lifeFrac < 0.38
+                        if (lifeFrac < 0.38) {
+                            vec3 cPos = em.posRadius.xyz + em.extra.xyz * 0.18;
+                            vec3 rel = wp - cPos;
+                            float d = length(rel);
+                            float bRad = max(0.38, em.posRadius.w * 0.95);
+                            if (d < bRad) {
+                                float boom = pow(1.0 - lifeFrac / 0.38, 1.5);
+                                float w = smoothstep(bRad, bRad * 0.10, d);
+                                vec3 outDir = (d > 1e-3) ? (rel / d) : vec3(0.0, 1.0, 0.0);
+                                v += (outDir * (13.5 * boom) + vec3(0.0, 8.5 * boom, 0.0)) * (w * dt * 1.8);
+                            }
+                        }
+                    } else if (subKind < 2.5) {
+                        // FireNova (R-F1): impulsive central ground-blast overpressure ONLY during lifeFrac < 0.24 inside r < 0.62m!
+                        // Zero scripted expanding torus — Navier-Stokes pressure wave + ground wall-jet expands the shock ring organically!
+                        if (lifeFrac < 0.24) {
+                            vec3 rel = wp - em.posRadius.xyz;
+                            float rXZ = length(rel.xz);
+                            if (rXZ < 0.64 && rel.y > -0.05 && rel.y < 0.56) {
+                                float impulse = pow(1.0 - lifeFrac / 0.24, 1.25);
+                                float w = smoothstep(0.64, 0.06, rXZ) * smoothstep(0.56, 0.04, abs(rel.y - 0.16));
+                                vec2 rDir = (rXZ > 1e-3) ? (rel.xz / rXZ) : vec2(1.0, 0.0);
+                                v.xz += rDir * (28.0 * impulse * w * dt);
+                                v.y  += 11.5 * impulse * w * dt;
+                            }
+                        }
+                    } else {
+                        // FireVortex (R-F1): Hollow-Eye Multi-Ribbon Burgers-Rott Fire Whirl — tapering overlapping 3D helical flame tongues!
+                        vec3 rel = wp - em.posRadius.xyz;
+                        float vRad = max(0.85, em.posRadius.w * 0.95);
+                        float rXZ = length(rel.xz);
+                        if (rel.y > -0.22 && rel.y < 3.95 && rXZ < vRad * 1.45) {
+                            vec2 rDir = (rXZ > 1e-3) ? (rel.xz / rXZ) : vec2(1.0, 0.0);
+                            vec2 tang = vec2(-rDir.y, rDir.x);
+                            float colR    = 0.31;
+                            float rCore   = rXZ / colR;
+                            float vSwirl  = 5.1 * (rCore / (1.0 + rCore * rCore));
+                            float ekmanIn = -(4.4 * smoothstep(0.08, 0.48, rXZ)) * smoothstep(0.75, 0.02, rel.y);
+                            float outerConfine = -(6.0 * smoothstep(0.26, 0.72, rXZ)) * smoothstep(0.35, 1.45, rel.y)
+                                               - (2.6 * smoothstep(0.16, 0.54, rXZ)) * smoothstep(1.65, 3.15, rel.y);
+                            float azW = atan(rel.z, rel.x);
+                            // Multi-mode azimuthal shear & vertical draft modulation folds Z = Z_st into distinct curling, tapering 3D ribbons!
+                            float gTurb = fNoise3D(vec3(rel.xz * 2.15, rel.y * 1.40 - pc.simTime * 4.2)) - 0.5;
+                            float helPert = (1.35 * gTurb + 0.90 * sin(3.0 * azW - pc.simTime * 7.4 + rel.y * 2.8)
+                                                          + 0.58 * cos(4.0 * azW + pc.simTime * 5.6 - rel.y * 3.4))
+                                          * smoothstep(0.06, 0.34, rXZ);
+                            float updraftWave = 0.80 + 0.38 * sin(3.0 * azW - pc.simTime * 6.8 + rel.y * 2.4);
+                            float coreUp  = (9.1 * updraftWave * exp(-pow((rXZ - 0.14) / 0.30, 2.0))
+                                           + 2.7 * smoothstep(0.58, 0.08, rXZ) * smoothstep(0.70, -0.10, rel.y))
+                                          * smoothstep(4.05, 1.55, rel.y);
+                            float wVort   = smoothstep(vRad * 1.40, 0.14, rXZ);
+                            vec2 xzVort   = tang * vSwirl + rDir * (ekmanIn + outerConfine + helPert);
+                            vec3 targetV  = vec3(xzVort.x, coreUp, xzVort.y);
+                            v += (targetV - v * 0.54) * clamp(wVort * 8.4 * dt, 0.0, 0.79);
+                        }
+                    }
+                } else {
+                    // Dynamic Physics Rigid-Body / Character Collider two-way wake impulse
+                    vec3 rel = wp - em.posRadius.xyz;
+                    float cRad = em.posRadius.w + 0.28;
+                    float d = length(rel);
+                    if (d < cRad && d > 1e-3) {
+                        float w = 1.0 - d / cRad;
+                        v += (em.extra.xyz + (rel / d) * 3.5 - v) * clamp(w * 12.0 * dt, 0.0, 0.85);
+                    }
+                }
+            }
+
+            float edgeDamp = smoothstep(0.0, 0.04, uvw.x) * smoothstep(1.0, 0.96, uvw.x)
+                           * smoothstep(0.0, 0.04, uvw.z) * smoothstep(1.0, 0.96, uvw.z);
+            v *= mix(0.84, 1.0, edgeDamp);
+            float spd = length(v);
+            if (spd > 18.0) v *= (18.0 / spd);
+        }
+
         if (any(isnan(v)) || any(isinf(v))) v = vec3(0.0);
         imageStore(uVelWrite, p, vec4(v, 0.0));
         return;
     }
 
     if (pc.stage == 1) {
-        // Stage 1 (Read=B -> Write=A): Fedkiw-Stam-Jensen 3D Vorticity Confinement + Velocity Divergence
-        vec3 vC = fetchVelClamp(p);
-        vec3 omega = computeCurl(p);
+        // Stage 1 (Read=B -> Write=A): Macro-Span 3D Vorticity Confinement (zero 2-voxel Nyquist curdle!) + Strong Coherent Baroclinic Torque (grad(T) x g)
+        vec3 vC = fetchVelChamber(p, N, chamber);
+        vec3 omegaC = computeCurl(p, N, chamber);
+        // Smooth vorticity over 1-ring neighborhood so confinement reinforces coherent rollup sheets rather than 2-voxel checkerboard mottling!
+        vec3 omega = omegaC * 0.52
+                   + (computeCurl(p + ivec3(1, 0, 0), N, chamber) + computeCurl(p - ivec3(1, 0, 0), N, chamber)
+                    + computeCurl(p + ivec3(0, 1, 0), N, chamber) + computeCurl(p - ivec3(0, 1, 0), N, chamber)
+                    + computeCurl(p + ivec3(0, 0, 1), N, chamber) + computeCurl(p - ivec3(0, 0, 1), N, chamber)) * 0.08;
 
-        float wR = length(computeCurl(p + ivec3(1, 0, 0)));
-        float wL = length(computeCurl(p - ivec3(1, 0, 0)));
-        float wU = length(computeCurl(p + ivec3(0, 1, 0)));
-        float wD = length(computeCurl(p - ivec3(0, 1, 0)));
-        float wF = length(computeCurl(p + ivec3(0, 0, 1)));
-        float wB = length(computeCurl(p - ivec3(0, 0, 1)));
-        vec3 gradMag = 0.5 * vec3(wR - wL, wU - wD, wF - wB);
+        float wR = length(computeCurl(p + ivec3(2, 0, 0), N, chamber));
+        float wL = length(computeCurl(p - ivec3(2, 0, 0), N, chamber));
+        float wU = length(computeCurl(p + ivec3(0, 2, 0), N, chamber));
+        float wD = length(computeCurl(p - ivec3(0, 2, 0), N, chamber));
+        float wF = length(computeCurl(p + ivec3(0, 0, 2), N, chamber));
+        float wB = length(computeCurl(p - ivec3(0, 0, 2), N, chamber));
+        vec3 gradMag = 0.25 * vec3(wR - wL, wU - wD, wF - wB);
         float gLen = length(gradMag);
         if (gLen > 1e-5) {
-            vec3 N = gradMag / gLen;
-            // High vorticity confinement carves crisp flame tendrils and rolling turbulent smoke vortices
-            float vortEps = mix(6.2, 4.0, smoothstep(0.16, 0.48, uvw.y));
-            vC += cross(N, omega) * (vortEps * dt);
+            vec3 vortN = gradMag / gLen;
+            vec3 vcRaw = cross(vortN, omega);
+            if (pc.gridId == 0) {
+                float vortEps = mix(11.4, 8.2, smoothstep(0.14, 0.65, chUvw.y));
+                vC += vcRaw * (vortEps * dt);
+            } else {
+                // Bound Grid 1 VC acceleration (<= 4.5 m/s^2) so 50 rad/s FireVortex cores roll into smooth helical sheets instead of shredding into mottled clumps!
+                float vcMag = length(vcRaw);
+                float vortGain = min(3.4, 4.5 / max(0.05, vcMag));
+                vC += vcRaw * (vortGain * dt);
+            }
         }
 
+        // Physical Baroclinic Thermal Torque (grad(T) x g) across macro 2-voxel span: rolls smooth buoyant plumes into clean sweeping tongues & billows!
+        float tR = texelFetch(uFieldRead, clampNeighborCoord(p + ivec3(2, 0, 0), N, chamber), 0).x;
+        float tL = texelFetch(uFieldRead, clampNeighborCoord(p - ivec3(2, 0, 0), N, chamber), 0).x;
+        float tU = texelFetch(uFieldRead, clampNeighborCoord(p + ivec3(0, 2, 0), N, chamber), 0).x;
+        float tD = texelFetch(uFieldRead, clampNeighborCoord(p - ivec3(0, 2, 0), N, chamber), 0).x;
+        float tF = texelFetch(uFieldRead, clampNeighborCoord(p + ivec3(0, 0, 2), N, chamber), 0).x;
+        float tB = texelFetch(uFieldRead, clampNeighborCoord(p - ivec3(0, 0, 2), N, chamber), 0).x;
+        vec3 gradT = 0.25 * vec3(tR - tL, tU - tD, tF - tB);
+        float baroGain = (pc.gridId == 0) ? 3.8 : 4.4;
+        vC.xz += gradT.xz * (clamp(gradT.y, -1.2, 1.2) * baroGain * dt);
+        vC.y  -= min(1.5, dot(gradT.xz, gradT.xz)) * (baroGain * 0.36 * dt);
+
         if (p.y == 0) vC.y = max(0.0, vC.y);
+        float maxSpd = (pc.gridId == 0) ? 3.85 : 18.5;
         float spd = length(vC);
-        if (spd > 7.0) vC *= (7.0 / spd);
+        if (spd > maxSpd) vC *= (maxSpd / spd);
         imageStore(uVelWrite, p, vec4(vC, 0.0));
 
-        // Divergence of confined velocity (read from freshly smoothed neighbors of uVelRead + confinement)
-        vec3 vR = fetchVelClamp(p + ivec3(1, 0, 0));
-        vec3 vL = fetchVelClamp(p - ivec3(1, 0, 0));
-        vec3 vU = fetchVelClamp(p + ivec3(0, 1, 0));
-        vec3 vD = fetchVelClamp(p - ivec3(0, 1, 0));
-        vec3 vF = fetchVelClamp(p + ivec3(0, 0, 1));
-        vec3 vB = fetchVelClamp(p - ivec3(0, 0, 1));
+        vec3 vR = fetchVelChamber(p + ivec3(1, 0, 0), N, chamber);
+        vec3 vL = fetchVelChamber(p - ivec3(1, 0, 0), N, chamber);
+        vec3 vU = fetchVelChamber(p + ivec3(0, 1, 0), N, chamber);
+        vec3 vD = fetchVelChamber(p - ivec3(0, 1, 0), N, chamber);
+        vec3 vF = fetchVelChamber(p + ivec3(0, 0, 1), N, chamber);
+        vec3 vB = fetchVelChamber(p - ivec3(0, 0, 1), N, chamber);
         float div = 0.5 * ((vR.x - vL.x) + (vU.y - vD.y) + (vF.z - vB.z));
-        imageStore(uPressWrite, p, vec4(0.0, div, 0.0, 0.0));
-        return;
-    }
 
-    if (pc.stage == 2) {
-        // Stage 2 (8x Jacobi): Solve grad^2 p = div across ping-pong PressA <-> PressB
-        float div = texelFetch(uPressRead, p, 0).g;
-        float pL = fetchPressBoundary(p - ivec3(1, 0, 0));
-        float pR = fetchPressBoundary(p + ivec3(1, 0, 0));
-        float pD = fetchPressBoundary(p - ivec3(0, 1, 0));
-        float pU = fetchPressBoundary(p + ivec3(0, 1, 0));
-        float pB = fetchPressBoundary(p - ivec3(0, 0, 1));
-        float pF = fetchPressBoundary(p + ivec3(0, 0, 1));
-        float pNew = clamp((pL + pR + pD + pU + pB + pF - div) * (1.0 / 6.0), -16.0, 16.0);
-        imageStore(uPressWrite, p, vec4(pNew, div, 0.0, 0.0));
+        // Physical Exothermic Thermal Expansion along stoichiometric reaction sheet: grad . u = phi_burn > 0
+        float react = (pc.stepIdx == 1) ? 0.0 : clamp(texelFetch(uFieldRead, p, 0).w, 0.0, 4.0);
+        float expSource = react * ((pc.gridId == 0) ? 0.075 : 0.175);
+        imageStore(uPressWrite, p, vec4(0.0, div - expSource, 0.0, 0.0));
         return;
     }
 
     if (pc.stage == 3) {
-        // Stage 3 (Read=A -> Write=B): Divergence-Free Velocity Projection + Clamped MacCormack Field Advection
+        if (pc.stepIdx == 1) {
+            imageStore(uVelWrite, p, vec4(0.0));
+            imageStore(uFieldWrite, p, vec4(0.0));
+            return;
+        }
+        // Stage 3 (Read=A -> Write=B): Divergence-Free Velocity Projection with Exact 3D Solid Obstacle No-Penetration (u . n = 0)!
         vec3 v = texelFetch(uVelRead, p, 0).xyz;
-        float pL = fetchPressBoundary(p - ivec3(1, 0, 0));
-        float pR = fetchPressBoundary(p + ivec3(1, 0, 0));
-        float pD = fetchPressBoundary(p - ivec3(0, 1, 0));
-        float pU = fetchPressBoundary(p + ivec3(0, 1, 0));
-        float pB = fetchPressBoundary(p - ivec3(0, 0, 1));
-        float pF = fetchPressBoundary(p + ivec3(0, 0, 1));
+        float pC = fetchPressBoundary(p, N);
+        bool solL = isSolidCell(p - ivec3(1, 0, 0), N);
+        bool solR = isSolidCell(p + ivec3(1, 0, 0), N);
+        bool solD = isSolidCell(p - ivec3(0, 1, 0), N);
+        bool solU = isSolidCell(p + ivec3(0, 1, 0), N);
+        bool solB = isSolidCell(p - ivec3(0, 0, 1), N);
+        bool solF = isSolidCell(p + ivec3(0, 0, 1), N);
+
+        float pL = solL ? pC : fetchPressBoundary(p - ivec3(1, 0, 0), N);
+        float pR = solR ? pC : fetchPressBoundary(p + ivec3(1, 0, 0), N);
+        float pD = solD ? pC : fetchPressBoundary(p - ivec3(0, 1, 0), N);
+        float pU = solU ? pC : fetchPressBoundary(p + ivec3(0, 1, 0), N);
+        float pB = solB ? pC : fetchPressBoundary(p - ivec3(0, 0, 1), N);
+        float pF = solF ? pC : fetchPressBoundary(p + ivec3(0, 0, 1), N);
         v -= 0.5 * vec3(pR - pL, pU - pD, pF - pB);
-        if (p.y == 0) v.y = max(0.0, v.y);
+
+        // Enforce strict zero normal flux into 3D voxelized solid obstacles (stone walls, columns, stairs, car bodies & windshields, iron bowls)
+        if (solL && v.x < 0.0) v.x = 0.0;
+        if (solR && v.x > 0.0) v.x = 0.0;
+        if (solD && v.y < 0.0) v.y = 0.0;
+        if (solU && v.y > 0.0) v.y = 0.0;
+        if (solB && v.z < 0.0) v.z = 0.0;
+        if (solF && v.z > 0.0) v.z = 0.0;
+
+        float maxSpd = (pc.gridId == 0) ? 3.90 : 19.0;
         float spd = length(v);
-        if (spd > 7.5) v *= (7.5 / spd);
+        if (spd > maxSpd) v *= (maxSpd / spd);
         imageStore(uVelWrite, p, vec4(v, 0.0));
 
-        // 2nd-order BFECC / Clamped MacCormack advection of (temp, fuel, smoke, react)
-        vec3 backUvw = clamp(uvw - v * (dt / DOMAIN_SIZE), vec3(0.002), vec3(0.998));
-        vec4 f0 = texelFetch(uFieldRead, p, 0);
-        vec4 f1 = texture(uFieldRead, backUvw);
-        vec3 vBack = texture(uVelRead, backUvw).xyz;
-        vec3 fwdUvw = clamp(backUvw + vBack * (dt / DOMAIN_SIZE), vec3(0.002), vec3(0.998));
-        vec4 f2 = texture(uFieldRead, fwdUvw);
-        vec4 fSharp = f1 + 0.42 * (f0 - f2);
+        vec3 uvwSrc = uvw + scrollUvw;
+        if (any(lessThan(uvwSrc, vec3(0.0))) || any(greaterThan(uvwSrc, vec3(1.0)))) {
+            imageStore(uFieldWrite, p, vec4(0.0));
+            return;
+        }
 
-        // Local 2x2x2 texel min/max limiter around backUvw -> crisp tongues with zero ringing!
-        vec3 posTex = backUvw * vec3(GRID_N) - 0.5;
-        ivec3 i0 = clamp(ivec3(floor(posTex)), ivec3(0), GRID_N - 2);
+        // 2nd-order Clamped MacCormack advection of (temp, mixFracZ, smoke, react)
+        vec3 backUvw = clampAtlasUvw(uvwSrc - v * (dt / DOM), N, chamber);
+        vec4 f0 = fetchFieldScrolled(p, N, scroll);
+        vec4 f1 = texture(uFieldRead, backUvw);
+        vec3 vBack = texture(uVelRead, clampAtlasUvw(backUvw - scrollUvw, N, chamber)).xyz;
+        vec3 fwdUvw = clampAtlasUvw(backUvw + vBack * (dt / DOM), N, chamber);
+        vec4 f2 = texture(uFieldRead, fwdUvw);
+        vec4 fSharp = f1 + 0.44 * (f0 - f2);
+
+        vec3 posTex = backUvw * vec3(N) - 0.5;
+        ivec3 i0 = ivec3(clamp(int(floor(posTex.x)), xLo, max(xLo, xHi - 1)),
+                         clamp(int(floor(posTex.y)), 0, N.y - 2),
+                         clamp(int(floor(posTex.z)), zLo, max(zLo, zHi - 1)));
         vec4 c000 = texelFetch(uFieldRead, i0 + ivec3(0,0,0), 0);
         vec4 c100 = texelFetch(uFieldRead, i0 + ivec3(1,0,0), 0);
         vec4 c010 = texelFetch(uFieldRead, i0 + ivec3(0,1,0), 0);
@@ -235,69 +882,320 @@ void main() {
         return;
     }
 
-    // Stage 4 (Read=B -> Write=A): Copy VelB->VelA + Log-Bed Fuel Injection + Combustion & T^4 Radiative Cooling
+    // Stage 4 (Read=B -> Write=A): Copy VelB->VelA + Conserved Mixture-Fraction Z Smagorinsky LES Diffusion + Scalar-Dissipation Flamelet Combustion + Rain Quenching!
     vec3 vFinal = texelFetch(uVelRead, p, 0).xyz;
     imageStore(uVelWrite, p, vec4(vFinal, 0.0));
 
     vec4 fld = (pc.stepIdx == 1) ? vec4(0.0) : texelFetch(uFieldRead, p, 0);
     float temp  = fld.x;
-    float fuel  = fld.y;
+    float mixZ  = fld.y; // Conserved Mixture Fraction Z (Z ~ 1.0 unburned fuel core, Z_st = 0.30 stoichiometric sheet, Z = 0 ambient air)
     float smoke = fld.z;
+    float react = fld.w;
+    float injectedSheet = 0.0;
 
-    vec3 localPos = vec3((uvw.x - 0.5) * DOMAIN_SIZE.x, uvw.y * DOMAIN_SIZE.y, (uvw.z - 0.5) * DOMAIN_SIZE.z);
-    // Cohesive overlapping hearth fuel bed (splits organically via vorticity + radial necking!)
-    if (localPos.y >= 0.02 && localPos.y <= 0.24) {
-        const vec2 logGaps[5] = vec2[5](
-            vec2( 0.00,  0.00),
-            vec2( 0.08,  0.04),
-            vec2(-0.07,  0.05),
-            vec2( 0.06, -0.07),
-            vec2(-0.06, -0.06)
-        );
-        float src = 0.0;
-        for (int li = 0; li < 5; ++li) {
-            float radW = (li == 0) ? 0.105 : 0.082;
-            vec3 d = vec3((localPos.x - logGaps[li].x) / radW,
-                          (localPos.y - (0.09 + 0.025 * sin(float(li) * 2.1 + pc.simTime * 5.8))) / 0.11,
-                          (localPos.z - logGaps[li].y) / radW);
-            float d2 = dot(d, d);
-            if (d2 < 1.0) {
-                float flick = 0.45 + 0.55 * fNoise3D(vec3(localPos * 14.0) + vec3(float(li) * 7.3, -pc.simTime * 8.2, 0.0));
-                src = max(src, smoothstep(1.0, 0.10, d2) * flick);
+    // 1. Smagorinsky Sub-Grid Scale (SGS) Eddy Diffusivity D_t = D_0 + (C_s * Delta)^2 * |S| / Sc_t (R-F2)
+    float zL = 0.0, zR = 0.0, zD = 0.0, zU = 0.0, zB = 0.0, zF = 0.0;
+    float strainMag = 0.0;
+    if (pc.stepIdx != 1) {
+        // Open-atmosphere Dirichlet Z = 0 at lateral/top boundaries; zero-flux Neumann dZ/dn = 0 at solid obstacles!
+        ivec3 qL = p - ivec3(1, 0, 0), qR = p + ivec3(1, 0, 0);
+        ivec3 qD = p - ivec3(0, 1, 0), qU = p + ivec3(0, 1, 0);
+        ivec3 qB = p - ivec3(0, 0, 1), qF = p + ivec3(0, 0, 1);
+
+        zL = isSolidCell(qL, N) ? mixZ : ((qL.x < xLo) ? 0.0 : texelFetch(uFieldRead, qL, 0).y);
+        zR = isSolidCell(qR, N) ? mixZ : ((qR.x > xHi) ? 0.0 : texelFetch(uFieldRead, qR, 0).y);
+        zD = isSolidCell(qD, N) ? mixZ : ((qD.y < 0)   ? mixZ : texelFetch(uFieldRead, qD, 0).y);
+        zU = isSolidCell(qU, N) ? mixZ : ((qU.y >= N.y)? 0.0 : texelFetch(uFieldRead, qU, 0).y);
+        zB = isSolidCell(qB, N) ? mixZ : ((qB.z < zLo) ? 0.0 : texelFetch(uFieldRead, qB, 0).y);
+        zF = isSolidCell(qF, N) ? mixZ : ((qF.z > zHi) ? 0.0 : texelFetch(uFieldRead, qF, 0).y);
+
+        vec3 uR = fetchVelChamber(qR, N, chamber);
+        vec3 uL = fetchVelChamber(qL, N, chamber);
+        vec3 uU = fetchVelChamber(qU, N, chamber);
+        vec3 uD = fetchVelChamber(qD, N, chamber);
+        vec3 uF = fetchVelChamber(qF, N, chamber);
+        vec3 uB = fetchVelChamber(qB, N, chamber);
+        mat3 gradU = 0.5 * mat3(uR - uL, uU - uD, uF - uB); // grid-normalized velocity gradient du_i / dx_j * dx
+        float s11 = gradU[0][0], s22 = gradU[1][1], s33 = gradU[2][2];
+        float s12 = 0.5 * (gradU[0][1] + gradU[1][0]);
+        float s13 = 0.5 * (gradU[0][2] + gradU[2][0]);
+        float s23 = 0.5 * (gradU[1][2] + gradU[2][1]);
+        strainMag = sqrt(max(0.0, 2.0 * (s11*s11 + s22*s22 + s33*s33 + 2.0*(s12*s12 + s13*s13 + s23*s23))));
+    }
+
+    uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+    float rainAmt = clamp(uSettings.weatherFx.z, 0.0, 1.0);
+
+    // Evaluate Emmons-Ying centrifugal vortex core stratification (Ri_omega > 1) BEFORE Smagorinsky diffusion so swirl doesn't over-diffuse Z!
+    float vortexCoreShield = 0.0;
+    float nearActiveEmit   = 0.0;
+    if (pc.gridId == 1) {
+        vec3 wpPre = uFxSim.arenaBoxMinActive.xyz + uvw * DOM;
+        for (uint ei = 0u; ei < emCount; ++ei) {
+            ParticleEmitterGPU em = particleEmitters[ei];
+            if (em.params.x < 2.5 || em.params.x > 5.5) continue;
+            vec3 relE = wpPre - em.posRadius.xyz;
+            nearActiveEmit = max(nearActiveEmit, smoothstep(1.45, 0.45, length(relE.xz)));
+            if (em.params.x >= 4.5 && em.params.w > 2.5 && relE.y > -0.05 && relE.y < 3.60) {
+                vortexCoreShield = max(vortexCoreShield, smoothstep(0.44, 0.12, length(relE.xz)) * smoothstep(3.60, 0.55, relE.y));
             }
         }
-        if (src > 0.01) {
-            float combPulse = clamp(0.68 + 0.64 * fNoise3D(vec3(pc.simTime * 3.4, 7.1, 2.3))
-                                  + 0.26 * sin(pc.simTime * 9.7 + 1.1) * cos(pc.simTime * 5.3), 0.45, 1.45);
-            fuel = max(fuel, src * 1.35 * combPulse);
-            temp = max(temp, src * 1.65 * (0.80 + 0.28 * combPulse));
+    }
+
+    float lapZ  = (zL + zR + zD + zU + zB + zF) - 6.0 * mixZ;
+    float gradZ = 0.5 * length(vec3(zR - zL, zU - zD, zF - zB));
+    // Low molecular Schmidt blur (Sc ~ 0.7 at Re ~ 20,000) + localized Smagorinsky shear diffusion (centrifugally damped inside vortex core!)
+    float dBase = (pc.gridId == 0) ? 0.42 : 0.34;
+    float dSgs  = ((pc.gridId == 0) ? 1.15 : (1.05 * mix(1.0, 0.42, vortexCoreShield))) * strainMag;
+    float diffZ = min(0.145 / max(1e-4, dt), dBase + dSgs);
+
+    // Pure conserved passive-scalar diffusion of Z (zero richDrain, zero chemical sink on conserved element fraction Z!)
+    mixZ = clamp(mixZ + diffZ * lapZ * dt, 0.0, 1.85);
+
+    if (pc.gridId == 0) {
+        ParticleEmitterGPU bzEm;
+        bool hasBz = findChamberBrazierEmitter(chamber, emCount, bzEm);
+        if (!hasBz) {
+            imageStore(uFieldWrite, p, vec4(0.0));
+            return;
         }
+        float liveDrive = clamp(bzEm.extra.y, 0.40, 1.85);
+        float quenchLoad = clamp(bzEm.extra.z, 0.0, 1.0);
+        float phaseT = pc.simTime + float(chamber) * 19.41;
+
+        vec3 localPos = vec3((chUvw.x - 0.5) * CHAMBER_DOM.x, chUvw.y * CHAMBER_DOM.y, (chUvw.z - 0.5) * CHAMBER_DOM.z);
+        float sweepY = clamp(vFinal.y, 0.0, 4.25) * dt;
+        if (localPos.y >= 0.025 && (localPos.y - sweepY) <= 0.235) {
+            const vec2 logGaps[7] = vec2[7](
+                vec2( 0.00,  0.00),
+                vec2( 0.112, 0.042),
+                vec2(-0.104, 0.058),
+                vec2( 0.082,-0.092),
+                vec2(-0.088,-0.082),
+                vec2( 0.018, 0.118),
+                vec2(-0.026,-0.116)
+            );
+            float src = 0.0;
+            for (int li = 0; li < 7; ++li) {
+                float radW = (li == 0) ? 0.054 : 0.044;
+                // Distinct tight 4.4cm inter-log pyrolysis crevices pulsing asynchronously -> separate whipping, crossing, forked flame tongues!
+                float bedY = 0.116 + 0.028 * sin(float(li) * 2.1 + phaseT * (5.6 + float(li) * 0.7));
+                float yClosest = clamp(bedY, localPos.y - sweepY, localPos.y);
+                vec3 d = vec3((localPos.x - logGaps[li].x) / radW,
+                              (yClosest - bedY) / 0.076,
+                              (localPos.z - logGaps[li].y) / radW);
+                float d2 = dot(d, d);
+                if (d2 < 1.0) {
+                    float pulse = 0.35 + 1.15 * pow(0.5 + 0.5 * sin(phaseT * (5.4 + float(li) * 1.31) + float(li) * 2.3), 1.35);
+                    src = max(src, smoothstep(1.0, 0.06, d2) * pulse);
+                }
+            }
+            if (src > 0.01) {
+                float combPulse = clamp((0.88 + 0.56 * fNoise3D(vec3(phaseT * 3.1, 7.1, 2.3)))
+                                      * (0.88 + 0.34 * liveDrive) * (1.0 - 0.28 * quenchLoad), 0.62, 1.75);
+                float targetZ = src * 1.62 * combPulse;
+                mixZ = max(mixZ, targetZ);
+                float edgeIgnite = src * (1.0 - 0.34 * smoothstep(0.85, 1.40, targetZ));
+                temp = max(temp, (0.78 + 1.12 * edgeIgnite) * combPulse);
+                injectedSheet = max(injectedSheet, edgeIgnite * 1.42 * combPulse);
+            }
+        }
+
+        // Stoichiometric Fuel-Vapor Consumption + Smagorinsky Scalar-Dissipation Heat Release along Y_F,st = 0.30!
+        // Entrained oxidizer availability Y_O2(Y_F) = 1 - smoothstep(0.62, 1.18, Y_F) keeps unmixed fuel cores hollow (zero fake `1.15 - smoke*0.4`, zero `richDrain`!),
+        // while physically consuming burned fuel (`mixZ -= burn`) so fuel parcels rise to Heskestad's ~0.95-1.15m flame height without white-out clouds!
+        float zDiff = (mixZ - 0.30) / 0.22;
+        float oxEntrained = 1.0 - 0.82 * smoothstep(0.62, 1.18, mixZ);
+        float phiStoich = exp(-zDiff * zDiff) * smoothstep(0.015, 0.085, mixZ) * oxEntrained;
+        float chi = 2.0 * diffZ * (gradZ * gradZ + 0.028);
+        float heatRel = 0.0;
+        if (mixZ > 0.012 && temp > 0.13) {
+            float rate = (2.75 + 5.20 * min(1.4, chi)) * phiStoich;
+            heatRel = min(mixZ, rate * dt);
+            mixZ = max(0.0, mixZ - heatRel);
+            temp = clamp(temp + heatRel * 3.25, 0.0, 2.38);
+        }
+
+        // Rain-in-flame latent heat evaporative cooling & condensed steam generation on sky-exposed braziers (R-F8)
+        if ((rainAmt > 0.02 || quenchLoad > 0.01) && temp > 0.24) {
+            vec3 bzMin = bzEm.posRadius.xyz - vec3(CHAMBER_DOM.x * 0.5, 0.06, CHAMBER_DOM.z * 0.5);
+            vec3 wp = bzMin + chUvw * CHAMBER_DOM;
+            float skyRain = (rainAmt > 0.02 && traceSkyRainExposed(wp)) ? rainAmt : 0.0;
+            float qEff = max(quenchLoad * 0.45, skyRain * 0.55);
+            if (qEff > 0.01) {
+                float evapCool = min(temp * 0.14, qEff * 0.18 * dt);
+                temp = max(0.0, temp - evapCool);
+                smoke = clamp(smoke + evapCool * 0.95, 0.0, 2.1);
+            }
+        }
+
+        float heightCool = 1.0 + 1.85 * smoothstep(0.54, 0.86, chUvw.y);
+        float t2 = temp * temp;
+        float coolRate = (0.40 * temp + 0.46 * t2 * t2) * heightCool;
+        temp = max(0.0, temp - coolRate * dt);
+
+        // Soot formation on warm fuel-rich side (Z in [0.34..1.15]), thermal oxidation on hot lean flame sheet (Z < 0.34, T > 0.85)
+        float richSootZone = smoothstep(0.32, 0.60, mixZ) * smoothstep(1.35, 0.72, mixZ) * smoothstep(0.24, 0.72, temp);
+        float sootGen = (heatRel * 0.92 * smoothstep(1.10, 0.34, temp)) + (richSootZone * 1.55) * dt;
+        float leanHot = smoothstep(0.42, 0.14, mixZ) * smoothstep(0.82, 1.42, temp);
+        float sootOx  = leanHot * 5.4 * dt;
+        smoke = clamp(smoke + sootGen - sootOx - (0.32 + 0.58 * smoothstep(0.84, 1.0, chUvw.y)) * smoke * dt, 0.0, 2.2);
+        react = clamp(mix(react * exp(-8.5 * dt), max(injectedSheet, (heatRel / max(1e-4, dt)) * 0.52), 0.76), 0.0, 2.6);
+    } else {
+        // Grid 1: World-Anchored Action Arena Conserved Mixture-Fraction Z Injection & Flamelet Combustion
+        vec3 wp = uFxSim.arenaBoxMinActive.xyz + uvw * DOM;
+
+        for (uint ei = 0u; ei < emCount; ++ei) {
+            ParticleEmitterGPU em = particleEmitters[ei];
+            float emType = em.params.x;
+            if (emType < 2.5 || emType >= 5.5) continue;
+
+            // Smooth macro-scale inflow gusting only (1.35 m^-1 = 74cm coherent puffs, ZERO 20cm blotchy noise injection!)
+            float nCoarse = fNoise3D(wp * 1.35 - vec3(0.0, pc.simTime * 3.8, 0.0) + float(ei) * 7.1);
+            float nSecond = fNoise3D(wp * 2.10 - vec3(pc.simTime * 2.1, pc.simTime * 4.9, -pc.simTime * 1.8) + float(ei) * 13.7);
+            float nTurb   = clamp((nCoarse * 0.68 + nSecond * 0.32 - 0.12) * 1.32, 0.22, 1.25);
+
+            if (emType < 3.5) {
+                vec3 fbVel = em.extra.xyz;
+                vec3 pB = em.posRadius.xyz;
+                vec3 pA = pB - fbVel * (dt * 1.40);
+                float segU; vec3 cPt;
+                float dSeg = distToSegment(wp, pA, pB, segU, cPt);
+                float rad = max(0.14, em.posRadius.w * 0.86);
+                if (dSeg < rad * 1.50) {
+                    float coreM = smoothstep(rad * 0.60, rad * 0.05, dSeg) * mix(0.74, 1.0, segU);
+                    float envM  = smoothstep(rad * 1.48, rad * 0.16, dSeg) * nTurb;
+                    mixZ  = max(mixZ, max(coreM * 1.24, envM * 0.74));
+                    float shellSheet = envM * (1.0 - 0.55 * coreM);
+                    temp  = max(temp, max(coreM * 1.05, envM * 1.48));
+                    injectedSheet = max(injectedSheet, shellSheet * 1.62);
+                }
+            } else if (emType < 4.5) {
+                // Pressurized fuel nozzle exit ONLY (segU in [0..0.28])
+                vec3 p0 = em.posRadius.xyz;
+                vec3 jVec = em.extra.xyz;
+                float lifeFrac = clamp(em.extra.w, 0.0, 1.0);
+                float envLife = sin(clamp(lifeFrac, 0.03, 0.97) * PI);
+                float segU; vec3 cPt;
+                float dSeg = distToSegment(wp, p0, p0 + jVec * 0.26, segU, cPt);
+                float nozR = mix(0.08, 0.22, segU);
+                if (dSeg < nozR * 1.50) {
+                    float coreM = smoothstep(nozR * 0.56, nozR * 0.04, dSeg) * smoothstep(1.0, 0.08, segU);
+                    float turbM = smoothstep(nozR * 1.46, nozR * 0.14, dSeg) * nTurb;
+                    mixZ = max(mixZ, (coreM * 1.36 + turbM * 0.68) * envLife);
+                    temp = max(temp, (coreM * 0.85 + turbM * 1.42) * max(0.45, envLife));
+                    injectedSheet = max(injectedSheet, turbM * (1.0 - 0.55 * coreM) * 1.58 * envLife);
+                }
+            } else {
+                float subKind = em.params.w;
+                float lifeFrac = clamp(em.extra.w, 0.0, 1.0);
+                if (subKind < 1.5) {
+                    if (lifeFrac < 0.36) {
+                        float boom = pow(1.0 - lifeFrac / 0.36, 1.35);
+                        vec3 cPos = em.posRadius.xyz + em.extra.xyz * 0.18;
+                        float rad = max(0.28, em.posRadius.w * 0.72);
+                        float d = length(wp - cPos);
+                        if (d < rad * 1.32) {
+                            float lobe = 0.38 + 0.86 * nTurb;
+                            float m = smoothstep(rad * 1.20 * lobe, rad * 0.10, d);
+                            float shell = smoothstep(rad * 0.18, rad * 0.78, d) * m;
+                            mixZ  = max(mixZ, m * 1.32 * boom);
+                            temp  = max(temp, (0.75 * m + 1.15 * shell * nTurb) * boom);
+                            injectedSheet = max(injectedSheet, shell * 1.95 * boom * nTurb);
+                        }
+                    }
+                } else if (subKind < 2.5) {
+                    // FireNova (R-F1): fuel & ignition injected ONLY during initial central detonation (lifeFrac < 0.24, rXZ < 0.60m)!
+                    if (lifeFrac < 0.24) {
+                        vec3 rel = wp - em.posRadius.xyz;
+                        float rXZ = length(rel.xz);
+                        if (rXZ < 0.62 && rel.y > -0.02 && rel.y < 0.48) {
+                            float pulse = pow(1.0 - lifeFrac / 0.24, 1.15);
+                            float m = smoothstep(0.62, 0.05, rXZ) * smoothstep(0.48, 0.04, abs(rel.y - 0.15)) * (0.55 + 0.65 * nTurb);
+                            float shell = smoothstep(0.10, 0.46, rXZ) * m;
+                            mixZ = max(mixZ, m * 1.42 * pulse);
+                            temp = max(temp, (0.85 * m + 1.10 * shell) * pulse);
+                            injectedSheet = max(injectedSheet, (0.45 * m + 1.45 * shell) * pulse);
+                        }
+                    }
+                } else {
+                    // FireVortex (R-F1): Hollow-eye annular swirling fuel streams + azimuthal air-entrainment gulps -> towering overlapping 3D flame ribbons!
+                    vec3 rel = wp - em.posRadius.xyz;
+                    float rXZ = length(rel.xz);
+                    if (rel.y >= -0.28 && rel.y < 0.56 && rXZ < 0.54) {
+                        // Ground-hugging annular base with lean/hollow central eye (rXZ < 0.08 m) + organic bottom tongues (zero flat capsule bottom!)
+                        float hollowEye = smoothstep(0.03, 0.12, rXZ);
+                        float azB = atan(rel.z, rel.x);
+                        float airGulp = 0.56 + 0.44 * sin(3.0 * azB - pc.simTime * 5.4 + rel.y * 4.0);
+                        float botLick = -0.22 + 0.18 * nTurb;
+                        float vertEnv = smoothstep(botLick, botLick + 0.14, rel.y) * smoothstep(0.56, 0.04, rel.y);
+                        float floorRing = smoothstep(0.32, -0.06, rel.y) * smoothstep(0.37, 0.10, rXZ) * hollowEye * airGulp * (0.76 + 0.34 * nTurb);
+                        float baseCol = floorRing * smoothstep(-0.26, -0.08, rel.y);
+                        for (int bi = 0; bi < 4; ++bi) {
+                            float angB = float(bi) * 1.5707963 + pc.simTime * 3.8 + rel.y * 2.8;
+                            float radB = mix(0.21, 0.16, clamp((rel.y + 0.08) / 0.62, 0.0, 1.0)) + 0.038 * sin(pc.simTime * 6.4 + float(bi) * 1.9);
+                            vec2 pNoz = vec2(cos(angB), sin(angB)) * radB;
+                            float dNoz = length(rel.xz - pNoz);
+                            float pulseB = 0.52 + 0.80 * pow(0.5 + 0.5 * sin(pc.simTime * (5.4 + float(bi) * 1.3) + float(bi) * 2.1), 1.35);
+                            baseCol = max(baseCol, smoothstep(0.148, 0.022, dNoz) * vertEnv * pulseB);
+                        }
+                        if (baseCol > 0.01) {
+                            mixZ = max(mixZ, baseCol * 1.16);
+                            temp = max(temp, baseCol * 1.42);
+                            injectedSheet = max(injectedSheet, baseCol * 1.44);
+                        }
+                    }
+                }
+            }
+        }
+
+        // vortexCoreShield & nearActiveEmit already evaluated above for Emmons-Ying centrifugal eddy-diffusivity suppression!
+
+        // Stoichiometric Fuel-Vapor Consumption + Smagorinsky Scalar-Dissipation Heat Release along Y_F,st = 0.30!
+        float zDiff = (mixZ - 0.30) / 0.24;
+        float oxEntrained = 1.0 - 0.72 * smoothstep(0.68, 1.24, mixZ);
+        float phiStoich = exp(-zDiff * zDiff) * smoothstep(0.015, 0.085, mixZ) * oxEntrained;
+        float chi = 2.0 * diffZ * (gradZ * gradZ + 0.032);
+        float heatRel = 0.0;
+        if (mixZ > 0.012 && temp > 0.13) {
+            float upperBurnBoost = 1.0 + 0.35 * smoothstep(0.72, 0.94, uvw.y);
+            float rate = (2.65 + 4.95 * min(1.5, chi)) * phiStoich * mix(1.0, 0.70, vortexCoreShield) * upperBurnBoost;
+            heatRel = min(mixZ, rate * dt);
+            mixZ = max(0.0, mixZ - heatRel);
+            temp = clamp(temp + heatRel * mix(3.25, 4.38, vortexCoreShield), 0.0, 2.32);
+        }
+
+        // Sky-exposed Rain-in-Flame Evaporative Quenching & Condensed Steam Generation (R-F8)
+        if (rainAmt > 0.02 && temp > 0.28) {
+            if (traceSkyRainExposed(wp)) {
+                float evapCool = min(temp * 0.10, rainAmt * 0.14 * dt);
+                temp = max(0.0, temp - evapCool);
+                smoke = clamp(smoke + evapCool * 0.85, 0.0, 2.2);
+            }
+        }
+
+        // Conductive floor-boundary quenching outside active burner bases + natural upper-plume radiative tip tapering above uvw.y > 0.72 (zero flat box-top cut!):
+        float groundContactCool = (1.0 - nearActiveEmit) * smoothstep(0.42, 0.02, max(0.0, wp.y)) * 2.25;
+        float shieldTaper = vortexCoreShield * (1.0 - smoothstep(0.72, 0.93, uvw.y));
+        float heightCoolA = (1.0 + 1.95 * smoothstep(0.70, 0.94, uvw.y)) * mix(1.0, 0.38, shieldTaper);
+        float t2 = temp * temp;
+        float coolRate = ((0.76 + groundContactCool) * temp + 0.92 * t2 * t2) * heightCoolA;
+        temp = max(0.0, temp - coolRate * dt);
+        if (groundContactCool > 0.5) {
+            mixZ = max(0.0, mixZ - groundContactCool * 0.85 * dt);
+        }
+
+        float richSootZone = smoothstep(0.32, 0.60, mixZ) * smoothstep(1.35, 0.72, mixZ) * smoothstep(0.20, 0.68, temp);
+        float tipWisp      = smoothstep(0.02, 0.14, mixZ) * smoothstep(0.32, 0.12, mixZ) * smoothstep(0.18, 0.44, temp) * smoothstep(0.72, 0.40, temp);
+        float sootGen = (heatRel * 0.98 * smoothstep(1.00, 0.30, temp)) + (richSootZone * 1.58 + tipWisp * 0.62) * dt;
+        float leanHot = smoothstep(0.42, 0.14, mixZ) * smoothstep(0.76, 1.34, temp);
+        float sootOx  = leanHot * 5.8 * dt;
+        float topFade = smoothstep(0.88, 1.0, uvw.y) * 0.95;
+        smoke = clamp(smoke + sootGen - sootOx - (0.24 + topFade) * smoke * dt, 0.0, 2.4);
+        react = clamp(mix(react * exp(-7.5 * dt), max(injectedSheet, (heatRel / max(1e-4, dt)) * 0.52), 0.74), 0.0, 3.0);
     }
 
-    // Physical exothermic combustion reaction: fuel + air -> intense flame heat + rising soot
-    float burn = 0.0;
-    if (fuel > 0.01 && temp > 0.10) {
-        burn = min(fuel, 0.95) * 3.4 * dt;
-        fuel = max(0.0, fuel - burn);
-        temp = clamp(temp + burn * 2.45, 0.0, 2.2);
-    }
-
-    // Sweet-spot radiative cooling -> roaring flames up to y~0.70-0.90m tapering smoothly into billowing dark smoke!
-    float heightCool = 1.0 + 2.6 * smoothstep(0.18, 0.36, uvw.y);
-    float coolRate = (0.72 * temp + 1.85 * temp * temp * temp) * heightCool;
-    temp = max(0.0, temp - coolRate * dt);
-
-    // Authentic dark charcoal wood-smoke soot erupting from cooling flame tips
-    float sootProd = burn * 1.45 + smoothstep(0.78, 0.12, temp) * smoothstep(0.03, 0.24, temp) * 1.75 * dt;
-    smoke = min(2.4, smoke + sootProd);
-
-    // Gentle outflow dissipation + smooth border fade so smoke never hits grid box faces cleanly
-    float boxFade = smoothstep(0.0, 0.14, uvw.x) * smoothstep(1.0, 0.86, uvw.x)
-                  * smoothstep(0.0, 0.14, uvw.z) * smoothstep(1.0, 0.86, uvw.z)
-                  * smoothstep(1.0, 0.78, uvw.y);
-    float decay = exp(-0.16 * dt);
-    smoke *= decay * mix(0.60, 1.0, boxFade);
-    temp  *= mix(0.50, 1.0, boxFade);
-
-    imageStore(uFieldWrite, p, vec4(temp, fuel, smoke, clamp(burn / max(1e-4, dt), 0.0, 2.0)));
+    vec4 outFld = max(vec4(0.0), vec4(temp, mixZ, smoke, react));
+    if (any(isnan(outFld)) || any(isinf(outFld))) outFld = vec4(0.0);
+    imageStore(uFieldWrite, p, outFld);
 }

@@ -35,7 +35,7 @@ void RenderGraph::execute(const VkContext& ctx, VkCommandBuffer cmd) {
             b.oldLayout = acc.image->currentLayout;
             b.newLayout = acc.targetLayout;
             b.image = acc.image->image;
-            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
             barriers.push_back(b);
             acc.image->currentLayout = acc.targetLayout;
         }

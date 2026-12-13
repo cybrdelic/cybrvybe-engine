@@ -21,6 +21,18 @@ void GameplayController::enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, 
         } else if (scene.activeShowcase() == ShowcaseSceneId::AutomotiveShowroom) {
             spawnPos = glm::vec3(0.0f, 0.0f, 5.2f);
             spawnYaw = glm::pi<f32>();
+        } else if (scene.activeShowcase() == ShowcaseSceneId::KinoDeakinsArchive) {
+            spawnPos = glm::vec3(0.0f, 0.56f, -3.20f);
+            spawnYaw = 0.0f;
+        } else if (scene.activeShowcase() == ShowcaseSceneId::KinoNoirRainAlley) {
+            spawnPos = glm::vec3(-2.18f, 0.0f, -0.95f);
+            spawnYaw = glm::radians(34.0f);
+        } else if (scene.activeShowcase() == ShowcaseSceneId::KinoVenetianNoir) {
+            spawnPos = glm::vec3(-1.85f, 0.0f, -1.15f);
+            spawnYaw = glm::radians(46.0f);
+        } else if (scene.activeShowcase() == ShowcaseSceneId::KinoFireSanctuary) {
+            spawnPos = glm::vec3(-1.95f, 0.0f, -0.06f);
+            spawnYaw = glm::radians(-86.0f);
         } else if (scene.activeShowcase() != ShowcaseSceneId::Sponza &&
                    scene.activeShowcase() != ShowcaseSceneId::SponzaBase &&
                    scene.activeShowcase() != ShowcaseSceneId::SponzaIvy) {
@@ -138,6 +150,62 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         actions.sceneMutated = true;
     }
 
+    auto computeCastPose = [&](glm::vec3& outOrigin, glm::vec3& outDir) {
+        outDir = cam.forward();
+        if (playMode && character.active && !character.firstPerson) {
+            outOrigin = character.position + glm::vec3(0.0f, 1.32f, 0.0f) + outDir * 0.55f + cam.right() * 0.18f;
+        } else {
+            outOrigin = cam.position + outDir * 0.72f - cam.up() * 0.14f + cam.right() * 0.12f;
+        }
+    };
+
+    if (!uiKbd) {
+        if (keyPressedOnce(GLFW_KEY_1, m_1Down) || keyPressedOnce(GLFW_KEY_B, m_bDown)) castFireballRequested = true;
+        if (keyPressedOnce(GLFW_KEY_2, m_2Down)) castFlameJetRequested = true;
+        if (keyPressedOnce(GLFW_KEY_3, m_3Down) || keyPressedOnce(GLFW_KEY_X, m_xDown)) castFireNovaRequested = true;
+        if (keyPressedOnce(GLFW_KEY_4, m_4Down) || keyPressedOnce(GLFW_KEY_Z, m_zDown)) castFireVortexRequested = true;
+        if (playMode && keyPressedOnce(GLFW_KEY_Q, m_qDown)) castFlameJetRequested = true;
+    }
+
+    if (castFireballRequested) {
+        castFireballRequested = false;
+        glm::vec3 orig, dir;
+        computeCastPose(orig, dir);
+        scene.castFireball(orig, dir, 16.0f, 30000.0f, 0.22f);
+        actions.sceneMutated = true;
+    }
+    if (castFlameJetRequested) {
+        castFlameJetRequested = false;
+        glm::vec3 orig, dir;
+        computeCastPose(orig, dir);
+        scene.castFlameStream(orig, dir, 4.6f, 0.55f, 24.0f);
+        actions.sceneMutated = true;
+    }
+    if (castFireNovaRequested) {
+        castFireNovaRequested = false;
+        glm::vec3 center = (playMode && character.active)
+            ? (character.position + glm::vec3(0.0f, 0.08f, 0.0f))
+            : (glm::vec3(cam.position.x, 0.08f, cam.position.z) + glm::normalize(glm::vec3(cam.forward().x, 0.0f, cam.forward().z) + glm::vec3(0.0f, 0.0f, 1e-4f)) * 2.2f);
+        scene.castFireNova(center, 4.5f, 28.0f);
+        actions.sceneMutated = true;
+    }
+    if (castFireVortexRequested) {
+        castFireVortexRequested = false;
+        glm::vec3 aimOrig, aimDir;
+        computeCastPose(aimOrig, aimDir);
+        PhysicsRayHit hit = physics.raycast(scene, cam.position, aimDir, 18.0f, true);
+        glm::vec3 center = hit.hit ? hit.point : (aimOrig + aimDir * 4.5f);
+        center.y = std::max(0.02f, center.y);
+        scene.castFireVortex(center, 1.85f, 2.8f, 24.0f);
+        actions.sceneMutated = true;
+    }
+
+    if (playMode && character.active) {
+        scene.setCharacterFluidCollider(character.position + glm::vec3(0.0f, 0.95f, 0.0f), character.velocity, 0.45f);
+    } else {
+        scene.setCharacterFluidCollider(glm::vec3(0.0f), glm::vec3(0.0f), 0.0f);
+    }
+
     if (!uiKbd) {
         if (keyPressedOnce(GLFW_KEY_P, m_pDown)) physics.paused = !physics.paused;
         if (keyPressedOnce(GLFW_KEY_R, m_rDown)) actions.resetScene = true;
@@ -206,18 +274,18 @@ void GameplayController::update(GLFWwindow* window, PhysicalCamera& cam, Scene& 
         }
 
         if (!uiMouse) {
-            if (((lmb && !shift && !alt) || rmb) && (dx != 0.0f || dy != 0.0f)) {
+            if (((lmb && !blockViewportLmbOrbit && !shift && !alt) || rmb) && (dx != 0.0f || dy != 0.0f)) {
                 cam.targetOrbitYawDeg -= dx * 0.25f;
                 cam.targetOrbitPitchDeg = std::clamp(cam.targetOrbitPitchDeg + dy * 0.25f, -82.0f, 82.0f);
                 cam.markMoved();
             }
-            if ((mmb || (lmb && (shift || alt))) && (dx != 0.0f || dy != 0.0f)) {
+            if ((mmb || (lmb && !blockViewportLmbOrbit && (shift || alt))) && (dx != 0.0f || dy != 0.0f)) {
                 f32 panScale = cam.targetOrbitDist * 0.0014f;
                 cam.targetOrbitPoint -= cam.right() * (dx * panScale);
                 cam.targetOrbitPoint += cam.up() * (dy * panScale);
                 cam.markMoved();
             }
-            if (std::abs(io.MouseWheel) > 0.001f) {
+            if (!blockViewportWheelZoom && std::abs(io.MouseWheel) > 0.001f) {
                 f32 zoomFactor = std::pow(0.88f, io.MouseWheel);
                 cam.targetOrbitDist = std::clamp(cam.targetOrbitDist * zoomFactor, 0.15f, 60.0f);
                 cam.focusDistance = cam.targetOrbitDist;

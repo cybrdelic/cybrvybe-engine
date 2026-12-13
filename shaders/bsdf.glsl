@@ -47,6 +47,28 @@ float G2_GGX(float NdotV, float NdotL, float alpha) {
     return (2.0 * NdotV * NdotL) / max(1e-6, gv + gl);
 }
 
+void computeAnisoAlpha(float alpha, float aniso, out float ax, out float ay) {
+    float aspect = sqrt(1.0 - 0.9 * clamp(aniso, 0.0, 1.0));
+    ax = max(0.001, alpha / aspect);
+    ay = max(0.001, alpha * aspect);
+}
+
+float D_GGX_Aniso(float TdotH, float BdotH, float NdotH, float ax, float ay) {
+    float d = (TdotH * TdotH) / (ax * ax) + (BdotH * BdotH) / (ay * ay) + NdotH * NdotH;
+    return 1.0 / max(1e-6, PI * ax * ay * d * d);
+}
+
+float G1_GGX_Aniso(float TdotX, float BdotX, float NdotX, float ax, float ay) {
+    float proj2 = ax * ax * TdotX * TdotX + ay * ay * BdotX * BdotX + NdotX * NdotX;
+    return (2.0 * NdotX) / max(1e-6, NdotX + sqrt(max(0.0, proj2)));
+}
+
+float G2_GGX_Aniso(float TdotV, float BdotV, float NdotV, float TdotL, float BdotL, float NdotL, float ax, float ay) {
+    float lv = NdotL * sqrt(max(0.0, ax * ax * TdotV * TdotV + ay * ay * BdotV * BdotV + NdotV * NdotV));
+    float ll = NdotV * sqrt(max(0.0, ax * ax * TdotL * TdotL + ay * ay * BdotL * BdotL + NdotL * NdotL));
+    return (2.0 * NdotV * NdotL) / max(1e-6, lv + ll);
+}
+
 // Heitz Visible Normal Distribution (VNDF) importance sampling
 vec3 sampleGGX_VNDF(vec3 Ve, float ax, float ay, vec2 u) {
     vec3 Vh = safeNormalize(vec3(ax * Ve.x, ay * Ve.y, Ve.z), vec3(0.0, 0.0, 1.0));
@@ -106,9 +128,22 @@ void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, ve
     vec3 F0 = mix(vec3(F0_diel), surf.albedo, metallic);
     vec3 F = fresnelSchlickVec3(VdotH, F0);
 
-    // Specular microfacet GGX + Kulla-Conty / Turquin multi-scattering energy compensation
-    float D = D_GGX(NdotH, alpha);
-    float G = G2_GGX(NdotV, NdotL, alpha);
+    // Specular microfacet GGX (anisotropic when mat.anisotropy > 0) + Kulla-Conty / Turquin multi-scattering energy compensation
+    float D, G, g1SpecV;
+    if (mat.anisotropy > 1e-3) {
+        float ax, ay;
+        computeAnisoAlpha(alpha, mat.anisotropy, ax, ay);
+        float TdotH = dot(T, H), BdotH = dot(B, H);
+        float TdotV = dot(T, V), BdotV = dot(B, V);
+        float TdotL = dot(T, L), BdotL = dot(B, L);
+        D = D_GGX_Aniso(TdotH, BdotH, NdotH, ax, ay);
+        G = G2_GGX_Aniso(TdotV, BdotV, NdotV, TdotL, BdotL, NdotL, ax, ay);
+        g1SpecV = G1_GGX_Aniso(TdotV, BdotV, NdotV, ax, ay);
+    } else {
+        D = D_GGX(NdotH, alpha);
+        G = G2_GGX(NdotV, NdotL, alpha);
+        g1SpecV = G1_GGX(NdotV, alpha);
+    }
     vec3 spec = (D * G * F) / max(1e-5, 4.0 * NdotV * NdotL);
     vec3 fAvg = F0 + (1.0 - F0) / 21.0;
     float msScale = (rough * 0.62) * (1.0 - 0.35 * NdotL);
@@ -149,7 +184,7 @@ void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, ve
     float diffProb, specProb, coatProb;
     computeLobeProbabilities(mat, metallic, diffProb, specProb, coatProb);
     float pdfDiff = NdotL * INV_PI;
-    float pdfSpec = (D * G1_GGX(NdotV, alpha)) / max(1e-5, 4.0 * NdotV);
+    float pdfSpec = (D * g1SpecV) / max(1e-5, 4.0 * NdotV);
     float pdfCoat = (coatProb > 0.0) ? ((Dc * G1_GGX(NdotV, coatAlpha)) / max(1e-5, 4.0 * NdotV)) : 0.0;
     outPdf = max(1e-6, diffProb * pdfDiff + specProb * pdfSpec + coatProb * pdfCoat);
 
@@ -259,8 +294,12 @@ void sampleBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 geomN, vec3 N,
         vec3 H = safeNormalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z, N);
         outL = reflect(-V, H);
     } else if (uLobe < coatProb + specProb) {
+        float ax = alpha, ay = alpha;
+        if (mat.anisotropy > 1e-3) {
+            computeAnisoAlpha(alpha, mat.anisotropy, ax, ay);
+        }
         vec3 Ve = vec3(dot(V, T), dot(V, B), max(1e-4, dot(V, N)));
-        vec3 Hlocal = sampleGGX_VNDF(Ve, alpha, alpha, xi);
+        vec3 Hlocal = sampleGGX_VNDF(Ve, ax, ay, xi);
         vec3 H = safeNormalize(T * Hlocal.x + B * Hlocal.y + N * Hlocal.z, N);
         outL = reflect(-V, H);
     } else {

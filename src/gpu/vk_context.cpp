@@ -216,9 +216,13 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
         return false;
     };
 
-    // Query AS + optional Ada Hardware Opacity Micromap + VK_KHR_ray_tracing_pipeline + VK_NV_low_latency2 properties
+    // Query AS + optional Ada Hardware Opacity Micromap + VK_KHR_ray_tracing_pipeline + VK_NV_ray_tracing_invocation_reorder + VK_NV_low_latency2 properties
     const bool hasOmmExt = hasChosenDevExt(VK_EXT_OPACITY_MICROMAP_EXTENSION_NAME);
     const bool hasRtPipeExt = hasChosenDevExt(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
+#ifdef VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME
+    const bool hasSerExt = hasRtPipeExt && hasChosenDevExt(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+    VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV serProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV};
+#endif
     const bool hasLowLatency2Ext = !headless && hasChosenDevExt(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 
     VkPhysicalDeviceOpacityMicromapPropertiesEXT ommProps{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_OPACITY_MICROMAP_PROPERTIES_EXT};
@@ -230,6 +234,9 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
         *tail = &asProps; tail = &asProps.pNext;
         if (hasOmmExt) { *tail = &ommProps; tail = &ommProps.pNext; }
         if (hasRtPipeExt) { *tail = &rtPipeProps; tail = &rtPipeProps.pNext; }
+#ifdef VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME
+        if (hasSerExt) { *tail = &serProps; tail = &serProps.pNext; }
+#endif
     }
     vkGetPhysicalDeviceProperties2(m_physicalDevice, &props2);
     m_minScratchAlignment = std::max(128u, asProps.minAccelerationStructureScratchOffsetAlignment);
@@ -269,6 +276,21 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
         }
     }
 
+#ifdef VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME
+    VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV serFeat{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
+    if (m_supportsRayTracingPipeline && hasSerExt) {
+        VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV availSer{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV};
+        VkPhysicalDeviceFeatures2 checkFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        checkFeat2.pNext = &availSer;
+        vkGetPhysicalDeviceFeatures2(m_physicalDevice, &checkFeat2);
+        if (availSer.rayTracingInvocationReorder == VK_TRUE) {
+            m_supportsInvocationReorder = true;
+            m_serReordersHardware = (serProps.rayTracingInvocationReorderReorderingHint == VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_NV);
+            serFeat.rayTracingInvocationReorder = VK_TRUE;
+        }
+    }
+#endif
+
     // Append optional NVIDIA NGX / DLSS required device extensions if supported by the chosen GPU
     std::vector<const char*> deviceExts = {
         VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
@@ -284,6 +306,11 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
     if (m_supportsRayTracingPipeline) {
         deviceExts.push_back(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME);
     }
+#ifdef VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME
+    if (m_supportsInvocationReorder) {
+        deviceExts.push_back(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME);
+    }
+#endif
     if (hasLowLatency2Ext) {
         deviceExts.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
     }
@@ -335,6 +362,9 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
         void** tail = &rayQueryFeat.pNext;
         if (m_supportsOpacityMicromap) { *tail = &ommFeat; tail = &ommFeat.pNext; }
         if (m_supportsRayTracingPipeline) { *tail = &rtPipeFeat; tail = &rtPipeFeat.pNext; }
+#ifdef VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME
+        if (m_supportsInvocationReorder) { *tail = &serFeat; tail = &serFeat.pNext; }
+#endif
 #ifdef VK_NV_OPTICAL_FLOW_EXTENSION_NAME
         if (enableOpticalFlowExt && availOptFlow.opticalFlow == VK_TRUE) {
             optFlowFeat.opticalFlow = VK_TRUE;
@@ -408,6 +438,13 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
     if (m_supportsRayTracingPipeline) {
         AETHER_INFO("Vulkan", "Hardware RT Pipeline (VK_KHR_ray_tracing_pipeline) enabled (handle=%u align=%u base=%u)",
             m_rtShaderGroupHandleSize, m_rtShaderGroupHandleAlignment, m_rtShaderGroupBaseAlignment);
+    }
+    if (m_supportsInvocationReorder && !m_supportsRayTracingPipeline) {
+        m_supportsInvocationReorder = false;
+    }
+    if (m_supportsInvocationReorder) {
+        AETHER_INFO("Vulkan", "Ada Shader Execution Reordering (VK_NV_ray_tracing_invocation_reorder) enabled (mode=%s)",
+            m_serReordersHardware ? "HARDWARE_REORDER" : "HINT_ONLY");
     }
     if (hasLowLatency2Ext && vkSetLatencySleepModeNV && vkLatencySleepNV && vkSetLatencyMarkerNV) {
         m_supportsLowLatency2 = true;

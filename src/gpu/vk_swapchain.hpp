@@ -14,7 +14,7 @@ enum class HdrDisplayMode : u32 {
 class VkSwapchain {
 public:
     bool init(const VkContext& ctx, u32 width, u32 height, bool preferHdr = true);
-    void recreate(const VkContext& ctx, u32 width, u32 height, bool preferHdr = true);
+    bool recreate(const VkContext& ctx, u32 width, u32 height, bool preferHdr = true);
     void shutdown(const VkContext& ctx);
 
     VkSwapchainKHR handle() const { return m_swapchain; }

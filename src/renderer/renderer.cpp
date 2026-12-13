@@ -9,46 +9,86 @@
 #include <imgui_impl_vulkan.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 
 namespace aether {
 
 bool Renderer::runShaderCompileSelfTest() {
     ShaderCompiler compiler;
-    const char* shaders[] = {
-        "gbuffer.comp", "restir_di.comp", "pathtrace_spec.comp", "pathtrace.comp", "pathtrace_ref.comp",
-        "volumetrics.comp", "vol_inject.comp", "vol_integrate.comp", "restir_gi.comp", "cache_resolve.comp",
-        "temporal.comp", "atrous.comp", "auto_exposure.comp",
-        "particles_sim.comp", "fire_fluid.comp", "scene_fx_prep.comp", "dof_bokeh.comp",
-        "bloom_down.comp", "bloom_up.comp", "tonemap.comp", "dlss_prep.comp"
-    };
-    bool allOk = true;
-    for (const char* name : shaders) {
-        std::vector<u32> spv;
+    struct TestJob {
+        const char* name;
+        VkShaderStageFlagBits stage;
+        bool enableSer = false;
+        const char* tag = "";
+        std::size_t wordCount = 0;
         std::string err;
-        if (!compiler.compileComputeToSpirv(name, spv, err)) {
-            AETHER_ERROR("SelfTest", "Shader %s failed: %s", name, err.c_str());
-            allOk = false;
-        } else {
-            AETHER_INFO("SelfTest", "Shader %-18s compiled (%zu SPIR-V words)", name, spv.size());
-        }
+        bool ok = false;
+    };
+    std::vector<TestJob> jobs = {
+        {"gbuffer.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"restir_di.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"pathtrace_spec.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"pathtrace.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"pathtrace_ref.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"volumetrics.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"vol_inject.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"vol_integrate.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"vol_pyro_rt.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"restir_gi.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"cache_resolve.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"temporal.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"atrous.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"auto_exposure.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"particles_sim.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"fire_fluid.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"pyro_cdf.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"water_wave.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"scene_fx_prep.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"dof_bokeh.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"bloom_down.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"bloom_up.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"tonemap.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"dlss_prep.comp", VK_SHADER_STAGE_COMPUTE_BIT},
+        {"gbuffer.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, false, " [base]"},
+        {"pathtrace_spec.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, false, " [base]"},
+        {"pathtrace_gi.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, false, " [base]"},
+        {"gbuffer.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, true, " [SER]"},
+        {"pathtrace_spec.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, true, " [SER]"},
+        {"pathtrace_gi.rgen", VK_SHADER_STAGE_RAYGEN_BIT_KHR, true, " [SER]"},
+    };
+
+    std::atomic<std::size_t> nextIdx{0};
+    const u32 nThreads = std::max(1u, std::min<u32>(static_cast<u32>(jobs.size()), std::thread::hardware_concurrency()));
+    std::vector<std::thread> workers;
+    workers.reserve(nThreads);
+    for (u32 ti = 0; ti < nThreads; ++ti) {
+        workers.emplace_back([&]() {
+            for (;;) {
+                std::size_t idx = nextIdx.fetch_add(1);
+                if (idx >= jobs.size()) break;
+                std::vector<u32> spv;
+                jobs[idx].ok = compiler.compileToSpirv(jobs[idx].name, jobs[idx].stage, spv, jobs[idx].err, jobs[idx].enableSer);
+                jobs[idx].wordCount = spv.size();
+            }
+        });
     }
-    const char* rtShaders[] = {
-        "gbuffer.rgen", "pathtrace_spec.rgen", "pathtrace_gi.rgen"
-    };
-    for (const char* name : rtShaders) {
-        std::vector<u32> spv;
-        std::string err;
-        if (!compiler.compileToSpirv(name, VK_SHADER_STAGE_RAYGEN_BIT_KHR, spv, err)) {
-            AETHER_ERROR("SelfTest", "RT Shader %s failed: %s", name, err.c_str());
+    for (auto& w : workers) w.join();
+
+    bool allOk = true;
+    for (const auto& jb : jobs) {
+        if (!jb.ok) {
+            AETHER_ERROR("SelfTest", "Shader %s%s failed: %s", jb.name, jb.tag, jb.err.c_str());
             allOk = false;
         } else {
-            AETHER_INFO("SelfTest", "Shader %-18s compiled (%zu SPIR-V words)", name, spv.size());
+            const std::string display = std::string(jb.name) + jb.tag;
+            AETHER_INFO("SelfTest", "Shader %-25s compiled (%zu SPIR-V words)", display.c_str(), jb.wordCount);
         }
     }
     return allOk;
@@ -66,12 +106,14 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bo
         const char* v = std::getenv(k);
         return v && v[0] == '1';
     };
+    if (envOff("AETHER_COMPUTE_RT")) {
+        m_useRtGbuf = false;
+        m_useRtSpec = false;
+        m_useRtGi   = false;
+    }
     if (envOff("AETHER_DISABLE_RT_GBUF")) m_useRtGbuf = false;
     if (envOff("AETHER_DISABLE_RT_SPEC")) m_useRtSpec = false;
     if (envOff("AETHER_DISABLE_RT_GI"))   m_useRtGi   = false;
-    if (enableDlss) {
-        m_dlss.init(m_ctx);
-    }
 
     if (!headless) {
         if (!m_swapchain.init(m_ctx, m_width, m_height)) return false;
@@ -129,19 +171,44 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bo
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
     m_particleEmitterSSBO = createBuffer(m_ctx, MAX_PARTICLE_EMITTERS * sizeof(ParticleEmitterGPU),
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+    m_fxSimStateSSBO = createBuffer(m_ctx, sizeof(FxSimStateGPU),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+    m_pyroEmissiveCdfSSBO = createBuffer(m_ctx, sizeof(PyroEmissiveCdfBufferGPU),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false);
+    if (m_fxSimStateSSBO.mapped) {
+        FxSimStateGPU initFx{};
+        std::memcpy(m_fxSimStateSSBO.mapped, &initFx, sizeof(FxSimStateGPU));
+        vmaFlushAllocation(m_ctx.allocator(), m_fxSimStateSSBO.allocation, 0, sizeof(FxSimStateGPU));
+    }
 
     {
         const VkImageUsageFlags fluidUsage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        m_fluidVelA   = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
-        m_fluidVelB   = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
-        m_fluidFieldA = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
-        m_fluidFieldB = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
-        m_fluidPressA = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
-        m_fluidPressB = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
+        const VkImageUsageFlags maskUsage  = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        m_fluidVelA      = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidVelB      = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidFieldA    = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidFieldB    = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_fluidPressA    = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
+        m_fluidPressB    = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
+        m_fluidSolidMask = createImage3D(m_ctx, FLUID_W, FLUID_H, FLUID_D, VK_FORMAT_R8_UINT, maskUsage);
+
+        m_arenaVelA      = createImage3D(m_ctx, ARENA_FLUID_W, ARENA_FLUID_H, ARENA_FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_arenaVelB      = createImage3D(m_ctx, ARENA_FLUID_W, ARENA_FLUID_H, ARENA_FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_arenaFieldA    = createImage3D(m_ctx, ARENA_FLUID_W, ARENA_FLUID_H, ARENA_FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_arenaFieldB    = createImage3D(m_ctx, ARENA_FLUID_W, ARENA_FLUID_H, ARENA_FLUID_D, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_arenaPressA    = createImage3D(m_ctx, ARENA_FLUID_W, ARENA_FLUID_H, ARENA_FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
+        m_arenaPressB    = createImage3D(m_ctx, ARENA_FLUID_W, ARENA_FLUID_H, ARENA_FLUID_D, VK_FORMAT_R16G16_SFLOAT, fluidUsage);
+        m_arenaSolidMask = createImage3D(m_ctx, ARENA_FLUID_W, ARENA_FLUID_H, ARENA_FLUID_D, VK_FORMAT_R8_UINT, maskUsage);
+
+        m_waterWaveA  = createImage2DArray(m_ctx, WATER_WAVE_RES, WATER_WAVE_RES, WATER_WAVE_LAYERS, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+        m_waterWaveB  = createImage2DArray(m_ctx, WATER_WAVE_RES, WATER_WAVE_RES, WATER_WAVE_LAYERS, VK_FORMAT_R16G16B16A16_SFLOAT, fluidUsage);
+
         m_fluidNeedsWarmup = true;
+        m_arenaNeedsClear = true;
+        m_waterWaveNeedsClear = true;
         m_ctx.immediateSubmit([&](VkCommandBuffer cmd) {
             const VkClearColorValue zeroColor = {{0.0f, 0.0f, 0.0f, 0.0f}};
-            const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            const VkImageSubresourceRange colorRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
             auto initFluid = [&](GpuImage* img, VkImageLayout finalLayout, VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess) {
                 transitionImageLayout(cmd, img->image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
@@ -154,12 +221,27 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bo
             };
             const VkPipelineStageFlags2 rwStage = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             const VkAccessFlags2 rwAccess = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-            initFluid(&m_fluidVelA,   VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
-            initFluid(&m_fluidVelB,   VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
-            initFluid(&m_fluidFieldB, VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
-            initFluid(&m_fluidPressA, VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
-            initFluid(&m_fluidPressB, VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
-            initFluid(&m_fluidFieldA, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            initFluid(&m_fluidVelB,      VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidFieldB,    VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidPressA,    VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidPressB,    VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_fluidSolidMask, VK_IMAGE_LAYOUT_GENERAL, rwStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            initFluid(&m_fluidVelA,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            initFluid(&m_fluidFieldA,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+            initFluid(&m_arenaVelB,      VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_arenaFieldB,    VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_arenaPressA,    VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_arenaPressB,    VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_arenaSolidMask, VK_IMAGE_LAYOUT_GENERAL, rwStage, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            initFluid(&m_arenaVelA,      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            initFluid(&m_arenaFieldA,    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+
+            initFluid(&m_waterWaveB,  VK_IMAGE_LAYOUT_GENERAL, rwStage, rwAccess);
+            initFluid(&m_waterWaveA,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, rwStage, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            if (m_pyroEmissiveCdfSSBO.buffer) {
+                vkCmdFillBuffer(cmd, m_pyroEmissiveCdfSSBO.buffer, 0, m_pyroEmissiveCdfSSBO.size, 0);
+            }
         });
     }
 
@@ -237,6 +319,71 @@ bool Renderer::init(GLFWwindow* window, u32 width, u32 height, bool headless, bo
         m_imguiInitialized = true;
     }
 
+    auto paintStartupSplash = [&](const char* statusText, f32 progress) {
+        if (headless || !window || !m_imguiInitialized) return;
+        glfwPollEvents();
+        int fbW = 0, fbH = 0;
+        glfwGetFramebufferSize(window, &fbW, &fbH);
+        if (fbW <= 0 || fbH <= 0) return;
+        if (static_cast<u32>(fbW) != m_width || static_cast<u32>(fbH) != m_height) {
+            resize(static_cast<u32>(fbW), static_cast<u32>(fbH));
+        }
+        ImGui_ImplVulkan_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+        ImGui::SetNextWindowSize(ImVec2(540.0f, 0.0f), ImGuiCond_Always);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
+        ImGui::Begin("##CybrvybeStartupSplash", nullptr,
+            ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+            ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+        ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "CYBRVYBE ENGINE // VULKAN 1.3 PATH TRACING");
+        ImGui::Separator();
+        ImGui::Spacing();
+        ImGui::Text("Starting CYBRVYBE Studio...");
+        ImGui::Spacing();
+        char barText[64];
+        std::snprintf(barText, sizeof(barText), "%d%%", static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 100.0f));
+        ImGui::ProgressBar(std::clamp(progress, 0.0f, 1.0f), ImVec2(-1.0f, 22.0f), barText);
+        ImGui::Spacing();
+        ImGui::TextWrapped("%s", statusText);
+        ImGui::End();
+        ImGui::PopStyleVar();
+        ImGui::Render();
+
+        renderLoadingFrame([](VkCommandBuffer cmd) {
+            ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+        });
+        glfwPollEvents();
+    };
+
+    if (enableDlss) {
+        if (!headless && window) {
+            paintStartupSplash("Initializing NVIDIA NGX DLSS 4.5 & Reflex Low-Latency SDK...", 0.14f);
+            vkDeviceWaitIdle(m_ctx.device());
+            glfwPollEvents();
+        }
+        m_dlss.init(m_ctx);
+        if (!headless && window) {
+            glfwPollEvents();
+        }
+    }
+
+    if (!headless && window) {
+        paintStartupSplash("Compiling Vulkan 1.3 Hardware RT RayGen Pipelines...", 0.34f);
+        vkDeviceWaitIdle(m_ctx.device());
+    }
+
+    if (!reloadShaders([&](u32 done, u32 total, const char* phase) {
+        if (headless || !window) return;
+        const f32 frac = (total > 0u) ? (static_cast<f32>(done) / static_cast<f32>(total)) : 0.0f;
+        paintStartupSplash(phase, 0.34f + 0.30f * std::clamp(frac, 0.0f, 1.0f));
+        vkDeviceWaitIdle(m_ctx.device());
+    })) {
+        return false;
+    }
+
     return true;
 }
 
@@ -249,6 +396,7 @@ void Renderer::resetCacheAndExposure(f32 initialEV100) {
         if (m_giReservoirPrev.buffer)   vkCmdFillBuffer(cmd, m_giReservoirPrev.buffer, 0, m_giReservoirPrev.size, 0);
         if (m_particleSSBO.buffer)      vkCmdFillBuffer(cmd, m_particleSSBO.buffer, 0, m_particleSSBO.size, 0);
         if (m_projParticleSSBO.buffer)  vkCmdFillBuffer(cmd, m_projParticleSSBO.buffer, 0, m_projParticleSSBO.size, 0);
+        if (m_pyroEmissiveCdfSSBO.buffer) vkCmdFillBuffer(cmd, m_pyroEmissiveCdfSSBO.buffer, 0, 16, 0);
     });
     if (m_exposureSSBO.mapped) {
         ExposureStateGPU es{};
@@ -263,8 +411,18 @@ void Renderer::resetCacheAndExposure(f32 initialEV100) {
     m_stillFrames = 0;
     m_dlssNeedsReset = true;
     m_hasLastLighting = false;
+    m_hasLastCamPose = false;
+    m_dynamicLightingHoldFrames = 0;
+    m_radCacheFastFrames = 0;
+    m_lastDynLightMoment = glm::vec3(0.0f);
     m_radCacheNeedsClear = false;
     m_radCacheAge = 0;
+    m_fluidNeedsWarmup = true;
+    m_arenaNeedsClear = true;
+    m_arenaFluidActive = false;
+    m_arenaResidualFrames = 0;
+    m_waterWaveNeedsClear = true;
+    m_hasWaterOrigin = false;
 }
 
 ExposureStateGPU Renderer::readExposureState() const {
@@ -299,16 +457,18 @@ bool Renderer::createDescriptorsAndPipelines() {
         {14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {15, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
         {16, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
-        {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr}
+        {17, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {18, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr},
+        {19, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, s0Stage, nullptr}
     };
-    VkDescriptorBindingFlags s0Flags[18] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    VkDescriptorBindingFlags s0Flags[20] = {0, 0, 0, 0, 0, 0, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     VkDescriptorSetLayoutBindingFlagsCreateInfo s0FlagsCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    s0FlagsCI.bindingCount = 18;
+    s0FlagsCI.bindingCount = 20;
     s0FlagsCI.pBindingFlags = s0Flags;
 
     VkDescriptorSetLayoutCreateInfo s0CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s0CI.pNext = &s0FlagsCI;
-    s0CI.bindingCount = 18;
+    s0CI.bindingCount = 20;
     s0CI.pBindings = s0Bindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s0CI, nullptr, &m_set0Layout));
 
@@ -356,7 +516,14 @@ bool Renderer::createDescriptorsAndPipelines() {
         {36, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
         {37, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
         {38, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
-        {39, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr}
+        {39, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {40, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {41, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {42, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {43, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr},
+        {44, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {45, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, s1Stage, nullptr},
+        {46, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, s1Stage, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo s1CI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     s1CI.bindingCount = static_cast<u32>(std::size(s1Bindings));
@@ -373,39 +540,51 @@ bool Renderer::createDescriptorsAndPipelines() {
     s2CI.pBindings = s2Bindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &s2CI, nullptr, &m_set2Layout));
 
-    // Set 2 (DLSS Prep): 7 writeonly storage images (color, motion, depth, diffAlbedo, specAlbedo, normalsRough, specHitDist)
-    VkDescriptorSetLayoutBinding dlssPrepBindings[7]{};
-    for (u32 i = 0; i < 7; ++i) {
+    // Set 2 (DLSS Prep): 8 writeonly storage images (color, motion, depth, diffAlbedo, specAlbedo, normalsRough, specHitDist, specMotion)
+    VkDescriptorSetLayoutBinding dlssPrepBindings[8]{};
+    for (u32 i = 0; i < 8; ++i) {
         dlssPrepBindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     }
     VkDescriptorSetLayoutCreateInfo dlssPrepCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dlssPrepCI.bindingCount = 7;
+    dlssPrepCI.bindingCount = 8;
     dlssPrepCI.pBindings = dlssPrepBindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &dlssPrepCI, nullptr, &m_dlssPrepSetLayout));
 
-    // Set 1 (Fluid Solver): 3D ping-pong samplers & storage images (uVelRead/Write, uFieldRead/Write, uPressRead/Write)
+    // Set 1 (Fluid Solver): 3D ping-pong samplers & storage images (uVelRead/Write, uFieldRead/Write, uPressRead/Write, uSolidMask)
     VkDescriptorSetLayoutBinding fluidBindings[] = {
         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-        {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+        {5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
     };
     VkDescriptorSetLayoutCreateInfo fluidCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     fluidCI.bindingCount = static_cast<u32>(std::size(fluidBindings));
     fluidCI.pBindings = fluidBindings;
     AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &fluidCI, nullptr, &m_fluidSetLayout));
 
+    VkDescriptorSetLayoutBinding waveBindings[] = {
+        {0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}
+    };
+    VkDescriptorSetLayoutCreateInfo waveCI{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    waveCI.bindingCount = static_cast<u32>(std::size(waveBindings));
+    waveCI.pBindings = waveBindings;
+    AETHER_CHECK_VK(vkCreateDescriptorSetLayout(m_ctx.device(), &waveCI, nullptr, &m_waterWaveSetLayout));
+
     VkDescriptorPoolSize poolSizes[] = {
-        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 16},
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 96},
+        {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 24},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 128},
         {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 8},
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_maxBindlessTextures * 2u + 256u},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 220}
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_maxBindlessTextures * 2u + 340u},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 280}
     };
     VkDescriptorPoolCreateInfo dpci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    dpci.maxSets = 56;
+    dpci.maxSets = 72;
     dpci.poolSizeCount = static_cast<u32>(std::size(poolSizes));
     dpci.pPoolSizes = poolSizes;
     AETHER_CHECK_VK(vkCreateDescriptorPool(m_ctx.device(), &dpci, nullptr, &m_descPool));
@@ -424,6 +603,11 @@ bool Renderer::createDescriptorsAndPipelines() {
     VkDescriptorSetLayout fluidLayouts[2] = {m_fluidSetLayout, m_fluidSetLayout};
     dsai.pSetLayouts = fluidLayouts;
     AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, m_fluidSet.data()));
+    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, m_arenaFluidSet.data()));
+
+    VkDescriptorSetLayout waveLayouts[2] = {m_waterWaveSetLayout, m_waterWaveSetLayout};
+    dsai.pSetLayouts = waveLayouts;
+    AETHER_CHECK_VK(vkAllocateDescriptorSets(m_ctx.device(), &dsai, m_waterWaveSet.data()));
 
     dsai.descriptorSetCount = 1;
 
@@ -476,7 +660,7 @@ bool Renderer::createDescriptorsAndPipelines() {
     AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plDlssPrep, nullptr, &m_dlssPrepPipeLayout));
 
     VkDescriptorSetLayout layoutsFluid[2] = {m_set0Layout, m_fluidSetLayout};
-    VkPushConstantRange pcFluid{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32) * 2 + sizeof(f32) * 2};
+    VkPushConstantRange pcFluid{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32) * 3 + sizeof(f32) * 2};
     VkPipelineLayoutCreateInfo plFluid{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     plFluid.setLayoutCount = 2;
     plFluid.pSetLayouts = layoutsFluid;
@@ -484,20 +668,43 @@ bool Renderer::createDescriptorsAndPipelines() {
     plFluid.pPushConstantRanges = &pcFluid;
     AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plFluid, nullptr, &m_fluidPipeLayout));
 
-    // Load persistent Vulkan driver pipeline cache from disk
+    VkDescriptorSetLayout layoutsWave[2] = {m_set0Layout, m_waterWaveSetLayout};
+    VkPushConstantRange pcWave{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(i32) * 2 + sizeof(f32) * 2};
+    VkPipelineLayoutCreateInfo plWave{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    plWave.setLayoutCount = 2;
+    plWave.pSetLayouts = layoutsWave;
+    plWave.pushConstantRangeCount = 1;
+    plWave.pPushConstantRanges = &pcWave;
+    AETHER_CHECK_VK(vkCreatePipelineLayout(m_ctx.device(), &plWave, nullptr, &m_waterWavePipeLayout));
+
+    // Load persistent Vulkan driver pipeline cache from disk (auto-compacts if historical cache bloats > 48 MB)
     {
+        static constexpr std::streamsize kMaxPipelineCacheBytes = 48ll * 1024ll * 1024ll;
         std::vector<u8> cacheBytes;
-        std::filesystem::path pipeCachePath = m_shaderCompiler.shaderDir() / ".cache" / "vulkan_pipelines.bin";
-        if (std::filesystem::exists(pipeCachePath)) {
-            std::ifstream ifs(pipeCachePath, std::ios::binary | std::ios::ate);
-            if (ifs) {
-                std::streamsize sz = ifs.tellg();
-                if (sz > 0) {
-                    ifs.seekg(0, std::ios::beg);
-                    cacheBytes.resize(static_cast<std::size_t>(sz));
-                    if (!ifs.read(reinterpret_cast<char*>(cacheBytes.data()), sz)) cacheBytes.clear();
-                }
+        auto tryReadCache = [&](const std::filesystem::path& p) -> bool {
+            std::error_code ec;
+            if (!std::filesystem::exists(p, ec)) return false;
+            std::ifstream ifs(p, std::ios::binary | std::ios::ate);
+            if (!ifs) return false;
+            std::streamsize sz = ifs.tellg();
+            if (sz > kMaxPipelineCacheBytes) {
+                ifs.close();
+                std::filesystem::remove(p, ec);
+                return false;
             }
+            if (sz > 0) {
+                ifs.seekg(0, std::ios::beg);
+                cacheBytes.resize(static_cast<std::size_t>(sz));
+                if (ifs.read(reinterpret_cast<char*>(cacheBytes.data()), sz)) return true;
+                cacheBytes.clear();
+            }
+            return false;
+        };
+        std::filesystem::path pipeCachePath = m_shaderCompiler.shaderDir() / ".cache" / "vulkan_pipelines.bin";
+        if (!tryReadCache(pipeCachePath)) {
+#ifdef AETHER_SHADER_DIR
+            tryReadCache(std::filesystem::path(AETHER_SHADER_DIR) / ".cache" / "vulkan_pipelines.bin");
+#endif
         }
         VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
         pcci.initialDataSize = cacheBytes.size();
@@ -505,171 +712,361 @@ bool Renderer::createDescriptorsAndPipelines() {
         AETHER_CHECK_VK(vkCreatePipelineCache(m_ctx.device(), &pcci, nullptr, &m_pipelineCache));
     }
 
-    return reloadShaders();
+    return true;
 }
 
-bool Renderer::reloadShaders() {
+void Renderer::persistPipelineCache() {
+    if (!m_pipelineCache) return;
+    std::size_t dataSize = 0;
+    if (vkGetPipelineCacheData(m_ctx.device(), m_pipelineCache, &dataSize, nullptr) == VK_SUCCESS && dataSize > 0) {
+        std::vector<u8> data(dataSize);
+        if (vkGetPipelineCacheData(m_ctx.device(), m_pipelineCache, &dataSize, data.data()) == VK_SUCCESS) {
+            std::error_code ec;
+            std::filesystem::path cacheDir = m_shaderCompiler.shaderDir() / ".cache";
+            std::filesystem::create_directories(cacheDir, ec);
+            std::filesystem::path outPath = cacheDir / "vulkan_pipelines.bin";
+            std::filesystem::path tmpPath = outPath;
+            tmpPath += ".tmp";
+            std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
+            if (ofs) {
+                ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(dataSize));
+                ofs.close();
+                std::filesystem::rename(tmpPath, outPath, ec);
+            }
+        }
+    }
+}
+
+bool Renderer::ensurePathtraceRefPipeline() {
+    if (m_pathtraceRefPipe != VK_NULL_HANDLE) return true;
+    auto t0 = std::chrono::steady_clock::now();
+    const char* file = "pathtrace_ref.comp";
+    const u64 h = m_shaderCompiler.computeShaderHash(file, VK_SHADER_STAGE_COMPUTE_BIT);
+    VkShaderModule mod = m_shaderCompiler.createComputeShaderModule(m_ctx.device(), file);
+    if (!mod) return false;
+    VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpci.stage.module = mod;
+    cpci.stage.pName = "main";
+    cpci.layout = m_mainPipeLayout;
+    VkResult res = vkCreateComputePipelines(m_ctx.device(), m_pipelineCache, 1, &cpci, nullptr, &m_pathtraceRefPipe);
+    vkDestroyShaderModule(m_ctx.device(), mod, nullptr);
+    if (res != VK_SUCCESS || m_pathtraceRefPipe == VK_NULL_HANDLE) return false;
+    m_loadedShaderHashes[std::string("C:") + file] = h;
+    persistPipelineCache();
+    f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    AETHER_INFO("Renderer", "Lazily built pathtrace_ref.comp pipeline in %.1f ms", ms);
+    return true;
+}
+
+bool Renderer::ensureNonRrPipelines(bool needRestirGI) {
+    struct LazySpec {
+        const char* file;
+        VkPipelineLayout layout;
+        VkPipeline* target;
+        u64 hash = 0;
+        VkPipeline newPipe = VK_NULL_HANDLE;
+        bool ok = false;
+    };
+    std::vector<LazySpec> jobs;
+    if (needRestirGI && m_restirGIPipe == VK_NULL_HANDLE) {
+        jobs.push_back({"restir_gi.comp", m_restirPipeLayout, &m_restirGIPipe});
+    }
+    if (m_temporalPipe == VK_NULL_HANDLE) {
+        jobs.push_back({"temporal.comp", m_mainPipeLayout, &m_temporalPipe});
+    }
+    if (m_atrousPipe == VK_NULL_HANDLE) {
+        jobs.push_back({"atrous.comp", m_atrousPipeLayout, &m_atrousPipe});
+    }
+    if (jobs.empty()) return true;
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<std::thread> workers;
+    workers.reserve(jobs.size());
+    for (auto& jb : jobs) {
+        workers.emplace_back([&]() {
+            jb.hash = m_shaderCompiler.computeShaderHash(jb.file, VK_SHADER_STAGE_COMPUTE_BIT);
+            VkShaderModule mod = m_shaderCompiler.createComputeShaderModule(m_ctx.device(), jb.file);
+            if (!mod) return;
+            VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+            cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpci.stage.module = mod;
+            cpci.stage.pName = "main";
+            cpci.layout = jb.layout;
+            VkResult res = vkCreateComputePipelines(m_ctx.device(), m_pipelineCache, 1, &cpci, nullptr, &jb.newPipe);
+            vkDestroyShaderModule(m_ctx.device(), mod, nullptr);
+            jb.ok = (res == VK_SUCCESS && jb.newPipe != VK_NULL_HANDLE);
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    bool allOk = true;
+    for (auto& jb : jobs) {
+        if (!jb.ok) {
+            allOk = false;
+        } else {
+            *jb.target = jb.newPipe;
+            m_loadedShaderHashes[std::string("C:") + jb.file] = jb.hash;
+        }
+    }
+    if (allOk) {
+        persistPipelineCache();
+        f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        AETHER_INFO("Renderer", "Lazily built %zu non-RR SVGF/ReSTIR-GI pipelines in %.1f ms", jobs.size(), ms);
+    }
+    return allOk;
+}
+
+bool Renderer::reloadShaders(const std::function<void(u32 done, u32 total, const char* phase)>& onProgress) {
     vkDeviceWaitIdle(m_ctx.device());
     auto t0 = std::chrono::steady_clock::now();
     u32 rebuiltCount = 0;
     u32 totalChecked = 0;
 
-    auto buildCompute = [&](const char* file, VkPipelineLayout layout, VkPipeline& target) -> bool {
+    // 1. Invalidate lazy pipelines if their source/header hash changed so next use rebuilds them
+    auto invalidateLazyIfDirty = [&](const char* file, VkPipeline& target) {
+        if (target == VK_NULL_HANDLE) return;
+        const std::string key = std::string("C:") + file;
+        const u64 h = m_shaderCompiler.computeShaderHash(file, VK_SHADER_STAGE_COMPUTE_BIT);
+        auto it = m_loadedShaderHashes.find(key);
+        if (it == m_loadedShaderHashes.end() || it->second != h) {
+            vkDestroyPipeline(m_ctx.device(), target, nullptr);
+            target = VK_NULL_HANDLE;
+            m_loadedShaderHashes.erase(key);
+        }
+    };
+    invalidateLazyIfDirty("pathtrace_ref.comp", m_pathtraceRefPipe);
+    invalidateLazyIfDirty("restir_gi.comp",     m_restirGIPipe);
+    invalidateLazyIfDirty("temporal.comp",      m_temporalPipe);
+    invalidateLazyIfDirty("atrous.comp",        m_atrousPipe);
+
+    // 2. Parallel Hardware RT RayGen + active Real-Time Compute pipeline compilation across CPU threads
+    struct RtBuildJob {
+        const char* file;
+        VkPipelineLayout layout;
+        RtRayGenPass* target;
+        std::string key;
+        u64 hash = 0;
+        VkPipeline newPipe = VK_NULL_HANDLE;
+        std::vector<u8> sbtBytes;
+        u32 sbtSz = 0;
+        u32 bAlign = 0;
+        bool built = false;
+    };
+    const char* serOff = std::getenv("AETHER_DISABLE_NV_SER");
+    const bool useNvSer = m_ctx.supportsInvocationReorder() && !(serOff && serOff[0] == '1');
+    std::vector<RtBuildJob> rtJobs;
+    if (m_ctx.supportsRayTracingPipeline()) {
+        auto enqueueRt = [&](const char* file, VkPipelineLayout layout, RtRayGenPass& target) {
+            ++totalChecked;
+            const std::string key = std::string("R:") + file;
+            const u64 h = m_shaderCompiler.computeShaderHash(file, VK_SHADER_STAGE_RAYGEN_BIT_KHR, useNvSer);
+            if (target.pipe != VK_NULL_HANDLE) {
+                auto it = m_loadedShaderHashes.find(key);
+                if (it != m_loadedShaderHashes.end() && it->second == h) return;
+            }
+            RtBuildJob jb{};
+            jb.file = file;
+            jb.layout = layout;
+            jb.target = &target;
+            jb.key = key;
+            jb.hash = h;
+            rtJobs.push_back(std::move(jb));
+        };
+        if (m_useRtGbuf) enqueueRt("gbuffer.rgen",        m_mainPipeLayout, m_gbufferRt);
+        if (m_useRtSpec) enqueueRt("pathtrace_spec.rgen", m_mainPipeLayout, m_pathtraceSpecRt);
+        if (m_useRtGi)   enqueueRt("pathtrace_gi.rgen",   m_mainPipeLayout, m_pathtraceGiRt);
+    }
+
+    if (!rtJobs.empty()) {
+        std::atomic<std::size_t> rtDone{0};
+        std::vector<std::thread> rtWorkers;
+        rtWorkers.reserve(rtJobs.size());
+        for (auto& jb : rtJobs) {
+            rtWorkers.emplace_back([&]() {
+                struct DoneGuard {
+                    std::atomic<std::size_t>& c;
+                    ~DoneGuard() { c.fetch_add(1, std::memory_order_release); }
+                } guard{rtDone};
+                VkShaderModule rgenMod = m_shaderCompiler.createShaderModule(
+                    m_ctx.device(), jb.file, VK_SHADER_STAGE_RAYGEN_BIT_KHR, useNvSer);
+                if (!rgenMod) return;
+
+                VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+                stage.stage  = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+                stage.module = rgenMod;
+                stage.pName  = "main";
+
+                VkRayTracingShaderGroupCreateInfoKHR group{VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
+                group.type               = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+                group.generalShader      = 0;
+                group.closestHitShader   = VK_SHADER_UNUSED_KHR;
+                group.anyHitShader       = VK_SHADER_UNUSED_KHR;
+                group.intersectionShader = VK_SHADER_UNUSED_KHR;
+
+                VkRayTracingPipelineCreateInfoKHR rtpci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
+                rtpci.flags = m_ctx.supportsOpacityMicromap() ? VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT : 0u;
+                rtpci.stageCount = 1;
+                rtpci.pStages = &stage;
+                rtpci.groupCount = 1;
+                rtpci.pGroups = &group;
+                rtpci.maxPipelineRayRecursionDepth = 0;
+                rtpci.layout = jb.layout;
+
+                VkResult rtRes = vkCreateRayTracingPipelinesKHR(
+                    m_ctx.device(), VK_NULL_HANDLE, m_pipelineCache, 1, &rtpci, nullptr, &jb.newPipe);
+                vkDestroyShaderModule(m_ctx.device(), rgenMod, nullptr);
+                if (rtRes != VK_SUCCESS || jb.newPipe == VK_NULL_HANDLE) {
+                    AETHER_WARN("Renderer", "vkCreateRayTracingPipelinesKHR(%s) failed (%d)", jb.file, static_cast<int>(rtRes));
+                    return;
+                }
+
+                auto alignUp = [](u32 v, u32 a) -> u32 { return (v + a - 1u) & ~(a - 1u); };
+                const u32 hSize = m_ctx.rtShaderGroupHandleSize();
+                jb.bAlign = m_ctx.rtShaderGroupBaseAlignment();
+                jb.sbtSz  = alignUp(hSize, jb.bAlign);
+                jb.sbtBytes.assign(jb.sbtSz, 0);
+                AETHER_CHECK_VK(vkGetRayTracingShaderGroupHandlesKHR(
+                    m_ctx.device(), jb.newPipe, 0, 1, hSize, jb.sbtBytes.data()));
+                jb.built = true;
+            });
+        }
+        // Never submit swapchain frames on main thread while nvoglv64 compiles RT pipelines on worker threads;
+        // pump Win32/GLFW events only so window stays 100% responsive with zero driver lock contention.
+        if (!m_headless && m_window) {
+            while (rtDone.load(std::memory_order_acquire) < rtJobs.size()) {
+                glfwPollEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+        }
+        for (auto& w : rtWorkers) w.join();
+
+        const u32 beforeRt = rebuiltCount;
+        for (auto& jb : rtJobs) {
+            if (!jb.built) continue;
+            if (jb.target->pipe) vkDestroyPipeline(m_ctx.device(), jb.target->pipe, nullptr);
+            jb.target->pipe = jb.newPipe;
+            destroyBuffer(m_ctx, jb.target->sbt);
+            jb.target->sbt = createBuffer(m_ctx, jb.sbtSz,
+                VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false, jb.bAlign);
+            uploadBufferStaged(m_ctx, jb.target->sbt, jb.sbtBytes.data(), jb.sbtSz);
+            jb.target->rgen = {jb.target->sbt.address, jb.sbtSz, jb.sbtSz};
+            m_loadedShaderHashes[jb.key] = jb.hash;
+            ++rebuiltCount;
+        }
+        if (rebuiltCount > beforeRt) {
+            AETHER_INFO("Renderer", "Built Hardware RT RayGen pipelines (GBuf=%d Spec=%d GI=%d, OMM=%s, SER=%s)",
+                m_gbufferRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+                m_pathtraceSpecRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+                m_pathtraceGiRt.pipe != VK_NULL_HANDLE ? 1 : 0,
+                m_ctx.supportsOpacityMicromap() ? "ON" : "OFF",
+                useNvSer ? "ON" : (m_ctx.supportsInvocationReorder() ? "READY" : "OFF"));
+        }
+    }
+
+    struct CompBuildJob {
+        const char* file;
+        VkPipelineLayout layout;
+        VkPipeline* target;
+        std::string key;
+        u64 hash = 0;
+        VkPipeline newPipe = VK_NULL_HANDLE;
+        bool ok = false;
+    };
+    std::vector<CompBuildJob> compJobs;
+    auto enqueueCompute = [&](const char* file, VkPipelineLayout layout, VkPipeline& target) {
         ++totalChecked;
         const std::string key = std::string("C:") + file;
         const u64 h = m_shaderCompiler.computeShaderHash(file, VK_SHADER_STAGE_COMPUTE_BIT);
         if (target != VK_NULL_HANDLE) {
             auto it = m_loadedShaderHashes.find(key);
-            if (it != m_loadedShaderHashes.end() && it->second == h) {
-                return true; // unchanged — skip recompile & pipeline recreation!
-            }
+            if (it != m_loadedShaderHashes.end() && it->second == h) return;
         }
-        VkShaderModule mod = m_shaderCompiler.createComputeShaderModule(m_ctx.device(), file);
-        if (!mod) return false;
-
-        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        cpci.stage.module = mod;
-        cpci.stage.pName = "main";
-        cpci.layout = layout;
-
-        VkPipeline newPipe = VK_NULL_HANDLE;
-        VkResult res = vkCreateComputePipelines(m_ctx.device(), m_pipelineCache, 1, &cpci, nullptr, &newPipe);
-        vkDestroyShaderModule(m_ctx.device(), mod, nullptr);
-        if (res != VK_SUCCESS) return false;
-
-        if (target) vkDestroyPipeline(m_ctx.device(), target, nullptr);
-        target = newPipe;
-        m_loadedShaderHashes[key] = h;
-        ++rebuiltCount;
-        return true;
+        compJobs.push_back({file, layout, &target, key, h, VK_NULL_HANDLE, false});
     };
 
+    if (!m_useRtGbuf || m_gbufferRt.pipe == VK_NULL_HANDLE)       enqueueCompute("gbuffer.comp", m_mainPipeLayout, m_gbufferPipe);
+    enqueueCompute("restir_di.comp", m_restirPipeLayout, m_restirDIPipe);
+    if (!m_useRtSpec || m_pathtraceSpecRt.pipe == VK_NULL_HANDLE) enqueueCompute("pathtrace_spec.comp", m_mainPipeLayout, m_pathtraceSpecPipe);
+    if (!m_useRtGi   || m_pathtraceGiRt.pipe == VK_NULL_HANDLE)   enqueueCompute("pathtrace.comp", m_mainPipeLayout, m_pathtracePipe);
+    enqueueCompute("vol_inject.comp", m_mainPipeLayout, m_volInjectPipe);
+    enqueueCompute("vol_integrate.comp", m_mainPipeLayout, m_volIntegratePipe);
+    enqueueCompute("cache_resolve.comp", m_mainPipeLayout, m_cacheResolvePipe);
+    enqueueCompute("auto_exposure.comp", m_mainPipeLayout, m_autoExposurePipe);
+    enqueueCompute("particles_sim.comp", m_mainPipeLayout, m_particlesSimPipe);
+    enqueueCompute("fire_fluid.comp", m_fluidPipeLayout, m_fireFluidPipe);
+    enqueueCompute("pyro_cdf.comp", m_restirPipeLayout, m_pyroCdfPipe);
+    enqueueCompute("water_wave.comp", m_waterWavePipeLayout, m_waterWavePipe);
+    enqueueCompute("vol_pyro_rt.comp", m_mainPipeLayout, m_volPyroRtPipe);
+    enqueueCompute("scene_fx_prep.comp", m_restirPipeLayout, m_sceneFxPrepPipe);
+    enqueueCompute("dof_bokeh.comp", m_restirPipeLayout, m_dofBokehPipe);
+    enqueueCompute("bloom_down.comp", m_bloomPipeLayout, m_bloomDownPipe);
+    enqueueCompute("bloom_up.comp", m_bloomPipeLayout, m_bloomUpPipe);
+    enqueueCompute("tonemap.comp", m_mainPipeLayout, m_tonemapPipe);
+    enqueueCompute("dlss_prep.comp", m_dlssPrepPipeLayout, m_dlssPrepPipe);
+
+    if (!compJobs.empty() && onProgress && !m_headless && m_window) {
+        onProgress(static_cast<u32>(rtJobs.size()),
+                   static_cast<u32>(rtJobs.size() + compJobs.size()),
+                   "Compiling Vulkan 1.3 Compute & Denoiser Pipelines...");
+    }
+
     bool ok = true;
-    // Build Hardware RT RayGen pipelines first when supported (skips duplicate Compute compiles for active RT passes!)
-    if (m_ctx.supportsRayTracingPipeline()) {
-        auto buildRayGen = [&](const char* file, VkPipelineLayout layout, RtRayGenPass& target) {
-            ++totalChecked;
-            const std::string key = std::string("R:") + file;
-            const u64 h = m_shaderCompiler.computeShaderHash(file, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
-            if (target.pipe != VK_NULL_HANDLE) {
-                auto it = m_loadedShaderHashes.find(key);
-                if (it != m_loadedShaderHashes.end() && it->second == h) {
-                    return; // unchanged
+    if (!compJobs.empty()) {
+        std::atomic<std::size_t> nextComp{0};
+        std::atomic<u32> workersDone{0};
+        const u32 nThreads = std::max(1u, std::min<u32>(static_cast<u32>(compJobs.size()), std::thread::hardware_concurrency()));
+        std::vector<std::thread> workers;
+        workers.reserve(nThreads);
+        for (u32 ti = 0; ti < nThreads; ++ti) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    std::size_t idx = nextComp.fetch_add(1);
+                    if (idx >= compJobs.size()) break;
+                    auto& jb = compJobs[idx];
+                    VkShaderModule mod = m_shaderCompiler.createComputeShaderModule(m_ctx.device(), jb.file);
+                    if (mod) {
+                        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+                        cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+                        cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+                        cpci.stage.module = mod;
+                        cpci.stage.pName = "main";
+                        cpci.layout = jb.layout;
+
+                        VkResult res = vkCreateComputePipelines(m_ctx.device(), m_pipelineCache, 1, &cpci, nullptr, &jb.newPipe);
+                        vkDestroyShaderModule(m_ctx.device(), mod, nullptr);
+                        jb.ok = (res == VK_SUCCESS && jb.newPipe != VK_NULL_HANDLE);
+                    }
                 }
+                workersDone.fetch_add(1, std::memory_order_release);
+            });
+        }
+        if (!m_headless && m_window) {
+            while (workersDone.load(std::memory_order_acquire) < nThreads) {
+                glfwPollEvents();
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
             }
-            VkShaderModule rgenMod = m_shaderCompiler.createShaderModule(m_ctx.device(), file, VK_SHADER_STAGE_RAYGEN_BIT_KHR);
-            if (!rgenMod) return;
+        }
+        for (auto& w : workers) w.join();
 
-            VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-            stage.stage  = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
-            stage.module = rgenMod;
-            stage.pName  = "main";
-
-            VkRayTracingShaderGroupCreateInfoKHR group{VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR};
-            group.type               = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
-            group.generalShader      = 0;
-            group.closestHitShader   = VK_SHADER_UNUSED_KHR;
-            group.anyHitShader       = VK_SHADER_UNUSED_KHR;
-            group.intersectionShader = VK_SHADER_UNUSED_KHR;
-
-            VkRayTracingPipelineCreateInfoKHR rtpci{VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR};
-            rtpci.flags = m_ctx.supportsOpacityMicromap() ? VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT : 0u;
-            rtpci.stageCount = 1;
-            rtpci.pStages = &stage;
-            rtpci.groupCount = 1;
-            rtpci.pGroups = &group;
-            rtpci.maxPipelineRayRecursionDepth = 0;
-            rtpci.layout = layout;
-
-            VkPipeline newPipe = VK_NULL_HANDLE;
-            VkResult rtRes = vkCreateRayTracingPipelinesKHR(
-                m_ctx.device(), VK_NULL_HANDLE, m_pipelineCache, 1, &rtpci, nullptr, &newPipe);
-            vkDestroyShaderModule(m_ctx.device(), rgenMod, nullptr);
-            if (rtRes != VK_SUCCESS || newPipe == VK_NULL_HANDLE) {
-                AETHER_WARN("Renderer", "vkCreateRayTracingPipelinesKHR(%s) failed (%d)", file, static_cast<int>(rtRes));
-                return;
+        for (auto& jb : compJobs) {
+            if (!jb.ok) {
+                ok = false;
+            } else {
+                if (*jb.target) vkDestroyPipeline(m_ctx.device(), *jb.target, nullptr);
+                *jb.target = jb.newPipe;
+                m_loadedShaderHashes[jb.key] = jb.hash;
+                ++rebuiltCount;
             }
-
-            if (target.pipe) vkDestroyPipeline(m_ctx.device(), target.pipe, nullptr);
-            target.pipe = newPipe;
-
-            auto alignUp = [](u32 v, u32 a) -> u32 { return (v + a - 1u) & ~(a - 1u); };
-            const u32 hSize  = m_ctx.rtShaderGroupHandleSize();
-            const u32 bAlign = m_ctx.rtShaderGroupBaseAlignment();
-            const u32 sbtSz  = alignUp(hSize, bAlign);
-
-            std::vector<u8> sbtBytes(sbtSz, 0);
-            AETHER_CHECK_VK(vkGetRayTracingShaderGroupHandlesKHR(
-                m_ctx.device(), target.pipe, 0, 1, hSize, sbtBytes.data()));
-
-            destroyBuffer(m_ctx, target.sbt);
-            target.sbt = createBuffer(m_ctx, sbtSz,
-                VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, false, bAlign);
-            uploadBufferStaged(m_ctx, target.sbt, sbtBytes.data(), sbtSz);
-            target.rgen = {target.sbt.address, sbtSz, sbtSz};
-            m_loadedShaderHashes[key] = h;
-            ++rebuiltCount;
-        };
-
-        const u32 beforeRt = rebuiltCount;
-        if (m_useRtGbuf) buildRayGen("gbuffer.rgen",        m_mainPipeLayout, m_gbufferRt);
-        if (m_useRtSpec) buildRayGen("pathtrace_spec.rgen", m_mainPipeLayout, m_pathtraceSpecRt);
-        if (m_useRtGi)   buildRayGen("pathtrace_gi.rgen",   m_mainPipeLayout, m_pathtraceGiRt);
-        if (rebuiltCount > beforeRt) {
-            AETHER_INFO("Renderer", "Built Hardware RT RayGen pipelines (GBuf=%d Spec=%d GI=%d, OMM=%s)",
-                m_gbufferRt.pipe != VK_NULL_HANDLE ? 1 : 0,
-                m_pathtraceSpecRt.pipe != VK_NULL_HANDLE ? 1 : 0,
-                m_pathtraceGiRt.pipe != VK_NULL_HANDLE ? 1 : 0,
-                m_ctx.supportsOpacityMicromap() ? "ON" : "OFF");
         }
     }
 
-    if (!m_useRtGbuf || m_gbufferRt.pipe == VK_NULL_HANDLE)       ok &= buildCompute("gbuffer.comp", m_mainPipeLayout, m_gbufferPipe);
-    ok &= buildCompute("restir_di.comp", m_restirPipeLayout, m_restirDIPipe);
-    if (!m_useRtSpec || m_pathtraceSpecRt.pipe == VK_NULL_HANDLE) ok &= buildCompute("pathtrace_spec.comp", m_mainPipeLayout, m_pathtraceSpecPipe);
-    if (!m_useRtGi   || m_pathtraceGiRt.pipe == VK_NULL_HANDLE)   ok &= buildCompute("pathtrace.comp", m_mainPipeLayout, m_pathtracePipe);
-    ok &= buildCompute("pathtrace_ref.comp", m_mainPipeLayout, m_pathtraceRefPipe);
-    ok &= buildCompute("volumetrics.comp", m_mainPipeLayout, m_volumetricsPipe);
-    ok &= buildCompute("vol_inject.comp", m_mainPipeLayout, m_volInjectPipe);
-    ok &= buildCompute("vol_integrate.comp", m_mainPipeLayout, m_volIntegratePipe);
-    ok &= buildCompute("restir_gi.comp", m_restirPipeLayout, m_restirGIPipe);
-    ok &= buildCompute("cache_resolve.comp", m_mainPipeLayout, m_cacheResolvePipe);
-    ok &= buildCompute("temporal.comp", m_mainPipeLayout, m_temporalPipe);
-    ok &= buildCompute("atrous.comp", m_atrousPipeLayout, m_atrousPipe);
-    ok &= buildCompute("auto_exposure.comp", m_mainPipeLayout, m_autoExposurePipe);
-    ok &= buildCompute("particles_sim.comp", m_mainPipeLayout, m_particlesSimPipe);
-    ok &= buildCompute("fire_fluid.comp", m_fluidPipeLayout, m_fireFluidPipe);
-    ok &= buildCompute("scene_fx_prep.comp", m_mainPipeLayout, m_sceneFxPrepPipe);
-    ok &= buildCompute("dof_bokeh.comp", m_restirPipeLayout, m_dofBokehPipe);
-    ok &= buildCompute("bloom_down.comp", m_bloomPipeLayout, m_bloomDownPipe);
-    ok &= buildCompute("bloom_up.comp", m_bloomPipeLayout, m_bloomUpPipe);
-    ok &= buildCompute("tonemap.comp", m_mainPipeLayout, m_tonemapPipe);
-    ok &= buildCompute("dlss_prep.comp", m_dlssPrepPipeLayout, m_dlssPrepPipe);
-
     if (ok) {
-        // Persist updated driver pipeline cache back to disk only when at least one pipeline changed
-        if (m_pipelineCache && rebuiltCount > 0) {
-            std::size_t dataSize = 0;
-            if (vkGetPipelineCacheData(m_ctx.device(), m_pipelineCache, &dataSize, nullptr) == VK_SUCCESS && dataSize > 0) {
-                std::vector<u8> data(dataSize);
-                if (vkGetPipelineCacheData(m_ctx.device(), m_pipelineCache, &dataSize, data.data()) == VK_SUCCESS) {
-                    std::error_code ec;
-                    std::filesystem::path cacheDir = m_shaderCompiler.shaderDir() / ".cache";
-                    std::filesystem::create_directories(cacheDir, ec);
-                    std::filesystem::path outPath = cacheDir / "vulkan_pipelines.bin";
-                    std::filesystem::path tmpPath = outPath;
-                    tmpPath += ".tmp";
-                    std::ofstream ofs(tmpPath, std::ios::binary | std::ios::trunc);
-                    if (ofs) {
-                        ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(dataSize));
-                        ofs.close();
-                        std::filesystem::rename(tmpPath, outPath, ec);
-                    }
-                }
-            }
+        if (rebuiltCount > 0) {
+            persistPipelineCache();
         }
         f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t0).count();
         AETHER_INFO("Renderer", "Reloaded %u/%u pipelines in %.1f ms from %s",
@@ -700,6 +1097,9 @@ void Renderer::destroyPipelines() {
     killPipe(m_autoExposurePipe);
     killPipe(m_particlesSimPipe);
     killPipe(m_fireFluidPipe);
+    killPipe(m_pyroCdfPipe);
+    killPipe(m_waterWavePipe);
+    killPipe(m_volPyroRtPipe);
     killPipe(m_sceneFxPrepPipe);
     killPipe(m_dofBokehPipe);
     killPipe(m_bloomDownPipe);
@@ -756,10 +1156,13 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
     m_dlssSpecAlbedo   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssNormalsRough = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssSpecHitDist  = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16_SFLOAT, rwStorage);
+    m_dlssSpecMotion   = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16_SFLOAT, rwStorage);
     m_dlssOutput       = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dlssgInterp      = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_fxHDR            = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
     m_dofHDR           = createImage2D(m_ctx, outW, outH, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_pyroVolRadTrans    = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
+    m_pyroVolMotionDepth = createImage2D(m_ctx, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
 
     // 3D Temporal Froxel Volumetric Fog volumes (160x90x64, rgba16f, ~22 MB total VRAM)
     m_volFroxelCurr    = createImage3D(m_ctx, VOL_FROXEL_W, VOL_FROXEL_H, VOL_FROXEL_D, VK_FORMAT_R16G16B16A16_SFLOAT, rwStorage);
@@ -830,6 +1233,25 @@ void Renderer::createResolutionImages(u32 outW, u32 outH, f32 renderScale) {
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             m_volFroxelAccum.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+            transitionImageLayout(cmd, m_pyroVolRadTrans.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(cmd, m_pyroVolRadTrans.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &identityVol, 1, &colorRange);
+            transitionImageLayout(cmd, m_pyroVolRadTrans.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+            m_pyroVolRadTrans.currentLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+            const VkClearColorValue identityMD = {{0.0f, 0.0f, 1000000.0f, 0.0f}};
+            transitionImageLayout(cmd, m_pyroVolMotionDepth.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, VK_ACCESS_2_NONE,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            vkCmdClearColorImage(cmd, m_pyroVolMotionDepth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &identityMD, 1, &colorRange);
+            transitionImageLayout(cmd, m_pyroVolMotionDepth.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            m_pyroVolMotionDepth.currentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         }
     });
 
@@ -883,10 +1305,13 @@ void Renderer::destroyResolutionImages() {
     destroyImage(m_ctx, m_dlssSpecAlbedo);
     destroyImage(m_ctx, m_dlssNormalsRough);
     destroyImage(m_ctx, m_dlssSpecHitDist);
+    destroyImage(m_ctx, m_dlssSpecMotion);
     destroyImage(m_ctx, m_dlssOutput);
     destroyImage(m_ctx, m_dlssgInterp);
     destroyImage(m_ctx, m_fxHDR);
     destroyImage(m_ctx, m_dofHDR);
+    destroyImage(m_ctx, m_pyroVolRadTrans);
+    destroyImage(m_ctx, m_pyroVolMotionDepth);
     destroyImage(m_ctx, m_volFroxelCurr);
     destroyImage(m_ctx, m_volFroxelPrev);
     destroyImage(m_ctx, m_volFroxelAccum);
@@ -918,10 +1343,11 @@ void Renderer::updateStaticDescriptorBindings() {
             {25, m_taaCurr.view},     {26, histReadV},
             {27, specReadV},          {28, momReadV},
             {29, ndWriteV},           {31, volWriteV},           {33, m_volFroxelAccum.view},
-            {35, m_fxHDR.view},       {37, m_dofHDR.view}
+            {35, m_fxHDR.view},       {37, m_dofHDR.view},
+            {44, m_pyroVolRadTrans.view}, {45, m_pyroVolMotionDepth.view}
         };
-        VkDescriptorImageInfo imgInfos[64]{};
-        VkWriteDescriptorSet writes[64]{};
+        VkDescriptorImageInfo imgInfos[80]{};
+        VkWriteDescriptorSet writes[80]{};
         u32 wc = 0;
         for (const auto& sb : storageBinds) {
             imgInfos[wc] = {VK_NULL_HANDLE, sb.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -934,8 +1360,8 @@ void Renderer::updateStaticDescriptorBindings() {
             ++wc;
         }
 
-        auto addSampler = [&](u32 binding, VkImageView view) {
-            imgInfos[wc] = {m_clampSampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        auto addSampler = [&](u32 binding, VkImageView view, VkSampler samp = VK_NULL_HANDLE) {
+            imgInfos[wc] = {samp ? samp : m_clampSampler, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             writes[wc].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[wc].dstSet = m_set1[p];
             writes[wc].dstBinding = binding;
@@ -955,48 +1381,78 @@ void Renderer::updateStaticDescriptorBindings() {
         addSampler(36, m_fxHDR.view);
         addSampler(38, m_dofHDR.view);
         addSampler(39, m_fluidFieldA.view);
+        addSampler(40, m_fluidVelA.view);
+        addSampler(41, m_arenaFieldA.view);
+        addSampler(42, m_arenaVelA.view);
+        addSampler(43, m_waterWaveA.view, m_clampSampler);
+        addSampler(46, m_pyroVolMotionDepth.view);
 
         vkUpdateDescriptorSets(m_ctx.device(), wc, writes, 0, nullptr);
     }
 
-    // Bind 3D Fire & Smoke Fluid Solver ping-pong sets (set 1 of fire_fluid.comp: all images permanently GENERAL during sim)
-    for (u32 f = 0; f < 2; ++f) {
-        VkImageView velR   = (f == 0) ? m_fluidVelA.view   : m_fluidVelB.view;
-        VkImageView velW   = (f == 0) ? m_fluidVelB.view   : m_fluidVelA.view;
-        VkImageView fldR   = (f == 0) ? m_fluidFieldA.view : m_fluidFieldB.view;
-        VkImageView fldW   = (f == 0) ? m_fluidFieldB.view : m_fluidFieldA.view;
-        VkImageView pressR = (f == 0) ? m_fluidPressA.view : m_fluidPressB.view;
-        VkImageView pressW = (f == 0) ? m_fluidPressB.view : m_fluidPressA.view;
+    // Bind 3D Fire & Smoke Fluid Solver ping-pong sets (Grid 0 4-Chamber Hearth + Grid 1 Action Arena + 3D Solid Voxel Mask)
+    auto bindFluidPair = [&](std::array<VkDescriptorSet, 2>& dstSets,
+                             GpuImage& vA, GpuImage& vB, GpuImage& fA, GpuImage& fB, GpuImage& pA, GpuImage& pB, GpuImage& solidMask) {
+        for (u32 f = 0; f < 2; ++f) {
+            VkImageView velR   = (f == 0) ? vA.view : vB.view;
+            VkImageView velW   = (f == 0) ? vB.view : vA.view;
+            VkImageView fldR   = (f == 0) ? fA.view : fB.view;
+            VkImageView fldW   = (f == 0) ? fB.view : fA.view;
+            VkImageView pressR = (f == 0) ? pA.view : pB.view;
+            VkImageView pressW = (f == 0) ? pB.view : pA.view;
 
-        VkDescriptorImageInfo fInfos[6] = {
-            {m_clampSampler, velR,   VK_IMAGE_LAYOUT_GENERAL},
-            {VK_NULL_HANDLE, velW,   VK_IMAGE_LAYOUT_GENERAL},
-            {m_clampSampler, fldR,   VK_IMAGE_LAYOUT_GENERAL},
-            {VK_NULL_HANDLE, fldW,   VK_IMAGE_LAYOUT_GENERAL},
-            {m_clampSampler, pressR, VK_IMAGE_LAYOUT_GENERAL},
-            {VK_NULL_HANDLE, pressW, VK_IMAGE_LAYOUT_GENERAL}
-        };
-        VkWriteDescriptorSet fWrites[6]{};
-        for (u32 b = 0; b < 6; ++b) {
-            fWrites[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            fWrites[b].dstSet = m_fluidSet[f];
-            fWrites[b].dstBinding = b;
-            fWrites[b].descriptorCount = 1;
-            fWrites[b].descriptorType = (b % 2u == 0u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            fWrites[b].pImageInfo = &fInfos[b];
+            VkDescriptorImageInfo fInfos[7] = {
+                {m_clampSampler, velR,           VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, velW,           VK_IMAGE_LAYOUT_GENERAL},
+                {m_clampSampler, fldR,           VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, fldW,           VK_IMAGE_LAYOUT_GENERAL},
+                {m_clampSampler, pressR,         VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, pressW,         VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, solidMask.view, VK_IMAGE_LAYOUT_GENERAL}
+            };
+            VkWriteDescriptorSet fWrites[7]{};
+            for (u32 b = 0; b < 7; ++b) {
+                fWrites[b].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                fWrites[b].dstSet = dstSets[f];
+                fWrites[b].dstBinding = b;
+                fWrites[b].descriptorCount = 1;
+                fWrites[b].descriptorType = (b < 6u && (b % 2u == 0u)) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                fWrites[b].pImageInfo = &fInfos[b];
+            }
+            vkUpdateDescriptorSets(m_ctx.device(), 7, fWrites, 0, nullptr);
         }
-        vkUpdateDescriptorSets(m_ctx.device(), 6, fWrites, 0, nullptr);
+    };
+    bindFluidPair(m_fluidSet, m_fluidVelA, m_fluidVelB, m_fluidFieldA, m_fluidFieldB, m_fluidPressA, m_fluidPressB, m_fluidSolidMask);
+    bindFluidPair(m_arenaFluidSet, m_arenaVelA, m_arenaVelB, m_arenaFieldA, m_arenaFieldB, m_arenaPressA, m_arenaPressB, m_arenaSolidMask);
+
+    // Bind 2D World-Anchored Shallow-Water + Wave PDE ping-pong sets + 3D Fire Fluid temperature samplers for puddle evaporation!
+    for (u32 w = 0; w < 2; ++w) {
+        VkImageView waveR = (w == 0) ? m_waterWaveA.view : m_waterWaveB.view;
+        VkImageView waveW = (w == 0) ? m_waterWaveB.view : m_waterWaveA.view;
+        VkDescriptorImageInfo wInfos[4] = {
+            {VK_NULL_HANDLE, waveR,               VK_IMAGE_LAYOUT_GENERAL},
+            {VK_NULL_HANDLE, waveW,               VK_IMAGE_LAYOUT_GENERAL},
+            {m_clampSampler, m_fluidFieldA.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {m_clampSampler, m_arenaFieldA.view,  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+        };
+        VkWriteDescriptorSet wWrites[4]{};
+        wWrites[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_waterWaveSet[w], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &wInfos[0]};
+        wWrites[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_waterWaveSet[w], 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &wInfos[1]};
+        wWrites[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_waterWaveSet[w], 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wInfos[2]};
+        wWrites[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, m_waterWaveSet[w], 3, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &wInfos[3]};
+        vkUpdateDescriptorSets(m_ctx.device(), 4, wWrites, 0, nullptr);
     }
 
-    // Bind DLSS Prep output images (set 2, bindings 0..6)
+    // Bind DLSS Prep output images (set 2, bindings 0..7)
     {
-        VkImageView prepViews[7] = {
+        VkImageView prepViews[8] = {
             m_dlssColor.view, m_dlssMotion.view, m_dlssDepth.view,
-            m_dlssDiffAlbedo.view, m_dlssSpecAlbedo.view, m_dlssNormalsRough.view, m_dlssSpecHitDist.view
+            m_dlssDiffAlbedo.view, m_dlssSpecAlbedo.view, m_dlssNormalsRough.view, m_dlssSpecHitDist.view,
+            m_dlssSpecMotion.view
         };
-        VkDescriptorImageInfo pInfos[7]{};
-        VkWriteDescriptorSet pWrites[7]{};
-        for (u32 i = 0; i < 7; ++i) {
+        VkDescriptorImageInfo pInfos[8]{};
+        VkWriteDescriptorSet pWrites[8]{};
+        for (u32 i = 0; i < 8; ++i) {
             pInfos[i] = {VK_NULL_HANDLE, prepViews[i], VK_IMAGE_LAYOUT_GENERAL};
             pWrites[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             pWrites[i].dstSet = m_dlssPrepSet;
@@ -1005,7 +1461,7 @@ void Renderer::updateStaticDescriptorBindings() {
             pWrites[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             pWrites[i].pImageInfo = &pInfos[i];
         }
-        vkUpdateDescriptorSets(m_ctx.device(), 7, pWrites, 0, nullptr);
+        vkUpdateDescriptorSets(m_ctx.device(), 8, pWrites, 0, nullptr);
     }
 
     for (u32 i = 0; i < BLOOM_MIPS; ++i) {
@@ -1051,7 +1507,10 @@ void Renderer::resize(u32 width, u32 height) {
     if (width < 16 || height < 16) return;
     vkDeviceWaitIdle(m_ctx.device());
     if (!m_headless) {
-        m_swapchain.recreate(m_ctx, width, height);
+        if (!m_swapchain.recreate(m_ctx, width, height)) {
+            return; // Window minimized; retain previous valid swapchain/images cleanly
+        }
+        if (m_swapchain.extent().width < 16 || m_swapchain.extent().height < 16) return;
         recreateSwapchainSemaphores();
         m_width = m_swapchain.extent().width;
         m_height = m_swapchain.extent().height;
@@ -1094,6 +1553,13 @@ void Renderer::syncSceneResources(Scene& scene) {
         uploadTexturesBatched(m_ctx, mutTexs, uploadStart, m_sceneTextures);
 
         // Release CPU texture pixel buffers immediately after batched GPU upload (reclaims ~769 MB RAM on large scenes)
+        // Retain tiny 16x16 linear RGB emissive thumbnails (<3 KB) before freeing multi-MB CPU pixel buffers!
+        for (const auto& mat : scene.materials()) {
+            const i32 et = mat.gpu.emissiveTex;
+            if (et >= 1 && static_cast<std::size_t>(et) < mutTexs.size()) {
+                mutTexs[static_cast<std::size_t>(et)].ensureLinearThumb();
+            }
+        }
         u64 freedCpuBytes = 0;
         for (std::size_t i = std::max<std::size_t>(1u, uploadStart); i < mutTexs.size(); ++i) {
             freedCpuBytes += mutTexs[i].pixels.size();
@@ -1201,19 +1667,27 @@ void Renderer::syncSceneResources(Scene& scene) {
                 const float avgSkyL = (skyPxCount > 0) ? static_cast<float>(skyLumSum / static_cast<double>(skyPxCount)) : 0.7f;
                 const float spikeClampL = std::max(24.0f * avgSkyL, 18.0f);
 
-                std::vector<float> envLum;
-                if (preserveRadiance) {
+                std::vector<float> envLum(static_cast<std::size_t>(cw) * ch, 0.0f);
+                {
                     float peakChannel = 1.0f;
-                    envLum.resize(static_cast<std::size_t>(cw) * ch);
                     for (u32 i = 0; i < cw * ch; ++i) {
-                        const float r = std::max(0.0f, cur[i * 4u + 0]);
-                        const float g = std::max(0.0f, cur[i * 4u + 1]);
-                        const float b = std::max(0.0f, cur[i * 4u + 2]);
+                        float r = std::max(0.0f, cur[i * 4u + 0]);
+                        float g = std::max(0.0f, cur[i * 4u + 1]);
+                        float b = std::max(0.0f, cur[i * 4u + 2]);
+                        float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                        if (!preserveRadiance && l > spikeClampL) {
+                            const float sc = spikeClampL / l;
+                            r *= sc;
+                            g *= sc;
+                            b *= sc;
+                        }
                         peakChannel = std::max(peakChannel, std::max(r, std::max(g, b)));
                         envLum[i] = std::max(0.2126f * r + 0.7152f * g + 0.0722f * b,
                                              std::max(r, std::max(g, b)) * 0.25f);
                     }
-                    m_envStorageScale = std::max(1.0f, peakChannel / 30000.0f);
+                    if (preserveRadiance) {
+                        m_envStorageScale = std::max(1.0f, peakChannel / 30000.0f);
+                    }
                 }
                 std::vector<u16> halfData(static_cast<std::size_t>(cw) * ch * 4u);
                 for (u32 y = 0; y < ch; ++y) {
@@ -1233,21 +1707,18 @@ void Renderer::syncSceneResources(Scene& scene) {
                         halfData[i * 4u + 0] = floatToHalfBits(r / m_envStorageScale);
                         halfData[i * 4u + 1] = floatToHalfBits(g / m_envStorageScale);
                         halfData[i * 4u + 2] = floatToHalfBits(b / m_envStorageScale);
-                        // Alpha stores spherical-area-weighted importance for the mip hierarchy.
+                        // Alpha stores spherical-area-weighted importance for the hierarchical mip quadtree on ALL HDRIs.
                         // Dilate by 3x3 max so piecewise-constant texel PDFs strictly upper-bound
-                        // bilinearly filtered HDR lookups at sharp solar-disk boundaries (zero bias).
-                        float importance = 1.0f;
-                        if (preserveRadiance) {
-                            float maxL = envLum[i];
-                            for (int dy = -1; dy <= 1; ++dy) {
-                                const u32 ny = static_cast<u32>(std::clamp(static_cast<int>(y) + dy, 0, static_cast<int>(ch) - 1));
-                                for (int dx = -1; dx <= 1; ++dx) {
-                                    const u32 nx = static_cast<u32>((static_cast<int>(x) + dx + static_cast<int>(cw)) % static_cast<int>(cw));
-                                    maxL = std::max(maxL, envLum[static_cast<std::size_t>(ny) * cw + nx]);
-                                }
+                        // bilinearly filtered HDR lookups at sharp solar-disk & softbox boundaries (zero bias).
+                        float maxL = envLum[i];
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const u32 ny = static_cast<u32>(std::clamp(static_cast<int>(y) + dy, 0, static_cast<int>(ch) - 1));
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const u32 nx = static_cast<u32>((static_cast<int>(x) + dx + static_cast<int>(cw)) % static_cast<int>(cw));
+                                maxL = std::max(maxL, envLum[static_cast<std::size_t>(ny) * cw + nx]);
                             }
-                            importance = maxL * rowSin / m_envStorageScale;
                         }
+                        const float importance = std::max(1e-6f, maxL * rowSin / m_envStorageScale);
                         halfData[i * 4u + 3] = floatToHalfBits(importance);
                     }
                 }
@@ -1287,8 +1758,9 @@ void Renderer::syncSceneResources(Scene& scene) {
                 }
                 const double cLen = glm::length(centroid);
                 m_envPeakDirLocal = (cLen > 1e-8) ? glm::vec3(centroid / cLen) : peakRaw;
-                AETHER_INFO("Renderer", "Loaded HDRI dome (%ux%u, %u mips): avgSkyL=%.3f, peakL=%.1f @ dir=(%.3f,%.3f,%.3f), clamp=%.1f",
-                            cw, ch, m_envMipLevels, avgSkyL, peakLum, m_envPeakDirLocal.x, m_envPeakDirLocal.y, m_envPeakDirLocal.z, preserveRadiance ? 0.0f : spikeClampL);
+                m_envHasSolarPeak = (peakLum > std::max(35.0f * avgSkyL, 25.0f));
+                AETHER_INFO("Renderer", "Loaded HDRI dome (%ux%u, %u mips): avgSkyL=%.3f, peakL=%.1f @ dir=(%.3f,%.3f,%.3f), solarPeak=%d, clamp=%.1f",
+                            cw, ch, m_envMipLevels, avgSkyL, peakLum, m_envPeakDirLocal.x, m_envPeakDirLocal.y, m_envPeakDirLocal.z, m_envHasSolarPeak ? 1 : 0, preserveRadiance ? 0.0f : spikeClampL);
                 if (preserveRadiance) AETHER_INFO("Renderer", "Authored HDR preserved at source resolution; half storage reciprocal gain=%.6g", m_envStorageScale);
             } else {
                 if (rawF) stbi_image_free(rawF);
@@ -1304,6 +1776,9 @@ void Renderer::resetAccumulation() {
     m_stillFrames = 0;
     m_dlssNeedsReset = true;
     m_fluidNeedsWarmup = true;
+    m_arenaNeedsClear = true;
+    m_arenaResidualFrames = 0;
+    m_waterWaveNeedsClear = true;
 }
 
 
@@ -1324,7 +1799,7 @@ void Renderer::updateSet0Bindings() {
         const GpuBuffer& giCurr = (p == 0) ? m_giReservoirCurr : m_giReservoirPrev;
         const GpuBuffer& giPrev = (p == 0) ? m_giReservoirPrev : m_giReservoirCurr;
 
-        VkDescriptorBufferInfo bufInfos[15] = {
+        VkDescriptorBufferInfo bufInfos[17] = {
             {m_cameraUBO.buffer, 0, sizeof(CameraUBO)},
             {m_settingsUBO.buffer, 0, sizeof(RenderSettingsUBO)},
             {m_materialSSBO.buffer, 0, m_materialSSBO.size},
@@ -1339,10 +1814,12 @@ void Renderer::updateSet0Bindings() {
             {m_dynamicLightSSBO.buffer, 0, m_dynamicLightSSBO.size},
             {m_particleSSBO.buffer, 0, m_particleSSBO.size},
             {m_projParticleSSBO.buffer, 0, m_projParticleSSBO.size},
-            {m_particleEmitterSSBO.buffer, 0, m_particleEmitterSSBO.size}
+            {m_particleEmitterSSBO.buffer, 0, m_particleEmitterSSBO.size},
+            {m_fxSimStateSSBO.buffer, 0, m_fxSimStateSSBO.size},
+            {m_pyroEmissiveCdfSSBO.buffer, 0, m_pyroEmissiveCdfSSBO.size}
         };
         VkDescriptorSet s0 = m_set0[p];
-        VkWriteDescriptorSet s0Writes[18]{};
+        VkWriteDescriptorSet s0Writes[20]{};
         u32 wc = 0;
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 0,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[0]};
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 1,  0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bufInfos[1]};
@@ -1364,6 +1841,8 @@ void Renderer::updateSet0Bindings() {
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 15, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[12]};
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 16, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[13]};
         s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 17, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[14]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 18, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[15]};
+        s0Writes[wc++] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s0, 19, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufInfos[16]};
 
         vkUpdateDescriptorSets(m_ctx.device(), wc, s0Writes, 0, nullptr);
     }
@@ -1372,6 +1851,18 @@ void Renderer::updateSet0Bindings() {
 
 void Renderer::shutdown() {
     if (m_ctx.device() == VK_NULL_HANDLE) return;
+
+    if (!m_headless && m_swapchain.handle() != VK_NULL_HANDLE && supportsReflex()) {
+        VkLatencySleepModeInfoNV modeInfo{VK_STRUCTURE_TYPE_LATENCY_SLEEP_MODE_INFO_NV};
+        modeInfo.lowLatencyMode = VK_FALSE;
+        modeInfo.lowLatencyBoost = VK_FALSE;
+        modeInfo.minimumIntervalUs = 0u;
+        vkSetLatencySleepModeNV(m_ctx.device(), m_swapchain.handle(), &modeInfo);
+    }
+    if (m_inFlightFence) {
+        vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, 2000000000ull);
+    }
+    vkQueueWaitIdle(m_ctx.graphicsQueue());
     vkDeviceWaitIdle(m_ctx.device());
 
     if (m_imguiInitialized) {
@@ -1380,17 +1871,16 @@ void Renderer::shutdown() {
         ImGui::DestroyContext();
         m_imguiInitialized = false;
     }
-    if (m_imguiPool) vkDestroyDescriptorPool(m_ctx.device(), m_imguiPool, nullptr);
+    if (m_imguiPool) { vkDestroyDescriptorPool(m_ctx.device(), m_imguiPool, nullptr); m_imguiPool = VK_NULL_HANDLE; }
 
-    if (m_inFlightFence) vkDestroyFence(m_ctx.device(), m_inFlightFence, nullptr);
-    if (m_imgAvailSem) vkDestroySemaphore(m_ctx.device(), m_imgAvailSem, nullptr);
+    m_dlss.shutdown(m_ctx);
+
+    if (m_inFlightFence) { vkDestroyFence(m_ctx.device(), m_inFlightFence, nullptr); m_inFlightFence = VK_NULL_HANDLE; }
+    if (m_imgAvailSem) { vkDestroySemaphore(m_ctx.device(), m_imgAvailSem, nullptr); m_imgAvailSem = VK_NULL_HANDLE; }
     for (VkSemaphore sem : m_renderDoneSems) {
         if (sem) vkDestroySemaphore(m_ctx.device(), sem, nullptr);
     }
     m_renderDoneSems.clear();
-    if (m_reflexSleepSem) { vkDestroySemaphore(m_ctx.device(), m_reflexSleepSem, nullptr); m_reflexSleepSem = VK_NULL_HANDLE; }
-
-    m_dlss.shutdown(m_ctx);
 
     destroyPipelines();
     destroyBuffer(m_ctx, m_gbufferRt.sbt);
@@ -1403,12 +1893,14 @@ void Renderer::shutdown() {
     if (m_bloomPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_bloomPipeLayout, nullptr);
     if (m_dlssPrepPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_dlssPrepPipeLayout, nullptr);
     if (m_fluidPipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_fluidPipeLayout, nullptr);
+    if (m_waterWavePipeLayout) vkDestroyPipelineLayout(m_ctx.device(), m_waterWavePipeLayout, nullptr);
     if (m_descPool) vkDestroyDescriptorPool(m_ctx.device(), m_descPool, nullptr);
     if (m_set0Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set0Layout, nullptr);
     if (m_set1Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set1Layout, nullptr);
     if (m_set2Layout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_set2Layout, nullptr);
     if (m_dlssPrepSetLayout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_dlssPrepSetLayout, nullptr);
     if (m_fluidSetLayout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_fluidSetLayout, nullptr);
+    if (m_waterWaveSetLayout) vkDestroyDescriptorSetLayout(m_ctx.device(), m_waterWaveSetLayout, nullptr);
 
     destroyResolutionImages();
     destroyImage(m_ctx, m_fluidVelA);
@@ -1417,6 +1909,16 @@ void Renderer::shutdown() {
     destroyImage(m_ctx, m_fluidFieldB);
     destroyImage(m_ctx, m_fluidPressA);
     destroyImage(m_ctx, m_fluidPressB);
+    destroyImage(m_ctx, m_fluidSolidMask);
+    destroyImage(m_ctx, m_arenaVelA);
+    destroyImage(m_ctx, m_arenaVelB);
+    destroyImage(m_ctx, m_arenaFieldA);
+    destroyImage(m_ctx, m_arenaFieldB);
+    destroyImage(m_ctx, m_arenaPressA);
+    destroyImage(m_ctx, m_arenaPressB);
+    destroyImage(m_ctx, m_arenaSolidMask);
+    destroyImage(m_ctx, m_waterWaveA);
+    destroyImage(m_ctx, m_waterWaveB);
     destroyImage(m_ctx, m_envMap);
     destroyImage(m_ctx, m_defaultEnvMap);
     for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
@@ -1433,6 +1935,8 @@ void Renderer::shutdown() {
     destroyBuffer(m_ctx, m_particleSSBO);
     destroyBuffer(m_ctx, m_projParticleSSBO);
     destroyBuffer(m_ctx, m_particleEmitterSSBO);
+    destroyBuffer(m_ctx, m_fxSimStateSSBO);
+    destroyBuffer(m_ctx, m_pyroEmissiveCdfSSBO);
 
     if (m_linearSampler) vkDestroySampler(m_ctx.device(), m_linearSampler, nullptr);
     if (m_clampSampler) vkDestroySampler(m_ctx.device(), m_clampSampler, nullptr);
@@ -1440,6 +1944,7 @@ void Renderer::shutdown() {
 
     m_accel.shutdown(m_ctx);
     if (!m_headless) m_swapchain.shutdown(m_ctx);
+    if (m_reflexSleepSem) { vkDestroySemaphore(m_ctx.device(), m_reflexSleepSem, nullptr); m_reflexSleepSem = VK_NULL_HANDLE; }
     m_ctx.shutdown();
 }
 

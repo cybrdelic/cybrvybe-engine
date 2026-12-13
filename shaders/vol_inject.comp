@@ -10,6 +10,7 @@
 #include "sky.glsl"
 #include "bsdf.glsl"
 #include "rt_shared.glsl"
+#include "fire_volumes.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
 
@@ -46,46 +47,35 @@ float volNoise3D(vec3 p) {
 // Layered 3D turbulent medium: rolling floor mist + curl-warped billowing smoke tendrils + clear air pockets
 // Evaluated at unjittered froxel center (pCenter) with Nyquist slice-thickness fade -> zero temporal boiling!
 float volEvalDensity(vec3 p, float baseDensity, float heightFalloff, float rayDist, float sliceThick) {
-    // Ultra-light outdoor aerial haze (e.g. Jungle default 0.0055): keep foreground crystal-clear, build atmospheric depth beyond 10m
+    // Ultra-light outdoor aerial haze (e.g. Jungle): keep foreground crystal-clear, build wispy organic depth beyond 8m
     if (baseDensity <= 0.0062) {
         float distMask = smoothstep(8.0, 28.0, rayDist);
         float h = exp(-max(0.0, p.y - 1.5) * max(0.04, heightFalloff));
-        return baseDensity * h * distMask * 0.72;
+        float mistWisp = mix(0.55, 1.35, volNoise3D(p * 0.18 + vec3(uSettings.time * 0.08, 0.0, uSettings.time * 0.05)));
+        return baseDensity * h * distMask * 0.65 * mistWisp;
     }
 
-    vec3 wind = vec3(uSettings.time * 0.16, -uSettings.time * 0.03, uSettings.time * 0.10);
-    // Smooth Nyquist-bandlimited domain-warped billow & wispy filaments (fluid coherent drift, zero sub-froxel aliasing!)
-    float w0 = volNoise3D(p * 0.34 + wind * 0.65) - 0.5;
-    vec3 q = p * vec3(0.46, 0.56, 0.46) + vec3(w0 * 1.05, w0 * 0.50, -w0 * 0.95) + wind;
-    float n1 = volNoise3D(q);
-    float fineFade = clamp(1.0 - sliceThick * 0.85, 0.0, 1.0);
-    float n2 = (fineFade > 0.02) ? volNoise3D(q * 2.05 + wind * 0.55 + vec3(7.3, 2.1, 4.7)) : 0.5;
-    float ridge = 1.0 - abs(2.0 * n2 - 1.0);
-    float billow = mix(n1, 0.58 * n1 + 0.42 * ridge * ridge, fineFade);
-    float wisp = smoothstep(0.20, 0.80, billow);
-    float turb = mix(0.36, 1.95, wisp * wisp);
+    // Theatrical cinema Tyndall haze: silky, optically clean air medium (eliminates curdled 2x value-noise blotches across Venetian & Archive shafts!)
+    vec3 wind = vec3(uSettings.time * 0.035, -uSettings.time * 0.010, uSettings.time * 0.024);
+    float n1 = volNoise3D(p * 0.16 + wind);
+    float wisp = smoothstep(0.15, 0.85, n1);
+    float nearSmooth = smoothstep(2.5, 11.0, rayDist);
+    float turb = mix(1.0, mix(0.95, 1.05, wisp), nearSmooth);
 
-    // Layer 1: Ground-hugging rolling mist bank (y < ~2.2m) that curls around columns & braziers
-    float groundBank = 1.45 * exp(-max(0.0, p.y - 0.10) * max(0.75, heightFalloff * 5.0))
-                     * mix(0.32, 1.85, smoothstep(0.22, 0.78, mix(n1, n2, fineFade)));
+    // Pure atmospheric air medium for volumetric god-rays & spotlight cones (ZERO artificial floor dry-ice carpet!)
+    float upperAir = 0.88 * exp(-max(0.0, p.y - 0.55) * max(0.048, heightFalloff * 0.85));
 
-    // Layer 2: Mid-air shaft-catching mist (carves dramatic cathedral god-rays & neon spotlight cones!)
-    float upperAir = 0.78 * exp(-max(0.0, p.y - 0.85) * max(0.050, heightFalloff * 0.80));
-
-    return baseDensity * (groundBank + upperAir) * turb;
+    return baseDensity * upperAir * turb;
 }
 
-// Ultra-fast 2-tap coarse directional self-shadowing optical depth along light vector L (2 single-octave noise taps, 0 rays!)
+// Ultra-fast 2-tap smooth directional self-shadowing optical depth along light vector L (0 rays, 0 noise blotches!)
 float volSelfShadowTau(vec3 p, vec3 L, float baseDensity, float heightFalloff, float rayDist) {
     if (baseDensity <= 0.0062) return 0.0;
-    vec3 wind = vec3(uSettings.time * 0.26, -uSettings.time * 0.045, uSettings.time * 0.16);
     vec3 p1 = p + L * 1.15;
     vec3 p2 = p + L * 2.85;
-    float h1 = 1.15 * exp(-max(0.0, p1.y - 0.15) * max(0.55, heightFalloff * 3.5)) + 0.65 * exp(-max(0.0, p1.y - 0.9) * max(0.055, heightFalloff * 0.85));
-    float h2 = 1.15 * exp(-max(0.0, p2.y - 0.15) * max(0.55, heightFalloff * 3.5)) + 0.65 * exp(-max(0.0, p2.y - 0.9) * max(0.055, heightFalloff * 0.85));
-    float d1 = baseDensity * h1 * mix(0.25, 2.25, smoothstep(0.25, 0.80, volNoise3D(p1 * 0.50 + wind)));
-    float d2 = baseDensity * h2 * mix(0.25, 2.25, smoothstep(0.25, 0.80, volNoise3D(p2 * 0.50 + wind)));
-    return d1 * 1.25 + d2 * 2.20;
+    float h1 = 0.88 * exp(-max(0.0, p1.y - 0.55) * max(0.048, heightFalloff * 0.85));
+    float h2 = 0.88 * exp(-max(0.0, p2.y - 0.55) * max(0.048, heightFalloff * 0.85));
+    return baseDensity * (h1 * 1.25 + h2 * 2.20);
 }
 
 // Frostbite / UE5 3-octave energy-conserving multi-scattering + Beer-Powder rim silver-lining
@@ -107,20 +97,26 @@ float volMultiScatterPhase(float cosTheta, float g, float tauLight) {
     return ms;
 }
 
-// Probe live GPU world-space Radiance Cache (zero ray traces!) for real colored bounce light inside the mist
+// Probe live GPU world-space Radiance Cache (zero ray traces!) with 3D B-spline tent jitter so volumetric mist never shows cubic voxel seams!
 vec3 volSampleIndirectGI(vec3 p, uint seed) {
+    uint rng = seed ^ 0x9E3779B9u;
+    vec3 tent3 = (vec3(rand01(rng), rand01(rng), rand01(rng)) - vec3(rand01(rng), rand01(rng), rand01(rng))) * 0.85;
     vec3 giSum = vec3(0.0);
     float wSum = 0.0;
     // Probe 1: floor/ground bounce directly underneath this fog voxel
     vec3 floorP = vec3(p.x, max(0.05, p.y - 1.15), p.z);
+    float cs0;
+    uint lod0 = selectRadianceCacheCascade(floorP, uCam.position.xyz, cs0);
     uint tag;
-    uint idx = hashRadianceCellWithTag(floorP, vec3(0.0, 1.0, 0.0), uCam.position.xyz, tag);
+    uint idx = hashRadianceCellLodWithTag(floorP + tent3 * cs0, vec3(0.0, 1.0, 0.0), lod0, cs0, tag);
     if (radCache[idx].keyTag == tag && radCache[idx].resolvedRad.w > 0.03) {
         giSum += radCache[idx].resolvedRad.rgb * 1.25;
         wSum += 1.25;
     }
     // Probe 2: local voxel upward normal
-    idx = hashRadianceCellWithTag(p, vec3(0.0, 1.0, 0.0), uCam.position.xyz, tag);
+    float cs1;
+    uint lod1 = selectRadianceCacheCascade(p, uCam.position.xyz, cs1);
+    idx = hashRadianceCellLodWithTag(p + tent3 * cs1, vec3(0.0, 1.0, 0.0), lod1, cs1, tag);
     if (radCache[idx].keyTag == tag && radCache[idx].resolvedRad.w > 0.03) {
         giSum += radCache[idx].resolvedRad.rgb;
         wSum += 1.0;
@@ -130,7 +126,10 @@ vec3 volSampleIndirectGI(vec3 p, uint seed) {
     vec3 sideN = (side == 0u) ? vec3(1.0, 0.0, 0.0)
                : ((side == 1u) ? vec3(-1.0, 0.0, 0.0)
                : ((side == 2u) ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 0.0, -1.0)));
-    idx = hashRadianceCellWithTag(p - sideN * 1.15, sideN, uCam.position.xyz, tag);
+    vec3 sideP = p - sideN * 1.15;
+    float cs2;
+    uint lod2 = selectRadianceCacheCascade(sideP, uCam.position.xyz, cs2);
+    idx = hashRadianceCellLodWithTag(sideP + tent3 * cs2, sideN, lod2, cs2, tag);
     if (radCache[idx].keyTag == tag && radCache[idx].resolvedRad.w > 0.03) {
         giSum += radCache[idx].resolvedRad.rgb * 0.90;
         wSum += 0.90;
@@ -163,22 +162,27 @@ void main() {
     float dCenter = volSliceToDepth(float(id.z) + 0.5);
     float sliceThick = max(1e-3, d1 - d0);
 
-    // Depth-tile culling: sample 2x2 max depth from G-Buffer footprint to skip froxels occluded behind solid geometry (~45% ray savings!)
-    vec2 uvMin = vec2(id.xy) / vec2(VOL_FROXEL_DIM.xy);
-    vec2 uvMax = vec2(id.xy + 1u) / vec2(VOL_FROXEL_DIM.xy);
+    // Silhouette-safe dilated depth-tile culling (+/- 3 froxels = +/- 18px @ 1080p):
+    // Keeps full 3D volumetric air column active across all foreground silhouettes (zero dark fog-cutout halos or DoF bleed!)
+    // while skipping deep slices occluded far behind solid room walls, tagged with alpha = -1024.0 sentinel for instant disocclusion reset.
     vec2 uvCenter = (vec2(id.xy) + 0.5) / vec2(VOL_FROXEL_DIM.xy);
     ivec2 gSize = ivec2(int(uSettings.width), int(uSettings.height));
     float maxSceneDist = 0.0;
-    for (int cy = 0; cy <= 1; ++cy) {
-        for (int cx = 0; cx <= 1; ++cx) {
-            vec2 suv = mix(uvMin, uvMax, vec2(0.25 + 0.5 * float(cx), 0.25 + 0.5 * float(cy)));
+    for (int cy = -1; cy <= 1; ++cy) {
+        for (int cx = -1; cx <= 1; ++cx) {
+            vec2 suv = clamp((vec2(id.xy) + 0.5 + vec2(float(cx), float(cy)) * 3.0) / vec2(VOL_FROXEL_DIM.xy), vec2(0.001), vec2(0.999));
             ivec2 gpx = clamp(ivec2(suv * vec2(gSize)), ivec2(0), gSize - 1);
             float gd = imageLoad(uGPosDepth, gpx).w;
             maxSceneDist = max(maxSceneDist, (gd <= 0.0) ? 500.0 : gd);
         }
     }
-    if (d0 > maxSceneDist + sliceThick * 1.5) {
-        imageStore(uVolFroxelWrite, ivec3(id), vec4(0.0));
+    {
+        ivec2 gpxC = clamp(ivec2(uvCenter * vec2(gSize)), ivec2(0), gSize - 1);
+        float gdC = imageLoad(uGPosDepth, gpxC).w;
+        maxSceneDist = max(maxSceneDist, (gdC <= 0.0) ? 500.0 : gdC);
+    }
+    if (d0 > maxSceneDist + sliceThick * 2.5) {
+        imageStore(uVolFroxelWrite, ivec3(id), vec4(0.0, 0.0, 0.0, -1024.0));
         return;
     }
 
@@ -199,8 +203,8 @@ void main() {
     vec3 rdCenter = volRayDirFromUv(uvCenter);
     vec3 rd = volRayDirFromUv(uvJit);
     vec3 pCenter = ro + rdCenter * dCenter;
-    // Soft sub-froxel jitter used strictly for shadow-ray anti-aliasing (keeps density & spotlight cones 100% boil-free!)
-    vec3 pShadow = mix(pCenter, ro + rd * dJit, 0.55);
+    // Full sub-froxel jitter for shadow-ray anti-aliasing eliminates dead-zone sawtooth teeth along diagonal window & blind edges!
+    vec3 pShadow = mix(pCenter, ro + rd * dJit, 0.92);
 
     float sigma = volEvalDensity(pCenter, density, heightFalloff, dCenter, sliceThick);
     vec3 scatterPre = vec3(0.0); // pre-exposed (L_inscatter * sigma_s) / Lmax
@@ -219,10 +223,12 @@ void main() {
                 float spMax = max(sunPre.r, max(sunPre.g, sunPre.b));
                 if (spMax > 11.0) sunPre *= (11.0 / spMax);
 
+                float pyroShadow = ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u)
+                    ? evalPyroTransmittance(pShadow, jitterSun, 24.0) : 1.0;
                 float tauSun = volSelfShadowTau(pCenter, sunDir, density, heightFalloff, dCenter);
                 float msPhase = volMultiScatterPhase(dot(rdCenter, sunDir), max(hgG, 0.78), tauSun);
                 float nearRamp = (density > 0.0062) ? smoothstep(0.75, 2.50, dCenter) : 1.0;
-                scatterPre += sunPre * (sigma * msPhase * godRayStrength * nearRamp);
+                scatterPre += sunPre * (sigma * msPhase * godRayStrength * nearRamp * pyroShadow);
             }
         }
 
@@ -244,7 +250,7 @@ void main() {
                 DynamicLightGPU dl = dynamicLights[li];
                 if (dl.colorIntensity.w <= 1e-4) continue;
                 bool isPoint = (dl.dirSpot.w <= -1.5);
-                if (isPoint && density <= 0.0062) continue;
+                if (isPoint && dl.spotParams.z < 2.5 && density <= 0.0062) continue;
 
                 // Evaluate analytical cone profile & attenuation at unjittered pCenter so spotlight edges never boil!
                 vec3 toL = dl.posRadius.xyz - pCenter;
@@ -258,7 +264,10 @@ void main() {
                 if (dot(spotP, spotP) <= 1e-5) continue;
 
                 bool isHandheld = (!isPoint && length(dl.posRadius.xyz - ro) < 1.25);
-                float nearRamp = isHandheld ? smoothstep(2.40, 6.20, dCenter) : smoothstep(0.45, 1.45, dCenter);
+                bool isFirePt = (isPoint && dl.spotParams.z > 2.5);
+                float nearRamp = isHandheld ? smoothstep(2.40, 6.20, dCenter)
+                               : (isFirePt  ? smoothstep(3.20, 8.50, dCenter)
+                                            : smoothstep(0.45, 1.45, dCenter));
                 if (nearRamp <= 1e-4) continue;
 
                 float rr = clamp(dist / maxR, 0.0, 1.0);
@@ -267,7 +276,7 @@ void main() {
                 float gAniso = isPoint ? 0.54 : (isHandheld ? 0.45 : 0.78);
                 float tauL = dist * density * 0.52;
                 float msPh = isHandheld ? (phaseHG(dot(rdCenter, L), 0.35) * exp(-tauL)) : volMultiScatterPhase(dot(rdCenter, L), gAniso, tauL);
-                float scGain = isPoint ? 0.48 : (isHandheld ? 0.24 : 1.08);
+                float scGain = isPoint ? (isFirePt ? 0.20 : 0.65) : (isHandheld ? 0.24 : 1.08);
 
                 vec3 cPre = dl.colorIntensity.rgb * spotP
                           * (dl.colorIntensity.w * invLMax * att * sigma * msPh * nearRamp * scGain * godRayStrength);
@@ -343,17 +352,19 @@ void main() {
         if (prevClip.w > 0.05) {
             vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
             float prevDist = length(pCenter - uCam.prevPosition.xyz);
-            if (all(greaterThanEqual(prevUv, vec2(0.003))) && all(lessThanEqual(prevUv, vec2(0.997)))
-                && prevDist >= VOL_NEAR_DIST * 1.02 && prevDist <= VOL_FAR_DIST * 0.99) {
+            if (all(greaterThanEqual(prevUv, vec2(0.0))) && all(lessThanEqual(prevUv, vec2(1.0)))
+                && prevDist >= VOL_NEAR_DIST * 1.01 && prevDist <= VOL_FAR_DIST * 0.995) {
                 float prevW = volDepthToSliceF(prevDist) / float(VOL_FROXEL_DIM.z);
                 float minW = 0.5 / float(VOL_FROXEL_DIM.z);
                 vec4 hist = texture(uVolFroxelPrevSampler, vec3(prevUv, clamp(prevW, minW, 1.0 - minW)));
-                if (isFiniteVec3(hist.rgb) && !isnan(hist.a) && !isinf(hist.a)) {
+                // hist.a < 0.0 indicates trilinear overlap with a previously occluded/culled sentinel (-1024.0):
+                // reset immediately to currVal on disocclusion so moving silhouettes & camera orbits never drag dark zero-fog ghost trails!
+                if (hist.a >= 0.0 && isFiniteVec3(hist.rgb) && !isnan(hist.a) && !isinf(hist.a)) {
                     float hL = luminance(hist.rgb);
                     float cL = luminance(currVal.rgb);
-                    float relDiff = abs(cL - hL) / max(0.05, max(cL, hL));
+                    float relDiff = abs(cL - hL) / max(0.004, max(cL, hL));
                     // Smooth fluid accumulation (prevents high-frequency boiling under moving spotlights & DLSS-FG!)
-                    float alpha = mix(0.08, 0.18, smoothstep(0.45, 0.95, relDiff));
+                    float alpha = mix(0.05, 0.18, smoothstep(0.45, 0.95, relDiff));
                     if (uSettings.frameIndex < 12u) {
                         alpha = max(alpha, 1.0 / float(uSettings.frameIndex + 1u));
                     }
