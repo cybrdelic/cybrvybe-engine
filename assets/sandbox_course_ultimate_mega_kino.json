@@ -1,0 +1,19 @@
+{
+  // CYBRVYBE Ultimate 6-Act KINO CinemaScope Full Showcase (2.35:1 Panavision 35mm Anamorphic, f/1.8 Autofocus Bokeh, Golden-Hour Rim Sun)
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "actionDemo": false,
+  "tacticalDemo": false,
+  "ultimateMegaDemo": true,
+  "kinoCamera": true,
+
+  "startX": -6.10,
+  "startY": 0.0,
+  "startZ": 3.60,
+  "startYawDeg": 90.0,
+  "idleHoldSec": 0.15,
+
+  "camInitYawDeg": -132.0,
+  "camInitPitchRad": -0.015,
+  "camSpringArmDist": 4.45
+}

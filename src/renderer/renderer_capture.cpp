@@ -839,6 +839,25 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         camera.shutterSpeedInv = std::clamp(camera.shutterSpeedInv * ratio * ratio, 1.0f, 64000.0f);
     };
     const bool isNightFlash = (camMotionMode == "flash-narrow" || camMotionMode == "flash-zoom" || camMotionMode == "flash-wide");
+    if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera) {
+        // KINO ANAMORPHIC CINEMATOGRAPHY: dusk golden-hour rim sun, wet glossy puddles, volumetric haze & f/2.0 bokeh!
+        runSettings.dofEnabled = true;
+        runSettings.bloomEnabled = true;
+        runSettings.volumetricEnabled = true;
+        runSettings.rainWetness = std::max(runSettings.rainWetness, 0.50f);
+        runSettings.puddleCoverage = std::max(runSettings.puddleCoverage, 0.34f);
+        scene.environment().fogDensity = std::max(scene.environment().fogDensity, 0.0085f);
+        scene.environment().fogHeightFalloff = 0.14f;
+        scene.environment().godRayStrength = 1.0f;
+        // Dramatic low 17-deg golden-amber rim sun slicing across the cool cyan hangar boulevard!
+        const f32 azR = glm::radians(38.0f), elR = glm::radians(17.0f);
+        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        scene.environment().sunColor = glm::vec3(1.0f, 0.68f, 0.38f);
+        scene.environment().sunIntensity = 42000.0f;
+        camera.focalLengthMm = 34.0f;
+        camera.exposureCompensation = -0.10f;
+        setBokehAperture(1.8f);
+    }
     if (isCinemaMode) {
         // Subtle theatrical AgX filmic grade: deep shadow contrast, rich color separation, clean anamorphic highlights
         runSettings.bloomEnabled = true;
@@ -2438,6 +2457,30 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 charCtrl.postPhysicsUpdate(scene, simPhysics, camera, dt);
                 if (camMotionMode == "sandbox-parkour") {
                     recordSandboxCourseMetrics(sbState, charCtrl);
+                    if (sbCfg.kinoCamera) {
+                        // Live CinemaScope 35mm Anamorphic rigging: razor-sharp character autofocus + clean headroom (0.00 NDC crop!) + subtle low hero angle!
+                        const auto telK = charCtrl.ragdollTelemetry();
+                        const glm::vec3 charFocusPos(charCtrl.position.x,
+                            std::clamp(charCtrl.headWorldPos.y - 0.38f, charCtrl.position.y + 0.35f, charCtrl.position.y + 1.35f),
+                            charCtrl.position.z);
+                        const f32 lowBias = (telK.phaseLabel.find("ROLL") != std::string::npos || telK.phaseLabel.find("CROUCH") != std::string::npos || telK.phaseLabel.find("SLIDE") != std::string::npos) ? 0.24f : 0.16f;
+                        const f32 floorMinY = charCtrl.position.y + 0.48f;
+                        if (camera.position.y > floorMinY + lowBias) {
+                            camera.position.y -= lowBias;
+                        }
+                        // Keep head & feet cleanly inside 2.35:1 CinemaScope vertical frame (classic 32-38mm Panavision Anamorphic!)
+                        camera.orbitTarget.y = glm::mix(camera.orbitTarget.y, charFocusPos.y, 0.35f);
+                        camera.focusDistance = std::max(1.10f, glm::length(charFocusPos - camera.position));
+                        f32 tgtFocal = 34.0f;
+                        if (telK.phaseLabel.find("FLIP") != std::string::npos || telK.phaseLabel.find("WALL") != std::string::npos || telK.phaseLabel.find("ZIPLINE") != std::string::npos || telK.phaseLabel.find("ROPE") != std::string::npos || telK.phaseLabel.find("LADDER") != std::string::npos) {
+                            tgtFocal = 30.0f;
+                        } else if (telK.phaseLabel.find("CROUCH") != std::string::npos || telK.phaseLabel.find("ADS") != std::string::npos || telK.phaseLabel.find("RELOAD") != std::string::npos || telK.phaseLabel.find("BOXING") != std::string::npos || telK.phaseLabel.find("INSPECT") != std::string::npos) {
+                            tgtFocal = 38.0f;
+                        } else if (telK.phaseLabel.find("ROLL") != std::string::npos || telK.phaseLabel.find("DIVE") != std::string::npos) {
+                            tgtFocal = 35.0f;
+                        }
+                        camera.focalLengthMm += (tgtFocal - camera.focalLengthMm) * 0.08f;
+                    }
                 }
                 if ((camMotionMode == "cybr-motion-gameplay" && (f % 30 == 0 || f == frames - 1)) ||
                     (camMotionMode == "sandbox-parkour" && (((sbState.phase == 3) ? (f % 15 == 0) : (f % 30 == 0)) || f == frames - 1))) {

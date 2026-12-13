@@ -117,9 +117,9 @@ inline TraversalResult solveTraversalAction(
         const double sFlip = (uAir <= 0.0) ? 0.0 : ((uAir >= 1.0) ? 1.0 : (angMomIntegral(uSpin) / angMomIntegral(1.0)));
 
         const double floorZ = rootPos[2];
-        // Exact Earth-gravity apex H = (1/8) * 9.81 * (0.81)^2 = 0.805 m (v_z0 = 3.97 m/s!)
-        const double apexH  = isSide ? 0.80 : (isBack ? 0.81 : 0.82);
-        const double pelZ   = floorZ + 0.90 - 0.26 * wDip - 0.28 * wLand + apexH * para;
+        // Grounded Earth-gravity athletic flip height (H = 0.65m, T_air = 0.73s — crisp & weighted, ZERO lunar float!)
+        const double apexH  = isSide ? 0.64 : (isBack ? 0.64 : 0.66);
+        const double pelZ   = floorZ + 0.90 - 0.28 * wDip - 0.28 * wLand + apexH * para;
         // Newton's 1st Law: CONSTANT horizontal momentum in ballistic flight (zero invisible wire speed-up at apex!)
         const double stepV  = isBack ? -0.65 : (isSide ? 1.95 : 1.75);
         if (uAir > 0.0 && uAir < 1.0) {
@@ -157,47 +157,53 @@ inline TraversalResult solveTraversalAction(
         res.useQuatOverride = true;
 
         qR.fill(0.0); qdR.fill(0.0);
-        // Explosive upward arm-swing "set" right at launch (0.10..0.32) before grabbing shins into tight tuck!
-        const double wSet = smoothstepd(0.10, 0.20, actU) * (1.0 - smoothstepd(0.22, 0.34, actU));
+        // Early explosive overhead arm-throw "set" (0.05..0.18) with velocity feedforward -> wide asymmetric athletic landing + forward gaze!
+        const double wSet = smoothstepd(0.05, 0.16, actU) * (1.0 - smoothstepd(0.22, 0.34, actU));
+        const double wWhipPulse = std::sin(kPi * clampd((actU - 0.05) / 0.12, 0.0, 1.0));
+        qdR[11] = -13.5 * wWhipPulse;
+        qdR[18] = -13.0 * wWhipPulse;
         if (isSide) {
-            qR[0]  = 0.36 * wTuck + 0.36 * (wDip + wLand);
+            qR[0]  = 0.36 * wTuck + 0.34 * (wDip + wLand);
             qR[1]  = 0.36 * wTuck;
-            qR[3]  = 0.28 * wTuck + 0.24 * (wDip + wLand);
-            qR[11] = (-1.15 * wTuck - 2.25 * wSet + 0.90 * wDip - 0.85 * wLand) * (1.0 - 0.45 * wPrepOpen);
-            qR[12] = 0.28 + 0.28 * wLand;
-            qR[14] = -1.85 * wTuck - 0.25 * wSet - 0.75 * (wDip + wLand);
-            qR[18] = (-1.15 * wTuck - 2.25 * wSet + 0.90 * wDip - 0.85 * wLand) * (1.0 - 0.45 * wPrepOpen);
-            qR[19] = 0.28 + 0.28 * wLand;
-            qR[21] = -1.85 * wTuck - 0.25 * wSet - 0.75 * (wDip + wLand);
-            qR[25] = -1.85 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.15 * (wDip + wLand);
-            qR[26] = 0.16 * wTuck + 0.12;
-            qR[28] = std::min(2.34, 2.28 * wTuck * (1.0 - 0.65 * wPrepOpen) + 1.85 * (wDip + wLand));
-            qR[29] = 0.24 * wTuck - 0.54 * (wDip + wLand);
-            qR[32] = -1.78 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.08 * (wDip + wLand);
-            qR[33] = 0.16 * wTuck + 0.12;
-            qR[35] = std::min(2.34, 2.20 * wTuck * (1.0 - 0.65 * wPrepOpen) + 1.76 * (wDip + wLand));
-            qR[36] = 0.24 * wTuck - 0.52 * (wDip + wLand);
+            qR[2]  = -0.08 * wLand;
+            qR[3]  = 0.28 * wTuck + 0.22 * (wDip + wLand);
+            qR[6]  = -0.16 * wSet - 0.16 * wLand - 0.04; // lift gaze forward on landing!
+            qR[11] = (-1.15 * wTuck - 2.68 * wSet + 1.10 * wDip - 1.08 * wLand) * (1.0 - 0.40 * wPrepOpen);
+            qR[12] = 0.24 + 0.44 * wLand;
+            qR[14] = -1.85 * wTuck - 0.16 * wSet - 0.55 * wDip - 0.54 * wLand;
+            qR[18] = (-1.08 * wTuck - 2.60 * wSet + 1.02 * wDip - 0.92 * wLand) * (1.0 - 0.40 * wPrepOpen);
+            qR[19] = 0.28 + 0.50 * wLand;
+            qR[21] = -1.78 * wTuck - 0.18 * wSet - 0.60 * wDip - 0.64 * wLand;
+            qR[25] = -1.85 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.18 * (wDip + wLand);
+            qR[26] = 0.18 * wTuck + 0.20;
+            qR[28] = std::min(2.34, 2.28 * wTuck * (1.0 - 0.65 * wPrepOpen) + 1.88 * (wDip + wLand));
+            qR[29] = 0.24 * wTuck - 0.52 * (wDip + wLand);
+            qR[32] = -1.72 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.04 * (wDip + wLand);
+            qR[33] = 0.18 * wTuck + 0.22;
+            qR[35] = std::min(2.34, 2.16 * wTuck * (1.0 - 0.65 * wPrepOpen) + 1.70 * (wDip + wLand));
+            qR[36] = 0.24 * wTuck - 0.46 * (wDip + wLand);
         } else {
-            qR[0] = 0.62 * wTuck - 0.12 * wSet + 0.38 * (wDip + wLand);
-            qR[3] = 0.46 * wTuck - 0.10 * wSet + 0.26 * (wDip + wLand);
-            qR[6] = (isBack ? -0.24 : 0.30) * wTuck + 0.20 * wLand;
-            qR[11] = (-1.15 * wTuck - 2.45 * wSet + 0.95 * wDip - 0.90 * wLand) * (1.0 - 0.35 * wPrepOpen);
-            qR[12] = 0.30 + 0.20 * wLand;
-            qR[14] = -1.98 * wTuck - 0.20 * wSet - 0.60 * wDip - 0.80 * wLand;
-            qR[18] = (-1.15 * wTuck - 2.45 * wSet + 0.95 * wDip - 0.90 * wLand) * (1.0 - 0.35 * wPrepOpen);
-            qR[19] = 0.30 + 0.20 * wLand;
-            qR[21] = -1.98 * wTuck - 0.20 * wSet - 0.60 * wDip - 0.80 * wLand;
-            qR[25] = -2.04 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.18 * (wDip + wLand);
-            qR[26] = 0.18 * wTuck + 0.10;
+            qR[0] = 0.66 * wTuck - 0.16 * wSet + 0.34 * (wDip + wLand);
+            qR[2] = -0.07 * wLand;
+            qR[3] = 0.48 * wTuck - 0.12 * wSet + 0.22 * (wDip + wLand);
+            qR[6] = (isBack ? -0.24 : 0.26) * wTuck - 0.18 * wSet - 0.16 * wLand - 0.04;
+            qR[11] = (-1.18 * wTuck - 2.78 * wSet + 1.16 * wDip - 1.10 * wLand) * (1.0 - 0.35 * wPrepOpen);
+            qR[12] = 0.24 + 0.42 * wLand;
+            qR[14] = -1.98 * wTuck - 0.14 * wSet - 0.48 * wDip - 0.56 * wLand;
+            qR[18] = (-1.10 * wTuck - 2.70 * wSet + 1.08 * wDip - 0.94 * wLand) * (1.0 - 0.35 * wPrepOpen);
+            qR[19] = 0.28 + 0.48 * wLand;
+            qR[21] = -1.92 * wTuck - 0.16 * wSet - 0.52 * wDip - 0.64 * wLand;
+            qR[25] = -2.06 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.20 * (wDip + wLand);
+            qR[26] = 0.18 * wTuck + 0.20;
             qR[28] = std::min(2.34, 2.34 * wTuck * (1.0 - 0.65 * wPrepOpen) + 1.90 * (wDip + wLand));
-            qR[29] = 0.26 * wTuck - 0.56 * (wDip + wLand);
-            qR[32] = -2.04 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.10 * (wDip + wLand);
-            qR[33] = 0.18 * wTuck + 0.10;
-            qR[35] = std::min(2.34, 2.34 * wTuck * (1.0 - 0.65 * wPrepOpen) + 1.82 * (wDip + wLand));
-            qR[36] = 0.26 * wTuck - 0.54 * (wDip + wLand);
+            qR[29] = 0.26 * wTuck - 0.52 * (wDip + wLand);
+            qR[32] = -1.96 * wTuck * (1.0 - 0.65 * wPrepOpen) - 1.06 * (wDip + wLand);
+            qR[33] = 0.18 * wTuck + 0.22;
+            qR[35] = std::min(2.34, 2.26 * wTuck * (1.0 - 0.65 * wPrepOpen) + 1.72 * (wDip + wLand));
+            qR[36] = 0.26 * wTuck - 0.48 * (wDip + wLand);
         }
-        // Exact analytical vertical velocity matching Earth-gravity parabola (v_z0 = 4*H / T_air = 3.97 m/s!)
-        const double vzAir = (uAir > 0.0 && uAir < 1.0) ? ((4.0 * apexH / 0.81) * (1.0 - 2.0 * uAir)) : 0.0;
+        // Exact analytical vertical velocity matching Earth-gravity parabola (H = 0.65m, T_air = 0.73s!)
+        const double vzAir = (uAir > 0.0 && uAir < 1.0) ? ((4.0 * apexH / 0.73) * (1.0 - 2.0 * uAir)) : 0.0;
         rootVel[0] = (uAir > 0.0 && uAir < 1.0) ? ((isSide ? -lat[0] : fwd[0]) * stepV) : 0.0;
         rootVel[1] = (uAir > 0.0 && uAir < 1.0) ? ((isSide ? -lat[1] : fwd[1]) * stepV) : 0.0;
         rootVel[2] = vzAir;
@@ -505,17 +511,19 @@ inline TraversalResult solveTraversalAction(
             const double wRelOut = smoothstepd(0.0, 0.30, uR);
             const double wT      = std::sin(kPi * uSpin);
             const double wLandR  = smoothstepd(0.76, 1.00, uR);
-            qR[0] = 0.50 * wT + 0.22 * wLandR; qR[3] = 0.36 * wT + 0.16 * wLandR;
-            qR[11] = (1.0 - wRelOut) * (-2.68) + wRelOut * (-0.98 * wT - 0.45 * wLandR);
-            qR[12] = 0.22 + 0.14 * wT;
-            qR[14] = (1.0 - wRelOut) * (-0.34) + wRelOut * (-1.85 * wT - 0.60 * wLandR);
-            qR[18] = qR[11]; qR[19] = qR[12]; qR[21] = qR[14];
-            qR[25] = (1.0 - wRelOut) * (0.10) + wRelOut * (-1.85 * wT - 0.85 * wLandR);
-            qR[26] = 0.14;
-            qR[28] = (1.0 - wRelOut) * (1.32) + wRelOut * ( 2.20 * wT + 1.45 * wLandR);
-            qR[32] = (1.0 - wRelOut) * (-0.04) + wRelOut * (-1.85 * wT - 0.82 * wLandR);
-            qR[33] = 0.14;
-            qR[35] = (1.0 - wRelOut) * (1.44) + wRelOut * ( 2.20 * wT + 1.40 * wLandR);
+            qR[0] = 0.50 * wT + 0.22 * wLandR; qR[3] = 0.36 * wT + 0.16 * wLandR; qR[6] = -0.14 * wLandR;
+            qR[11] = (1.0 - wRelOut) * (-2.68) + wRelOut * (-0.98 * wT - 0.82 * wLandR);
+            qR[12] = 0.22 + 0.14 * wT + 0.30 * wLandR;
+            qR[14] = (1.0 - wRelOut) * (-0.34) + wRelOut * (-1.85 * wT - 0.54 * wLandR);
+            qR[18] = (1.0 - wRelOut) * (-2.62) + wRelOut * (-0.90 * wT - 0.68 * wLandR);
+            qR[19] = 0.26 + 0.14 * wT + 0.36 * wLandR;
+            qR[21] = (1.0 - wRelOut) * (-0.38) + wRelOut * (-1.78 * wT - 0.62 * wLandR);
+            qR[25] = (1.0 - wRelOut) * (0.10) + wRelOut * (-1.88 * wT - 0.96 * wLandR);
+            qR[26] = 0.18;
+            qR[28] = (1.0 - wRelOut) * (1.32) + wRelOut * ( 2.20 * wT + 1.56 * wLandR);
+            qR[32] = (1.0 - wRelOut) * (-0.04) + wRelOut * (-1.78 * wT - 0.82 * wLandR);
+            qR[33] = 0.20;
+            qR[35] = (1.0 - wRelOut) * (1.44) + wRelOut * ( 2.12 * wT + 1.38 * wLandR);
 
             // Continuous rootPos[2] -> ZERO binary floor step at uR==0.72!
             rootPos[0] = res.pelOverride[0]; rootPos[1] = res.pelOverride[1];
@@ -596,20 +604,20 @@ inline TraversalResult solveTraversalAction(
         rootPos[0] -= lat[0] * latSpeed * dt;
         rootPos[1] -= lat[1] * latSpeed * dt;
 
-        // C1 continuous Earth-gravity arc + soft impact compression during slide (0.48..0.58) -> smooth recovery rise!
+        // C1 continuous Earth-gravity arc + GROUND-FLUSH side-hip slide (0.24m, ZERO mid-air hover!) -> smooth recovery rise!
         double pelZ = floorZ + 0.90;
         double vzDive = 0.0;
         if (actU < 0.48) {
-            pelZ = floorZ + 0.90 * (1.0 - uAir) + 0.34 * uAir + 0.44 * paraD;
-            vzDive = (-0.56 + 4.0 * 0.44 * (1.0 - 2.0 * uAir)) / 0.84;
+            pelZ = floorZ + 0.90 * (1.0 - uAir) + 0.24 * uAir + 0.38 * paraD;
+            vzDive = (-0.66 + 4.0 * 0.38 * (1.0 - 2.0 * uAir)) / 0.84;
         } else if (actU < 0.70) {
             const double uSl = (actU - 0.48) / 0.22;
-            const double slBounce = 0.045 * std::sin(kPi * clampd(uSl / 0.55, 0.0, 1.0));
-            pelZ = floorZ + 0.34 - slBounce;
+            const double slBounce = 0.030 * std::sin(kPi * clampd(uSl / 0.55, 0.0, 1.0));
+            pelZ = floorZ + 0.24 - slBounce;
             vzDive = 0.0;
         } else {
-            pelZ = floorZ + 0.34 + (0.90 - 0.34) * wRec;
-            vzDive = (0.56 / 0.49) * std::sin(kPi * wRec);
+            pelZ = floorZ + 0.24 + (0.90 - 0.24) * wRec;
+            vzDive = (0.66 / 0.49) * std::sin(kPi * wRec);
         }
         res.pelOverride[0] = rootPos[0];
         res.pelOverride[1] = rootPos[1];

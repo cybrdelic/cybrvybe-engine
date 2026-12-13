@@ -1,0 +1,20 @@
+{
+  // CYBRVYBE 10-Second KINO CinemaScope Vertical Slice (300 frames @ 30 FPS, 2.35:1 Panavision 35mm Anamorphic)
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "actionDemo": false,
+  "tacticalDemo": false,
+  "ultimateMegaDemo": false,
+  "verticalSliceDemo": true,
+  "kinoCamera": true,
+
+  "startX": 32.50,
+  "startY": 0.0,
+  "startZ": 13.00,
+  "startYawDeg": 90.0,
+  "idleHoldSec": 0.05,
+
+  "camInitYawDeg": -152.0,
+  "camInitPitchRad": 0.02,
+  "camSpringArmDist": 4.35
+}

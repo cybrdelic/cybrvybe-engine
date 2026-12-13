@@ -1753,7 +1753,7 @@ void PhysAnimV7Controller::enterRoll(const double startXY[2], double zg, const d
     m_warp.zg      = zg;
     m_warp.wDir[0] = (dn > 1e-4) ? (wDir[0] / dn) : std::cos(m_rootYaw);
     m_warp.wDir[1] = (dn > 1e-4) ? (wDir[1] / dn) : std::sin(m_rootYaw);
-    m_warp.distRoll = 2.55;
+    m_warp.distRoll = 2.15;
 }
 
 void PhysAnimV7Controller::syncRagdollFloorAndWalls(const TerrainSample& terrain) {
@@ -4637,7 +4637,7 @@ bool PhysAnimV7Controller::stepTick(
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
         phaseLabel = "V7 SHOULDER PARKOUR ROLL";
         ++m_actT;
-        if (m_actT >= m_actDur) { m_state = State::Loco; m_parkourCd = 20; }
+        if (m_actT >= m_actDur) { m_state = State::Loco; m_parkourCd = 6; }
     }
     else if (m_state == State::Ragdoll) {
         // LAYER 3: TRUE `0.0000 N / 0.0000 Nm` EUPHORIA ACTIVE-RAGDOLL (Impact Guard -> Weighty Asymmetric Sprawl!)

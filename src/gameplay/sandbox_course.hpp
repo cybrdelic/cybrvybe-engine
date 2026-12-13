@@ -26,6 +26,7 @@ struct SandboxCourseConfig {
     bool tacticalDemo         = false; // Tactical & Open-World Showcase: Terminal Tap, Loot Pickup, 360 Inspect, 2011 Pistol + MK18 Draw/ADS/Reload, Crouch-Walk Shoot, Low/High Cover Hide+Peek, Dodge Roll, Melee Crate Smash, Articulated Charger Enter/Drive/Exit!
     bool ultimateMegaDemo     = false; // Unbroken 6-Act Ultimate Mega Showcase: Emotes, 360 Flips, Tactical/Weapons/Cover/Dive-Shoot, Boxing/Spin-Kick/Crate-Smash, Charger Drive, Ladder/Seven Vault, Wall-Run/2-Stage Ledge Mantle/Zipline/Pendulum Rope Swing, Moving Charger 0.0N Ragdoll + Victory Finale!
     bool verticalSliceDemo    = false; // Focused 10s Vertical Slice: Sprint -> Zero-Pinning MuJoCo BackFlip -> CC0 pk_roll Roll -> CC0 Crouch-Walk Shoot!
+    bool kinoCamera           = false; // CinemaScope anamorphic KINO cinematography: dynamic sweeping hero camera, f/2.0 autofocus bokeh, dramatic golden-hour rim light & wet tarmac reflections!
     f32  startX               = -3.0f;
     f32  startY               = 0.0f;
     f32  startZ               = 0.0f;
@@ -312,6 +313,7 @@ inline bool loadSandboxCourseConfig(const std::string& explicitPath, SandboxCour
     getB("tacticalDemo",         cfg.tacticalDemo);
     getB("ultimateMegaDemo",     cfg.ultimateMegaDemo);
     getB("verticalSliceDemo",    cfg.verticalSliceDemo);
+    getB("kinoCamera",           cfg.kinoCamera);
     getF("startX",               cfg.startX);
     getF("startY",               cfg.startY);
     getF("startZ",               cfg.startZ);
@@ -404,9 +406,26 @@ inline void stepSandboxCourse(
     const auto telNow = charCtrl.ragdollTelemetry();
     if (cfg.verticalSliceDemo) {
         sbState.skipCircle = true;
-        // Wide side-3/4 tracking camera framed cleanly head-to-toe over unobstructed South Boulevard (z = 13.0)!
-        aimCamYawRad(glm::radians(-146.0f), 0.14f, 1.5f);
-        inp.camZoomBias = +0.55f;
+        if (cfg.kinoCamera) {
+            // KINO CONTINUOUS ONER (35mm Anamorphic 2.35:1): sweeping hero low-angle with full head-to-toe headroom!
+            if (t < 2.20f) {
+                aimCamYawRad(glm::radians(-152.0f), 0.10f, 0.85f);
+                inp.camZoomBias = +0.20f;
+            } else if (t < 4.05f) {
+                aimCamYawRad(glm::radians(-176.0f), 0.09f, 0.90f);
+                inp.camZoomBias = +0.45f;
+            } else if (t < 5.70f) {
+                aimCamYawRad(glm::radians(-144.0f), 0.10f, 0.90f);
+                inp.camZoomBias = +0.05f;
+            } else {
+                aimCamYawRad(glm::radians(-130.0f), 0.09f, 0.80f);
+                inp.camZoomBias = -0.10f;
+            }
+        } else {
+            // Wide side-3/4 tracking camera framed cleanly head-to-toe over unobstructed South Boulevard (z = 13.0)!
+            aimCamYawRad(glm::radians(-146.0f), 0.14f, 1.5f);
+            inp.camZoomBias = +0.55f;
+        }
         const f32 laneZ = cfg.startZ;
         if (t < 2.15f) {
             // 0.00-2.15s: Crisp Athletic Sprint East!
