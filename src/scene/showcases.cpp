@@ -2761,5 +2761,113 @@ void Scene::buildMotionSandbox() {
     m_env.cameraPresets.push_back({"Stair Tower & Stepping Blocks", { 12.0f, 4.2f, -1.5f},  {16.5f, 1.1f,-11.5f}, 32.0f, 4.0f});
 }
 
+void Scene::ensureActionWeaponProps() {
+    if (!m_actionRifleProp.entries.empty()) return;
+    namespace fs = std::filesystem;
+    auto resolveActionFirearm = [](const char* localAsset, const char* relCybrGeo) -> fs::path {
+        std::vector<fs::path> cands = {
+            fs::path("assets/firearms") / localAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path() / "assets/firearms" / localAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path().parent_path() / "cybr-geo/demo_outputs" / relCybrGeo,
+            fs::path("C:/Users/alexf/.gemini/antigravity/scratch/cybr-geo/demo_outputs") / relCybrGeo
+        };
+        for (const auto& c : cands) {
+            if (fs::exists(c)) return c;
+        }
+        return {};
+    };
+    auto captureDynamicGltfProp = [&](const fs::path& glbPath, DynamicPropGroup& dst, const glm::mat4& initRoot, bool initVisible) {
+        if (glbPath.empty()) return;
+        const std::size_t beforeCount = m_registry.view<MeshRenderer>().size();
+        const std::size_t prevSkels   = m_skeletons.size();
+        GltfImportOptions opt{};
+        opt.authoredMaterialsOnly = true;
+        opt.yawRad = 0.0f;
+        if (!loadGltfScene(glbPath.string(), *this, glm::vec3(0.0f), 1.0f, opt)) return;
+        const auto& view = m_registry.view<MeshRenderer>();
+        dst.entries.clear();
+        dst.entries.reserve(view.size() - beforeCount);
+        for (std::size_t i = beforeCount; i < view.size(); ++i) {
+            Entity e = view[i];
+            if (m_registry.has<AnimatedNode>(e)) m_registry.remove<AnimatedNode>(e);
+            if (m_registry.has<SkinnedMesh>(e))  m_registry.remove<SkinnedMesh>(e);
+            glm::mat4 loc = m_registry.has<Transform>(e) ? m_registry.get<Transform>(e).matrix() : glm::mat4(1.0f);
+            dst.entries.push_back({e, loc});
+            if (!m_registry.has<RigidBody>(e)) {
+                RigidBody rb{};
+                rb.isStatic = true;
+                rb.isKinematic = true;
+                rb.invMass = 0.0f;
+                rb.invInertia = glm::vec3(0.0f);
+                m_registry.emplace<RigidBody>(e, rb);
+            }
+        }
+        if (m_skeletons.size() > prevSkels) m_skeletons.resize(prevSkels);
+        setDynamicPropTransform(dst, initRoot, initVisible, false);
+    };
+
+    const glm::mat4 hideM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f));
+    captureDynamicGltfProp(
+        resolveActionFirearm("cybr_mk18_game_lod0.glb", "cybr_mk18_carbine/cybr_mk18_game_lod0.glb"),
+        m_actionRifleProp, hideM, false);
+    std::vector<DynamicPropGroup::Entry> mainEntries;
+    m_actionRifleMagProp.entries.clear();
+    for (const auto& entry : m_actionRifleProp.entries) {
+        bool isMag = false;
+        if (m_registry.has<MeshRenderer>(entry.entity)) {
+            u32 mid = m_registry.get<MeshRenderer>(entry.entity).meshId;
+            if (mid < m_meshes.size() && !m_meshes[mid].vertices.empty()) {
+                glm::vec3 bmin( 1e9f), bmax(-1e9f);
+                for (const auto& v : m_meshes[mid].vertices) {
+                    glm::vec3 p = glm::vec3(entry.localMatrix * glm::vec4(v.position, 1.0f));
+                    bmin = glm::min(bmin, p);
+                    bmax = glm::max(bmax, p);
+                }
+                glm::vec3 ctr = 0.5f * (bmin + bmax);
+                if (ctr.x >= 0.095f && ctr.x <= 0.215f && ctr.y <= -0.048f) isMag = true;
+            }
+        }
+        if (isMag) m_actionRifleMagProp.entries.push_back(entry);
+        else       mainEntries.push_back(entry);
+    }
+    m_actionRifleProp.entries = std::move(mainEntries);
+    setDynamicPropTransform(m_actionRifleProp,    hideM, false, false);
+    setDynamicPropTransform(m_actionRifleMagProp, hideM, false, false);
+
+    captureDynamicGltfProp(
+        resolveActionFirearm("cybr_2011_game_lod0.glb", "cybr_2011_pistol/cybr_2011_game_lod0.glb"),
+        m_actionPistolProp, hideM, false);
+
+    u32 muzzleCoreMat = addMaterial(materials::makeEmissive("MuzzleFlashCore", {1.00f, 0.86f, 0.42f}, 95000.0f));
+    u32 muzzleWingMat = addMaterial(materials::makeEmissive("MuzzleFlashWing", {1.00f, 0.48f, 0.08f}, 62000.0f));
+    auto addPropBox = [&](DynamicPropGroup& grp, const char* nm, u32 matId, glm::vec3 pos, glm::vec3 rotDeg, glm::vec3 size) {
+        u32 mid = addMesh(procedural::createBox(size * 0.5f));
+        m_meshes[mid].name = nm;
+        Entity e = m_registry.create();
+        Transform tf{};
+        tf.position = pos;
+        tf.rotation = glm::quat(glm::radians(rotDeg));
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, false, false});
+        RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
+        m_registry.emplace<RigidBody>(e, rb);
+        grp.entries.push_back({e, tf.matrix()});
+    };
+    addPropBox(m_muzzleFlashProp, "MuzzleCore",  muzzleCoreMat, {0.045f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.095f, 0.028f, 0.028f});
+    addPropBox(m_muzzleFlashProp, "MuzzleFinA",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, { 45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
+    addPropBox(m_muzzleFlashProp, "MuzzleFinB",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, {-45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
+    addPropBox(m_muzzleFlashProp, "MuzzleSpike", muzzleWingMat, {0.105f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.165f, 0.016f, 0.016f});
+    setDynamicPropTransform(m_muzzleFlashProp, hideM, false, false);
+    addPropBox(m_tracerBoltProp, "TracerBolt", muzzleCoreMat, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.65f, 0.018f, 0.018f});
+    setDynamicPropTransform(m_tracerBoltProp, hideM, false, false);
+
+    if (m_muzzleLightIdx < 0) {
+        m_muzzleLightIdx = static_cast<i32>(m_dynamicLights.size());
+        addPointLight({0.0f, -15.0f, 0.0f}, {1.00f, 0.72f, 0.28f}, 0.0f, 0.08f, 16.0f);
+    }
+    bumpTopologyVersion();
+}
+
 
 } // namespace aether

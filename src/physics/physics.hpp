@@ -55,7 +55,8 @@ public:
     void snapshotPrevTransforms(Scene& scene);
     PhysicsRayHit raycast(const Scene& scene, glm::vec3 origin, glm::vec3 dir, f32 maxDist = 100.0f,
                           bool includeStaticMeshes = false,
-                          const Entity* ignoreEntities = nullptr, std::size_t ignoreCount = 0) const;
+                          const Entity* ignoreEntities = nullptr, std::size_t ignoreCount = 0,
+                          bool includeSkinnedMeshes = false) const;
 
     // Capsule-vs-Static-BVH character locomotion solver (grounding, step-up, wall slide & gravity)
     void moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm::vec3& vel,

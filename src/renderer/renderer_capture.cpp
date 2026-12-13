@@ -368,6 +368,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     SandboxCourseConfig sbCfg{};
     if (camMotionMode == "sandbox-parkour") {
         loadSandboxCourseConfig(courseConfigPath, sbCfg);
+        if (scene.actionRifleProp().entries.empty()) {
+            scene.ensureActionWeaponProps();
+        }
     }
     const bool isGameplayDemo = (camMotionMode == "gameplay-sponza" || camMotionMode == "gameplay-night"
                                || camMotionMode == "gameplay-jungle" || camMotionMode == "ragdoll-sponza"
@@ -567,7 +570,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         flashLanternA = scene.spawnLanternFixture(glm::vec3(4.5f, 2.35f, 2.15f), glm::vec3(1.0f, 0.44f, 0.10f), 7500.0f);
         flashLanternB = scene.spawnLanternFixture(glm::vec3(-4.0f, 2.55f, -2.05f), glm::vec3(1.0f, 0.56f, 0.18f), 7500.0f);
         flashLanternC = scene.spawnLanternFixture(glm::vec3(-1.2f, 4.65f, 0.2f), glm::vec3(0.24f, 0.78f, 1.0f), 7500.0f);
-    } else if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera && activeSc == ShowcaseSceneId::MotionSandbox) {
+    } else if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera && scene.activeShowcase() == ShowcaseSceneId::MotionSandbox) {
         // EXTREME KINO AUTOMOTIVE STUDIO LED LIGHT-TUNNEL & NEON ARCHITECTURE RIG!
         // Real ray-traced 3D anodized-black LED overhead softbox bars, vertical cyan/magenta neon pillars & wet floor-curb rails!
         const glm::vec3 cIceWhite(0.88f, 0.96f, 1.00f);
@@ -1044,7 +1047,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         camera.shutterSpeedInv = std::clamp(camera.shutterSpeedInv * ratio * ratio, 0.05f, 64000.0f);
     };
     const bool isNightFlash = (camMotionMode == "flash-narrow" || camMotionMode == "flash-zoom" || camMotionMode == "flash-wide");
-    if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera) {
+    if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera && scene.activeShowcase() == ShowcaseSceneId::MotionSandbox) {
         // EXTREME KINO DARK AUTOMOTIVE STUDIO LED LIGHTING: pitch-black obsidian night + volumetric god-rays + rain-slicked mirror asphalt + f/1.6 anamorphic bokeh & lens flares!
         runSettings.dofEnabled = true;
         runSettings.bloomEnabled = true;
@@ -1065,6 +1068,13 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         camera.focalLengthMm = 34.0f;
         camera.exposureCompensation = -0.15f;
         setBokehAperture(1.6f);
+    } else if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera) {
+        // Dry sunlit CinemaScope framing for non-sandbox architectural worlds (e.g. Intel Sponza):
+        // Strictly honors CLI weather/fog flags (zero forced rain, puddles, wetness, or fog!)
+        runSettings.dofEnabled = true;
+        runSettings.bloomEnabled = true;
+        camera.focalLengthMm = 32.0f;
+        setBokehAperture(2.2f);
     }
     if (isCinemaMode) {
         // Subtle theatrical AgX filmic grade: deep shadow contrast, rich color separation, clean anamorphic highlights
@@ -2945,7 +2955,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 }
             }
 
-            if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera) {
+            if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera && scene.activeShowcase() == ShowcaseSceneId::MotionSandbox) {
                 // LIVE 3-POINT AUTOMOTIVE/JOHN-WICK STUDIO SPOTLIGHT RIG (cleared BEFORE charCtrl.step so MK18 muzzle flashes layer right on top!)
                 scene.clearDynamicLights();
                 const glm::vec3 cp = charCtrl.position;
@@ -2995,7 +3005,35 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                             };
                             glm::vec3 desPos, desTgt;
                             f32 tgtFocal = 34.0f;
-                            if (t < 2.15f) {
+                            const bool inSponzaNave = (activeSc == ShowcaseSceneId::Sponza ||
+                                                       activeSc == ShowcaseSceneId::SponzaBase ||
+                                                       activeSc == ShowcaseSceneId::SponzaIvy);
+                            if (inSponzaNave) {
+                                // Unobstructed Sponza central courtyard nave dolly (z strictly inside [-1.95, +1.95], 0.00 NDC crop!)
+                                if (t < 2.15f) {
+                                    f32 u0 = sstep(0.0f, 2.15f, t);
+                                    desPos = cp + glm::vec3(glm::mix(4.15f, 3.65f, u0), glm::mix(0.95f, 0.88f, u0), glm::mix(1.55f, 1.85f, u0));
+                                    desTgt = glm::vec3(cp.x - 0.05f, charFocusPos.y + 0.02f, cp.z);
+                                    tgtFocal = 25.0f;
+                                } else if (t < 3.95f) {
+                                    f32 u1 = sstep(2.15f, 3.95f, t);
+                                    desPos = cp + glm::vec3(glm::mix(3.45f, -2.35f, u1), glm::mix(0.92f, 1.05f, std::sin(u1 * 3.14159265f)), glm::mix(1.85f, 1.92f, u1));
+                                    desTgt = glm::vec3(cp.x, std::max(charFocusPos.y + 0.14f, cp.y + 1.02f), cp.z);
+                                    tgtFocal = 24.0f;
+                                } else if (t < 5.70f) {
+                                    f32 u2 = sstep(3.95f, 5.70f, t);
+                                    desPos = cp + glm::vec3(glm::mix(-1.85f, 2.65f, u2), glm::mix(0.68f, 0.72f, u2), glm::mix(1.92f, 1.85f, u2));
+                                    desTgt = glm::vec3(cp.x + 0.20f, std::max(charFocusPos.y - 0.04f, cp.y + 0.58f), cp.z);
+                                    tgtFocal = 26.0f;
+                                } else {
+                                    f32 u3 = sstep(5.70f, 10.0f, t);
+                                    desPos = cp + glm::vec3(glm::mix(2.95f, 2.65f, u3), glm::mix(0.82f, 0.74f, u3), glm::mix(1.75f, 1.60f, u3));
+                                    desTgt = glm::vec3(cp.x + 0.35f, charFocusPos.y - 0.02f, cp.z);
+                                    tgtFocal = 30.0f;
+                                }
+                                desPos.z = std::clamp(desPos.z, -1.95f, 1.95f);
+                                desPos.x = std::clamp(desPos.x, -10.2f, 10.2f);
+                            } else if (t < 2.15f) {
                                 f32 u0 = sstep(0.0f, 2.15f, t);
                                 desPos = cp + glm::vec3(glm::mix(3.65f, 3.05f, u0), glm::mix(0.76f, 0.70f, u0), glm::mix(1.95f, 2.45f, u0));
                                 desTgt = glm::vec3(cp.x - 0.15f, charFocusPos.y + 0.05f, cp.z);

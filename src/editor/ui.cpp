@@ -43,7 +43,7 @@ PhysicsRayHit raycastPlacementSurface(const Scene& scene, const PhysicsWorld& ph
                                       glm::vec3 origin, glm::vec3 dir, f32 fallbackPlaneY,
                                       const Entity* ignoreEntities = nullptr, std::size_t ignoreCount = 0) {
     glm::vec3 d = glm::normalize(dir);
-    PhysicsRayHit hit = physics.raycast(scene, origin, d, 180.0f, true, ignoreEntities, ignoreCount);
+    PhysicsRayHit hit = physics.raycast(scene, origin, d, 180.0f, true, ignoreEntities, ignoreCount, true);
 
     // Also test analytical horizontal Plane colliders if closer or if static mesh BVH missed
     for (Entity e : scene.registry().view<Collider>()) {

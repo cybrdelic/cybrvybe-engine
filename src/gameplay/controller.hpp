@@ -86,17 +86,13 @@ private:
     bool m_3Down = false;
     bool m_4Down = false;
     bool m_bDown = false;
-    bool m_qDown = false;
     bool m_xDown = false;
-    bool m_zDown = false;
     bool m_f5Down = false;
     bool m_f12Down = false;
     bool m_lmbDown = false;
     bool m_rmbDown = false;
     bool m_spaceDown = false;
     bool m_ctrlDown = false;
-    bool m_xDown = false;
-    bool m_bDown = false;
 };
 
 } // namespace aether

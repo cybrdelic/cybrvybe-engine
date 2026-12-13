@@ -1,0 +1,21 @@
+{
+  // CYBRVYBE 10-Second Dry Sunlit Sponza Courtyard Vertical Slice (300 frames @ 30 FPS, NO rain / NO fog)
+  // Path: x = -8.60 -> ~+8.00 down Sponza's unobstructed central nave (z = 0.0)
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "actionDemo": false,
+  "tacticalDemo": false,
+  "ultimateMegaDemo": false,
+  "verticalSliceDemo": true,
+  "kinoCamera": true,
+
+  "startX": -8.60,
+  "startY": 0.0,
+  "startZ": 0.00,
+  "startYawDeg": 90.0,
+  "idleHoldSec": 0.05,
+
+  "camInitYawDeg": -152.0,
+  "camInitPitchRad": 0.02,
+  "camSpringArmDist": 3.40
+}

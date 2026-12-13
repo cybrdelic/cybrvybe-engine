@@ -1906,7 +1906,7 @@ int runAetherApp(int argc, char** argv) {
             renderer.syncSceneResources(scene);
         }
         if (actions.autofocus) {
-            PhysicsRayHit hit = physics.raycast(scene, camera.position, camera.forward(), 120.0f, true);
+            PhysicsRayHit hit = physics.raycast(scene, camera.position, camera.forward(), 120.0f, true, nullptr, 0, true);
             if (hit.hit) {
                 camera.focusDistance = std::clamp(hit.distance, 0.35f, 40.0f);
                 AETHER_INFO("Camera", "Autofocus locked at %.2f m", camera.focusDistance);

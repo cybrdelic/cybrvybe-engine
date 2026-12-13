@@ -227,7 +227,10 @@ void PhysicsWorld::syncStaticColliders(const Scene& scene) const {
     m_staticInstances.reserve(mrCount);
     for (Entity e : reg.view<MeshRenderer>()) {
         if (reg.has<RigidBody>(e) || reg.has<ClothBody>(e) || reg.has<SkinnedMesh>(e)) continue;
-        if (reg.has<AnimatedNode>(e) && reg.get<AnimatedNode>(e).playing) continue;
+        if (reg.has<AnimatedNode>(e)) {
+            const auto& an = reg.get<AnimatedNode>(e);
+            if (an.playing || (an.skeletonId < scene.skeletons().size() && scene.skeletons()[an.skeletonId].externalPoseMode)) continue;
+        }
         const auto& mr = reg.get<MeshRenderer>(e);
         // Invisible shadow-only cinema gobos (!mr.primaryVisible, e.g. Venetian blind) must NEVER act as invisible solid walls!
         // Solid glTF transmissive glass (matSolidGlass) & subsurface materials ARE solid physical colliders.
@@ -1156,7 +1159,8 @@ void PhysicsWorld::stepCloth(Scene& scene, f32 subDt, f32 totalTime) {
 }
 
 PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::vec3 dir, f32 maxDist,
-                                    bool includeStaticMeshes, const Entity* ignoreEntities, std::size_t ignoreCount) const {
+                                    bool includeStaticMeshes, const Entity* ignoreEntities, std::size_t ignoreCount,
+                                    bool includeSkinnedMeshes) const {
     PhysicsRayHit best{};
     best.distance = maxDist;
     const auto& reg = scene.registry();
@@ -1299,7 +1303,8 @@ PhysicsRayHit PhysicsWorld::raycast(const Scene& scene, glm::vec3 origin, glm::v
             }
         }
 
-        // Coarse OBB raycast against visible SkinnedMesh entities so camera Autofocus & picking hit rigged characters!
+        // Coarse OBB raycast against visible SkinnedMesh entities when requested (camera Autofocus & Editor picking!)
+        if (includeSkinnedMeshes)
         for (Entity e : reg.view<SkinnedMesh>()) {
             if (isIgnored(e) || !reg.has<MeshRenderer>(e) || !reg.has<Transform>(e)) continue;
             const auto& mr = reg.get<MeshRenderer>(e);

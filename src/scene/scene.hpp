@@ -257,6 +257,7 @@ public:
         bool visible = false;
     };
     void setDynamicPropTransform(DynamicPropGroup& group, const glm::mat4& rootMatrix, bool visible, bool updatePrevTransform = true);
+    void ensureActionWeaponProps();
     DynamicPropGroup& actionRifleProp()      { return m_actionRifleProp; }
     DynamicPropGroup& actionRifleMagProp()   { return m_actionRifleMagProp; }
     DynamicPropGroup& actionPistolProp()     { return m_actionPistolProp; }
