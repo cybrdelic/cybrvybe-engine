@@ -529,6 +529,54 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         flashLanternA = scene.spawnLanternFixture(glm::vec3(4.5f, 2.35f, 2.15f), glm::vec3(1.0f, 0.44f, 0.10f), 7500.0f);
         flashLanternB = scene.spawnLanternFixture(glm::vec3(-4.0f, 2.55f, -2.05f), glm::vec3(1.0f, 0.56f, 0.18f), 7500.0f);
         flashLanternC = scene.spawnLanternFixture(glm::vec3(-1.2f, 4.65f, 0.2f), glm::vec3(0.24f, 0.78f, 1.0f), 7500.0f);
+    } else if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera) {
+        // EXTREME KINO AUTOMOTIVE STUDIO LED LIGHT-TUNNEL & NEON ARCHITECTURE RIG!
+        // Real ray-traced 3D anodized-black LED overhead softbox bars, vertical cyan/magenta neon pillars & wet floor-curb rails!
+        const glm::vec3 cIceWhite(0.88f, 0.96f, 1.00f);
+        const glm::vec3 cCyberCyan(0.05f, 0.92f, 1.00f);
+        const glm::vec3 cNeonMag(1.00f, 0.12f, 0.48f);
+        const glm::vec3 cWarmAmber(1.00f, 0.48f, 0.08f);
+        auto spawnLedArch = [&](f32 cx, f32 cz, f32 spanZ, f32 archY, bool swapColors, bool addFloorRails) {
+            const glm::vec3 topCol = swapColors ? cCyberCyan : cIceWhite;
+            const glm::vec3 leftCol = swapColors ? cWarmAmber : cCyberCyan;
+            const glm::vec3 rightCol = swapColors ? cCyberCyan : cNeonMag;
+            // Overhead horizontal automotive studio LED gantry bar (crisp mirror-floor reflection!)
+            scene.spawnNeonTubeFixture(glm::vec3(cx, archY, cz), glm::vec3(0.0f, 0.0f, 1.0f), spanZ, 0.055f, topCol, 15500.0f);
+            // Flanking vertical neon LED edge pillars (clear of lanes & camera!)
+            scene.spawnNeonTubeFixture(glm::vec3(cx, archY * 0.48f, cz - spanZ * 0.52f), glm::vec3(0.0f, 1.0f, 0.0f), archY - 0.50f, 0.042f, leftCol, 12000.0f);
+            scene.spawnNeonTubeFixture(glm::vec3(cx, archY * 0.48f, cz + spanZ * 0.52f), glm::vec3(0.0f, 1.0f, 0.0f), archY - 0.50f, 0.042f, rightCol, 12000.0f);
+            if (addFloorRails) {
+                // Low tarmac-edge converging perspective LED rails for dramatic asphalt-skimming dolly shots!
+                scene.spawnNeonTubeFixture(glm::vec3(cx, 0.10f, cz - spanZ * 0.46f), glm::vec3(1.0f, 0.0f, 0.0f), 2.8f, 0.028f, leftCol, 9500.0f);
+                scene.spawnNeonTubeFixture(glm::vec3(cx, 0.10f, cz + spanZ * 0.46f), glm::vec3(1.0f, 0.0f, 0.0f), 2.8f, 0.028f, rightCol, 9500.0f);
+            }
+        };
+        if (sbCfg.verticalSliceDemo) {
+            // Full Automotive-Commercial LED Light Tunnel spanning South Boulevard (x=30..54, z=13.0)!
+            for (int i = 0; i < 6; ++i) {
+                spawnLedArch(31.5f + 4.2f * static_cast<f32>(i), 13.0f, 7.6f, 4.35f, (i % 2) == 1, true);
+            }
+            // Dramatic far-boulevard glowing crimson/cyan vanishing-point accent tubes in f/1.6 bokeh!
+            scene.spawnNeonTubeFixture(glm::vec3(56.5f, 1.85f, 11.4f), glm::vec3(0.0f, 1.0f, 0.0f), 3.4f, 0.055f, cNeonMag, 16000.0f);
+            scene.spawnNeonTubeFixture(glm::vec3(56.5f, 1.85f, 14.6f), glm::vec3(0.0f, 1.0f, 0.0f), 3.4f, 0.055f, cCyberCyan, 16000.0f);
+        } else {
+            // Full 6-Act Showcase: Studio LED Light Arches across every hero zone (Emotes/Combat, Charger Lane, Seven Vault Tunnel, Parkour Wing!)
+            spawnLedArch(-6.2f, 4.5f, 7.8f, 4.45f, false, false);
+            spawnLedArch(-1.2f, 4.5f, 7.8f, 4.45f, true,  false);
+            spawnLedArch( 3.8f, 4.5f, 7.8f, 4.45f, false, false);
+            // Charger & Lotus Seven Automotive Boulevard LED Tunnel (z=13.0)
+            for (int i = 0; i < 5; ++i) {
+                spawnLedArch(-1.5f + 4.8f * static_cast<f32>(i), 13.0f, 8.2f, 4.60f, (i % 2) == 1, false);
+            }
+            for (int i = 0; i < 5; ++i) {
+                spawnLedArch(29.5f + 4.5f * static_cast<f32>(i), 13.0f, 8.0f, 4.50f, (i % 2) == 0, true);
+            }
+            // Act 6 Parkour Wing overhead neon gantries (Wall-Run, Ledge-Hang, Zipline, Rope Swing)
+            for (int i = 0; i < 5; ++i) {
+                const f32 wx = 12.0f + 7.2f * static_cast<f32>(i);
+                scene.spawnNeonTubeFixture(glm::vec3(wx, 5.55f, 20.4f), glm::vec3(0.0f, 0.0f, 1.0f), 6.2f, 0.055f, (i % 2 == 0) ? cCyberCyan : cNeonMag, 15000.0f);
+            }
+        }
     }
     syncSceneResources(scene);
     resetCacheAndExposure(camera.computeManualEV100());
@@ -840,23 +888,26 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     };
     const bool isNightFlash = (camMotionMode == "flash-narrow" || camMotionMode == "flash-zoom" || camMotionMode == "flash-wide");
     if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera) {
-        // KINO ANAMORPHIC CINEMATOGRAPHY: dusk golden-hour rim sun, wet glossy puddles, volumetric haze & f/2.0 bokeh!
+        // EXTREME KINO DARK AUTOMOTIVE STUDIO LED LIGHTING: pitch-black obsidian night + volumetric god-rays + rain-slicked mirror asphalt + f/1.6 anamorphic bokeh & lens flares!
         runSettings.dofEnabled = true;
         runSettings.bloomEnabled = true;
         runSettings.volumetricEnabled = true;
-        runSettings.rainWetness = std::max(runSettings.rainWetness, 0.50f);
-        runSettings.puddleCoverage = std::max(runSettings.puddleCoverage, 0.34f);
-        scene.environment().fogDensity = std::max(scene.environment().fogDensity, 0.0085f);
+        runSettings.rainWetness = std::max(runSettings.rainWetness, 0.86f);
+        runSettings.puddleCoverage = std::max(runSettings.puddleCoverage, 0.68f);
+        runSettings.rainIntensity = std::max(runSettings.rainIntensity, 0.25f);
+        runSettings.lensFlareStrength = 0.30f;
+        scene.environment().fogDensity = std::max(scene.environment().fogDensity, 0.017f);
         scene.environment().fogHeightFalloff = 0.14f;
         scene.environment().godRayStrength = 1.0f;
-        // Dramatic low 17-deg golden-amber rim sun slicing across the cool cyan hangar boulevard!
-        const f32 azR = glm::radians(38.0f), elR = glm::radians(17.0f);
-        scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
-        scene.environment().sunColor = glm::vec3(1.0f, 0.68f, 0.38f);
-        scene.environment().sunIntensity = 42000.0f;
+        scene.environment().hgG = 0.78f;
+        // Kill flat daytime sun/sky -> deep inky-black midnight studio so LED bars, volumetric spotlights & muzzle flashes POP!
+        scene.environment().sunDir = glm::normalize(glm::vec3(-0.25f, 0.78f, -0.57f));
+        scene.environment().sunColor = glm::vec3(0.22f, 0.36f, 0.92f);
+        scene.environment().sunIntensity = 380.0f;
+        scene.environment().skyExposure = 0.004f;
         camera.focalLengthMm = 34.0f;
-        camera.exposureCompensation = -0.10f;
-        setBokehAperture(1.8f);
+        camera.exposureCompensation = -0.15f;
+        setBokehAperture(1.6f);
     }
     if (isCinemaMode) {
         // Subtle theatrical AgX filmic grade: deep shadow contrast, rich color separation, clean anamorphic highlights
@@ -2445,6 +2496,24 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 }
             }
 
+            if (camMotionMode == "sandbox-parkour" && sbCfg.kinoCamera) {
+                // LIVE 3-POINT AUTOMOTIVE/JOHN-WICK STUDIO SPOTLIGHT RIG (cleared BEFORE charCtrl.step so MK18 muzzle flashes layer right on top!)
+                scene.clearDynamicLights();
+                const glm::vec3 cp = charCtrl.position;
+                const glm::vec3 tgtChest(cp.x, std::max(cp.y + 0.85f, charCtrl.headWorldPos.y - 0.35f), cp.z);
+                // 1. Overhead Ice-White Automotive Studio Key Softbox Spot (crisp modeling & floor shadows!)
+                const glm::vec3 keyP = cp + glm::vec3(1.2f, 4.9f, 2.3f);
+                scene.addSpotLight(keyP, glm::normalize(tgtChest - keyP),
+                                   glm::vec3(0.88f, 0.95f, 1.00f), 115000.0f, 20.0f, 46.0f, 0.16f, 26.0f);
+                // 2. Back-Side Hot Neon-Magenta/Crimson Rim Spot (razor-sharp silhouette edge + volumetric god-ray shaft!)
+                const glm::vec3 rimMagP = cp + glm::vec3(-3.4f, 3.2f, -3.1f);
+                scene.addSpotLight(rimMagP, glm::normalize(tgtChest - rimMagP),
+                                   glm::vec3(1.00f, 0.16f, 0.50f), 175000.0f, 14.0f, 34.0f, 0.10f, 28.0f);
+                // 3. Opposite Electric Cyber-Cyan Counter-Rim & Puddle Streak Spot (dual-tone John Wick contrast!)
+                const glm::vec3 rimCyanP = cp + glm::vec3(3.6f, 2.7f, -2.9f);
+                scene.addSpotLight(rimCyanP, glm::normalize(tgtChest - rimCyanP),
+                                   glm::vec3(0.05f, 0.92f, 1.00f), 155000.0f, 16.0f, 38.0f, 0.10f, 28.0f);
+            }
             charCtrl.step(scene, simPhysics, camera, inp, dt);
             if (camMotionMode == "gameplay-night") {
                 glm::vec3 aimFwd = glm::normalize(camera.orbitTarget - camera.position);
@@ -2458,28 +2527,82 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 if (camMotionMode == "sandbox-parkour") {
                     recordSandboxCourseMetrics(sbState, charCtrl);
                     if (sbCfg.kinoCamera) {
-                        // Live CinemaScope 35mm Anamorphic rigging: razor-sharp character autofocus + clean headroom (0.00 NDC crop!) + subtle low hero angle!
                         const auto telK = charCtrl.ragdollTelemetry();
-                        const glm::vec3 charFocusPos(charCtrl.position.x,
-                            std::clamp(charCtrl.headWorldPos.y - 0.38f, charCtrl.position.y + 0.35f, charCtrl.position.y + 1.35f),
-                            charCtrl.position.z);
-                        const f32 lowBias = (telK.phaseLabel.find("ROLL") != std::string::npos || telK.phaseLabel.find("CROUCH") != std::string::npos || telK.phaseLabel.find("SLIDE") != std::string::npos) ? 0.24f : 0.16f;
-                        const f32 floorMinY = charCtrl.position.y + 0.48f;
-                        if (camera.position.y > floorMinY + lowBias) {
-                            camera.position.y -= lowBias;
+                        const glm::vec3 cp = charCtrl.position;
+                        const glm::vec3 charFocusPos(cp.x,
+                            std::clamp(charCtrl.headWorldPos.y - 0.36f, cp.y + 0.35f, cp.y + 1.38f),
+                            cp.z);
+                        if (sbCfg.verticalSliceDemo) {
+                            // BRAND-NEW BOLD CINEMA DOLLY & HERO ORBIT ONER (car-commercial low-angle sweeping rig!)
+                            // 0.00-2.15s: Low Front-3/4 Reverse-Dolly (charging TOWARD camera down the glowing LED tunnel!)
+                            // 2.15-3.95s: Sweeping 115-deg Low-Angle Hero Orbit around flank during Earth-gravity 360 Back-Flip!
+                            // 3.95-5.70s: Asphalt-Skimming Low Crane (y=0.44m!) racing right across wet neon puddles on Parkour Roll!
+                            // 5.70-10.0s: Intimate Low Front-3/4 Hero Tracking Push-In on Low Tactical Crouch-Walk Firing!
+                            static glm::vec3 sKinoPos(0.0f);
+                            static glm::vec3 sKinoTgt(0.0f);
+                            auto sstep = [](f32 e0, f32 e1, f32 x) {
+                                f32 v = std::clamp((x - e0) / std::max(e1 - e0, 1e-4f), 0.0f, 1.0f);
+                                return v * v * (3.0f - 2.0f * v);
+                            };
+                            glm::vec3 desPos, desTgt;
+                            f32 tgtFocal = 34.0f;
+                            if (t < 2.15f) {
+                                f32 u0 = sstep(0.0f, 2.15f, t);
+                                desPos = cp + glm::vec3(glm::mix(3.65f, 3.05f, u0), glm::mix(0.76f, 0.70f, u0), glm::mix(1.95f, 2.45f, u0));
+                                desTgt = glm::vec3(cp.x - 0.15f, charFocusPos.y + 0.05f, cp.z);
+                                tgtFocal = 34.0f;
+                            } else if (t < 3.95f) {
+                                f32 u1 = sstep(2.15f, 3.95f, t);
+                                f32 ang = glm::radians(glm::mix(38.0f, 124.0f, u1));
+                                f32 rad = glm::mix(4.10f, 4.45f, std::sin(u1 * 3.14159265f));
+                                desPos = cp + glm::vec3(std::cos(ang) * rad, 0.78f, std::sin(ang) * rad);
+                                desTgt = glm::vec3(cp.x, std::max(charFocusPos.y + 0.18f, cp.y + 1.05f), cp.z);
+                                tgtFocal = 30.0f;
+                            } else if (t < 5.70f) {
+                                f32 u2 = sstep(3.95f, 5.70f, t);
+                                desPos = cp + glm::vec3(glm::mix(0.65f, 1.95f, u2), glm::mix(0.46f, 0.56f, u2), glm::mix(3.55f, 3.15f, u2));
+                                desTgt = glm::vec3(cp.x + 0.25f, std::max(charFocusPos.y - 0.05f, cp.y + 0.52f), cp.z);
+                                tgtFocal = 34.0f;
+                            } else {
+                                f32 u3 = sstep(5.70f, 10.0f, t);
+                                desPos = cp + glm::vec3(glm::mix(2.95f, 2.60f, u3), glm::mix(0.76f, 0.68f, u3), glm::mix(2.25f, 1.95f, u3));
+                                desTgt = glm::vec3(cp.x + 0.35f, charFocusPos.y - 0.02f, cp.z);
+                                tgtFocal = 38.0f;
+                            }
+                            if (f == 0) { sKinoPos = desPos; sKinoTgt = desTgt; }
+                            else {
+                                sKinoPos = glm::mix(sKinoPos, desPos, 0.14f);
+                                sKinoTgt = glm::mix(sKinoTgt, desTgt, 0.18f);
+                            }
+                            camera.position = sKinoPos;
+                            camera.orbitTarget = sKinoTgt;
+                            const glm::vec3 fwdK = glm::normalize(camera.orbitTarget - camera.position);
+                            camera.yawDeg = glm::degrees(std::atan2(fwdK.z, fwdK.x));
+                            camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwdK.y, -0.99f, 0.99f)));
+                            camera.focusDistance = std::max(1.10f, glm::length(charFocusPos - camera.position));
+                            camera.focalLengthMm += (tgtFocal - camera.focalLengthMm) * 0.09f;
+                        } else {
+                            // Full 6-Act Showcase: Live CinemaScope 35mm Anamorphic rigging + razor-sharp character autofocus + subtle low hero angle!
+                            const f32 lowBias = (telK.phaseLabel.find("ROLL") != std::string::npos || telK.phaseLabel.find("CROUCH") != std::string::npos || telK.phaseLabel.find("SLIDE") != std::string::npos) ? 0.24f : 0.16f;
+                            const f32 floorMinY = cp.y + 0.48f;
+                            if (camera.position.y > floorMinY + lowBias) {
+                                camera.position.y -= lowBias;
+                            }
+                            camera.orbitTarget.y = glm::mix(camera.orbitTarget.y, charFocusPos.y, 0.35f);
+                            const glm::vec3 fwdK = glm::normalize(camera.orbitTarget - camera.position);
+                            camera.yawDeg = glm::degrees(std::atan2(fwdK.z, fwdK.x));
+                            camera.pitchDeg = glm::degrees(std::asin(std::clamp(fwdK.y, -0.99f, 0.99f)));
+                            camera.focusDistance = std::max(1.10f, glm::length(charFocusPos - camera.position));
+                            f32 tgtFocal = 34.0f;
+                            if (telK.phaseLabel.find("FLIP") != std::string::npos || telK.phaseLabel.find("WALL") != std::string::npos || telK.phaseLabel.find("ZIPLINE") != std::string::npos || telK.phaseLabel.find("ROPE") != std::string::npos || telK.phaseLabel.find("LADDER") != std::string::npos) {
+                                tgtFocal = 30.0f;
+                            } else if (telK.phaseLabel.find("CROUCH") != std::string::npos || telK.phaseLabel.find("ADS") != std::string::npos || telK.phaseLabel.find("RELOAD") != std::string::npos || telK.phaseLabel.find("BOXING") != std::string::npos || telK.phaseLabel.find("INSPECT") != std::string::npos) {
+                                tgtFocal = 38.0f;
+                            } else if (telK.phaseLabel.find("ROLL") != std::string::npos || telK.phaseLabel.find("DIVE") != std::string::npos) {
+                                tgtFocal = 35.0f;
+                            }
+                            camera.focalLengthMm += (tgtFocal - camera.focalLengthMm) * 0.08f;
                         }
-                        // Keep head & feet cleanly inside 2.35:1 CinemaScope vertical frame (classic 32-38mm Panavision Anamorphic!)
-                        camera.orbitTarget.y = glm::mix(camera.orbitTarget.y, charFocusPos.y, 0.35f);
-                        camera.focusDistance = std::max(1.10f, glm::length(charFocusPos - camera.position));
-                        f32 tgtFocal = 34.0f;
-                        if (telK.phaseLabel.find("FLIP") != std::string::npos || telK.phaseLabel.find("WALL") != std::string::npos || telK.phaseLabel.find("ZIPLINE") != std::string::npos || telK.phaseLabel.find("ROPE") != std::string::npos || telK.phaseLabel.find("LADDER") != std::string::npos) {
-                            tgtFocal = 30.0f;
-                        } else if (telK.phaseLabel.find("CROUCH") != std::string::npos || telK.phaseLabel.find("ADS") != std::string::npos || telK.phaseLabel.find("RELOAD") != std::string::npos || telK.phaseLabel.find("BOXING") != std::string::npos || telK.phaseLabel.find("INSPECT") != std::string::npos) {
-                            tgtFocal = 38.0f;
-                        } else if (telK.phaseLabel.find("ROLL") != std::string::npos || telK.phaseLabel.find("DIVE") != std::string::npos) {
-                            tgtFocal = 35.0f;
-                        }
-                        camera.focalLengthMm += (tgtFocal - camera.focalLengthMm) * 0.08f;
                     }
                 }
                 if ((camMotionMode == "cybr-motion-gameplay" && (f % 30 == 0 || f == frames - 1)) ||
