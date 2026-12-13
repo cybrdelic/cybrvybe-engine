@@ -82,13 +82,26 @@ void main() {
     vec3 l = sampleSrc(uv + texel * vec2( 0.0, -2.0), centerVol);
     vec3 m = sampleSrc(uv + texel * vec2( 2.0, -2.0), centerVol);
 
-    vec3 outCol = g * 0.125
-                + (a + c + k + m) * 0.03125
-                + (b + f + h + l) * 0.0625
-                + (d + e + i + j) * 0.125;
-
+    vec3 outCol;
     if (pc.mipLevel == 0) {
-        outCol = karisPrefilter(outCol);
+        float invScale = 1.0 / max(1.0, preExposureLMax());
+        vec3 q0 = karisPrefilter((d + e + i + j) * 0.25);
+        vec3 q1 = karisPrefilter((a + b + f + g) * 0.25);
+        vec3 q2 = karisPrefilter((b + c + g + h) * 0.25);
+        vec3 q3 = karisPrefilter((f + g + k + l) * 0.25);
+        vec3 q4 = karisPrefilter((g + h + l + m) * 0.25);
+        float w0 = 0.500 / (1.0 + luminance(q0) * invScale);
+        float w1 = 0.125 / (1.0 + luminance(q1) * invScale);
+        float w2 = 0.125 / (1.0 + luminance(q2) * invScale);
+        float w3 = 0.125 / (1.0 + luminance(q3) * invScale);
+        float w4 = 0.125 / (1.0 + luminance(q4) * invScale);
+        float wSum = max(1e-5, w0 + w1 + w2 + w3 + w4);
+        outCol = (q0 * w0 + q1 * w1 + q2 * w2 + q3 * w3 + q4 * w4) / wSum;
+    } else {
+        outCol = g * 0.125
+               + (a + c + k + m) * 0.03125
+               + (b + f + h + l) * 0.0625
+               + (d + e + i + j) * 0.125;
     }
     imageStore(uBloomDst, px, vec4(max(vec3(0.0), outCol), 1.0));
 }

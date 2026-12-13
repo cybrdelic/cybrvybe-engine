@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace aether {
 
@@ -95,6 +96,40 @@ GpuImage createImage2D(const VkContext& ctx, u32 width, u32 height, VkFormat for
     return img;
 }
 
+GpuImage createImage2DArray(const VkContext& ctx, u32 width, u32 height, u32 layers, VkFormat format, VkImageUsageFlags usage) {
+    GpuImage img{};
+    img.width = std::max(1u, width);
+    img.height = std::max(1u, height);
+    img.depth = std::max(1u, layers);
+    img.mipLevels = 1;
+    img.format = format;
+    img.currentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImageCreateInfo ici{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = format;
+    ici.extent = {img.width, img.height, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = img.depth;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = usage;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+    AETHER_CHECK_VK(vmaCreateImage(ctx.allocator(), &ici, &aci, &img.image, &img.allocation, nullptr));
+
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = img.image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    vci.format = format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, img.depth};
+    AETHER_CHECK_VK(vkCreateImageView(ctx.device(), &vci, nullptr, &img.view));
+    return img;
+}
+
 GpuImage createImage3D(const VkContext& ctx, u32 width, u32 height, u32 depth, VkFormat format, VkImageUsageFlags usage) {
     GpuImage img{};
     img.width = std::max(1u, width);
@@ -150,7 +185,7 @@ void transitionImageLayout(VkCommandBuffer cmd, VkImage image, VkImageLayout old
     barrier.oldLayout = oldLayout;
     barrier.newLayout = newLayout;
     barrier.image = image;
-    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, VK_REMAINING_ARRAY_LAYERS};
 
     VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     dep.imageMemoryBarrierCount = 1;
@@ -659,12 +694,31 @@ static inline f32 halfBitsToFloat(u16 h) {
 }
 
 void convertRgba16fToRgba8(const u16* srcHalf, u8* dstU8, u32 pixelCount) {
-    std::size_t n = static_cast<std::size_t>(pixelCount) * 4u;
-    for (std::size_t i = 0; i < n; ++i) {
-        f32 v = halfBitsToFloat(srcHalf[i]);
-        if (!(v >= 0.0f)) v = 0.0f;
-        if (v > 1.0f) v = 1.0f;
-        dstU8[i] = static_cast<u8>(v * 255.0f + 0.5f);
+    static std::once_flag s_lutOnce;
+    alignas(64) static u8 s_fp16ToUnorm8[65536];
+    std::call_once(s_lutOnce, []() {
+        for (u32 h = 0; h < 65536u; ++h) {
+            f32 v = halfBitsToFloat(static_cast<u16>(h));
+            if (!(v >= 0.0f)) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            s_fp16ToUnorm8[h] = static_cast<u8>(v * 255.0f + 0.5f);
+        }
+    });
+
+    const std::size_t n = static_cast<std::size_t>(pixelCount) * 4u;
+    std::size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        dstU8[i + 0u] = s_fp16ToUnorm8[srcHalf[i + 0u]];
+        dstU8[i + 1u] = s_fp16ToUnorm8[srcHalf[i + 1u]];
+        dstU8[i + 2u] = s_fp16ToUnorm8[srcHalf[i + 2u]];
+        dstU8[i + 3u] = s_fp16ToUnorm8[srcHalf[i + 3u]];
+        dstU8[i + 4u] = s_fp16ToUnorm8[srcHalf[i + 4u]];
+        dstU8[i + 5u] = s_fp16ToUnorm8[srcHalf[i + 5u]];
+        dstU8[i + 6u] = s_fp16ToUnorm8[srcHalf[i + 6u]];
+        dstU8[i + 7u] = s_fp16ToUnorm8[srcHalf[i + 7u]];
+    }
+    for (; i < n; ++i) {
+        dstU8[i] = s_fp16ToUnorm8[srcHalf[i]];
     }
 }
 

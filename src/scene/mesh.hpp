@@ -14,6 +14,7 @@ struct MeshData {
     glm::vec3 aabbMax{0.0f};
     bool dynamic = false;
     bool gpuDirty = true;
+    bool resetPrevVb = false;
     bool alphaTested = false;
 };
 
@@ -24,6 +25,13 @@ void computeTangents(MeshData& mesh);
 namespace procedural {
 
 MeshData createUVSphere(f32 radius, u32 segsU = 48, u32 segsV = 32);
+MeshData createWaterDroplet(f32 radius, u32 segsU = 36, u32 segsV = 24);
+MeshData createStormRaindrop(f32 radius = 0.35f, u32 segsU = 14, u32 segsV = 10);
+MeshData createSplashCrown(f32 radius, f32 height, u32 lobes = 9, u32 segsU = 54, u32 segsV = 14);
+MeshData createSplashCrownStage(f32 radius, f32 height, u32 lobes, u32 stageIdx, u32 segsU = 132, u32 segsV = 14);
+MeshData createSplashCrownMorph(f32 radius, f32 height, u32 lobes, f32 phase, u32 segsU = 132, u32 segsV = 14);
+MeshData createWorthingtonJetColumn(f32 radius = 0.35f, f32 height = 0.35f, u32 segsU = 28, u32 segsV = 16);
+MeshData createEmberShard(f32 radius = 0.35f);
 MeshData createBeveledBox(glm::vec3 halfExtents, f32 bevelRadius = 0.04f, u32 bevelSegs = 4);
 MeshData createBox(glm::vec3 halfExtents);
 MeshData createFlutedColumn(f32 radius, f32 height, u32 flutes = 20, u32 radialSegs = 96, u32 heightSegs = 8);

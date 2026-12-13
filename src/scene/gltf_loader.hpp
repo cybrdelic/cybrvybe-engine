@@ -8,6 +8,7 @@ namespace aether {
 struct GltfImportOptions {
     // Default preserves existing showcase authoring; conformance fixtures opt out.
     bool authoredMaterialsOnly = false;
+    bool autoPlayAnimations = true;
     f32 yawRad = 0.0f;
     std::string initialClipName{};
 };

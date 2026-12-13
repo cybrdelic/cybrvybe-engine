@@ -2,6 +2,8 @@
 
 #include "scene/scene.hpp"
 
+#include <memory>
+
 namespace aether {
 
 struct PhysicsRayHit {
@@ -42,9 +44,18 @@ public:
     glm::vec3 gravity{0.0f, -9.81f, 0.0f};
 
     bool step(Scene& scene, f32 dt, f32 totalTime);
+    void resetDynamicState() {
+        paused = false;
+        windStrength = 1.0f;
+        gravity = glm::vec3(0.0f, -9.81f, 0.0f);
+        grabbedEntity = INVALID_ENTITY;
+        grabDistance = 4.0f;
+        m_accumulator = 0.0f;
+    }
     void snapshotPrevTransforms(Scene& scene);
     PhysicsRayHit raycast(const Scene& scene, glm::vec3 origin, glm::vec3 dir, f32 maxDist = 100.0f,
-                          bool includeStaticMeshes = false) const;
+                          bool includeStaticMeshes = false,
+                          const Entity* ignoreEntities = nullptr, std::size_t ignoreCount = 0) const;
 
     // Capsule-vs-Static-BVH character locomotion solver (grounding, step-up, wall slide & gravity)
     void moveCharacterCapsule(const Scene& scene, glm::vec3& pos, glm::vec3& vel,
@@ -61,8 +72,11 @@ private:
     void stepRigidBodies(Scene& scene, f32 subDt);
     void stepCloth(Scene& scene, f32 subDt, f32 totalTime);
 
-    mutable std::vector<StaticMeshBVH> m_meshBvhs;
+    mutable std::vector<std::shared_ptr<const StaticMeshBVH>> m_meshBvhs;
     mutable std::vector<StaticColliderInstance> m_staticInstances;
+    mutable u32 m_cachedClearVersion = 0;
+    mutable u32 m_cachedTopoVersion = 0;
+    mutable u32 m_cachedTransformVersion = 0;
     mutable u32 m_cachedTexVersion = 0;
     mutable std::size_t m_cachedMeshCount = 0;
 

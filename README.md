@@ -53,6 +53,22 @@
       <sub><b>Playable Character &amp; Real-Time Gameplay</b><br />Skeletal animation, glass orb physics, hair OMM filter &amp; live cloth (82 avg / 143 peak FPS real)</sub>
     </td>
   </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/firebending_sponza.gif" alt="Real-time Firebending flame jet, fireballs, nova and vortex scattering physics orbs in Sponza" width="100%" /><br />
+      <sub><b>Firebending Powers &amp; Coupled Physics</b><br />Volumetric flame jet, swept-BVH fireballs, ground nova &amp; helical vortex scattering glass orbs in rain</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/raindrop_follow.gif" alt="Slow-motion tracking shot following a single 3D refractive raindrop into a mirror puddle" width="100%" /><br />
+      <sub><b>Single-Raindrop Optical Tracking (1-SPP)</b><br />1.333 IOR 3D droplet refracting arches &amp; curtains into a 10-bead puddle splash crown</sub>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="docs/media/sponza_shelter_rain.gif" alt="Hardware ray-queried shelter-aware rain keeping vaulted colonnades dry" width="66%" /><br />
+      <sub><b>Shelter-Aware Volumetric Rain &amp; Chaotic Braziers</b><br />Hardware ray-queried sky occlusion keeps vaulted roofs dry while courtyard puddles ripple &amp; glisten</sub>
+    </td>
+  </tr>
 </table>
 
 ---
@@ -62,32 +78,42 @@
 <table>
   <tr>
     <td width="50%" align="center">
+      <img src="docs/media/firebending_sponza.jpg" alt="Helical Fire Vortex tearing across rainy Sponza courtyard" width="100%" /><br />
+      <sub><b>Firebending Vortex &mdash; Intel New Sponza</b> &middot; Jagged 3D blackbody fire ribbons, rising soot &amp; falling rain</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/media/raindrop_macro.jpg" alt="Macro study of 3D refractive water droplets clinging to a wet carved stone ledge" width="100%" /><br />
+      <sub><b>Macro Puddle &amp; Ripples Study</b> &middot; Path-traced concentric rain ripples reflecting courtyard braziers &amp; banners</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/media/firebending_jungle.jpg" alt="Firebending vortex erupting in front of mossy Mayan pyramid steps in rain" width="100%" /><br />
+      <sub><b>Firebending &mdash; Intel Jungle Ruins</b> &middot; Tropical storm rain, Ada OMM foliage &amp; volumetric fire vortex</sub>
+    </td>
+    <td width="50%" align="center">
       <img src="docs/media/showcase_glass.jpg" alt="1,000 Refractive Crystal Spheres in Sponza" width="100%" /><br />
       <sub><b>1,000 Dispersive Crystal Spheres</b> &middot; Multi-bounce refraction, internal reflections &amp; spectral dispersion</sub>
     </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <img src="docs/media/showcase_cars.jpg" alt="1969 Dodge Charger R/T and Lancia Stratos in Automotive Showroom" width="100%" /><br />
       <sub><b>Automotive Showroom</b> &middot; OpenPBR clearcoat, chrome reflections &amp; satin floor</sub>
     </td>
-  </tr>
-  <tr>
     <td width="50%" align="center">
       <img src="docs/media/showcase_firearms.jpg" alt="Dark Armory Firearms Studio" width="100%" /><br />
       <sub><b>Dark Armory Studio</b> &middot; Anodized metals, precision optics &amp; slate softbox reflections</sub>
     </td>
+  </tr>
+  <tr>
     <td width="50%" align="center">
       <img src="docs/media/showcase_jungle.jpg" alt="Intel Jungle Ruins Mayan Pyramid" width="100%" /><br />
       <sub><b>Intel Jungle Ruins</b> &middot; Towering mossy Mayan pyramid &amp; hardware OMM tropical canopy</sub>
     </td>
-  </tr>
-  <tr>
     <td width="50%" align="center">
       <img src="docs/media/hero_sponza.jpg" alt="Intel New Sponza Golden-Hour Crane Overlook" width="100%" /><br />
       <sub><b>Intel New Sponza &mdash; 2nd-Floor Ivy Overlook</b> &middot; Chiaroscuro multi-bounce GI across arches &amp; velvet drapes</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="docs/media/showcase_neon.jpg" alt="Cyberpunk Neon Midnight Sponza" width="100%" /><br />
-      <sub><b>Cyberpunk Neon Sponza</b> &middot; Crossing volumetric spotlights, neon light bars &amp; floor reflections</sub>
     </td>
   </tr>
 </table>
@@ -111,6 +137,7 @@
 - **Lighting & Materials**: OpenPBR BSDF (dielectric glass + spectral dispersion, metallic GGX + Kulla-Conty energy compensation, clearcoat, velvet Charlie sheen, random-walk SSS, thin-walled foliage translucency), analytic sun + atmospheric sky, preserved authored HDR domes, dynamic point/spot/flashlight lights, and volumetric fog/god rays.
 - **Denoising, Upscaling & Low Latency**: NVIDIA DLSS 4.5 Ray Reconstruction (Transformer Preset E), DLSS 4.5 Super Resolution, DLSS 4 Frame Generation (2x), native YCoCg variance-clipped SVGF + A-Trous + TSR, FG-aware Dynamic Resolution Scaling (DRS), and NVIDIA Reflex (`VK_NV_low_latency2`) with live PC latency telemetry & FPS capping.
 - **Fast Asset Pipeline**: Cooked `.aether` binary scene packs + BC1/BC3 compressed textures + SPIR-V disk cache (~0.9 s warm scene load).
+- **3D Fluid Fire, Firebending & Shelter-Aware Rain**: Real-time 3D Navier-Stokes fire & dark smoke simulation with chaotic blackbody flicker, interactive Firebending forces (swept-BVH fireballs, dragon-breath flame jet, ground fire nova, spinning fire vortex) driving rigid bodies & XPBD cloth, thin-lens iris DoF bokeh, and hardware ray-queried shelter-aware storm rain, mirror puddles, concentric ripples, and 3D refractive droplets.
 - **Gameplay, Animation & Physics**: glTF skeletal animation with 4-bone Linear Blend Skinning (LBS) + in-place BLAS/TLAS refit, capsule-vs-BVH playable character controller (1st/3rd-person Play Mode), XPBD cloth & rigid-body projectiles, plus an optional 76-muscle Active Ragdoll bridge.
 
 ---
@@ -142,7 +169,7 @@ cmake --build build --config Release --target cybrvybe_engine cybrvybe_studio --
 
 ### Run
 ```powershell
-# Verify ECS, physics, skeletal skinning, and compile all 18 GLSL/RT shaders
+# Verify ECS, physics, skeletal skinning, and compile all 24 GLSL/RT shaders
 .\build\Release\cybrvybe_engine.exe --self-test
 
 # Launch interactive CYBRVYBE Studio (windowed GUI, DLSS 4.5 RR + DLSS 4 FG + Reflex)
@@ -164,6 +191,7 @@ python scripts/verify_rtx.py
 | **WASD** / **Drag** | Move camera / look around |
 | **F1 / F2 / F3** | Orbit / Drone / Playable Character mode (**Tab** exits Play Mode) |
 | **V** / **F** / **E** / **LMB** | Toggle 1st/3rd-person / Flashlight / Wave emote / Throw physics orb |
+| **1/B**, **2/Q**, **3/X**, **4/Z** | Cast Fireball / Dragon-Breath Flame Jet / Fire Nova / Fire Vortex |
 | **F5** / **F12** | Hot-reload all shaders / Save PNG screenshot |
 
 ---

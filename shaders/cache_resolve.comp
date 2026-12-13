@@ -10,44 +10,74 @@ void main() {
 
     RadianceCacheCellGPU cell = radCache[idx];
     if (cell.sampleCount > 0u) {
-        // Pre-exposed diffuse irradiance E/(pi*Lmax) using canonical RAD_CACHE_QUANT / RAD_CACHE_MAX from common.glsl
-        float invScale = 1.0 / (RAD_CACHE_QUANT * float(cell.sampleCount));
+        // Pre-exposed diffuse irradiance E_0/(pi*Lmax) + L1 SH directional flux ratio G_1/E_0
+        float n = float(cell.sampleCount);
+        float invScale = 1.0 / (RAD_CACHE_QUANT * n);
         vec3 newRad = clamp(vec3(float(cell.accumR), float(cell.accumG), float(cell.accumB)) * invScale, vec3(0.0), vec3(RAD_CACHE_MAX));
+        vec3 rawSh = vec3(float(cell.accumShX), float(cell.accumShY), float(cell.accumShZ)) / (RAD_CACHE_SH_QUANT * n);
+        float newLum = luminance(newRad);
+        vec3 newShDir = (newLum > 1e-4 && isFiniteVec3(rawSh)) ? (rawSh / newLum) : vec3(0.0);
+        float shLen = length(newShDir);
+        if (shLen > 1.0) newShDir /= shLen;
+
         if (isFiniteVec3(newRad)) {
             // Track true effective sample count M in resolvedRad.w = M / M_MAX (M_MAX = 128 samples).
             // Fast multi-bounce convergence during initial 12-frame scene warmup (flushes cold 1-bounce estimates
             // so zero post-warmup brightness drift occurs), then strictly variance-damped EMA (zero voxel boiling!).
             const float M_MAX = 128.0;
             float oldM = clamp(cell.resolvedRad.w, 0.0, 1.0) * M_MAX;
-            float n = float(cell.sampleCount);
             bool warming = (uSettings.flags & RF_CACHE_WARMING) != 0u;
+            bool dynLighting = (uSettings.flags & RF_DYNAMIC_LIGHTING) != 0u;
             if (oldM < 0.5) {
                 cell.resolvedRad.rgb = newRad;
                 cell.resolvedRad.w = min(M_MAX, n) / M_MAX;
+                cell.resolvedShDir = vec4(newShDir, (idx == 0u) ? 1.0 : 0.0);
             } else {
                 float oldLum = luminance(cell.resolvedRad.rgb);
-                float newLum = luminance(newRad);
-                float relDiff = abs(newLum - oldLum) / max(0.04, max(newLum, oldLum));
-                float conf = smoothstep(20.0, 48.0, n);
-                float shift = smoothstep(0.60, 0.92, relDiff) * conf;
-                float effOldM = oldM * mix(1.0, 0.50, shift);
-                float alpha = warming
-                    ? clamp(n / max(1.0, oldM * 0.35 + n), 0.22, 0.65)
-                    : clamp(n / max(1.0, effOldM + n), 0.008, (oldM >= 12.0) ? 0.08 : 0.28);
+                float relDiff = abs(newLum - oldLum) / max(0.025, max(newLum, oldLum));
+                vec3 chromaDelta = abs(cell.resolvedRad.rgb - newRad) / max(0.03, max(newLum, oldLum));
+                float maxChromaDiff = max(relDiff, max(chromaDelta.r, max(chromaDelta.g, chromaDelta.b)));
+                float conf = smoothstep(2.0, 10.0, n);
+                float shift = smoothstep(0.45, 0.85, maxChromaDiff) * (dynLighting ? smoothstep(1.0, 4.0, n) : conf);
+                float effOldM = oldM * mix(1.0, dynLighting ? 0.15 : 0.45, shift);
+                if (dynLighting) {
+                    effOldM = min(effOldM, mix(12.0, 2.5, shift));
+                }
+                float alpha;
+                if (warming) {
+                    alpha = clamp(n / max(1.0, oldM * 0.35 + n), 0.22, 0.65);
+                } else if (dynLighting) {
+                    alpha = clamp(n / max(1.0, effOldM + n), 0.18, 0.72);
+                } else {
+                    alpha = clamp(n / max(1.0, effOldM + n), 0.008, (oldM >= 12.0) ? mix(0.08, 0.24, shift) : 0.28);
+                }
                 cell.resolvedRad.rgb = mix(cell.resolvedRad.rgb, newRad, alpha);
-                // Keep stored sample confidence M monotonic during warmup so 95%+ of cells activate by frame 4!
                 cell.resolvedRad.w = min(M_MAX, effOldM + n) / M_MAX;
+                vec3 blendedSh = mix(cell.resolvedShDir.xyz, newShDir, alpha);
+                float bLen = length(blendedSh);
+                if (bLen > 1.0) blendedSh /= bLen;
+                cell.resolvedShDir = vec4(blendedSh, (idx == 0u) ? 1.0 : 0.0);
             }
+        } else if (idx == 0u) {
+            cell.resolvedShDir.w = 1.0;
         }
         cell.accumR = 0u;
         cell.accumG = 0u;
         cell.accumB = 0u;
         cell.sampleCount = 0u;
+        cell.accumShX = 0;
+        cell.accumShY = 0;
+        cell.accumShZ = 0;
     } else {
-        cell.resolvedRad.w *= 0.9985;
+        // Evict unvisited stale spotlight/whip cells quickly during RF_DYNAMIC_LIGHTING so old colors never linger as frozen leopard spots
+        bool dynLighting = (uSettings.flags & RF_DYNAMIC_LIGHTING) != 0u;
+        cell.resolvedRad.w *= dynLighting ? 0.72 : 0.9985;
         if (cell.resolvedRad.w < 0.015) {
             cell.resolvedRad = vec4(0.0);
+            cell.resolvedShDir = vec4(0.0, 0.0, 0.0, (idx == 0u) ? 1.0 : 0.0);
             cell.keyTag = 0u;
+        } else if (idx == 0u) {
+            cell.resolvedShDir.w = 1.0;
         }
     }
     radCache[idx] = cell;

@@ -56,7 +56,9 @@ private:
     u32 m_tlasRefitsSinceBuild = 0;
     bool m_tlasAllowsUpdate = false;
     bool m_tlasHasDynamic = true;
+    bool m_hadMotionLastFrame = false;
     std::size_t m_lastMeshRendererCount = 0;
+    u32 m_lastTransformVersion = 0;
     u64 m_lastTlasHash = 0;
     u64 m_lastTlasTopoHash = 0;
     u64 m_tlasRefitTotal = 0;

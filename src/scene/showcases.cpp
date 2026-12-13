@@ -541,6 +541,7 @@ void Scene::buildJungleRuins() {
 void Scene::buildSpectrocityGems() {
     // Spectrocity Spectral Gemstones Studio: dark velvet/obsidian jewelry stage + pinpoint softboxes for intense dispersion fire & caustics
     m_env.defaultRenderScale = 0.67f;
+    m_env.interactiveRenderScale = 0.67f;
     m_env.envMapPath.clear();
     m_env.envMapIntensity = 0.0f;
     m_env.sunDir = glm::normalize(glm::vec3(0.30f, 0.90f, 0.30f));
@@ -674,6 +675,7 @@ void Scene::buildSpectrocityGems() {
 void Scene::buildFirearmsStudio() {
     // CYBR-Geo Dark Armory Photographic Studio: all modeled firearms & optics at 1:1 physical meters with strip softboxes
     m_env.defaultRenderScale = 0.67f;
+    m_env.interactiveRenderScale = 0.67f;
     m_env.envMapPath.clear();
     m_env.envMapIntensity = 0.0f;
     m_env.sunDir = glm::normalize(glm::vec3(0.25f, 0.92f, 0.28f));
@@ -766,6 +768,7 @@ void Scene::buildFirearmsStudio() {
 
     GltfImportOptions opt{};
     opt.authoredMaterialsOnly = true;
+    opt.autoPlayAnimations = false;
 
     // 1. Center Hero: CYBR-MK18 Carbine (0.78 m long, minY = -0.204)
     glm::vec3 mk18Pos(-0.18f, padTopY + 0.204f, -0.04f);
@@ -891,6 +894,8 @@ void Scene::buildAutomotiveShowroom() {
     namespace fs = std::filesystem;
     const std::vector<fs::path> hdrCands = {
         "assets/vehicles/studio.hdr",
+        "../assets/vehicles/studio.hdr",
+        fs::path(AETHER_SHADER_DIR).parent_path() / "assets/vehicles/studio.hdr",
         "C:/Users/alexf/Documents/ChatGPT/cybr/cybr-drive/assets/studio.hdr"
     };
     for (const auto& hp : hdrCands) {
@@ -938,6 +943,7 @@ void Scene::buildAutomotiveShowroom() {
 
     GltfImportOptions opt{};
     opt.authoredMaterialsOnly = true;
+    opt.autoPlayAnimations = false;
 
     // 1. Lancia Stratos (center hero — use clean whole-body/Stratos.glb or Fitted+Glazing)
     {
@@ -1030,6 +1036,698 @@ void Scene::buildAutomotiveShowroom() {
         m_registry.emplace<RigidBody>(physFloor, rb);
     }
 }
+
+void Scene::buildKinoDeakinsArchive() {
+    // Roger Deakins (Blade Runner 2049 Wallace Archive): Brutalist water hall, overhead louver blades, molten amber backlight & lone silhouette
+    m_env.defaultRenderScale = 0.77f;
+    m_env.interactiveRenderScale = 0.77f;
+    m_env.envMapPath.clear();
+    m_env.envMapIntensity = 0.0f;
+    m_env.sunDir = glm::normalize(glm::vec3(-0.34f, 0.52f, -0.78f));
+    m_env.sunIntensity = 155000.0f;
+    m_env.sunColor = glm::vec3(1.00f, 0.48f, 0.12f);
+    m_env.skyTurbidity = 6.8f;
+    m_env.skyExposure = 0.055f;
+    m_env.fogDensity = 0.028f;
+    m_env.fogHeightFalloff = 0.11f;
+    m_env.godRayStrength = 1.0f;
+    m_env.hgG = 0.86f;
+
+    // Cinema 42mm Anamorphic Prime @ f/4.0, 1/25.3125s, ISO 100 -> EV100 = 8.66 (keeps hero relic & steles Sponza-sharp with gentle far separation)
+    m_env.defaultCamPos = glm::vec3(0.0f, 1.16f, 7.35f);
+    m_env.defaultOrbitTarget = glm::vec3(0.0f, 1.68f, -3.20f);
+    glm::vec3 defFwd = glm::normalize(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.defaultYawDeg = glm::degrees(std::atan2(defFwd.z, defFwd.x));
+    m_env.defaultPitchDeg = glm::degrees(std::asin(std::clamp(defFwd.y, -0.99f, 0.99f)));
+    m_env.defaultFocalMm = 42.0f;
+    m_env.defaultFStop = 4.0f;
+    m_env.defaultShutterInv = 25.3125f;
+    m_env.defaultISO = 100.0f;
+    m_env.defaultExpComp = 0.0f;
+    m_env.defaultFocusDist = glm::length(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.exposureEV100 = 8.66f;
+
+    // Authored Deakins Cinema Look
+    m_env.interactiveRenderScale = 0.77f;
+    m_env.defaultDofEnabled = true;
+    m_env.defaultWaterCaustics = 1.0f;
+    m_env.defaultColorGrading = true;
+    m_env.defaultColorTemp = 0.11f;
+    m_env.defaultColorTint = -0.02f;
+    m_env.defaultColorContrast = 1.20f;
+    m_env.defaultColorSaturation = 1.10f;
+    m_env.defaultBloomStrength = 0.022f;
+    m_env.defaultVignette = true;
+    m_env.defaultVignetteStrength = 0.28f;
+
+    // Brutalist Archive Materials (true negative fill behind camera + dark silhouetted colonnade + mirror water)
+    u32 darkConcreteMat = addMaterial(materials::makeMatte("WallaceBrutalistConcrete", {0.024f, 0.021f, 0.019f}, 0.78f, ProceduralMaterialType::ArchitecturalConcrete, 0.65f));
+    u32 monolithMat     = addMaterial(materials::makeClearcoat("BrutalistTravertinePillar", {0.042f, 0.036f, 0.030f}, 0.42f, 0.38f, 0.16f));
+    m_materials[monolithMat].gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::TravertineMarble);
+    m_materials[monolithMat].gpu.proceduralScale = 0.50f;
+    u32 basaltBasinMat  = addMaterial(materials::makeMatte("ArchiveBasaltBasin", {0.006f, 0.006f, 0.008f}, 0.42f, ProceduralMaterialType::ArchitecturalConcrete, 1.1f));
+    u32 obsidianDaisMat = addMaterial(materials::makeClearcoat("WallaceObsidianDais", {0.020f, 0.019f, 0.022f}, 0.16f, 0.94f, 0.025f));
+    u32 waterMat        = addMaterial(materials::makeWater("WallaceReflectingPool"));
+    // Deep 81cm obsidian archive pool absorption + crisp Wave-PDE ripple strength (eliminates shallow muddy floor bleed-through!)
+    m_materials[waterMat].gpu.baseColor = glm::vec4(0.86f, 0.80f, 0.72f, 1.0f);
+    m_materials[waterMat].gpu.absorptionSigma = glm::vec4(3.85f, 3.15f, 2.75f, 0.0f);
+    m_materials[waterMat].gpu.normalStrength = 0.48f;
+    // Rich burnt-umber front reflection + glowing molten-honey subsurface interior when backlit!
+    u32 amberSteleMat   = addMaterial(materials::makeSubsurface("WallaceAmberMemoryBlock", {0.26f, 0.105f, 0.020f}, {1.00f, 0.48f, 0.08f}, 0.96f, 0.14f));
+    m_materials[amberSteleMat].gpu.clearcoat = 0.55f;
+    m_materials[amberSteleMat].gpu.clearcoatRoughness = 0.045f;
+    u32 topazRelicMat   = addMaterial(materials::makeGlass("WallaceTopazCore", {1.00f, 0.88f, 0.68f}, 0.006f, 1.82f, {0.12f, 1.35f, 5.20f}, 0.042f));
+    u32 bronzeMat       = addMaterial(materials::makeMetal("WallaceAgedBronze", {0.70f, 0.48f, 0.22f}, 0.18f, ProceduralMaterialType::BrushedMetal, 3.0f, 0.30f));
+    u32 amberBackdropMat= addMaterial(materials::makeEmissive("DistantSodiumMistWall", {1.00f, 0.40f, 0.08f}, 240.0f));
+
+    auto placeStatic = [&](u32 mesh, u32 mat, glm::vec3 pos, glm::vec3 rotDeg = {0,0,0}, glm::vec3 scl = {1,1,1}, bool castShadow = true) -> Entity {
+        Entity e = m_registry.create();
+        Transform tf{pos, glm::quat(glm::radians(rotDeg)), scl};
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mesh, mat, true, castShadow});
+        return e;
+    };
+
+    // Sunken 81cm-deep basalt pool basin + live 2D shallow-water reflecting sheet spanning the entire hall
+    u32 basinMesh = addMesh(procedural::createSubdividedPlane(30.0f, 34.0f, 4, 4, false));
+    u32 waterMesh = addMesh(procedural::createSubdividedPlane(28.0f, 32.0f, 48, 48, false));
+    Entity floorE = placeStatic(basinMesh, basaltBasinMat, {0.0f, -0.65f, -2.0f});
+    m_registry.emplace<Collider>(floorE, Collider{ColliderShape::Plane, 0.0f, {}, {0,1,0}, 0.0f});
+    m_registry.emplace<RigidBody>(floorE, RigidBody{{}, {}, 0.0f, glm::vec3(0.0f), 0.4f, 0.6f, 0.0f, 0.0f, true, false});
+    placeStatic(waterMesh, waterMat, {0.0f, 0.16f, -2.0f});
+
+    // Enclosed brutalist hall walls (front negative-fill wall behind camera + side monolithic walls + rear clerestory wall)
+    u32 sideWallMesh  = addMesh(procedural::createBox({0.45f, 6.0f, 17.5f}));
+    u32 frontWallMesh = addMesh(procedural::createBox({14.5f, 6.0f, 0.45f}));
+    u32 rearLowerWall = addMesh(procedural::createBox({14.5f, 3.35f, 0.45f})); // top at y = 6.7m so 28-deg sun clears rear clerestory!
+    placeStatic(sideWallMesh,  darkConcreteMat, {-13.8f, 5.8f, -2.0f});
+    placeStatic(sideWallMesh,  darkConcreteMat, { 13.8f, 5.8f, -2.0f});
+    placeStatic(frontWallMesh, darkConcreteMat, {  0.0f, 5.8f, 14.5f});
+    placeStatic(rearLowerWall, darkConcreteMat, {  0.0f, 3.35f,-17.2f});
+    // Distant glowing amber mist cyclorama far behind the rear clerestory so background reads as endless golden dust, never blue sky
+    u32 farBaffleMesh = addMesh(procedural::createSubdividedPlane(36.0f, 14.0f, 2, 2, false));
+    placeStatic(farBaffleMesh, amberBackdropMat, {0.0f, 6.5f, -25.5f}, {90.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}, false);
+
+    // Side ceiling wings + 14 monumental angled brutalist concrete ceiling louver blades slicing the golden backlight into shafts
+    u32 sideCeilMesh = addMesh(procedural::createBox({4.4f, 0.35f, 17.5f}));
+    placeStatic(sideCeilMesh, darkConcreteMat, {-9.8f, 10.6f, -2.0f});
+    placeStatic(sideCeilMesh, darkConcreteMat, { 9.8f, 10.6f, -2.0f});
+    u32 louverMesh = addMesh(procedural::createBeveledBox({5.6f, 0.44f, 0.16f}, 0.02f, 2));
+    for (int i = 0; i < 14; ++i) {
+        f32 z = -15.4f + static_cast<f32>(i) * 1.48f;
+        placeStatic(louverMesh, darkConcreteMat, {0.0f, 10.35f, z}, {-26.0f, 0.0f, 0.0f});
+    }
+
+    // Towering brutalist colonnade rising straight out of the dark reflecting water
+    u32 megaPillarMesh = addMesh(procedural::createBeveledBox({0.68f, 5.3f, 0.92f}, 0.04f, 3));
+    u32 ribColMesh     = addMesh(procedural::createFlutedColumn(0.46f, 10.4f, 16, 64, 8));
+    for (int i = 0; i < 6; ++i) {
+        f32 z = 4.2f - static_cast<f32>(i) * 3.4f;
+        placeStatic(megaPillarMesh, monolithMat, {-5.2f, 5.3f, z});
+        placeStatic(megaPillarMesh, monolithMat, { 5.2f, 5.3f, z});
+        if (i % 2 == 1) {
+            placeStatic(ribColMesh, darkConcreteMat, {-9.2f, 0.0f, z});
+            placeStatic(ribColMesh, darkConcreteMat, { 9.2f, 0.0f, z});
+        }
+    }
+
+    // Stepped obsidian & travertine central archive dais + low water-skimming causeway stones
+    u32 daisBaseMesh = addMesh(procedural::createBeveledBox({2.95f, 0.16f, 2.65f}, 0.025f, 3));
+    u32 daisMidMesh  = addMesh(procedural::createBeveledBox({2.25f, 0.22f, 1.95f}, 0.025f, 3));
+    u32 daisTopMesh  = addMesh(procedural::createBeveledBox({1.55f, 0.28f, 1.35f}, 0.025f, 3));
+    u32 stepPadMesh  = addMesh(procedural::createBeveledBox({0.95f, 0.105f, 0.58f}, 0.018f, 3));
+    placeStatic(daisBaseMesh, monolithMat,     {0.0f, 0.16f, -3.20f});
+    placeStatic(daisMidMesh,  obsidianDaisMat, {0.0f, 0.22f, -3.20f});
+    placeStatic(daisTopMesh,  obsidianDaisMat, {0.0f, 0.28f, -3.20f});
+    for (int s = 0; s < 5; ++s) {
+        placeStatic(stepPadMesh, obsidianDaisMat, {0.0f, 0.095f, 0.35f + static_cast<f32>(s) * 1.32f});
+    }
+
+    // Translucent subsurface-scattering amber archive monolith slabs flanking the central Brutalist Archive Sculpture
+    u32 steleMesh = addMesh(procedural::createBeveledBox({0.46f, 1.75f, 0.085f}, 0.030f, 4));
+    u32 steleBase = addMesh(procedural::createBeveledBox({0.56f, 0.14f, 0.24f}, 0.015f, 2));
+    for (f32 sx : {-2.25f, 2.25f}) {
+        placeStatic(steleBase, bronzeMat,     {sx, 0.24f, -3.95f}, {0.0f, sx < 0.0f ? 16.0f : -16.0f, 0.0f});
+        placeStatic(steleMesh, amberSteleMat, {sx, 2.12f, -3.95f}, {0.0f, sx < 0.0f ? 16.0f : -16.0f, 0.0f});
+    }
+
+    // Monumental Central Brutalist Sculpture: Physically Mounted Forged-Bronze Cradle Arms & Torus Portal Holding a Dispersive Topaz Core
+    placeStatic(addMesh(procedural::createBeveledBox({0.62f, 0.34f, 0.62f}, 0.03f, 3)), obsidianDaisMat, {0.0f, 0.90f, -3.20f});
+    placeStatic(addMesh(procedural::createSculptureStand(0.44f, 0.36f)), bronzeMat, {0.0f, 1.24f, -3.20f});
+    u32 armMesh = addMesh(procedural::createBeveledBox({0.055f, 0.34f, 0.055f}, 0.015f, 3));
+    placeStatic(armMesh, bronzeMat, {-0.26f, 1.66f, -3.20f}, {0.0f, 0.0f,  24.0f});
+    placeStatic(armMesh, bronzeMat, { 0.26f, 1.66f, -3.20f}, {0.0f, 0.0f, -24.0f});
+    placeStatic(addMesh(procedural::createFlutedColumn(0.038f, 0.56f, 8, 20, 2)), bronzeMat, {0.0f, 1.48f, -3.20f});
+    placeStatic(addMesh(procedural::createTorusKnot(2, 3, 0.68f, 0.22f, 0.115f, 192, 32)), bronzeMat,
+                {0.0f, 2.02f, -3.20f}, {18.0f, 32.0f, 0.0f});
+    placeStatic(addMesh(procedural::createBrilliantCutGem(0.28f)), topazRelicMat,
+                {0.0f, 2.04f, -3.20f}, {22.0f, -24.0f, 0.0f});
+
+    // Motivated overhead golden-sodium louver spotlights grazing BOTH left & right colonnades so the entire reflecting pool shimmers with contrast!
+    addSpotLight({-3.6f, 12.2f, -8.8f}, glm::normalize(glm::vec3(-2.4f, 0.2f,  1.2f) - glm::vec3(-3.6f, 12.2f, -8.8f)),
+                 {1.00f, 0.50f, 0.12f}, 265000.0f, 8.5f, 19.5f, 0.10f, 34.0f);
+    addSpotLight({ 3.6f, 12.2f, -7.8f}, glm::normalize(glm::vec3( 1.2f, 0.3f,  0.8f) - glm::vec3( 3.6f, 12.2f, -7.8f)),
+                 {1.00f, 0.44f, 0.10f}, 255000.0f, 8.5f, 19.5f, 0.10f, 34.0f);
+    // Dedicated tight rear backlights directly behind EACH translucent subsurface amber stele (molten-honey core + burnt-amber rim!)
+    addSpotLight({-2.42f, 2.15f, -5.25f}, glm::normalize(glm::vec3(-2.22f, 2.08f, -3.95f) - glm::vec3(-2.42f, 2.15f, -5.25f)),
+                 {1.00f, 0.46f, 0.07f}, 185000.0f, 9.0f, 22.0f, 0.09f, 12.0f);
+    addSpotLight({ 2.42f, 2.15f, -5.25f}, glm::normalize(glm::vec3( 2.22f, 2.08f, -3.95f) - glm::vec3( 2.42f, 2.15f, -5.25f)),
+                 {1.00f, 0.46f, 0.07f}, 185000.0f, 9.0f, 22.0f, 0.09f, 12.0f);
+
+    m_env.cameraPresets = {
+        {"Wallace Archive Hero — 42mm",    { 0.00f, 1.16f,  7.35f}, { 0.00f, 1.68f, -3.20f}, 42.0f, 4.0f},
+        {"Sculpture Silhouette — 80mm",    { 0.48f, 1.72f,  1.85f}, { 0.00f, 2.05f, -3.20f}, 80.0f, 4.5f},
+        {"Water Caustics Low — 35mm",      {-2.45f, 0.52f,  4.65f}, { 0.15f, 1.65f, -3.40f}, 35.0f, 4.0f},
+        {"Louver Blades Upward — 38mm",    { 1.95f, 0.88f,  2.95f}, {-0.60f, 5.40f, -5.80f}, 38.0f, 4.0f},
+        {"Amber Monolith & Topaz — 70mm",  { 2.25f, 1.78f,  0.35f}, { 0.55f, 1.95f, -3.35f}, 70.0f, 4.5f},
+    };
+}
+
+void Scene::buildKinoNoirRainAlley() {
+    // Greig Fraser (The Batman) / Ridley Scott Midnight Rain Alley: 1969 Charger headlights blazing through pouring 3D rain & wet puddles
+    m_env.defaultRenderScale = 0.77f;
+    m_env.interactiveRenderScale = 0.77f;
+    m_env.envMapPath.clear();
+    m_env.envMapIntensity = 0.0f;
+    m_env.sunDir = glm::normalize(glm::vec3(-0.28f, 0.72f, -0.63f));
+    m_env.sunIntensity = 1800.0f; // faint cold midnight moon rim
+    m_env.sunColor = glm::vec3(0.32f, 0.52f, 0.95f);
+    m_env.skyTurbidity = 3.2f;
+    m_env.skyExposure = 0.018f;
+    m_env.fogDensity = 0.016f;
+    m_env.fogHeightFalloff = 0.18f;
+    m_env.godRayStrength = 0.92f;
+    m_env.hgG = 0.78f;
+
+    // Night Anamorphic 48mm @ f/4.5, 1/10.1136s, ISO 200 -> EV100 = 6.68 (keeps full 5.3m Charger body, BFGoodrich tires & R/T stripe Sponza-sharp!)
+    m_env.defaultCamPos = glm::vec3(3.15f, 1.14f, 3.55f);
+    m_env.defaultOrbitTarget = glm::vec3(-0.65f, 0.72f, -1.75f);
+    glm::vec3 defFwd = glm::normalize(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.defaultYawDeg = glm::degrees(std::atan2(defFwd.z, defFwd.x));
+    m_env.defaultPitchDeg = glm::degrees(std::asin(std::clamp(defFwd.y, -0.99f, 0.99f)));
+    m_env.defaultFocalMm = 48.0f;
+    m_env.defaultFStop = 4.5f;
+    m_env.defaultShutterInv = 10.11358f;
+    m_env.defaultISO = 200.0f;
+    m_env.defaultExpComp = 0.0f;
+    m_env.defaultFocusDist = glm::length(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.exposureEV100 = 6.68f;
+
+    // Authored Pouring Storm Rain, Mirror Puddles, Anamorphic Flare & Noir Grade
+    m_env.defaultRainWetness = 0.96f;
+    m_env.defaultPuddleCoverage = 0.78f;
+    m_env.defaultRainIntensity = 0.72f;
+    m_env.defaultWaterCaustics = 0.85f;
+    m_env.defaultDofEnabled = true;
+    m_env.defaultAnamorphicFlare = true;
+    m_env.defaultFlareStrength = 0.20f;
+    m_env.defaultColorGrading = true;
+    m_env.defaultColorTemp = -0.03f;
+    m_env.defaultColorTint = -0.02f;
+    m_env.defaultColorContrast = 1.18f;
+    m_env.defaultColorSaturation = 1.06f;
+    m_env.defaultBloomStrength = 0.020f;
+    m_env.defaultVignette = true;
+    m_env.defaultVignetteStrength = 0.28f;
+    m_env.defaultFilmGrain = true;
+    m_env.defaultGrainStrength = 0.008f;
+
+    u32 asphaltMat   = addMaterial(materials::makeMatte("NoirRainAsphalt", {0.045f, 0.047f, 0.052f}, 0.58f, ProceduralMaterialType::ArchitecturalConcrete, 1.6f));
+    u32 sidewalkMat  = addMaterial(materials::makeMatte("WetConcreteCurb", {0.075f, 0.078f, 0.084f}, 0.64f, ProceduralMaterialType::ArchitecturalConcrete, 0.9f));
+    u32 alleyWallMat = addMaterial(materials::makeMatte("DarkAlleyMasonry", {0.052f, 0.048f, 0.046f}, 0.82f, ProceduralMaterialType::ArchitecturalConcrete, 0.55f));
+    u32 darkSteelMat = addMaterial(materials::makeMetal("WetFireEscapeSteel", {0.12f, 0.13f, 0.15f}, 0.34f, ProceduralMaterialType::BrushedMetal, 2.5f, 0.3f));
+    u32 headlightMat = addMaterial(materials::makeEmissive("ChargerHalogenLens", {1.00f, 0.82f, 0.50f}, 68000.0f));
+    u32 taillightMat = addMaterial(materials::makeEmissive("ChargerCrimsonTail", {1.00f, 0.04f, 0.06f}, 34000.0f));
+
+    auto placeStatic = [&](u32 mesh, u32 mat, glm::vec3 pos, glm::vec3 rotDeg = {0,0,0}, glm::vec3 scl = {1,1,1}, bool castShadow = true) -> Entity {
+        Entity e = m_registry.create();
+        Transform tf{pos, glm::quat(glm::radians(rotDeg)), scl};
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mesh, mat, true, castShadow});
+        return e;
+    };
+
+    // Wet asphalt alley roadway + raised concrete sidewalks + physics plane
+    u32 roadMesh = addMesh(procedural::createSubdividedPlane(12.0f, 38.0f, 8, 16, false));
+    Entity floorE = placeStatic(roadMesh, asphaltMat, {0.0f, 0.0f, -4.5f});
+    m_registry.emplace<Collider>(floorE, Collider{ColliderShape::Plane, 0.0f, {}, {0,1,0}, 0.0f});
+    m_registry.emplace<RigidBody>(floorE, RigidBody{{}, {}, 0.0f, glm::vec3(0.0f), 0.4f, 0.6f, 0.0f, 0.0f, true, false});
+
+    u32 curbMesh = addMesh(procedural::createBeveledBox({0.95f, 0.085f, 18.5f}, 0.02f, 2));
+    placeStatic(curbMesh, sidewalkMat, {-4.65f, 0.085f, -4.5f});
+    placeStatic(curbMesh, sidewalkMat, { 4.65f, 0.085f, -4.5f});
+
+    // Towering urban canyon facades, recessed pilasters, overhead bridge archway & steel fire-escape girders
+    u32 canyonWallMesh = addMesh(procedural::createBox({0.45f, 6.8f, 19.0f}));
+    u32 endWallMesh    = addMesh(procedural::createBox({6.2f,  6.8f, 0.45f}));
+    u32 pilasterMesh   = addMesh(procedural::createBeveledBox({0.34f, 6.5f, 0.42f}, 0.025f, 2));
+    u32 girderMesh     = addMesh(procedural::createBeveledBox({5.5f, 0.16f, 0.18f}, 0.015f, 2));
+    u32 alleyArchMesh  = addMesh(procedural::createArchway(9.8f, 7.6f, 1.35f, 1.15f, 32));
+    placeStatic(canyonWallMesh, alleyWallMat, {-5.65f, 6.6f, -4.5f});
+    placeStatic(canyonWallMesh, alleyWallMat, { 5.65f, 6.6f, -4.5f});
+    placeStatic(endWallMesh,    alleyWallMat, { 0.0f,  6.6f, -23.0f});
+    placeStatic(endWallMesh,    alleyWallMat, { 0.0f,  6.6f,  13.5f});
+    placeStatic(alleyArchMesh,  alleyWallMat, { 0.0f,  0.0f, -10.2f});
+
+    for (int i = 0; i < 8; ++i) {
+        f32 z = 9.5f - static_cast<f32>(i) * 3.8f;
+        placeStatic(pilasterMesh, alleyWallMat, {-5.05f, 6.4f, z});
+        placeStatic(pilasterMesh, alleyWallMat, { 5.05f, 6.4f, z});
+        if (i % 2 == 0) {
+            placeStatic(girderMesh, darkSteelMat, {0.0f, 6.25f, z});
+        }
+    }
+
+    namespace fs = std::filesystem;
+    auto resolveCar = [](const std::string& localAsset, const std::string& workshopRel, const std::string& fallbackAbs = "") -> fs::path {
+        std::vector<fs::path> cands = {
+            fs::path("assets/vehicles") / localAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path() / "assets/vehicles" / localAsset,
+            fs::path("C:/Users/alexf/Documents/ChatGPT/cybr/vehicle-workshop") / workshopRel
+        };
+        if (!fallbackAbs.empty()) cands.push_back(fs::path(fallbackAbs));
+        for (const auto& c : cands) {
+            if (fs::exists(c)) return c;
+        }
+        return {};
+    };
+
+    GltfImportOptions opt{};
+    opt.authoredMaterialsOnly = true;
+    opt.autoPlayAnimations = false;
+
+    // 1. Hero 1969 Dodge Charger R/T angled 3/4 toward camera-left so twin halogen beams slice across the wet puddles without blinding the lens!
+    const glm::vec3 chargerPos(-0.75f, 0.0f, -1.85f);
+    const f32 chargerYawDeg = 64.0f;
+    if (auto p = resolveCar("charger.glb", "charger/fitted.glb"); !p.empty()) {
+        opt.yawRad = glm::radians(chargerYawDeg);
+        loadGltfScene(p.string(), *this, chargerPos, 1.0f, opt);
+    }
+    // 2. Background Lancia Stratos parked deeper beneath the misty alley archway
+    if (auto p = resolveCar("stratos.glb", "stratos/fitted.glb", "C:/Users/alexf/Documents/ChatGPT/cybr/stratos-master/whole-body/Stratos.glb"); !p.empty()) {
+        opt.yawRad = glm::radians(118.0f);
+        loadGltfScene(p.string(), *this, {0.85f, 0.004f, -11.4f}, 1.0f, opt);
+    }
+
+    // Exact Charger local-to-world basis (native GLB faces -X, yaw=+90 faces +Z)
+    const f32 rad = glm::radians(chargerYawDeg);
+    const glm::mat3 rotY(
+        glm::vec3( std::cos(rad), 0.0f, -std::sin(rad)),
+        glm::vec3( 0.0f,          1.0f,  0.0f),
+        glm::vec3( std::sin(rad), 0.0f,  std::cos(rad))
+    );
+    const glm::vec3 carFront = rotY * glm::vec3(-1.0f, 0.0f, 0.0f);
+    const glm::vec3 carRight = rotY * glm::vec3( 0.0f, 0.0f, 1.0f);
+
+    // Twin warm-halogen Charger headlight cones raking diagonally across the pouring rain & puddles (no floating exterior bulbs!)
+    glm::vec3 beamDir = glm::normalize(carFront + glm::vec3(0.0f, -0.115f, 0.0f));
+    for (f32 side : {-0.64f, 0.64f}) {
+        glm::vec3 hlPos = chargerPos + carFront * 2.54f + carRight * side + glm::vec3(0.0f, 0.65f, 0.0f);
+        addSpotLight(hlPos, beamDir, {1.00f, 0.78f, 0.44f}, 24000.0f, 7.5f, 18.5f, 0.05f, 24.0f);
+    }
+    // Subtle recessed crimson tail-light strip tucked flush inside the rear bezel + wet-puddle crimson spill
+    u32 tailBarMesh = addMesh(procedural::createBeveledBox({0.012f, 0.030f, 0.54f}, 0.004f, 2));
+    u32 sleekTailMat = addMaterial(materials::makeEmissive("ChargerSleekCrimsonTail", {1.00f, 0.03f, 0.05f}, 6500.0f));
+    glm::vec3 tailPos = chargerPos - carFront * 2.52f + glm::vec3(0.0f, 0.71f, 0.0f);
+    placeStatic(tailBarMesh, sleekTailMat, tailPos, {0.0f, chargerYawDeg, 0.0f}, {1.0f, 1.0f, 1.0f}, false);
+    addSpotLight(tailPos - carFront * 0.16f, glm::normalize(-carFront + glm::vec3(0.0f, -0.45f, 0.0f)),
+                 {1.00f, 0.03f, 0.06f}, 14500.0f, 16.0f, 38.0f, 0.08f, 14.0f);
+
+    // Gordon Willis / Greig Fraser top-down sodium alley streetlamp rim-lighting the wet Charger roof, hood creases & falling rain
+    glm::vec3 sodiumPos(-0.45f, 5.15f, -1.95f);
+    glm::vec3 sodiumDir = glm::normalize(glm::vec3(-0.75f, 0.4f, -1.85f) - sodiumPos);
+    spawnSpotlightFixture(sodiumPos, sodiumDir, {1.00f, 0.56f, 0.16f}, 36000.0f);
+    addSpotLight(sodiumPos + sodiumDir * 0.12f, sodiumDir, {1.00f, 0.56f, 0.16f}, 92000.0f, 13.0f, 30.0f, 0.09f, 18.0f);
+
+    // Subtle cool steel-cyan moonlight/alley edge kicker carving out the passenger-side muscle fender & wet asphalt puddles
+    addSpotLight({3.85f, 4.65f, -4.85f}, glm::normalize(glm::vec3(-0.35f, 0.45f, -1.65f) - glm::vec3(3.85f, 4.65f, -4.85f)),
+                 {0.34f, 0.72f, 1.00f}, 32000.0f, 14.0f, 32.0f, 0.10f, 18.0f);
+
+    // Distant second sodium streetlamp illuminating the background archway & Lancia Stratos silhouette
+    glm::vec3 farLampPos(0.75f, 5.35f, -11.2f);
+    glm::vec3 farLampDir = glm::normalize(glm::vec3(0.85f, 0.4f, -11.4f) - farLampPos);
+    spawnSpotlightFixture(farLampPos, farLampDir, {1.00f, 0.50f, 0.12f}, 28000.0f);
+    addSpotLight(farLampPos + farLampDir * 0.12f, farLampDir, {1.00f, 0.50f, 0.12f}, 56000.0f, 15.0f, 34.0f, 0.09f, 18.0f);
+
+    // Vertical wet-wall neon sign tubes motivating arterial-crimson & jade-cyan puddle specular streaks
+    spawnNeonTubeFixture({-4.92f, 2.85f, -3.40f}, {0.0f, 1.0f, 0.0f}, 2.15f, 0.036f, {1.00f, 0.06f, 0.16f}, 26000.0f);
+    addPointLight({-4.55f, 2.85f, -3.40f}, {1.00f, 0.06f, 0.16f}, 7500.0f, 0.16f, 11.0f);
+    spawnNeonTubeFixture({ 4.92f, 3.15f, -7.20f}, {0.0f, 1.0f, 0.0f}, 2.35f, 0.036f, {0.06f, 0.92f, 0.76f}, 24000.0f);
+    addPointLight({ 4.55f, 3.15f, -7.20f}, {0.06f, 0.92f, 0.76f}, 6800.0f, 0.16f, 11.0f);
+
+    m_env.cameraPresets = {
+        {"The Batman Headlight Rain — 48mm", { 3.15f, 1.14f,  3.55f}, {-0.65f, 0.72f, -1.75f}, 48.0f, 4.5f},
+        {"Crimson Tail-Light Puddle — 52mm", { 2.35f, 0.78f, -7.95f}, {-0.55f, 0.64f, -2.55f}, 52.0f, 5.0f, 4.25f},
+        {"Low Puddle Headlight Slash — 40mm",{ 1.85f, 0.52f,  4.15f}, {-1.25f, 0.68f, -1.25f}, 40.0f, 4.5f},
+        {"Deep Wet Alley & Stratos — 35mm",  { 2.25f, 1.42f,  5.60f}, {-0.15f, 0.95f, -5.80f}, 35.0f, 4.5f},
+        {"Rain-Beaded Fender Macro — 85mm",  { 1.65f, 1.08f,  0.85f}, {-0.55f, 0.76f, -1.45f}, 85.0f, 5.0f},
+    };
+}
+
+void Scene::buildKinoVenetianNoir() {
+    // Jordan Cronenweth (Blade Runner Deckard/Tyrell Office) & Classic 1940s Noir:
+    // 24 physical 3D Venetian blind slats projecting razor volumetric smoke ribbons & zebra stripes across walnut, steel & bourbon
+    m_env.defaultRenderScale = 0.77f;
+    m_env.interactiveRenderScale = 0.77f;
+    m_env.envMapPath.clear();
+    m_env.envMapIntensity = 0.0f;
+    // External blazing amber sun entering through the tall left window (-X -> +X at 24.2 deg elevation)
+    m_env.sunDir = glm::normalize(glm::vec3(-0.89f, 0.41f, -0.18f));
+    m_env.sunIntensity = 420000.0f;
+    m_env.sunColor = glm::vec3(1.00f, 0.62f, 0.24f);
+    m_env.skyTurbidity = 5.6f;
+    m_env.skyExposure = 0.22f;
+    m_env.fogDensity = 0.036f;
+    m_env.fogHeightFalloff = 0.08f;
+    m_env.godRayStrength = 1.0f;
+    m_env.hgG = 0.86f;
+
+    // 55mm Cinema Prime @ f/4.5, 1/20s, ISO 100 -> EV100 = 8.66 (keeps 2011 pistol, walnut wood grain & bourbon glass Sponza-sharp!)
+    m_env.defaultCamPos = glm::vec3(2.05f, 1.36f, 2.35f);
+    m_env.defaultOrbitTarget = glm::vec3(-0.55f, 0.94f, -0.15f);
+    glm::vec3 defFwd = glm::normalize(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.defaultYawDeg = glm::degrees(std::atan2(defFwd.z, defFwd.x));
+    m_env.defaultPitchDeg = glm::degrees(std::asin(std::clamp(defFwd.y, -0.99f, 0.99f)));
+    m_env.defaultFocalMm = 55.0f;
+    m_env.defaultFStop = 4.5f;
+    m_env.defaultShutterInv = 20.0f;
+    m_env.defaultISO = 100.0f;
+    m_env.defaultExpComp = 0.0f;
+    m_env.defaultFocusDist = glm::length(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.exposureEV100 = 8.66f;
+
+    m_env.defaultDofEnabled = true;
+    m_env.defaultColorGrading = true;
+    m_env.defaultColorTemp = 0.08f;
+    m_env.defaultColorTint = -0.01f;
+    m_env.defaultColorContrast = 1.18f;
+    m_env.defaultColorSaturation = 1.04f;
+    m_env.defaultBloomStrength = 0.020f;
+    m_env.defaultVignette = true;
+    m_env.defaultVignetteStrength = 0.28f;
+    m_env.defaultFilmGrain = true;
+    m_env.defaultGrainStrength = 0.009f;
+
+    // Neo-Noir Office Materials
+    u32 walnutFloorMat = addMaterial(materials::makeClearcoat("NoirWalnutParquet", {0.13f, 0.070f, 0.034f}, 0.34f, 0.65f, 0.12f));
+    m_materials[walnutFloorMat].gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::WalnutWood);
+    m_materials[walnutFloorMat].gpu.proceduralScale = 6.8f;
+    u32 walnutDeskMat  = addMaterial(materials::makeClearcoat("ExecutiveWalnutDesk", {0.18f, 0.092f, 0.042f}, 0.24f, 0.92f, 0.04f));
+    m_materials[walnutDeskMat].gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::WalnutWood);
+    m_materials[walnutDeskMat].gpu.proceduralScale = 1.8f;
+    u32 darkPlasterMat = addMaterial(materials::makeMatte("NoirCharcoalWall", {0.055f, 0.052f, 0.050f}, 0.84f, ProceduralMaterialType::ArchitecturalConcrete, 1.1f));
+    u32 wainscotMat    = addMaterial(materials::makeClearcoat("DarkWalnutWainscot", {0.095f, 0.052f, 0.026f}, 0.38f, 0.45f, 0.16f));
+    u32 blindSlatMat   = addMaterial(materials::makeMetal("VenetianBlindSlat", {0.24f, 0.21f, 0.18f}, 0.28f));
+    u32 leatherPadMat  = addMaterial(materials::makeMatte("DeskLeatherBlotter", {0.028f, 0.026f, 0.028f}, 0.48f));
+    u32 brassMat       = addMaterial(materials::makeMetal("VintageBankerBrass", {0.86f, 0.64f, 0.28f}, 0.18f, ProceduralMaterialType::BrushedMetal, 3.5f, 0.35f));
+    u32 emeraldShadeMat= addMaterial(materials::makeSubsurface("BankerCasedEmeraldOpaline", {0.015f, 0.28f, 0.09f}, {0.05f, 0.92f, 0.28f}, 0.95f, 0.16f));
+    m_materials[emeraldShadeMat].gpu.clearcoat = 0.28f;
+    m_materials[emeraldShadeMat].gpu.clearcoatRoughness = 0.05f;
+    // Soft internal opaline green illumination from the 2200K filament diffusing through the cased emerald glass hood
+    m_materials[emeraldShadeMat].gpu.emissive = glm::vec4(0.06f, 0.78f, 0.24f, 42.0f);
+    u32 lampBulbMat    = addMaterial(materials::makeEmissive("WarmTungstenFilament", {1.00f, 0.62f, 0.22f}, 4200.0f));
+    u32 crystalGlassMat= addMaterial(materials::makeGlass("CutCrystalTumbler", {0.995f, 0.997f, 1.00f}, 0.006f, 1.54f, {0.04f, 0.03f, 0.02f}, 0.018f));
+    u32 bourbonGlassMat= addMaterial(materials::makeGlass("AgedKentuckyBourbon", {1.00f, 0.66f, 0.24f}, 0.005f, 1.36f, {0.35f, 3.80f, 14.5f}, 0.008f));
+    u32 velvetCurtMat  = addMaterial(materials::makeVelvet("NoirBurgundyDrape", {0.085f, 0.014f, 0.018f}, 0.88f, 0.72f));
+
+    auto placeStatic = [&](u32 mesh, u32 mat, glm::vec3 pos, glm::vec3 rotDeg = {0,0,0}, glm::vec3 scl = {1,1,1}, bool castShadow = true) -> Entity {
+        Entity e = m_registry.create();
+        Transform tf{pos, glm::quat(glm::radians(rotDeg)), scl};
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mesh, mat, true, castShadow});
+        return e;
+    };
+
+    // Light-tight enclosed 7.2m x 8.4m x 4.0m detective office
+    u32 floorMesh = addMesh(procedural::createSubdividedPlane(7.4f, 8.6f, 4, 4, false));
+    Entity floorE = placeStatic(floorMesh, walnutFloorMat, {0.0f, 0.0f, 0.0f});
+    m_registry.emplace<Collider>(floorE, Collider{ColliderShape::Plane, 0.0f, {}, {0,1,0}, 0.0f});
+    m_registry.emplace<RigidBody>(floorE, RigidBody{{}, {}, 0.0f, glm::vec3(0.0f), 0.4f, 0.6f, 0.0f, 0.0f, true, false});
+
+    // Ceiling, right wall, front wall, back wall + coffered ceiling beams
+    placeStatic(addMesh(procedural::createBox({3.8f, 0.18f, 4.4f})), darkPlasterMat, {0.0f, 4.10f, 0.0f});
+    placeStatic(addMesh(procedural::createBox({0.20f, 2.15f, 4.4f})), darkPlasterMat, {3.65f, 2.05f, 0.0f});
+    placeStatic(addMesh(procedural::createBox({3.8f, 2.15f, 0.20f})), darkPlasterMat, {0.0f, 2.05f, -4.25f});
+    placeStatic(addMesh(procedural::createBox({3.8f, 2.15f, 0.20f})), darkPlasterMat, {0.0f, 2.05f,  4.25f});
+
+    u32 cofferBeamMesh = addMesh(procedural::createBeveledBox({3.65f, 0.11f, 0.14f}, 0.015f, 2));
+    for (int b = -2; b <= 2; ++b) {
+        placeStatic(cofferBeamMesh, wainscotMat, {0.0f, 3.84f, static_cast<f32>(b) * 1.55f});
+    }
+
+    // Left Window Wall (x = -3.60m) watertight around tall Venetian window opening: z in [-1.65, +1.05], y in [0.85, 3.45]
+    placeStatic(addMesh(procedural::createBox({0.20f, 0.425f, 4.4f})), wainscotMat,    {-3.60f, 0.425f,  0.0f});   // bottom sill wall
+    placeStatic(addMesh(procedural::createBox({0.20f, 0.40f,  4.4f})), darkPlasterMat, {-3.60f, 3.85f,   0.0f});   // top header wall
+    placeStatic(addMesh(procedural::createBox({0.20f, 1.30f, 1.35f})), darkPlasterMat, {-3.60f, 2.15f,  -3.00f});  // rear jamb wall
+    placeStatic(addMesh(procedural::createBox({0.20f, 1.30f, 1.65f})), darkPlasterMat, {-3.60f, 2.15f,   2.70f});  // front jamb wall
+    // Window sill & casing trim
+    placeStatic(addMesh(procedural::createBeveledBox({0.26f, 0.03f, 1.44f}, 0.008f, 2)), wainscotMat, {-3.56f, 0.85f, -0.30f});
+    placeStatic(addMesh(procedural::createBeveledBox({0.24f, 0.04f, 1.44f}, 0.008f, 2)), wainscotMat, {-3.56f, 3.45f, -0.30f});
+
+    // 24 Physical 3D Horizontal Venetian Window Blind Slats + Vertical Ladder Tapes!
+    // Exact geometry: 11.6cm wide horizontal slats pitched every 10.6cm produce 42% razor sun stripes / 58% velvet shadow stripes at 24.2 deg sun elevation!
+    u32 slatMesh = addMesh(procedural::createBox({0.058f, 0.0045f, 1.34f}));
+    for (int s = 0; s < 24; ++s) {
+        f32 sy = 0.93f + static_cast<f32>(s) * 0.105f;
+        placeStatic(slatMesh, blindSlatMat, {-3.55f, sy, -0.30f});
+    }
+    u32 cordMesh = addMesh(procedural::createBox({0.008f, 1.28f, 0.012f}));
+    for (f32 cz : {-1.32f, -0.30f, 0.72f}) {
+        placeStatic(cordMesh, blindSlatMat, {-3.55f, 2.16f, cz});
+    }
+    // Exterior dark city building across the street (below the 24-deg sun path!) so looking out the blinds shows urban architecture
+    placeStatic(addMesh(procedural::createBox({0.4f, 2.5f, 14.0f})), darkPlasterMat, {-18.5f, 2.3f, -1.0f});
+
+    // Gathered dark burgundy velvet valence drape framing the rear window jamb (windScale = 0 indoors so closed-office shots stay 100% still)
+    placeStatic(addMesh(procedural::createCurtainRod(0.62f, 0.022f)), brassMat, {-3.34f, 3.55f, -1.96f}, {0.0f, 90.0f, 0.0f});
+    Entity officeDrape = createClothBanner({-3.34f, 3.51f, -1.96f}, 0.52f, 3.35f, 18, 32, velvetCurtMat, 90.0f);
+    m_registry.get<ClothBody>(officeDrape).windScale = 0.0f;
+
+    // Rear wall architectural walnut bookcases & pilasters catching the diagonal Venetian blind shadow stripes
+    u32 bookcasePillar = addMesh(procedural::createBeveledBox({0.24f, 1.72f, 0.18f}, 0.015f, 2));
+    u32 shelfPlank     = addMesh(procedural::createBeveledBox({1.85f, 0.025f, 0.16f}, 0.006f, 2));
+    for (int p = -2; p <= 2; ++p) {
+        placeStatic(bookcasePillar, wainscotMat, {static_cast<f32>(p) * 0.92f, 1.72f, -3.96f});
+    }
+    for (int sh = 1; sh <= 5; ++sh) {
+        placeStatic(shelfPlank, wainscotMat, {0.0f, static_cast<f32>(sh) * 0.58f, -3.98f});
+    }
+
+    // Executive Sculpted Dark Walnut Desk positioned directly inside the Venetian sun-stripe zone (top at y = 0.78m)
+    const glm::vec3 deskPos(-0.55f, 0.0f, -0.20f);
+    placeStatic(addMesh(procedural::createBeveledBox({0.52f, 0.032f, 1.02f}, 0.012f, 3)), walnutDeskMat, deskPos + glm::vec3(0.0f, 0.748f, 0.0f));
+    placeStatic(addMesh(procedural::createBeveledBox({0.44f, 0.36f,  0.26f}, 0.012f, 3)), wainscotMat,   deskPos + glm::vec3(0.0f, 0.36f, -0.68f));
+    placeStatic(addMesh(procedural::createBeveledBox({0.44f, 0.36f,  0.26f}, 0.012f, 3)), wainscotMat,   deskPos + glm::vec3(0.0f, 0.36f,  0.68f));
+    placeStatic(addMesh(procedural::createBeveledBox({0.03f, 0.32f,  0.44f}, 0.008f, 2)), wainscotMat,   deskPos + glm::vec3(-0.38f, 0.38f, 0.0f));
+    // Leather desk blotter pad
+    placeStatic(addMesh(procedural::createBeveledBox({0.30f, 0.005f, 0.48f}, 0.003f, 2)), leatherPadMat, deskPos + glm::vec3(0.06f, 0.785f, 0.06f));
+
+    // Modeled Firearms on the Walnut Desk catching razor Venetian blind specular highlights
+    namespace fs = std::filesystem;
+    auto resolveFirearm = [](const std::string& relAsset, const std::string& relCybrGeo) -> fs::path {
+        std::vector<fs::path> cands = {
+            fs::path("assets/firearms") / relAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path() / "assets/firearms" / relAsset,
+            fs::path(AETHER_SHADER_DIR).parent_path().parent_path() / "cybr-geo/demo_outputs" / relCybrGeo,
+            fs::path("C:/Users/alexf/.gemini/antigravity/scratch/cybr-geo/demo_outputs") / relCybrGeo
+        };
+        for (const auto& c : cands) {
+            if (fs::exists(c)) return c;
+        }
+        return {};
+    };
+    GltfImportOptions opt{};
+    opt.authoredMaterialsOnly = true;
+    opt.autoPlayAnimations = false;
+    u32 gunStandMat = addMaterial(materials::makeMetal("NoirAnodizedStand", {0.12f, 0.13f, 0.15f}, 0.28f));
+    u32 padSmallMesh = addMesh(procedural::createBeveledBox({0.15f, 0.012f, 0.10f}, 0.004f, 2));
+    // Hero foreground prop: CYBR-2011 Pistol physically locked into a contoured anodized-titanium magwell cradle & dust-cover rest!
+    // Pistol origin is deskPos + (0.07, 0.945, 0.34) yawed +24 deg (forward barrel axis = (+cos(24), 0, -sin(24)) or (+sin(24), 0, +cos(24))):
+    // Keep a single clean sculpted magwell cradle block gripping the grip base + base plinth (eliminates off-axis floating front peg!)
+    placeStatic(padSmallMesh, gunStandMat, deskPos + glm::vec3(0.12f, 0.800f, 0.34f), {0.0f, 24.0f, 0.0f});
+    placeStatic(addMesh(procedural::createBeveledBox({0.036f, 0.036f, 0.026f}, 0.005f, 3)), gunStandMat,
+                deskPos + glm::vec3(0.080f, 0.836f, 0.318f), {0.0f, 24.0f, -15.0f});
+    if (auto p = resolveFirearm("cybr_2011_game_lod0.glb", "cybr_2011_pistol/cybr_2011_game_lod0.glb"); !p.empty()) {
+        opt.yawRad = glm::radians(24.0f);
+        loadGltfScene(p.string(), *this, deskPos + glm::vec3(0.07f, 0.812f + 0.133f, 0.34f), 1.0f, opt);
+    }
+
+    // Smooth 72-slice lathe helper for authentic high-curvature crystal rocks glass, internal bourbon pour & curved Banker's lamp hood!
+    auto buildSmoothLathe = [](const char* name, const std::vector<glm::vec2>& prof, u32 segsU) -> MeshData {
+        MeshData mesh;
+        mesh.name = name;
+        const f32 twoPi = glm::two_pi<f32>();
+        const u32 nP = static_cast<u32>(prof.size());
+        for (u32 iy = 0; iy < nP; ++iy) {
+            f32 v = static_cast<f32>(iy) / static_cast<f32>(std::max(1u, nP - 1u));
+            for (u32 ix = 0; ix <= segsU; ++ix) {
+                f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+                f32 phi = u * twoPi;
+                VertexGPU vert{};
+                vert.position = glm::vec3(prof[iy].x * std::cos(phi), prof[iy].y, prof[iy].x * std::sin(phi));
+                vert.u = u;
+                vert.v = v;
+                mesh.vertices.push_back(vert);
+            }
+        }
+        for (u32 iy = 0; iy + 1 < nP; ++iy) {
+            for (u32 ix = 0; ix < segsU; ++ix) {
+                u32 a = iy * (segsU + 1) + ix;
+                u32 b = a + segsU + 1;
+                mesh.indices.push_back(a);
+                mesh.indices.push_back(b);
+                mesh.indices.push_back(a + 1);
+                mesh.indices.push_back(a + 1);
+                mesh.indices.push_back(b);
+                mesh.indices.push_back(b + 1);
+            }
+        }
+        recomputeNormalsAndTangents(mesh);
+        return mesh;
+    };
+
+    // Heavy-Sham Crystal Rocks / Old-Fashioned Whiskey Tumbler (26 smooth profile rings x 80 radial slices) + Nested Aged Bourbon Pour!
+    std::vector<glm::vec2> tumblerProf = {
+        {0.0000f, 0.0000f}, {0.0360f, 0.0000f}, {0.0398f, 0.0016f}, {0.0412f, 0.0050f},
+        {0.0416f, 0.0160f}, {0.0422f, 0.0300f}, {0.0430f, 0.0460f}, {0.0438f, 0.0620f},
+        {0.0445f, 0.0780f}, {0.0450f, 0.0900f}, {0.0450f, 0.0942f}, {0.0442f, 0.0962f},
+        {0.0426f, 0.0970f}, {0.0410f, 0.0962f}, {0.0403f, 0.0942f}, {0.0398f, 0.0780f},
+        {0.0391f, 0.0620f}, {0.0384f, 0.0460f}, {0.0378f, 0.0300f}, {0.0366f, 0.0235f},
+        {0.0335f, 0.0205f}, {0.0240f, 0.0192f}, {0.0000f, 0.0188f}
+    };
+    std::vector<glm::vec2> bourbonProf = {
+        {0.0000f, 0.0190f}, {0.0245f, 0.0194f}, {0.0338f, 0.0207f}, {0.0369f, 0.0237f},
+        {0.0381f, 0.0300f}, {0.0386f, 0.0420f}, {0.0389f, 0.0525f}, {0.0376f, 0.0510f},
+        {0.0320f, 0.0498f}, {0.0180f, 0.0494f}, {0.0000f, 0.0493f}
+    };
+    const glm::vec3 glassPos = deskPos + glm::vec3(0.14f, 0.790f, -0.14f);
+    placeStatic(addMesh(buildSmoothLathe("CrystalRocksTumbler", tumblerProf, 80)), crystalGlassMat, glassPos);
+    placeStatic(addMesh(buildSmoothLathe("AgedBourbonPour",     bourbonProf, 80)), bourbonGlassMat, glassPos);
+
+    // Authentic Smooth Cylindrical Cased-Emerald Opaline Banker's Desk Lamp (zero square Roman plinth boxes!)
+    std::vector<glm::vec2> shadeTubeProf = {
+        {0.000f, 0.000f}, {0.058f, 0.000f}, {0.064f, 0.005f}, {0.066f, 0.018f},
+        {0.066f, 0.110f}, {0.066f, 0.202f}, {0.064f, 0.215f}, {0.058f, 0.220f}, {0.000f, 0.220f}
+    };
+    std::vector<glm::vec2> brassEndCapProf = {
+        {0.000f, 0.000f}, {0.065f, 0.000f}, {0.068f, 0.004f}, {0.068f, 0.011f}, {0.065f, 0.014f}, {0.000f, 0.014f}
+    };
+    glm::vec3 lampBase = deskPos + glm::vec3(-0.24f, 0.782f, -0.82f);
+    placeStatic(addMesh(procedural::createSculptureStand(0.095f, 0.28f)), brassMat, lampBase);
+    u32 shadeCylMesh = addMesh(buildSmoothLathe("BankerEmeraldCylinder", shadeTubeProf, 56));
+    u32 shadeCapMesh = addMesh(buildSmoothLathe("BankerBrassEndCap",     brassEndCapProf, 48));
+    placeStatic(shadeCylMesh, emeraldShadeMat, lampBase + glm::vec3(0.02f, 0.315f, -0.110f), {90.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.74f});
+    placeStatic(shadeCapMesh, brassMat,        lampBase + glm::vec3(0.02f, 0.315f, -0.118f), {90.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.74f});
+    placeStatic(shadeCapMesh, brassMat,        lampBase + glm::vec3(0.02f, 0.315f,  0.106f), {90.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.74f});
+    addSpotLight(lampBase + glm::vec3(0.04f, 0.265f, 0.0f), glm::normalize(glm::vec3(0.22f, -1.0f, 0.18f)),
+                 {1.00f, 0.62f, 0.22f}, 3400.0f, 24.0f, 52.0f, 0.05f, 5.5f);
+    addPointLight(lampBase + glm::vec3(0.02f, 0.315f, 0.0f), {0.16f, 0.96f, 0.36f}, 260.0f, 0.05f, 2.6f);
+
+    m_env.cameraPresets = {
+        {"Venetian Blind Desk Hero — 55mm",  { 2.05f, 1.36f,  2.35f}, {-0.55f, 0.94f, -0.10f}, 55.0f, 4.5f},
+        {"2011 Pistol & Bourbon Macro — 80mm",{ 0.58f, 1.15f,  0.82f}, {-0.44f, 0.945f, 0.16f}, 80.0f, 5.6f},
+        {"Window Smoke Ribbons — 35mm",      { 1.65f, 1.24f,  2.85f}, {-2.60f, 1.72f, -0.65f}, 35.0f, 4.5f},
+        {"Over-Desk Interrogation — 50mm",   {-1.65f, 1.34f,  1.25f}, {-0.45f, 0.92f, -0.35f}, 50.0f, 4.5f},
+        {"Bourbon & Banker's Lamp — 75mm",   { 0.68f, 1.16f,  0.38f}, {-0.58f, 0.94f, -0.46f}, 75.0f, 5.0f},
+    };
+}
+
+void Scene::buildKinoFireSanctuary() {
+    // Jarin Blaschke (The Northman) / Bruno Delbonnel (Macbeth) Chiaroscuro Sanctuary:
+    // Nocturnal Sponza temple with 4 roaring 3D Navier-Stokes volumetric fire braziers, mirror stone puddles & a cold moonlit ruby altar
+    buildSponza(true, false, false);
+
+    m_env.defaultRenderScale = 0.77f;
+    m_env.interactiveRenderScale = 0.77f;
+    m_env.envMapPath.clear();
+    m_env.envMapIntensity = 0.0f;
+    m_env.sunDir = glm::normalize(glm::vec3(0.16f, 0.93f, -0.33f));
+    m_env.sunIntensity = 12500.0f;
+    m_env.sunColor = glm::vec3(0.42f, 0.64f, 1.00f);
+    m_env.skyTurbidity = 2.4f;
+    m_env.skyExposure = 0.032f;
+    m_env.fogDensity = 0.022f;
+    m_env.fogHeightFalloff = 0.14f;
+    m_env.godRayStrength = 1.0f;
+    m_env.hgG = 0.84f;
+
+    // 40mm Cinema Prime @ f/4.0, 1/50.625s, ISO 100 -> EV100 = 9.66 (keeps Sponza stone, curtains, braziers & bronze relic tack-sharp!)
+    m_env.defaultCamPos = glm::vec3(-7.35f, 1.34f, -0.06f);
+    m_env.defaultOrbitTarget = glm::vec3(-0.65f, 1.18f, -0.06f);
+    glm::vec3 defFwd = glm::normalize(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.defaultYawDeg = glm::degrees(std::atan2(defFwd.z, defFwd.x));
+    m_env.defaultPitchDeg = glm::degrees(std::asin(std::clamp(defFwd.y, -0.99f, 0.99f)));
+    m_env.defaultFocalMm = 40.0f;
+    m_env.defaultFStop = 4.0f;
+    m_env.defaultShutterInv = 50.625f;
+    m_env.defaultISO = 100.0f;
+    m_env.defaultExpComp = 0.0f;
+    m_env.defaultFocusDist = glm::length(m_env.defaultOrbitTarget - m_env.defaultCamPos);
+    m_env.exposureEV100 = 9.66f;
+
+    // Still midnight rain puddles on Sponza's courtyard flagstones reflecting live 3D flames + cold moonbeam
+    m_env.defaultRainWetness = 0.84f;
+    m_env.defaultPuddleCoverage = 0.64f;
+    m_env.defaultRainIntensity = 0.0f;
+    m_env.defaultWaterCaustics = 0.85f;
+    m_env.defaultDofEnabled = true;
+    m_env.defaultColorGrading = true;
+    m_env.defaultColorTemp = -0.02f;
+    m_env.defaultColorTint = 0.0f;
+    m_env.defaultColorContrast = 1.20f;
+    m_env.defaultColorSaturation = 1.12f;
+    m_env.defaultBloomStrength = 0.016f;
+    m_env.defaultVignette = true;
+    m_env.defaultVignetteStrength = 0.30f;
+
+    u32 obsidianMat = addMaterial(materials::makeClearcoat("SanctuaryObsidianAltar", {0.022f, 0.024f, 0.030f}, 0.16f, 0.95f, 0.025f));
+    u32 bronzeMat   = addMaterial(materials::makeMetal("SanctuaryForgedBronze", {0.74f, 0.50f, 0.24f}, 0.18f, ProceduralMaterialType::BrushedMetal, 3.5f, 0.30f));
+    u32 rubyMat     = addMaterial(materials::makeGlass("SanctuaryBloodRuby", {1.00f, 0.82f, 0.86f}, 0.006f, 1.77f, {0.25f, 6.80f, 5.10f}, 0.024f));
+
+    auto placeStatic = [&](u32 mesh, u32 mat, glm::vec3 pos, glm::vec3 rotDeg = {0,0,0}, glm::vec3 scl = {1,1,1}) {
+        Entity e = m_registry.create();
+        Transform tf{pos, glm::quat(glm::radians(rotDeg)), scl};
+        m_registry.emplace<Transform>(e, tf);
+        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mesh, mat, true, true});
+    };
+
+    // Stepped Obsidian & Bronze Sacrificial Altar with Physically Mounted Forged-Bronze Cradle & Blood-Ruby Relic
+    const glm::vec3 altarPos(-0.65f, 0.0f, -0.06f);
+    placeStatic(addMesh(procedural::createBeveledBox({1.15f, 0.14f, 0.85f}, 0.02f, 3)), obsidianMat, altarPos + glm::vec3(0.0f, 0.14f, 0.0f));
+    placeStatic(addMesh(procedural::createBeveledBox({0.78f, 0.34f, 0.54f}, 0.02f, 3)), obsidianMat, altarPos + glm::vec3(0.0f, 0.48f, 0.0f));
+    placeStatic(addMesh(procedural::createSculptureStand(0.36f, 0.32f)), bronzeMat, altarPos + glm::vec3(0.0f, 0.82f, 0.0f));
+    u32 sanctArmMesh = addMesh(procedural::createBeveledBox({0.038f, 0.22f, 0.038f}, 0.010f, 3));
+    placeStatic(sanctArmMesh, bronzeMat, altarPos + glm::vec3(0.0f, 1.18f, -0.16f), { 22.0f, 0.0f, 0.0f});
+    placeStatic(sanctArmMesh, bronzeMat, altarPos + glm::vec3(0.0f, 1.18f,  0.16f), {-22.0f, 0.0f, 0.0f});
+    placeStatic(addMesh(procedural::createFlutedColumn(0.028f, 0.38f, 8, 20, 2)), bronzeMat, altarPos + glm::vec3(0.0f, 1.06f, 0.0f));
+    placeStatic(addMesh(procedural::createTorusKnot(2, 3, 0.42f, 0.14f, 0.07f, 144, 24)), bronzeMat, altarPos + glm::vec3(0.0f, 1.38f, 0.0f), {16.0f, 28.0f, 0.0f});
+    placeStatic(addMesh(procedural::createCushionCutGem(0.22f)), rubyMat, altarPos + glm::vec3(0.0f, 1.40f, 0.0f), {22.0f, -35.0f, 0.0f});
+
+    // 4 Live 3D Navier-Stokes Volumetric Fire Braziers + 3D Planckian Glowing Embers (calibrated to EV100=9.66 chiaroscuro!)
+    spawnFireBrazierFixture({-3.55f, 0.0f,  1.06f}, {1.0f, 0.34f, 0.05f}, 5400.0f);
+    spawnFireBrazierFixture({-3.55f, 0.0f, -1.18f}, {1.0f, 0.32f, 0.04f}, 5400.0f);
+    spawnFireBrazierFixture({ 1.65f, 0.0f,  1.16f}, {1.0f, 0.34f, 0.05f}, 5400.0f);
+    spawnFireBrazierFixture({ 1.65f, 0.0f, -1.28f}, {1.0f, 0.32f, 0.04f}, 5400.0f);
+    setBrazierBaseLightPower(6800.0f);
+
+    // Single razor-tight cold silver-indigo oculus moonbeam piercing straight down onto the Ruby Altar (fire-vs-ice chiaroscuro!)
+    addSpotLight({-0.65f, 13.8f, -0.06f}, glm::normalize(glm::vec3(-0.65f, 1.1f, -0.06f) - glm::vec3(-0.65f, 13.8f, -0.06f)),
+                 {0.34f, 0.62f, 1.00f}, 620000.0f, 6.2f, 14.5f, 0.12f, 26.0f);
+
+    m_env.cameraPresets = {
+        {"Fire & Moon Sanctuary — 40mm",      {-7.35f, 1.34f, -0.06f}, {-0.65f, 1.18f, -0.06f}, 40.0f, 4.0f},
+        {"Live 3D Brazier & Altar — 58mm",    {-5.45f, 1.28f,  0.48f}, {-1.05f, 1.34f, -0.06f}, 58.0f, 4.0f},
+        {"Blood-Ruby Altar Macro — 75mm",     {-2.55f, 1.48f,  0.95f}, {-0.65f, 1.42f, -0.06f}, 75.0f, 4.5f},
+        {"Puddle Fire Reflections Low — 35mm",{-6.25f, 0.56f, -0.65f}, {-0.65f, 1.24f,  0.10f}, 35.0f, 4.0f},
+        {"Upper Cloister Chiaroscuro — 35mm", { 3.85f, 6.55f, -3.45f}, {-1.15f, 1.35f,  0.05f}, 35.0f, 4.0f},
+    };
+}
+
+
 
 void Scene::buildMotionSandbox() {
     // Dark Cyber-Architectural Motion & Parkour Sandbox (glossy obsidian grids, glowing neon trims & blue-hour rim light!)

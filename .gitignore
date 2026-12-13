@@ -9,10 +9,11 @@ imgui.ini
 .vs/
 out/
 
-# Downloaded Intel showcase glTF/USD scene binaries & 4K texture packs (fetch separately)
+# Downloaded Intel & Codex showcase glTF/USD scene binaries & 4K texture packs (fetch separately)
 assets/intel_sponza/
 assets/intel_jungle_ruins/
 assets/sponza/
+assets/codex_kino/
 
 # Raw captures, videos, and intermediate diagnostic renders
 renders/*

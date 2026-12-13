@@ -43,6 +43,9 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
     uint cacheRecordCell = 0u;
     vec3 suffixThroughput = vec3(1.0);
     vec3 suffixRadiance = vec3(0.0);
+    float rootDirectLum = 0.0;
+    vec3 rootShMoment = vec3(0.0);
+    vec3 rootBounceDir = vec3(0.0);
     float cacheLMax = preExposureLMax();
 
     bool coldCache = (uSettings.flags & RF_CACHE_COLD) != 0u;
@@ -63,6 +66,10 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             outFirstGeomN = hit.geomN;
         }
 
+        if (diffuseCount == 0u && !fastSecondRay && uSettings.particleEmitterCount > 0u) {
+            evalFireVolumesSecondary(ro, rd, hit.hit ? hit.t : 22.0, seed, 4, 4, throughput, outLo);
+        }
+
         if (!hit.hit) {
             vec3 skyRad = evalSkyAtmosphere(rd, false);
             vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
@@ -72,8 +79,8 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                 float misW = powerHeuristic(lastBsdfPdf, sunPdf);
                 skyRad += sunDiskOnly * misW;
             }
-            if (prevAuthoredConeNee && authoredDiffuseDiskContains(rd)) {
-                skyRad = vec3(0.0);
+            if (prevAuthoredConeNee) {
+                skyRad *= authoredEnvBsdfMisWeight(rd, lastBsdfPdf);
             }
             outLo += throughput * skyRad;
             if (recordCacheSample) suffixRadiance += suffixThroughput * skyRad;
@@ -92,6 +99,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             matSss   = mat.subsurfaceColor.w;
             surf = resolveSurface(mat, hit, V);
         }
+        float rawSurfRoughness = surf.roughness;
         surf.roughness = max(surf.roughness, (diffuseCount == 0u) ? 0.36 : 0.52);
         if (matTrans > 0.05) {
             surf.albedo *= (1.0 - clamp(matTrans, 0.0, 0.98));
@@ -117,51 +125,108 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         }
 
         bool isCacheRoot = false;
+        bool missedPrimaryCache = false;
         bool isOpaqueCacheable = (matTrans < 0.1 && matSss < 0.1 && surf.roughness > 0.12);
         if (useRadCache && isOpaqueCacheable) {
-            // Keep bounce-0 radCache queries safely beyond 25cm self-cell radius (~92% cache hit rate, zero near-corner spot boiling).
-            // Skip bounce-0 query on thin foliage (matFlags > 0.15) so backlit canopy sun transmits cleanly onto Jungle floors,
-            // while allowing deep bounces (queryDeep) to hit radCache for peak Jungle FPS!
-            float minCacheHitT = fastSecondRay ? 0.50 : 0.78;
+            // 6-cascade world-anchored spatial-hash + L1-SH radiance cache query (0.04m..1.28m cascades + tent-filtered C^1 interpolation).
+            float qCellSize;
+            uint qLod = selectRadianceCacheCascade(hit.pos, uCam.position.xyz, qCellSize);
+            if ((uSettings.flags & RF_DYNAMIC_LIGHTING) != 0u && qLod < 4u) {
+                qLod = max(qLod + 1u, 3u);
+                qCellSize = 0.04 * exp2(float(qLod));
+            }
+            float camHitDist = length(hit.pos - uCam.position.xyz);
+            float minCacheHitT = max(qCellSize * 0.90, min(fastSecondRay ? 0.24 : 0.32, camHitDist * 0.10));
+            bool isTransientLight = (uSettings.flags & (RF_LIGHTING_CUT | RF_CACHE_WARMING | RF_DYNAMIC_LIGHTING)) != 0u;
             bool queryPrimary = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && isCacheQuery && !coldCache && matFlags <= 0.15 && hit.t >= minCacheHitT);
+            bool screenStabRecorder = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && !isCacheQuery && !fastSecondRay && !coldCache && matFlags <= 0.15 && hit.t >= minCacheHitT);
             bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 4u) : (diffuseCount >= 1u);
-            if (queryPrimary || queryDeep) {
-                const float qCellSize = 0.25;
-                vec2 qJit = (rand02(seed) - 0.5) * (qCellSize * 0.85);
-                vec3 queryPos = hit.pos + hit.tangent * qJit.x + hit.bitangent * qJit.y;
-                // Key cache cells by geometric normal (hit.geomN), NOT normal-mapped surf.normal,
-                // so bumpy stone walls and curved velvet curtains never thrash across quantized normal buckets!
+            if (queryPrimary || screenStabRecorder || queryDeep) {
+                // Independent xxhash32 B-spline tent jitter (per NVIDIA DLSS-RR Guide 3.5: zero 5mm synchronous patch correlation!)
+                vec2 tentJit = (rand02(seed) - rand02(seed)) * 0.85;
+                float nJit = (rand01(seed) - 0.5) * 0.14;
+                float jitSpan = min(qCellSize * 0.90, hit.t * 0.45);
+                vec3 queryPos = hit.pos + (hit.tangent * tentJit.x + hit.bitangent * tentJit.y) * jitSpan + hit.geomN * (nJit * jitSpan);
                 vec3 queryN = hit.geomN;
                 uint queryTag;
-                uint queryIdx = hashRadianceCellWithTag(queryPos, queryN, uCam.position.xyz, queryTag);
-                // Fallback to unjittered cell if jittered lookup misses
-                if (radCache[queryIdx].keyTag != queryTag) {
-                    queryPos = hit.pos;
-                    queryIdx = hashRadianceCellWithTag(queryPos, queryN, uCam.position.xyz, queryTag);
-                }
+                uint queryIdx = hashRadianceCellLodWithTag(queryPos, queryN, qLod, qCellSize, queryTag);
+                float minWeight = (queryPrimary || screenStabRecorder) ? 0.015 : 0.012;
+                float fineW = 0.0;
+                vec3 fineIrr = vec3(0.0);
                 if (radCache[queryIdx].keyTag == queryTag) {
                     vec4 cached = radCache[queryIdx].resolvedRad;
-                    float minWeight = queryPrimary ? ((hit.t >= 1.4) ? 0.03 : 0.06) : 0.015;
                     if (cached.w > minWeight) {
-                        vec3 tail = surf.albedo * (cached.rgb * cacheLMax);
-                        if (matFlags > 0.15) {
-                            uint backTag;
-                            uint backIdx = hashRadianceCellWithTag(queryPos, -queryN, uCam.position.xyz, backTag);
-                            if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > 0.06) {
-                                tail += surf.albedo * matFlags * (radCache[backIdx].resolvedRad.rgb * cacheLMax);
-                            }
+                        fineW = cached.w;
+                        fineIrr = evalRadCacheL1SH(cached.rgb * cacheLMax, radCache[queryIdx].resolvedShDir.xyz, surf.normal, queryN);
+                    }
+                }
+                // Jittered +1 octave parent cascade fallback while fine cell has < 6 samples (0.045): ZERO unjittered 0.64m Minecraft cubes!
+                bool gotIrr = (fineW >= 0.045);
+                vec3 shIrr = fineIrr;
+                if (!gotIrr && (!screenStabRecorder || isTransientLight) && qLod < 5u) {
+                    uint pLod = qLod + 1u;
+                    float pSize = qCellSize * 2.0;
+                    float pJitSpan = min(pSize * 0.85, hit.t * 0.48);
+                    vec3 pPos = hit.pos + (hit.tangent * tentJit.x + hit.bitangent * tentJit.y) * pJitSpan;
+                    uint pTag;
+                    uint pIdx = hashRadianceCellLodWithTag(pPos, queryN, pLod, pSize, pTag);
+                    if (radCache[pIdx].keyTag == pTag && radCache[pIdx].resolvedRad.w > 0.012) {
+                        vec4 cp = radCache[pIdx].resolvedRad;
+                        vec3 pIrr = evalRadCacheL1SH(cp.rgb * cacheLMax, radCache[pIdx].resolvedShDir.xyz, surf.normal, queryN);
+                        shIrr = (fineW > minWeight) ? mix(pIrr, fineIrr, smoothstep(minWeight, 0.045, fineW)) : pIrr;
+                        gotIrr = true;
+                    }
+                }
+                if (!gotIrr && (uSettings.flags & (RF_LIGHTING_CUT | RF_CACHE_WARMING)) != 0u && qLod + 1u < 5u) {
+                    uint pLod2 = min(qLod + 2u, 5u);
+                    float pSize2 = 0.04 * exp2(float(pLod2));
+                    float pJitSpan2 = min(pSize2 * 0.85, hit.t * 0.50);
+                    vec3 pPos2 = hit.pos + (hit.tangent * tentJit.x + hit.bitangent * tentJit.y) * pJitSpan2;
+                    uint pTag2;
+                    uint pIdx2 = hashRadianceCellLodWithTag(pPos2, queryN, pLod2, pSize2, pTag2);
+                    if (radCache[pIdx2].keyTag == pTag2 && radCache[pIdx2].resolvedRad.w > 0.010) {
+                        vec4 cp2 = radCache[pIdx2].resolvedRad;
+                        vec3 pIrr2 = evalRadCacheL1SH(cp2.rgb * cacheLMax, radCache[pIdx2].resolvedShDir.xyz, surf.normal, queryN);
+                        shIrr = (fineW > minWeight) ? mix(pIrr2, fineIrr, smoothstep(minWeight, 0.045, fineW)) : pIrr2;
+                        gotIrr = true;
+                    }
+                }
+                if (!gotIrr && (!screenStabRecorder || isTransientLight) && fineW > minWeight) {
+                    gotIrr = true;
+                }
+                if (gotIrr) {
+                    vec3 tail = surf.albedo * shIrr;
+                    if (matFlags > 0.15) {
+                        uint backTag;
+                        uint backIdx = hashRadianceCellLodWithTag(queryPos, -queryN, qLod, qCellSize, backTag);
+                        if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > 0.06) {
+                            tail += surf.albedo * matFlags * (radCache[backIdx].resolvedRad.rgb * cacheLMax);
                         }
-                        outLo += throughput * tail;
+                    }
+                    outLo += throughput * tail;
+                    if (screenStabRecorder) {
+                        // Shade screen output smoothly from radCache (0 uncached 1-SPP recorder holes!) while continuing subpath
+                        // with suffixThroughput = 1.0 to record 100% pure unbiased multi-bounce Monte Carlo samples into radCache!
+                        throughput = vec3(0.0);
+                    } else {
                         if (!queryPrimary && recordCacheSample) suffixRadiance += suffixThroughput * tail;
                         break;
+                    }
+                } else if (queryPrimary) {
+                    missedPrimaryCache = true;
+                    if (!fastSecondRay) {
+                        maxDiffuse = max(maxDiffuse, min(2u, uSettings.maxBounces));
                     }
                 }
             }
             float maxAlb = max(surf.albedo.r, max(surf.albedo.g, surf.albedo.b));
-            if (diffuseCount == 0u && !isCacheQuery && !recordCacheSample
-                && !hit.isDynamic && surf.metallic < 0.35 && maxAlb > 0.08) {
+            if (diffuseCount == 0u && (!isCacheQuery || missedPrimaryCache) && !fastSecondRay && !recordCacheSample
+                && !hit.isDynamic && surf.metallic < 0.45 && maxAlb > 0.004) {
+                vec2 wBox = rand02(seed) - vec2(0.5);
+                float wSpan = min(qCellSize * 0.5, hit.t * 0.35);
+                vec3 recPos = hit.pos + (hit.tangent * wBox.x + hit.bitangent * wBox.y) * wSpan;
                 uint cellTag;
-                uint cellIdx = hashRadianceCellWithTag(hit.pos, hit.geomN, uCam.position.xyz, cellTag);
+                uint cellIdx = hashRadianceCellLodWithTag(recPos, hit.geomN, qLod, qCellSize, cellTag);
                 uint existingTag = atomicCompSwap(radCache[cellIdx].keyTag, 0u, cellTag);
                 if (existingTag == 0u || existingTag == cellTag) {
                     recordCacheSample = true;
@@ -169,6 +234,9 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                     cacheRecordCell = cellIdx;
                     suffixThroughput = vec3(1.0);
                     suffixRadiance = vec3(0.0);
+                    rootDirectLum = 0.0;
+                    rootShMoment = vec3(0.0);
+                    rootBounceDir = vec3(0.0);
                 }
             }
         }
@@ -189,6 +257,9 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             float cosSun = dot(surf.normal, jitterSun);
             bool visSun = (cosSun > 0.0) && (forceOpaque ? traceShadowOpaque(offsetPos, jitterSun, 400.0) : traceShadow(offsetPos, jitterSun, 400.0));
             if (visSun) {
+                if (diffuseCount == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+                    sunIrradiance *= evalPyroRatioTransmittance(offsetPos, jitterSun, 24.0, seed);
+                }
                 float bsdfPdf = 0.0;
                 vec3 f = evalIndirectBounceBRDF(surf, V, jitterSun, bsdfPdf);
                 float sunPdf = 1.0 / SUN_SOLID_ANGLE;
@@ -205,6 +276,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                         ? (vec3((1.0 - surf.metallic) * INV_PI * cosSun * misW) * sunIrradiance)
                         : (suffixThroughput * sunC);
                     suffixRadiance += cAdd;
+                    if (isCacheRoot) { float cL = luminance(cAdd); rootDirectLum += cL; rootShMoment += cL * jitterSun; }
                 }
             } else if (matFlags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 &&
                        (forceOpaque ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, jitterSun, 400.0)
@@ -216,25 +288,23 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             }
         } else if (evalAuthoredCone) {
             prevAuthoredConeNee = true;
-            vec3 coneL, coneRad; float coneW;
-            if (sampleAuthoredDiffuseDiskRIS(seed, 6u, coneL, coneRad, coneW)) {
+            vec3 coneL, coneRad; float coneEnvPdf, coneW;
+            if (sampleAuthoredDiffuseDiskRIS(seed, 5u, surf.normal, hit.geomN, coneL, coneRad, coneEnvPdf, coneW)) {
                 float ng = dot(hit.geomN, coneL);
                 float ns = dot(surf.normal, coneL);
                 if (ng > 0.0 && ns > 0.0 && (forceOpaque ? traceShadowOpaque(offsetPos, coneL, 499.0) : traceShadow(offsetPos, coneL, 499.0))) {
                     float bsdfPdf = 0.0;
                     vec3 f = evalIndirectBounceBRDF(surf, V, coneL, bsdfPdf);
-                    vec3 coneC = f * (coneRad * coneW);
+                    float misW = authoredEnvNeeMisWeight(coneEnvPdf, bsdfPdf);
+                    vec3 coneC = f * (coneRad * (coneW * misW));
                     outLo += throughput * coneC;
                     if (recordCacheSample) {
-                        suffixRadiance += isCacheRoot
-                            ? (vec3((1.0 - surf.metallic) * INV_PI * ns) * (coneRad * coneW))
+                        vec3 cAdd = isCacheRoot
+                            ? (vec3((1.0 - surf.metallic) * INV_PI * ns * misW) * (coneRad * coneW))
                             : (suffixThroughput * coneC);
+                        suffixRadiance += cAdd;
+                        if (isCacheRoot) { float cL = luminance(cAdd); rootDirectLum += cL; rootShMoment += cL * coneL; }
                     }
-                } else if (matFlags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.0025, coneL, 499.0)) {
-                    vec3 irrBack = INV_PI * abs(ns) * matFlags * (coneRad * coneW);
-                    vec3 coneC = surf.albedo * irrBack;
-                    outLo += throughput * coneC;
-                    if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * coneC);
                 }
             }
         }
@@ -266,9 +336,11 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                     vec3 emN = f * et.emission.rgb * misW / max(1e-5, lightPdf);
                     outLo += throughput * emN;
                     if (recordCacheSample) {
-                        suffixRadiance += isCacheRoot
+                        vec3 cAdd = isCacheRoot
                             ? (vec3((1.0 - surf.metallic) * INV_PI * dot(surf.normal, L) * misW / max(1e-5, lightPdf)) * et.emission.rgb)
                             : (suffixThroughput * emN);
+                        suffixRadiance += cAdd;
+                        if (isCacheRoot) { float cL = luminance(cAdd); rootDirectLum += cL; rootShMoment += cL * L; }
                     }
                 }
             }
@@ -295,15 +367,49 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                     if (dlLum > dlMax) dynC *= (dlMax / dlLum);
                     outLo += throughput * dynC;
                     if (recordCacheSample) {
-                        suffixRadiance += isCacheRoot
+                        vec3 cAdd = isCacheRoot
                             ? (vec3((1.0 - surf.metallic) * INV_PI * ns) * min(dIrr, vec3(dlMax)))
                             : (suffixThroughput * dynC);
+                        suffixRadiance += cAdd;
+                        if (isCacheRoot) { float cL = luminance(cAdd); rootDirectLum += cL; rootShMoment += cL * dL; }
                     }
                 } else if (matFlags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02))) {
                     vec3 irrBack = INV_PI * abs(ns) * matFlags * dIrr;
                     vec3 dynC = surf.albedo * irrBack;
                     outLo += throughput * dynC;
                     if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * dynC);
+                }
+            }
+        }
+
+        // Live 3D Navier-Stokes Emissive Fire-Voxel NEE -> injects real 3D fluid combustion radiance into multi-bounce GI & radCache!
+        if (diffuseCount == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+            vec3 firePos, fireIntNitsM2;
+            if (fvSampleEmissivePyroVoxel(hit.pos, seed, firePos, fireIntNitsM2)) {
+                vec3 toF = firePos - offsetPos;
+                float d2F = dot(toF, toF);
+                float dF = sqrt(max(1e-4, d2F));
+                vec3 lF = toF / dF;
+                float ngF = dot(hit.geomN, lF);
+                float nsF = dot(surf.normal, lF);
+                if (ngF > 0.0 && nsF > 0.0 && dF < 24.0 &&
+                    (forceOpaque ? traceShadowOpaque(offsetPos, lF, max(0.02, dF - 0.04)) : traceShadow(offsetPos, lF, max(0.02, dF - 0.04)))) {
+                    vec3 fIrr = fireIntNitsM2 / max(0.14, d2F + 0.08);
+                    fIrr *= evalPyroRatioTransmittance(offsetPos, lF, min(dF, 10.0), seed);
+                    float fMax = cacheLMax * 16.0;
+                    float bpF = 0.0;
+                    vec3 fBrdf = evalIndirectBounceBRDF(surf, V, lF, bpF);
+                    vec3 fireC = fBrdf * fIrr;
+                    float fLum = fireflyMetric(fireC);
+                    if (fLum > fMax) fireC *= (fMax / fLum);
+                    outLo += throughput * fireC;
+                    if (recordCacheSample) {
+                        vec3 cAdd = isCacheRoot
+                            ? (vec3((1.0 - surf.metallic) * INV_PI * nsF) * min(fIrr, vec3(fMax)))
+                            : (suffixThroughput * fireC);
+                        suffixRadiance += cAdd;
+                        if (isCacheRoot) { float cL = luminance(cAdd); rootDirectLum += cL; rootShMoment += cL * lF; }
+                    }
                 }
             }
         }
@@ -323,6 +429,13 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         float cosH = sqrt(max(0.01, uH.y));
         float sinH = sqrt(max(0.0, 1.0 - cosH * cosH));
         vec3 nextDir = normalize(bT * (sinH * cos(phiH)) + bB * (sinH * sin(phiH)) + baseN * cosH);
+        // Glossy metallic bounce focus on non-cache-root secondary hits (preserves D->S->E indirect metallic reflections!)
+        if (!doThin && !isCacheRoot && surf.metallic > 0.45 && rawSurfRoughness < 0.34) {
+            vec3 reflV = reflect(-V, surf.normal);
+            if (dot(reflV, hit.geomN) > 0.05) {
+                nextDir = normalize(mix(reflV, nextDir, clamp(rawSurfRoughness * 2.4, 0.15, 1.0)));
+            }
+        }
         vec3 bsdfWeight;
         float nextPdf;
         float selP = max(0.2, 1.0 - pThin);
@@ -344,6 +457,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                 // Keep front-side radCache cell strictly front-hemisphere and unbiased for thin materials:
                 // E[doThin ? 0 : (1-m)/selP] = (1 - pThin) * (1-m)/(1 - pThin) = (1 - m)
                 suffixThroughput = doThin ? vec3(0.0) : vec3(clamp(1.0 - surf.metallic, 0.0, 1.0) / selP);
+                rootBounceDir = doThin ? vec3(0.0) : nextDir;
             } else {
                 suffixThroughput = min(vec3(1.5), suffixThroughput * bsdfWeight);
             }
@@ -352,7 +466,8 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         rd = nextDir;
 
         if (diffuseCount >= 2u) {
-            float pRR = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.96);
+            vec3 rrTp = recordCacheSample ? max(throughput, suffixThroughput) : throughput;
+            float pRR = clamp(max(rrTp.r, max(rrTp.g, rrTp.b)), 0.05, 0.96);
             if (rand01(seed) > pRR) break;
             throughput /= pRR;
             if (recordCacheSample) suffixThroughput = min(vec3(1.5), suffixThroughput / pRR);
@@ -360,11 +475,68 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
     }
 
     if (recordCacheSample && isFiniteVec3(suffixRadiance)) {
-        vec3 cachePre = clamp(max(vec3(0.0), suffixRadiance) / cacheLMax, vec3(0.0), vec3(RAD_CACHE_MAX));
+        vec3 posRad = max(vec3(0.0), suffixRadiance);
+        vec3 cachePre = clamp(posRad / cacheLMax, vec3(0.0), vec3(RAD_CACHE_MAX));
         uvec3 qRad = uvec3(cachePre * RAD_CACHE_QUANT + 0.5);
         atomicAdd(radCache[cacheRecordCell].accumR, qRad.r);
         atomicAdd(radCache[cacheRecordCell].accumG, qRad.g);
         atomicAdd(radCache[cacheRecordCell].accumB, qRad.b);
         atomicAdd(radCache[cacheRecordCell].sampleCount, 1u);
+
+        float totRawLum = luminance(posRad);
+        float indLum = max(0.0, totRawLum - rootDirectLum);
+        vec3 totShVec = rootShMoment + indLum * rootBounceDir;
+        float cachePreLum = luminance(cachePre);
+        ivec3 qSh = ivec3(0);
+        if (totRawLum > 1e-5 && cachePreLum > 1e-5 && isFiniteVec3(totShVec)) {
+            vec3 meanDir = clamp(totShVec / totRawLum, vec3(-1.0), vec3(1.0));
+            qSh = ivec3(round(meanDir * (cachePreLum * RAD_CACHE_SH_QUANT)));
+            if (qSh.x != 0) atomicAdd(radCache[cacheRecordCell].accumShX, qSh.x);
+            if (qSh.y != 0) atomicAdd(radCache[cacheRecordCell].accumShY, qSh.y);
+            if (qSh.z != 0) atomicAdd(radCache[cacheRecordCell].accumShZ, qSh.z);
+        }
+
+        // Dual-splat fine samples into +1/+2 parent cascades during prewarm & warmup for seamless multi-scale fallback
+        if ((uSettings.flags & (RF_LIGHTING_CUT | RF_CACHE_COLD | RF_CACHE_WARMING)) != 0u) {
+            float baseSize;
+            uint baseLod = selectRadianceCacheCascade(outFirstPos, uCam.position.xyz, baseSize);
+            vec3 pTan, pBit;
+            buildONB(outFirstGeomN, pTan, pBit);
+            vec2 pBox = rand02(seed) - vec2(0.5);
+            if (baseLod < 5u) {
+                uint pLod1 = baseLod + 1u;
+                float pSize1 = baseSize * 2.0;
+                vec3 pRecPos1 = outFirstPos + (pTan * pBox.x + pBit * pBox.y) * (pSize1 * 0.5);
+                uint pTag;
+                uint pCell = hashRadianceCellLodWithTag(pRecPos1, outFirstGeomN, pLod1, pSize1, pTag);
+                uint exPTag = atomicCompSwap(radCache[pCell].keyTag, 0u, pTag);
+                if (exPTag == 0u || exPTag == pTag) {
+                    atomicAdd(radCache[pCell].accumR, qRad.r);
+                    atomicAdd(radCache[pCell].accumG, qRad.g);
+                    atomicAdd(radCache[pCell].accumB, qRad.b);
+                    atomicAdd(radCache[pCell].sampleCount, 1u);
+                    if (qSh.x != 0) atomicAdd(radCache[pCell].accumShX, qSh.x);
+                    if (qSh.y != 0) atomicAdd(radCache[pCell].accumShY, qSh.y);
+                    if (qSh.z != 0) atomicAdd(radCache[pCell].accumShZ, qSh.z);
+                }
+            }
+            if ((uSettings.flags & RF_LIGHTING_CUT) != 0u && baseLod + 1u < 5u) {
+                uint pLod2 = min(baseLod + 2u, 5u);
+                float pSize2 = 0.04 * exp2(float(pLod2));
+                vec3 pRecPos2 = outFirstPos + (pTan * pBox.x + pBit * pBox.y) * (pSize2 * 0.5);
+                uint pTag3;
+                uint pCell3 = hashRadianceCellLodWithTag(pRecPos2, outFirstGeomN, pLod2, pSize2, pTag3);
+                uint exPTag3 = atomicCompSwap(radCache[pCell3].keyTag, 0u, pTag3);
+                if (exPTag3 == 0u || exPTag3 == pTag3) {
+                    atomicAdd(radCache[pCell3].accumR, qRad.r);
+                    atomicAdd(radCache[pCell3].accumG, qRad.g);
+                    atomicAdd(radCache[pCell3].accumB, qRad.b);
+                    atomicAdd(radCache[pCell3].sampleCount, 1u);
+                    if (qSh.x != 0) atomicAdd(radCache[pCell3].accumShX, qSh.x);
+                    if (qSh.y != 0) atomicAdd(radCache[pCell3].accumShY, qSh.y);
+                    if (qSh.z != 0) atomicAdd(radCache[pCell3].accumShZ, qSh.z);
+                }
+            }
+        }
     }
 }

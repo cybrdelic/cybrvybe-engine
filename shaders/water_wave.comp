@@ -1,0 +1,465 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+
+#include "common.glsl"
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 5) uniform accelerationStructureEXT uTLAS;
+
+layout(push_constant) uniform WaterWavePC {
+    int substep;   // 0..waveSubsteps-1
+    int resetFlag; // 1 = initial equilibrium init (sub 0 computes uTLAS, sub 1 copies), 2 = substep 0 apply integer scroll + impulses
+    float dt;
+    float simTime;
+} pc;
+
+layout(set = 1, binding = 0, rgba16f) uniform readonly  image2DArray uWaveRead;
+layout(set = 1, binding = 1, rgba16f) uniform writeonly image2DArray uWaveWrite;
+layout(set = 1, binding = 2) uniform sampler3D uHearthFld;
+layout(set = 1, binding = 3) uniform sampler3D uArenaFld;
+
+const int WAVE_RES = 1024;
+const vec3 HEARTH_CHAMBER_DOM = vec3(1.0224, 1.9584, 1.0224);
+
+shared vec2  sWave[18][18];
+shared float sValid[18][18];
+shared float sEtaOut[18][18];
+
+float wwHash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float wwValueNoise2D(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = wwHash21(i);
+    float b = wwHash21(i + vec2(1.0, 0.0));
+    float c = wwHash21(i + vec2(0.0, 1.0));
+    float d = wwHash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Micro-masonry / slab settling topography in meters (0 .. 4.4 mm, 100% independent of albedo textures!)
+float evalMicroBasinReliefM(vec2 wpXZ) {
+    float b1 = wwValueNoise2D(wpXZ * 0.075 + vec2(0.23, 0.47));
+    float b2 = wwValueNoise2D(wpXZ * 0.21  + vec2(3.7, -2.1));
+    float b3 = wwValueNoise2D(wpXZ * 0.58  + vec2(-1.4, 4.3));
+    return (1.0 - (b1 * 0.62 + b2 * 0.26 + b3 * 0.12)) * 0.0044;
+}
+
+bool traceRoofRayOpen(vec3 o, vec3 d, float maxDist) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0x02u, o, 0.005, d, maxDist);
+    rayQueryProceedEXT(rq);
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// Query true 3D scene bed height z_bed, surface normal N_bed, obstacle/slope state, and overhead storm-cone roofExposure via uTLAS!
+// cullMask = 0x02u hits all shadow-casting architecture & glTF cars (bodies, hoods, windshields, tires) while skipping 3D raindrops/crowns/embers!
+void queryBedAndShelter(vec2 wpXZ, out float outZBed, out float outObsSlope, out float outRoofExp) {
+    float probeTopY = max(5.8, uCam.position.y + 3.4);
+    float maxDrop   = 14.0;
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsNoneEXT, 0x02u, vec3(wpXZ.x, probeTopY, wpXZ.y), 0.01, vec3(0.0, -1.0, 0.0), maxDrop);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+            MaterialGPU mat = materials[instances[instIdx].materialId];
+            if (mat.gltfAlphaMode <= 1u) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+
+    if (rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionTriangleEXT) {
+        outZBed = 0.0;
+        outObsSlope = -1.0;
+        outRoofExp = 0.0;
+        return;
+    }
+
+    float hitT = rayQueryGetIntersectionTEXT(rq, true);
+    outZBed = probeTopY - hitT;
+
+    uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+    uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+    VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+    IndexBuffer  ib = IndexBuffer(instances[instIdx].indexAddress);
+    vec3 p0 = vb.v[ib.i[primIdx * 3u + 0u]].position;
+    vec3 p1 = vb.v[ib.i[primIdx * 3u + 1u]].position;
+    vec3 p2 = vb.v[ib.i[primIdx * 3u + 2u]].position;
+    mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+    vec3 nW = cross(mat3(o2w) * (p1 - p0), mat3(o2w) * (p2 - p0));
+    float nLen = length(nW);
+    vec3 geomN = (nLen > 1e-8) ? (nW / nLen) : vec3(0.0, 1.0, 0.0);
+    if (geomN.y < 0.0) geomN = -geomN;
+
+    if (geomN.y < 0.52) {
+        outObsSlope = -1.0; // Vertical wall, column shaft, tire sidewall, or steep fender -> reflective solid obstacle!
+        outRoofExp  = 0.0;
+        return;
+    }
+
+    // Dimensionless slope metric: 0.0 on flat horizontal stone/asphalt (Ny=1.0), 1.0 on tilted car hoods/windshields/ramps (Ny<=0.95)
+    outObsSlope = clamp((1.0 - geomN.y) * 20.0, 0.0, 1.0);
+
+    // 4-ray storm shelter cone above (wpXZ, outZBed) up to 14m overhead (blocks high roofs/arches while wicking mist slightly at eaves)
+    vec3 o = vec3(wpXZ.x, outZBed, wpXZ.y) + geomN * 0.035;
+    const vec3 baseDir = vec3(0.048, 0.998, -0.036);
+    const vec2 offs[4] = vec2[4](
+        vec2( 0.105,  0.035),
+        vec2(-0.105, -0.035),
+        vec2(-0.130,  0.330),
+        vec2( 0.130, -0.330)
+    );
+    const float weights[4] = float[4](0.34, 0.34, 0.16, 0.16);
+    float expSum = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec3 d = normalize(vec3(baseDir.x + offs[i].x, baseDir.y, baseDir.z + offs[i].y));
+        expSum += traceRoofRayOpen(o, d, 14.0) ? weights[i] : 0.0;
+    }
+    outRoofExp = clamp(expSum, 0.0, 1.0);
+}
+
+float evalDrainedEquilibriumMm(vec2 wpXZ, float obsSlope, float roofExp) {
+    if (obsSlope < -0.25) return 0.0;
+    float wetness   = clamp(uSettings.weatherFx.x, 0.0, 1.0);
+    float puddleCov = clamp(uSettings.weatherFx.y, 0.0, 1.0);
+    if (wetness <= 1e-4) return 0.0;
+    // Tilted surfaces (car hoods, windshields, ramps: obsSlope > 0.35 => Ny < 0.982) drain standing pools completely!
+    float flatPoolMask = 1.0 - smoothstep(0.10, 0.52, obsSlope);
+    float shelterOpen  = smoothstep(0.36, 0.80, roofExp);
+    float tableMm      = mix(-0.8, 10.6, puddleCov) * wetness * shelterOpen * flatPoolMask;
+    float reliefMm     = evalMicroBasinReliefM(wpXZ) * 1000.0;
+    return clamp(max(0.0, tableMm - reliefMm), 0.0, 18.0);
+}
+
+// Sample live 3D Navier-Stokes flame temperature right above puddle surface for physical thermal evaporation (R-F8)
+float sampleLiveFlameHeatAt(vec3 wp) {
+    if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) == 0u) return 0.0;
+    float heat = 0.0;
+    if (uFxSim.arenaBoxMinActive.w > 0.5) {
+        vec3 uvwA = (wp - uFxSim.arenaBoxMinActive.xyz) / max(vec3(1.0), uFxSim.arenaBoxSizeVoxel.xyz);
+        if (all(greaterThan(uvwA, vec3(0.01))) && all(lessThan(uvwA, vec3(0.99)))) {
+            heat = max(heat, textureLod(uArenaFld, uvwA, 0.0).x);
+        }
+    }
+    uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+    uint bzRank = 0u;
+    for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
+        ParticleEmitterGPU em = particleEmitters[ei];
+        if (em.params.x >= 0.5) continue;
+        uint chamber = bzRank & 3u;
+        bzRank++;
+        vec3 bMin = em.posRadius.xyz - vec3(HEARTH_CHAMBER_DOM.x * 0.5, 0.06, HEARTH_CHAMBER_DOM.z * 0.5);
+        vec3 chUvw = (wp - bMin) / HEARTH_CHAMBER_DOM;
+        if (all(greaterThan(chUvw, vec3(0.01))) && all(lessThan(chUvw, vec3(0.99)))) {
+            uint cx = chamber & 1u;
+            uint cz = (chamber >> 1u) & 1u;
+            float xTex = (cx == 0u) ? clamp(chUvw.x * 71.0, 0.5, 70.5) : (73.0 + clamp(chUvw.x * 71.0, 0.5, 70.5));
+            float zTex = (cz == 0u) ? clamp(chUvw.z * 71.0, 0.5, 70.5) : (73.0 + clamp(chUvw.z * 71.0, 0.5, 70.5));
+            heat = max(heat, textureLod(uHearthFld, vec3(xTex / 144.0, chUvw.y, zTex / 144.0), 0.0).x);
+        }
+    }
+    return max(0.0, heat);
+}
+
+vec4 fetchLayer2Scrolled(ivec2 coord, ivec2 scroll2, float coarseDx) {
+    ivec2 src = coord + scroll2;
+    if (src.x >= 0 && src.y >= 0 && src.x < WAVE_RES && src.y < WAVE_RES) {
+        vec4 s = imageLoad(uWaveRead, ivec3(src, 2));
+        if (!any(isnan(s)) && !any(isinf(s))) return s;
+    }
+    // Freshly scrolled-in border texel: measure exact uTLAS bed topography & equilibrium depth immediately
+    vec2 wpXZ = uFxSim.waterWorldOrigin.xy + (vec2(coord) + 0.5) * coarseDx;
+    float zBed, obsSlope, roofExp;
+    queryBedAndShelter(wpXZ, zBed, obsSlope, roofExp);
+    float hEq = evalDrainedEquilibriumMm(wpXZ, obsSlope, roofExp);
+    return vec4(hEq, zBed, obsSlope, roofExp);
+}
+
+ivec2 worldToLayer2ReadTexel(vec2 wpXZ, float coarseDx) {
+    vec2 origin2Read = uFxSim.waterWorldOrigin.xy
+                     - ((pc.resetFlag == 2) ? (vec2(uFxSim.waterScrollDelta.xy) * coarseDx) : vec2(0.0));
+    return ivec2(floor((wpXZ - origin2Read) / coarseDx));
+}
+
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    int layer = int(gl_GlobalInvocationID.z);
+    if (layer >= 3) return;
+
+    float coarseSpan = max(2.0, uFxSim.waterSimParams.x);
+    float fineSpan   = max(0.5, uFxSim.waterSimParams.y);
+    float coarseDx   = coarseSpan / float(WAVE_RES);
+    float fineDx     = fineSpan   / float(WAVE_RES);
+
+    // =========================================================================================================
+    // LAYER 2: World-Anchored 2D Shallow-Water Lubrication Runoff + Hardware-TLAS Bed/Roof State + Fire Evaporation
+    // Stores: R = h_water_mm, G = z_bed_m, B = obsSlope (<0 solid obstacle, 0..1 surface slope), A = roofExposure
+    // =========================================================================================================
+    if (layer == 2) {
+        if (gid.x >= WAVE_RES || gid.y >= WAVE_RES) return;
+        vec2 wpXZ = uFxSim.waterWorldOrigin.xy + (vec2(gid) + 0.5) * coarseDx;
+
+        if (pc.resetFlag == 1) {
+            if (pc.substep == 0) {
+                float zBed, obsSlope, roofExp;
+                queryBedAndShelter(wpXZ, zBed, obsSlope, roofExp);
+                float hInit = evalDrainedEquilibriumMm(wpXZ, obsSlope, roofExp);
+                imageStore(uWaveWrite, ivec3(gid, 2), vec4(hInit, zBed, obsSlope, roofExp));
+            } else {
+                // Substep 1 on clear simply mirrors the initialized buffer so both ping-pong images match
+                imageStore(uWaveWrite, ivec3(gid, 2), imageLoad(uWaveRead, ivec3(gid, 2)));
+            }
+            return;
+        }
+
+        ivec2 scroll2 = (pc.resetFlag == 2) ? uFxSim.waterScrollDelta.xy : ivec2(0);
+        ivec2 srcC = gid + scroll2;
+        bool scrolledIn = (srcC.x < 0 || srcC.y < 0 || srcC.x >= WAVE_RES || srcC.y >= WAVE_RES);
+
+        vec4 stC = fetchLayer2Scrolled(gid, scroll2, coarseDx);
+        float hC        = max(0.0, stC.r);
+        float zBedC     = stC.g;
+        float obsSlopeC = stC.b;
+        float roofExpC  = stC.a;
+
+        // Staggered 1/32 live uTLAS geometry refresh on substep 0 (tracks moving cars/doors at <0.12 ms/frame!)
+        int staggerSlot = (gid.x & 7) + ((gid.y & 3) << 3);
+        if (pc.substep == 0 && !scrolledIn && staggerSlot == int(uSettings.frameIndex & 31u)) {
+            queryBedAndShelter(wpXZ, zBedC, obsSlopeC, roofExpC);
+        }
+
+        if (obsSlopeC < -0.25) {
+            imageStore(uWaveWrite, ivec3(gid, 2), vec4(0.0, zBedC, -1.0, 0.0));
+            return;
+        }
+
+        // Check 4-neighborhood for step edges (>4.5 cm elevation jump -> curb/stair/tire wall) & compute mass-conserving gravity-lubrication flux
+        float reliefC = evalMicroBasinReliefM(wpXZ);
+        float surfHC  = zBedC + reliefC + 0.001 * hC;
+        float dtRun   = clamp(pc.dt, 0.0002, 0.025);
+
+        const ivec2 nOff[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        float netFluxMm = 0.0;
+        for (int d = 0; d < 4; ++d) {
+            ivec2 nCoord = clamp(gid + nOff[d], ivec2(0), ivec2(WAVE_RES - 1));
+            vec4 stN = fetchLayer2Scrolled(nCoord, scroll2, coarseDx);
+            if (stN.b < -0.25) continue; // solid wall: zero normal mass flux!
+            float dzBed = stN.g - zBedC;
+            if (abs(dzBed) > 0.055) {
+                // Step drop-off (stair edge / car hood edge): water spills off higher ledge, never climbs up!
+                if (dzBed < -0.055 && hC > 0.15) {
+                    netFluxMm -= min(hC * 0.20, 3.2 * hC * dtRun);
+                }
+                continue;
+            }
+            vec2 nXZ = wpXZ + vec2(nOff[d]) * coarseDx;
+            float surfHN = stN.g + evalMicroBasinReliefM(nXZ) + 0.001 * max(0.0, stN.r);
+            float dH = surfHN - surfHC; // meters
+            // Upwind thin-film lubrication mobility ~ h_upwind^2
+            float hUpMm = (dH > 0.0) ? max(0.0, stN.r) : hC;
+            float mob = clamp(hUpMm * hUpMm * 0.045, 0.0, 6.5);
+            netFluxMm += clamp(mob * (dH * 1000.0) * dtRun, -0.22 * hUpMm, 0.22 * max(0.05, stN.r));
+        }
+
+        // Physical rainfall feed + sloped-surface downhill drainage + gentle relaxation toward current weather setting
+        float rainAmt = clamp(uSettings.weatherFx.z, 0.0, 1.0);
+        float wetness = clamp(uSettings.weatherFx.x, 0.0, 1.0);
+        float hEq     = evalDrainedEquilibriumMm(wpXZ, obsSlopeC, roofExpC);
+        float slopeDrain = obsSlopeC * 6.5 * hC * dtRun;
+        float rainFeed   = rainAmt * roofExpC * (1.0 - smoothstep(0.15, 0.55, obsSlopeC)) * 0.55 * dtRun;
+
+        // Live 3D Navier-Stokes Fire Thermal Evaporation (R-F8): realistic latent-heat vaporization L_v = 2.26 MJ/kg
+        // Gradually thins shallow micro-ridges under sustained fire without carving an instant geometric compass-circle hole!
+        float flameHeat = sampleLiveFlameHeatAt(vec3(wpXZ.x, zBedC + 0.12, wpXZ.y));
+        float ridgeWeight = 0.35 + 1.45 * clamp(reliefC / 0.0042, 0.0, 1.0);
+        float fireEvapMm = (flameHeat > 0.28) ? ((flameHeat - 0.28) * 0.11 * ridgeWeight * dtRun) : 0.0;
+
+        float hNext = hC + netFluxMm + rainFeed - slopeDrain - fireEvapMm;
+        // Slow boundary seepage keeps water table responsive when user adjusts wetness/puddle sliders in --daemon / UI
+        float seepRate = (wetness < 0.01) ? 4.0 : ((flameHeat > 0.12) ? 0.08 : 0.42);
+        hNext = mix(hNext, hEq, clamp(seepRate * dtRun, 0.0, 1.0));
+        hNext = clamp(hNext, 0.0, 18.0);
+
+        imageStore(uWaveWrite, ivec3(gid, 2), vec4(hNext, zBedC, obsSlopeC, roofExpC));
+        return;
+    }
+
+    // =========================================================================================================
+    // LAYERS 0 & 1: World-Anchored Depth-Coupled Gravity-Capillary Wave PDE with Exact Neumann Obstacle Reflection
+    // Layer 0: 25.6m courtyard window @ 2.5cm texels (uFxSim.waterWorldOrigin.xy, scroll .xy)
+    // Layer 1:  4.4m close-up window @ 4.3mm texels  (uFxSim.waterWorldOrigin.zw, scroll .zw)
+    // ZERO periodic toroidal tiling, ZERO fineRot, ZERO wwHash21 fake ghost drops!
+    // =========================================================================================================
+    float spanM   = (layer == 0) ? coarseSpan : fineSpan;
+    float dxM     = (layer == 0) ? coarseDx   : fineDx;
+    vec2  originW = (layer == 0) ? uFxSim.waterWorldOrigin.xy : uFxSim.waterWorldOrigin.zw;
+    ivec2 scrollW = (pc.resetFlag == 2) ? ((layer == 0) ? uFxSim.waterScrollDelta.xy : uFxSim.waterScrollDelta.zw) : ivec2(0);
+
+    if (pc.resetFlag == 1) {
+        if (gid.x < WAVE_RES && gid.y < WAVE_RES) {
+            imageStore(uWaveWrite, ivec3(gid, layer), vec4(0.0));
+        }
+        return;
+    }
+
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 baseCoord = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(1);
+    uint flatId = gl_LocalInvocationIndex;
+
+    // Cooperative load of 18x18 world-anchored tile + Layer 2 wet/obstacle mask for Neumann reflection!
+    for (uint k = flatId; k < 324u; k += 256u) {
+        int ty = int(k / 18u);
+        int tx = int(k - uint(ty * 18));
+        ivec2 tc = baseCoord + ivec2(tx, ty);
+        ivec2 src = tc + scrollW;
+
+        vec2 wv = vec2(0.0);
+        if (src.x >= 0 && src.y >= 0 && src.x < WAVE_RES && src.y < WAVE_RES) {
+            vec4 cur = imageLoad(uWaveRead, ivec3(src, layer));
+            if (!any(isnan(cur.xy)) && !any(isinf(cur.xy))) wv = cur.xy;
+        }
+
+        // Sample Layer 2 standing depth & obstacle flag at this texel's exact world XZ
+        vec2 wpCell = originW + (vec2(tc) + 0.5) * dxM;
+        ivec2 tc2 = worldToLayer2ReadTexel(wpCell, coarseDx);
+        float validFluid = 1.0;
+        if (tc.x < 0 || tc.y < 0 || tc.x >= WAVE_RES || tc.y >= WAVE_RES) {
+            validFluid = 0.0;
+        } else if (tc2.x >= 0 && tc2.y >= 0 && tc2.x < WAVE_RES && tc2.y < WAVE_RES) {
+            vec4 st2 = imageLoad(uWaveRead, ivec3(tc2, 2));
+            // Solid walls/columns/tires (st2.b < -0.25) AND dry puddle shorelines (st2.r < 0.06 mm) reflect ripples!
+            // Note: when waterCausticsStrength > 0 without rainWetness (e.g. reflecting pool showcase), allow wave propagation if wetness==0
+            bool reflectingPoolMode = (uSettings.weatherFx.x <= 1e-4 && uSettings.weatherFx.w > 1e-3);
+            if (st2.b < -0.25 || (!reflectingPoolMode && st2.r < 0.06)) {
+                validFluid = 0.0;
+            }
+        }
+
+        sValid[ty][tx] = validFluid;
+        sWave[ty][tx]  = (validFluid > 0.5) ? wv : vec2(0.0);
+    }
+    barrier();
+
+    int sx = lid.x + 1;
+    int sy = lid.y + 1;
+    bool cellFluid = (sValid[sy][sx] > 0.5);
+
+    // Local water depth h_m from Layer 2 drives shallow-water dispersion c(h) = sqrt(g * h + c_cap^2)!
+    vec2 myWorldXZ = originW + (vec2(gid) + 0.5) * dxM;
+    ivec2 myTc2 = worldToLayer2ReadTexel(myWorldXZ, coarseDx);
+    float localDepthM = 0.006;
+    if (myTc2.x >= 0 && myTc2.y >= 0 && myTc2.x < WAVE_RES && myTc2.y < WAVE_RES) {
+        float hMm = imageLoad(uWaveRead, ivec3(myTc2, 2)).r;
+        if (uSettings.weatherFx.x > 1e-4) {
+            localDepthM = clamp(hMm * 0.001, 0.0002, 0.018);
+        }
+    }
+
+    float cCap    = (layer == 0) ? 0.34 : 0.232; // 0.232 m/s = exact capillary-gravity minimum phase speed of water!
+    float cMax    = (layer == 0) ? 0.56 : 0.36;
+    float cPhys   = clamp(sqrt(9.81 * localDepthM + cCap * cCap), 0.16, cMax);
+    float maxCflDt = 0.56 * dxM / cMax;
+    float dtSafe   = clamp(pc.dt, 0.0002, maxCflDt);
+
+    for (uint k = flatId; k < 324u; k += 256u) {
+        int ty = int(k / 18u);
+        int tx = int(k - uint(ty * 18));
+        if (tx == 0 || tx == 17 || ty == 0 || ty == 17) {
+            sEtaOut[ty][tx] = (sValid[ty][tx] > 0.5) ? clamp(sWave[ty][tx].x + sWave[ty][tx].y * dtSafe, -3.5, 3.5) : 0.0;
+        }
+    }
+
+    float eta = 0.0;
+    float vel = 0.0;
+
+    if (cellFluid) {
+        vec2 curWV = sWave[sy][sx];
+        eta = curWV.x;
+        vel = curWV.y;
+
+        // Exact homogeneous Neumann reflection (dEta/dn = 0): substitute center `eta` for any solid or dry neighbor!
+        float eL  = (sValid[sy][sx - 1]     > 0.5) ? sWave[sy][sx - 1].x     : eta;
+        float eR  = (sValid[sy][sx + 1]     > 0.5) ? sWave[sy][sx + 1].x     : eta;
+        float eD  = (sValid[sy - 1][sx]     > 0.5) ? sWave[sy - 1][sx].x     : eta;
+        float eU  = (sValid[sy + 1][sx]     > 0.5) ? sWave[sy + 1][sx].x     : eta;
+        float eLD = (sValid[sy - 1][sx - 1] > 0.5) ? sWave[sy - 1][sx - 1].x : eta;
+        float eRD = (sValid[sy - 1][sx + 1] > 0.5) ? sWave[sy - 1][sx + 1].x : eta;
+        float eLU = (sValid[sy + 1][sx - 1] > 0.5) ? sWave[sy + 1][sx - 1].x : eta;
+        float eRU = (sValid[sy + 1][sx + 1] > 0.5) ? sWave[sy + 1][sx + 1].x : eta;
+
+        // 9-point isotropic discrete Laplacian -> true circular wave rings & circular obstacle reflections!
+        float lap9 = 0.50 * (eL + eR + eD + eU)
+                   + 0.25 * (eLD + eRD + eLU + eRU)
+                   - 3.00 * eta;
+
+        float cOverDx2  = (cPhys * cPhys) / max(1e-8, dxM * dxM);
+        float omegaCap2 = (layer == 0) ? 9.0 : 40.0;
+        // Viscous bottom boundary-layer damping increases naturally in <1.2mm ultra-shallow meniscus films
+        float ViscDamp  = ((layer == 0) ? 0.68 : 1.18) + (1.0 - smoothstep(0.0002, 0.0018, localDepthM)) * 2.4;
+        float velDamp   = exp(-ViscDamp * dtSafe);
+        float etaDamp   = exp(-0.12 * dtSafe);
+
+        vel = (vel + (cOverDx2 * lap9 - omegaCap2 * eta) * dtSafe) * velDamp;
+        eta = (eta + vel * dtSafe) * etaDamp;
+
+        // Outer 4% non-reflecting sponge layer at world-window borders so outgoing waves never bounce off window bounds
+        vec2 uvWin = (vec2(gid) + 0.5) / float(WAVE_RES);
+        float borderDist = min(min(uvWin.x, 1.0 - uvWin.x), min(uvWin.y, 1.0 - uvWin.y));
+        float sponge = smoothstep(0.0, 0.045, borderDist);
+        eta *= mix(0.65, 1.0, sponge);
+        vel *= mix(0.55, 1.0, sponge);
+
+        // Inject ONLY genuine 3D hardware-BVH raindrop impacts, secondary splash droplets, & firebending shockwaves in true world XZ!
+        if (pc.substep == 0 && gid.x < WAVE_RES && gid.y < WAVE_RES) {
+            int impCount = clamp(uFxSim.arenaScrollCount.w, 0, int(MAX_WATER_IMPULSES));
+            for (int i = 0; i < impCount; ++i) {
+                vec4 imp = uFxSim.waterImpulses[i].posRadStrength;
+                if (layer == 1 && imp.z > 0.35) continue;
+                float radM = max(dxM * 1.45, imp.z * ((layer == 0) ? 1.15 : 0.68));
+                vec2 d = myWorldXZ - imp.xy;
+                float maxR = radM * 3.2;
+                float r2 = dot(d, d);
+                if (r2 < maxR * maxR) {
+                    float u2 = r2 / max(1e-6, radM * radM);
+                    // Zero-mean Mexican-hat impact crater + capillary rim wavelet (conserves mean water volume!)
+                    float wavelet = (1.0 - 0.5 * u2) * exp(-0.5 * u2);
+                    float ampMm = imp.w * ((layer == 0) ? 0.90 : 0.68);
+                    vel += (ampMm * 92.0) * wavelet;
+                    eta += (ampMm * 0.44) * wavelet;
+                }
+            }
+        }
+
+        float maxTroughMm = max(0.22, localDepthM * 1000.0 * 0.34);
+        eta = clamp(eta, -maxTroughMm, 2.4);
+        vel = clamp(vel, -240.0, 240.0);
+    }
+
+    sEtaOut[sy][sx] = eta;
+    barrier();
+
+    if (gid.x < WAVE_RES && gid.y < WAVE_RES) {
+        float dEtaDx = 0.0;
+        float dEtaDz = 0.0;
+        if (cellFluid) {
+            float inv2DxMm = 0.001 / (2.0 * dxM);
+            float eR = (sValid[sy][sx + 1] > 0.5) ? sEtaOut[sy][sx + 1] : eta;
+            float eL = (sValid[sy][sx - 1] > 0.5) ? sEtaOut[sy][sx - 1] : eta;
+            float eU = (sValid[sy + 1][sx] > 0.5) ? sEtaOut[sy + 1][sx] : eta;
+            float eD = (sValid[sy - 1][sx] > 0.5) ? sEtaOut[sy - 1][sx] : eta;
+            dEtaDx = clamp((eR - eL) * inv2DxMm, -0.24, 0.24);
+            dEtaDz = clamp((eU - eD) * inv2DxMm, -0.24, 0.24);
+        }
+        imageStore(uWaveWrite, ivec3(gid, layer), vec4(eta, vel, dEtaDx, dEtaDz));
+    }
+}

@@ -16,6 +16,18 @@ public:
     int activeCameraPreset = 0;
     ShowcaseSceneId lastPresetScene = ShowcaseSceneId::Courtyard;
 
+    // Asset Spawner & Interactive 3D Placement UX state
+    int selectedCatalogAsset = 0;
+    int selectedPlacedAsset = -1;
+    bool placeOnViewportClick = false;
+    bool viewportDragMoveMode = false;
+    bool isDraggingPlacedAsset = false;
+    bool alignToSurfaceNormal = false;
+    f32 placementVerticalOffset = 0.0f;
+    f32 spawnScale = 1.0f;
+    char customGltfPath[512] = "";
+    std::string spawnerStatusMsg{};
+
     void draw(Scene& scene, PhysicalCamera& camera, PhysicsWorld& physics,
               Renderer& renderer, RendererSettings& settings,
               GameplayController& controller, SceneModifiers& modifiers,

@@ -1,0 +1,746 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "common.glsl"
+#include "procedural_materials.glsl"
+#include "sky.glsl"
+#include "bsdf.glsl"
+#include "rt_shared.glsl"
+#include "fire_volumes.glsl"
+
+// Sigg & Hadwiger (GPU Gems 2, Ch. 20) exact 8-tap hardware-trilinear C2-continuous Tricubic B-Spline 3D reconstruction!
+// Evaluates a true C2-smooth 3D Navier-Stokes (T, Z, smoke, react) field so the thin stoichiometric Z(x,t) = Z_st reaction sheet
+// renders as glassy-smooth, sweeping luminous 3D fluid ribbons & tongues with ZERO procedural Perlin/value-noise mottling!
+vec4 sampleTricubicPyro3D(sampler3D tex, vec3 uvw, vec3 texDim, vec3 invTexDim, vec3 uvwLo, vec3 uvwHi) {
+    vec3 coord = uvw * texDim - 0.5;
+    vec3 idx   = floor(coord);
+    vec3 f     = coord - idx;
+    vec3 f2    = f * f;
+    vec3 f3    = f2 * f;
+    vec3 oneMf = 1.0 - f;
+
+    vec3 w0 = (1.0 / 6.0) * oneMf * oneMf * oneMf;
+    vec3 w1 = (1.0 / 6.0) * (3.0 * f3 - 6.0 * f2 + 4.0);
+    vec3 w2 = (1.0 / 6.0) * (-3.0 * f3 + 3.0 * f2 + 3.0 * f + 1.0);
+    vec3 w3 = (1.0 / 6.0) * f3;
+
+    vec3 g0 = w0 + w1;
+    vec3 h0 = clamp((idx - 0.5 + (w1 / max(g0, vec3(1e-5)))) * invTexDim, uvwLo, uvwHi);
+    vec3 h1 = clamp((idx + 1.5 + (w3 / max(vec3(1.0) - g0, vec3(1e-5)))) * invTexDim, uvwLo, uvwHi);
+
+    vec4 t000 = textureLod(tex, vec3(h0.x, h0.y, h0.z), 0.0);
+    vec4 t100 = textureLod(tex, vec3(h1.x, h0.y, h0.z), 0.0);
+    vec4 t010 = textureLod(tex, vec3(h0.x, h1.y, h0.z), 0.0);
+    vec4 t110 = textureLod(tex, vec3(h1.x, h1.y, h0.z), 0.0);
+    vec4 t001 = textureLod(tex, vec3(h0.x, h0.y, h1.z), 0.0);
+    vec4 t101 = textureLod(tex, vec3(h1.x, h0.y, h1.z), 0.0);
+    vec4 t011 = textureLod(tex, vec3(h0.x, h1.y, h1.z), 0.0);
+    vec4 t111 = textureLod(tex, vec3(h1.x, h1.y, h1.z), 0.0);
+
+    vec4 tx00 = mix(t100, t000, g0.x);
+    vec4 tx10 = mix(t110, t010, g0.x);
+    vec4 tx01 = mix(t101, t001, g0.x);
+    vec4 tx11 = mix(t111, t011, g0.x);
+    return mix(mix(tx11, tx01, g0.y), mix(tx10, tx00, g0.y), g0.z);
+}
+
+// Physical CIE-1931 2-Degree XYZ -> IEC 61966-2-1 Linear Rec.709 Soot-Mantle Self-Absorbed Planck Spectral Radiance:
+// Integrates epsilon(lambda) * exp(-tau_mantle(lambda)) * B_lambda(T) across 6 CIE XYZ observer bands
+// and projects via the exact negative-lobe XYZ->Rec.709 matrix (delivering deep ruby-crimson 1150 K fringes,
+// rich molten campfire-orange 1450-1650 K sheets, and golden-ivory >1800 K folded spines with ZERO Reinhard cap or red-outline hacks!).
+vec3 evalHottelSootNits(float tempK) {
+    if (tempK < 800.0) return vec3(0.0);
+    float T = clamp(tempK, 800.0, 2350.0);
+    const vec3 c2A = vec3(31973.0, 28776.0, 26400.0); // hc / (k_B * [450, 500, 545] nm)
+    const vec3 c2B = vec3(24595.0, 23020.0, 21474.0); // hc / (k_B * [585, 625, 670] nm)
+    vec3 bA = vec3(1.0) / max(exp(clamp(c2A / T, vec3(1.5), vec3(40.0))) - vec3(1.0), vec3(1e-6));
+    vec3 bB = vec3(1.0) / max(exp(clamp(c2B / T, vec3(1.5), vec3(40.0))) - vec3(1.0), vec3(1e-6));
+
+    float X = dot(bA, vec3(54.40,  0.40, 16.60)) + dot(bB, vec3(29.80, 17.00, 1.82));
+    float Y = dot(bA, vec3( 6.15, 26.00, 45.30)) + dot(bB, vec3(24.80,  7.28, 0.67));
+    float Z = dot(bA, vec3(286.7, 21.90,  0.60)) + bB.x * 0.03;
+
+    vec3 rgbLin = vec3(
+         3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z,
+        -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z,
+         0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z
+    );
+    float draper = smoothstep(800.0, 1020.0, T);
+    return max(vec3(0.0), rgbLin) * (2.6e10 * draper);
+}
+
+// Pure C2-smooth 3D Navier-Stokes Burke-Schumann / Peters thin flamelet sheet + Gladstone-Dale thermal gradient evaluation:
+// Combustion lives strictly on razor-thin folded 2D stoichiometric sheets (Z_st = 0.28) with 100% transparent unburned fuel pockets (Z > 0.58),
+// so projective limb-brightening naturally creates translucent amber face-on veils, real background visibility, and white-gold folded filaments!
+void sampleCrispPyroMedium(vec3 wp, uint hearthMask, bool inArena, out PyroMediumSample acc, out vec4 outSchlierenGradT) {
+    acc = PyroMediumSample(0.0, 0.0, 0.0, 0.0, vec3(0.0));
+    outSchlierenGradT = vec4(0.0);
+
+    // 1. 4-Chamber Grid 0 Hearth Braziers (144x136x144 @ 1.44cm isotropic voxels)
+    if (hearthMask != 0u) {
+        const vec3 kHearthDim    = vec3(144.0, 136.0, 144.0);
+        const vec3 kInvHearthDim = 1.0 / kHearthDim;
+        uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+        for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
+            if ((hearthMask & (1u << ei)) == 0u) continue;
+            ParticleEmitterGPU em = particleEmitters[ei];
+            vec3 boxMin = em.posRadius.xyz - vec3(FV_HEARTH_DOMAIN.x * 0.5, 0.06, FV_HEARTH_DOMAIN.z * 0.5);
+            vec3 lp = wp - boxMin;
+            if (any(lessThan(lp, vec3(0.008))) || any(greaterThan(lp, FV_HEARTH_DOMAIN - vec3(0.008)))) continue;
+
+            vec3 uvwRaw = lp / FV_HEARTH_DOMAIN;
+            uint ch = fvBrazierChamberIndex(ei);
+            vec3 uvw   = fvChamberAtlasUvwDirect(uvwRaw, ch);
+            vec3 uvwLo = fvChamberAtlasUvwDirect(vec3(0.008), ch);
+            vec3 uvwHi = fvChamberAtlasUvwDirect(vec3(0.992), ch);
+
+            vec3 velWorld = textureLod(uFireVelSampler, uvw, 0.0).xyz;
+            float edgeFade = smoothstep(0.0, 0.08, uvwRaw.x) * smoothstep(1.0, 0.92, uvwRaw.x)
+                           * smoothstep(0.0, 0.08, uvwRaw.z) * smoothstep(1.0, 0.92, uvwRaw.z)
+                           * smoothstep(1.0, 0.85, uvwRaw.y);
+            vec4 fld = sampleTricubicPyro3D(uFireFluidSampler, uvw, kHearthDim, kInvHearthDim, uvwLo, uvwHi) * edgeFade;
+            float rawTemp  = max(0.0, fld.x);
+            float rawZ     = max(0.0, fld.y);
+            float rawSmoke = max(0.0, fld.z);
+            float rawReact = max(0.0, fld.w);
+
+            if (rawTemp * 2.0 + rawSmoke > 0.02) acc.vel = velWorld;
+            outSchlierenGradT.w = max(outSchlierenGradT.w, rawTemp);
+
+            // Spatial scalar gradient |grad Z| & thermal Schlieren gradient grad T across 2-voxel span:
+            vec2 duH = vec2(2.0 * kInvHearthDim.x, 2.0 * kInvHearthDim.y);
+            vec2 fXp = textureLod(uFireFluidSampler, clamp(uvw + vec3(duH.x, 0.0, 0.0), uvwLo, uvwHi), 0.0).xy;
+            vec2 fXm = textureLod(uFireFluidSampler, clamp(uvw - vec3(duH.x, 0.0, 0.0), uvwLo, uvwHi), 0.0).xy;
+            vec2 fYp = textureLod(uFireFluidSampler, clamp(uvw + vec3(0.0, duH.y, 0.0), uvwLo, uvwHi), 0.0).xy;
+            vec2 fYm = textureLod(uFireFluidSampler, clamp(uvw - vec3(0.0, duH.y, 0.0), uvwLo, uvwHi), 0.0).xy;
+            vec2 fZp = textureLod(uFireFluidSampler, clamp(uvw + vec3(0.0, 0.0, duH.x), uvwLo, uvwHi), 0.0).xy;
+            vec2 fZm = textureLod(uFireFluidSampler, clamp(uvw - vec3(0.0, 0.0, duH.x), uvwLo, uvwHi), 0.0).xy;
+            outSchlierenGradT.xyz += vec3(fXp.x - fXm.x, fYp.x - fYm.x, fZp.x - fZm.x) * (edgeFade / 0.058);
+            float gradZMag = length(vec3(fXp.y - fXm.y, fYp.y - fYm.y, fZp.y - fZm.y)) * edgeFade;
+
+            // Feathery 3D stoichiometric flamelet sheet + broad translucent crimson-orange cooling mantle (eliminates hard-edged lava-lamp blobs!):
+            float stoichSheet = exp(-pow((rawZ - 0.28) / 0.068, 2.0)) * smoothstep(0.012, 0.070, rawZ);
+            float sootMantle  = exp(-pow((rawZ - 0.36) / 0.125, 2.0)) * smoothstep(0.72, 0.42, rawZ);
+            float coolFringe  = exp(-pow((rawZ - 0.15) / 0.115, 2.0)) * smoothstep(0.004, 0.045, rawZ);
+            float thermalGate = smoothstep(0.08, 0.54, rawTemp);
+            float strainBoost = 0.65 + 0.92 * smoothstep(0.06, 0.55, gradZMag) + 0.72 * smoothstep(0.05, 1.15, rawReact);
+            float sheetAct    = (stoichSheet * 1.12 * strainBoost + sootMantle * 0.66 + coolFringe * 0.42) * thermalGate;
+
+            if (sheetAct > 0.006) {
+                float mask = pow(smoothstep(0.006, 0.26, sheetAct), 1.32);
+                // Adiabatic radiative cooling with plume elevation: upper detached tongues cool naturally from golden base (1550 K)
+                // into deep molten orange -> translucent cherry-crimson wisps (880-1120 K) instead of floating cream-yellow islands!
+                float heightCool = mix(1.0, 0.66, smoothstep(0.26, 0.88, uvwRaw.y));
+                float tipTaper   = mix(1.0, 0.42, smoothstep(0.36, 0.94, uvwRaw.y));
+                float tBase = 845.0 + 380.0 * pow(clamp((rawTemp - 0.10) / 1.28, 0.0, 1.0), 1.32) * heightCool;
+                float tCore = 355.0 * pow(clamp(stoichSheet * strainBoost * 0.68, 0.0, 1.12), 1.85) * heightCool;
+                float tK    = clamp(tBase + tCore, 835.0, 1560.0);
+                acc.tempK   = max(acc.tempK, tK);
+                acc.sigmaFlame += mask * (1.15 + 4.15 * sheetAct) * tipTaper;
+            }
+            // Delicate translucent exhaust soot threads rolling off cooling depleted-fuel tips:
+            if (rawSmoke > 0.012) {
+                float exhaustGate = smoothstep(0.30, 0.03, rawZ) * smoothstep(0.20, 0.52, uvwRaw.y);
+                float coolSoot = rawSmoke * exhaustGate * smoothstep(0.78, 0.16, rawTemp) * (1.0 - smoothstep(0.10, 0.48, sheetAct));
+                if (coolSoot > 0.008) {
+                    float sExt = smoothstep(0.008, 0.42, coolSoot) * 5.8;
+                    float quenchLoad = clamp(max(em.extra.z, uSettings.weatherFx.z * 0.65) * smoothstep(0.55, 0.08, rawTemp), 0.0, 1.0);
+                    float ssAlbedo = mix(0.28, 0.78, quenchLoad);
+                    acc.sigmaScat += sExt * ssAlbedo;
+                    acc.sigmaAbs  += sExt * (1.0 - ssAlbedo);
+                }
+            }
+        }
+    }
+
+    // 2. World-Anchored Grid 1 Action Arena (192x128x192 @ 3.3cm, C2 Tricubic B-Spline Thin Stoichiometric Flamelet Sheets)
+    if (inArena && uFxSim.arenaBoxMinActive.w > 0.5) {
+        const vec3 kArenaDim    = vec3(192.0, 128.0, 192.0);
+        const vec3 kInvArenaDim = 1.0 / kArenaDim;
+        vec3 boxMin  = uFxSim.arenaBoxMinActive.xyz;
+        vec3 boxSize = uFxSim.arenaBoxSizeVoxel.xyz;
+        vec3 lp = wp - boxMin;
+        if (all(greaterThanEqual(lp, vec3(0.02))) && all(lessThanEqual(lp, boxSize - vec3(0.02)))) {
+            vec3 uvw = lp / boxSize;
+            vec3 velWorld = textureLod(uArenaVelSampler, uvw, 0.0).xyz;
+            float edgeFade = smoothstep(0.0, 0.045, uvw.x) * smoothstep(1.0, 0.955, uvw.x)
+                           * smoothstep(0.0, 0.045, uvw.z) * smoothstep(1.0, 0.955, uvw.z)
+                           * smoothstep(0.0, 0.025, uvw.y) * smoothstep(1.0, 0.90, uvw.y);
+            vec4 fldB = sampleTricubicPyro3D(uArenaFluidSampler, uvw, kArenaDim, kInvArenaDim, vec3(0.004), vec3(0.996));
+            vec4 fldL = textureLod(uArenaFluidSampler, uvw, 0.0);
+            vec4 fld = max(vec4(0.0), mix(fldB, fldL, 0.16)) * edgeFade;
+            float rawTemp  = max(0.0, fld.x);
+            float rawZ     = max(0.0, fld.y);
+            float rawSmoke = max(0.0, fld.z);
+            float rawReact = max(0.0, fld.w);
+
+            if (rawTemp + rawSmoke > 0.02) acc.vel = velWorld;
+            outSchlierenGradT.w = max(outSchlierenGradT.w, rawTemp);
+
+            vec3 duA = 2.0 * kInvArenaDim;
+            vec2 fXp = textureLod(uArenaFluidSampler, clamp(uvw + vec3(duA.x, 0.0, 0.0), vec3(0.003), vec3(0.997)), 0.0).xy;
+            vec2 fXm = textureLod(uArenaFluidSampler, clamp(uvw - vec3(duA.x, 0.0, 0.0), vec3(0.003), vec3(0.997)), 0.0).xy;
+            vec2 fYp = textureLod(uArenaFluidSampler, clamp(uvw + vec3(0.0, duA.y, 0.0), vec3(0.003), vec3(0.997)), 0.0).xy;
+            vec2 fYm = textureLod(uArenaFluidSampler, clamp(uvw - vec3(0.0, duA.y, 0.0), vec3(0.003), vec3(0.997)), 0.0).xy;
+            vec2 fZp = textureLod(uArenaFluidSampler, clamp(uvw + vec3(0.0, 0.0, duA.z), vec3(0.003), vec3(0.997)), 0.0).xy;
+            vec2 fZm = textureLod(uArenaFluidSampler, clamp(uvw - vec3(0.0, 0.0, duA.z), vec3(0.003), vec3(0.997)), 0.0).xy;
+            outSchlierenGradT.xyz += vec3(fXp.x - fXm.x, fYp.x - fYm.x, fZp.x - fZm.x) * (edgeFade / 0.132);
+            float gradZMag = length(vec3(fXp.y - fXm.y, fYp.y - fYm.y, fZp.y - fZm.y)) * edgeFade;
+
+            // Feathery 3D stoichiometric reaction sheet + translucent crimson-orange cooling veil:
+            float stoichSheet = exp(-pow((rawZ - 0.28) / 0.070, 2.0)) * smoothstep(0.012, 0.070, rawZ);
+            float sootMantle  = exp(-pow((rawZ - 0.36) / 0.125, 2.0)) * smoothstep(0.72, 0.42, rawZ);
+            float coolFringe  = exp(-pow((rawZ - 0.15) / 0.115, 2.0)) * smoothstep(0.004, 0.045, rawZ);
+            float thermalGate = smoothstep(0.10, 0.56, rawTemp);
+            float strainBoost = 0.65 + 0.92 * smoothstep(0.05, 0.50, gradZMag) + 0.72 * smoothstep(0.05, 1.15, rawReact);
+            float sheetAct    = (stoichSheet * 1.12 * strainBoost + sootMantle * 0.66 + coolFringe * 0.42) * thermalGate;
+
+            if (sheetAct > 0.006) {
+                float mask = pow(smoothstep(0.006, 0.26, sheetAct), 1.30);
+                float heightCool = mix(1.0, 0.68, smoothstep(0.28, 0.90, uvw.y));
+                float tipTaper   = mix(1.0, 0.45, smoothstep(0.38, 0.94, uvw.y));
+                float tBase = 845.0 + 380.0 * pow(clamp((rawTemp - 0.12) / 1.34, 0.0, 1.0), 1.32) * heightCool;
+                float tCore = 355.0 * pow(clamp(stoichSheet * strainBoost * 0.68, 0.0, 1.12), 1.85) * heightCool;
+                float tK    = clamp(tBase + tCore, 835.0, 1570.0);
+                acc.tempK   = max(acc.tempK, tK);
+                acc.sigmaFlame += mask * (0.62 + 2.25 * sheetAct) * tipTaper;
+            }
+
+            if (rawSmoke > 0.014) {
+                // Continuous transition from cooling flame tips (temp < 0.76, Z < 0.30) into fine warm under-lit charcoal smoke wisps!
+                float exhaustGate = smoothstep(0.30, 0.02, rawZ) * smoothstep(0.16, 0.48, uvw.y);
+                float coolSoot = rawSmoke * exhaustGate * smoothstep(0.76, 0.14, rawTemp) * (1.0 - smoothstep(0.10, 0.48, sheetAct));
+                if (coolSoot > 0.009) {
+                    float sExt = smoothstep(0.009, 0.45, coolSoot) * 5.6;
+                    float rainSteam = clamp(uSettings.weatherFx.z * 0.68 * smoothstep(0.40, 0.06, rawTemp), 0.0, 0.95);
+                    float ssAlbedo = mix(0.28, 0.78, rainSteam);
+                    acc.sigmaScat += sExt * ssAlbedo;
+                    acc.sigmaAbs  += sExt * (1.0 - ssAlbedo);
+                }
+            }
+        }
+    }
+}
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 1, binding = 3,  rgba32f) uniform readonly image2D uMotionId;
+layout(set = 1, binding = 11, rgba32f) uniform readonly image2D uGPosDepth;
+layout(set = 1, binding = 44, rgba16f) uniform writeonly image2D uPyroVolRadTrans;
+layout(set = 1, binding = 45, rgba16f) uniform writeonly image2D uPyroVolMotionDepth;
+
+vec3 pyroSampleHGDir(vec3 rd, float g, vec2 xi) {
+    float cosT;
+    if (abs(g) < 1e-3) {
+        cosT = 1.0 - 2.0 * xi.x;
+    } else {
+        float sqr = (1.0 - g * g) / (1.0 - g + 2.0 * g * xi.x);
+        cosT = (1.0 + g * g - sqr * sqr) / (2.0 * g);
+    }
+    float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
+    float phi = TWO_PI * xi.y;
+    vec3 t, b;
+    buildONB(rd, t, b);
+    return normalize(t * (sinT * cos(phi)) + b * (sinT * sin(phi)) + rd * cosT);
+}
+
+// Probe live GPU world-space Radiance Cache smoothly without discrete y-slab boundary steps!
+// Samples actual ground plane y = 0.05 with continuous inverse-height solid-angle attenuation + local 3D cell.
+vec3 pyroSampleRadCacheGI(vec3 wp) {
+    if ((uSettings.flags & RF_RADIANCE_CACHE) == 0u) return vec3(0.0);
+    vec3 giSum = vec3(0.0);
+    float wSum = 0.0;
+    uint tag;
+    uint idx = hashRadianceCellWithTag(wp, vec3(0.0, 1.0, 0.0), uCam.position.xyz, tag);
+    if (radCache[idx].keyTag == tag && radCache[idx].resolvedRad.w > 0.03) {
+        giSum += radCache[idx].resolvedRad.rgb;
+        wSum += 1.0;
+    }
+    // Always probe the y = 0.05 ground bounce slab with smooth continuous height falloff
+    // (eliminates discrete y = 1.20m radCache voxel-boundary line across open-air smoke plumes!)
+    float hAboveGround = max(0.0, wp.y);
+    float groundAtten  = 1.0 / (1.0 + 0.42 * hAboveGround);
+    vec3 groundP = vec3(wp.x, 0.05, wp.z);
+    idx = hashRadianceCellWithTag(groundP, vec3(0.0, 1.0, 0.0), uCam.position.xyz, tag);
+    if (radCache[idx].keyTag == tag && radCache[idx].resolvedRad.w > 0.03) {
+        giSum += radCache[idx].resolvedRad.rgb * groundAtten;
+        wSum += 1.0;
+    }
+    return (wSum > 0.01) ? min(giSum / wSum, vec3(2.8)) : vec3(0.0);
+}
+
+// Smooth deterministic 4-tap 3D fluid transmittance (eliminates 1-spp Woodcock stochastic salt-and-pepper stipple in smoke plumes!)
+float evalPyroSmoothTransmittance(vec3 wp, vec3 dir, float maxDist, uint hearthMask, bool arenaHit) {
+    const float kStops[4] = float[4](0.12, 0.38, 0.88, 1.75);
+    const float kSpans[4] = float[4](0.20, 0.36, 0.68, 1.05);
+    float tau = 0.0;
+    uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+    for (int i = 0; i < 4; ++i) {
+        float t = kStops[i];
+        if (t >= maxDist) break;
+        float ds = min(kSpans[i], maxDist - t);
+        vec3 p = wp + dir * t;
+        float ext = 0.0;
+        if (arenaHit && uFxSim.arenaBoxMinActive.w > 0.5) {
+            vec3 uvwA = (p - uFxSim.arenaBoxMinActive.xyz) / uFxSim.arenaBoxSizeVoxel.xyz;
+            if (all(greaterThan(uvwA, vec3(0.01))) && all(lessThan(uvwA, vec3(0.99)))) {
+                vec4 fA = textureLod(uArenaFluidSampler, uvwA, 0.0);
+                float coolS = max(0.0, fA.z) * smoothstep(0.66, 0.18, max(0.0, fA.x));
+                ext += smoothstep(0.025, 0.52, coolS) * 4.8 + max(0.0, fA.x - 0.55) * 1.4;
+            }
+        }
+        if (hearthMask != 0u) {
+            for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
+                if ((hearthMask & (1u << ei)) == 0u) continue;
+                vec3 uvwH = (p - (particleEmitters[ei].posRadius.xyz - vec3(FV_HEARTH_DOMAIN.x * 0.5, 0.06, FV_HEARTH_DOMAIN.z * 0.5))) / FV_HEARTH_DOMAIN;
+                if (all(greaterThan(uvwH, vec3(0.01))) && all(lessThan(uvwH, vec3(0.99)))) {
+                    vec4 fH = textureLod(uFireFluidSampler, fvHearthAtlasUvw(uvwH, ei), 0.0);
+                    float coolS = max(0.0, fH.z) * smoothstep(0.68, 0.20, max(0.0, fH.x));
+                    ext += smoothstep(0.022, 0.44, coolS) * 5.4;
+                }
+            }
+        }
+        tau += ext * ds;
+    }
+    return exp(-min(tau, 10.0));
+}
+
+// Sample raw 3D Navier-Stokes fluid temperature (Arena + Hearth) at any world point for smooth, zero-firefly fire-to-smoke illumination!
+float sampleRawPyroTempAt(vec3 p, uint hearthMask, bool arenaHit) {
+    float tRaw = 0.0;
+    if (arenaHit && uFxSim.arenaBoxMinActive.w > 0.5) {
+        vec3 uvwA = (p - uFxSim.arenaBoxMinActive.xyz) / uFxSim.arenaBoxSizeVoxel.xyz;
+        if (all(greaterThan(uvwA, vec3(0.01))) && all(lessThan(uvwA, vec3(0.99)))) {
+            vec4 fA = textureLod(uArenaFluidSampler, uvwA, 0.0);
+            tRaw = max(tRaw, max(0.0, fA.x) + max(0.0, fA.w) * 0.35);
+        }
+    }
+    if (hearthMask != 0u) {
+        uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+        for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
+            if ((hearthMask & (1u << ei)) == 0u) continue;
+            vec3 uvwH = (p - (particleEmitters[ei].posRadius.xyz - vec3(FV_HEARTH_DOMAIN.x * 0.5, 0.06, FV_HEARTH_DOMAIN.z * 0.5))) / FV_HEARTH_DOMAIN;
+            if (all(greaterThan(uvwH, vec3(0.01))) && all(lessThan(uvwH, vec3(0.99)))) {
+                vec4 fH = textureLod(uFireFluidSampler, fvHearthAtlasUvw(uvwH, ei), 0.0);
+                tRaw = max(tRaw, max(0.0, fH.x) + max(0.0, fH.w) * 0.35);
+            }
+        }
+    }
+    return tRaw;
+}
+
+// Evaluate smooth, variance-free single + multi-scattered smoke in-scattering (zero 1-in-800 box-picking orange stipple!)
+vec3 evalPyroSmokeInscatterPre(vec3 wp, vec3 rd, uint hearthMask, bool arenaHit,
+                               vec3 sunDir, float sunInt, vec3 sunIrrPre, vec3 skyZenithPre,
+                               uint nDyn, float invLMax, float agxToStored, inout uint seed) {
+    vec3 inScatPre = vec3(0.0);
+
+    // 1. Directional Sun NEE: Hardware TLAS Shadow + Smooth 4-Tap 3D Fluid Transmittance + HG Phase
+    if (sunInt > 25.0 && sunDir.y > -0.02) {
+        if (traceShadowOpaque(wp, sunDir, 140.0)) {
+            float trSun = evalPyroSmoothTransmittance(wp, sunDir, 8.0, hearthMask, arenaHit);
+            inScatPre += sunIrrPre * (trSun * phaseHG(dot(rd, sunDir), 0.48));
+        }
+    }
+
+    // 2. Live 3D Navier-Stokes Fire-to-Smoke Underglow (deterministic multi-scale 3D CFD probes + active fire emitters — ZERO uniform-box fireflies!)
+    {
+        const vec3 kFireProbes[4] = vec3[4](
+            vec3( 0.00, -0.48,  0.00),
+            vec3( 0.00, -1.15,  0.00),
+            vec3( 0.38, -0.65, -0.34),
+            vec3(-0.38, -0.65,  0.34)
+        );
+        vec3 fireGlowPre = vec3(0.0);
+        for (int pi = 0; pi < 4; ++pi) {
+            vec3 fOff = kFireProbes[pi];
+            vec3 fPos = wp + fOff;
+            float tRaw = sampleRawPyroTempAt(fPos, hearthMask, arenaHit);
+            if (tRaw > 0.42) {
+                float d2 = dot(fOff, fOff);
+                vec3 lF = normalize(fOff);
+                float trF = evalPyroSmoothTransmittance(wp, lF, length(fOff), hearthMask, arenaHit);
+                float tK = clamp(1320.0 + (tRaw - 0.42) * 440.0, 1320.0, 1780.0);
+                vec3 bbPre = evalHottelSootNits(tK) * (agxToStored / 340000.0);
+                fireGlowPre += bbPre * (0.085 * smoothstep(0.42, 1.15, tRaw) * trF * phaseHG(dot(rd, lF), 0.30) / (d2 + 0.28));
+            }
+        }
+        uint emCount = min(uSettings.particleEmitterCount, 16u);
+        for (uint ei = 0u; ei < emCount; ++ei) {
+            ParticleEmitterGPU em = particleEmitters[ei];
+            float et = em.params.x;
+            if (!(et < 0.5 || (et >= 1.5 && et < 5.5))) continue;
+            vec3 fPos = em.posRadius.xyz + vec3(0.0, (et > 4.5 && em.params.w > 2.5) ? 0.95 : 0.30, 0.0);
+            vec3 toF = fPos - wp;
+            float d2 = dot(toF, toF);
+            if (d2 > 36.0) continue;
+            float tRaw = sampleRawPyroTempAt(fPos, hearthMask, arenaHit);
+            if (tRaw > 0.42) {
+                float distF = sqrt(max(0.04, d2));
+                vec3 lF = toF / distF;
+                if (distF < 0.45 || traceShadowOpaque(wp, lF, max(0.05, distF - 0.12))) {
+                    float trF = evalPyroSmoothTransmittance(wp, lF, min(distF, 4.5), hearthMask, arenaHit);
+                    vec3 bbPre = evalHottelSootNits(clamp(1360.0 + tRaw * 360.0, 1360.0, 1800.0)) * (agxToStored / 340000.0);
+                    fireGlowPre += bbPre * (0.12 * smoothstep(0.42, 1.15, tRaw) * trF * phaseHG(dot(rd, lF), 0.32) / (d2 + 0.48));
+                }
+            }
+        }
+        // Soft display-calibrated shoulder on fire-to-smoke underglow so rising smoke glows warmly from below without clipping
+        float fgPeak = max(fireGlowPre.r, max(fireGlowPre.g, fireGlowPre.b));
+        float maxFgPre = 0.85 * agxToStored;
+        if (fgPeak > maxFgPre) fireGlowPre *= (maxFgPre / fgPeak);
+        inScatPre += fireGlowPre;
+    }
+
+    // 3. Dynamic Analytic Lights Volumetric NEE
+    for (uint li = 0u; li < nDyn; ++li) {
+        DynamicLightGPU dl = dynamicLights[li];
+        if (dl.colorIntensity.w <= 1.0) continue;
+        vec3 toL = dl.posRadius.xyz - wp;
+        float d2 = dot(toL, toL);
+        float maxR = max(1.0, dl.spotParams.y);
+        if (d2 >= maxR * maxR) continue;
+        float dist = sqrt(max(0.02, d2));
+        vec3 L = toL / dist;
+        vec3 spotP = (dl.dirSpot.w <= -1.5) ? vec3(1.0) : evalDynamicSpotProfile(dl, -L);
+        if (dot(spotP, spotP) <= 1e-5) continue;
+        float rr = clamp(dist / maxR, 0.0, 1.0);
+        float win = max(0.0, 1.0 - rr * rr * rr * rr);
+        float att = (win * win) / max(0.26, d2 + 0.20);
+        float trL = evalPyroSmoothTransmittance(wp, L, min(dist, 6.0), hearthMask, arenaHit);
+        inScatPre += dl.colorIntensity.rgb * spotP * (dl.colorIntensity.w * invLMax * att * trL * phaseHG(dot(rd, L), 0.34) * 0.28);
+    }
+
+    // 4. Sky Dome + World-Space radCache GI + Isotropic Multi-Scatter Ambience attenuated by Smooth Upward Fluid Transmittance
+    vec3 upDir = normalize(vec3(0.05, 1.0, -0.04));
+    float skyVis = evalPyroSmoothTransmittance(wp, upDir, 6.0, hearthMask, arenaHit);
+    vec3 giPre = min(pyroSampleRadCacheGI(wp), vec3(1.2 * agxToStored));
+    inScatPre += skyZenithPre * (0.42 * (0.22 + 0.78 * skyVis)) + giPre * (0.28 * (0.35 + 0.65 * skyVis));
+    if (sunInt > 25.0 && sunDir.y > -0.02) {
+        float trSunMs = evalPyroSmoothTransmittance(wp, normalize(sunDir + vec3(0.0, 0.65, 0.0)), 6.0, hearthMask, arenaHit);
+        inScatPre += sunIrrPre * (0.14 * trSunMs * (0.35 + 0.65 * skyVis));
+    }
+
+    return inScatPre;
+}
+
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+
+    uint seed = seedPixel(px, uSettings.frameIndex, 409u);
+    vec3 ro, rd;
+    vec2 uv;
+    generatePrimaryCameraRay(px, 0u, seed, ro, rd, uv);
+
+    vec4 gpos = imageLoad(uGPosDepth, px);
+    float sceneDepth = (gpos.w <= 0.0) ? 500.0 : gpos.w;
+    float fgGlassAtten = 1.0;
+    if (gpos.w > 0.0) {
+        rd = safeNormalize(gpos.xyz - ro, rd);
+        uint matId = floatBitsToUint(imageLoad(uMotionId, px).w) & 0x7FFFFFFFu;
+        if (materials[matId].transmission > 0.25) {
+            // Primary ray hit a foreground refractive raindrop or splash crown: trace past the thin liquid drop so volumetric fire behind it transmits through!
+            fgGlassAtten = 0.90;
+            float tSkip = gpos.w + 0.045;
+            rayQueryEXT rqBg;
+            rayQueryInitializeEXT(rqBg, uTLAS, gl_RayFlagsNoOpaqueEXT, 0xFF, ro + rd * tSkip, 0.001, rd, 500.0);
+            while (rayQueryProceedEXT(rqBg)) {
+                if (rayQueryGetIntersectionTypeEXT(rqBg, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+                    uint candInst = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rqBg, false));
+                    uint candMat  = instances[candInst].materialId;
+                    if (materials[candMat].transmission <= 0.25 && materials[candMat].gltfAlphaMode == 0u) {
+                        rayQueryConfirmIntersectionEXT(rqBg);
+                    }
+                }
+            }
+            if (rayQueryGetIntersectionTypeEXT(rqBg, true) != gl_RayQueryCommittedIntersectionNoneEXT) {
+                sceneDepth = tSkip + rayQueryGetIntersectionTEXT(rqBg, true);
+            } else {
+                sceneDepth = 500.0;
+            }
+        }
+    }
+
+    // Intersect active 3D Navier-Stokes domains (Dual-Chamber Grid 0 Hearth Braziers + Grid 1 Action Arena)
+    float tStart = 1e6;
+    float tEnd   = -1.0;
+    uint hearthMask = 0u;
+    uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+
+    for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
+        ParticleEmitterGPU em = particleEmitters[ei];
+        if (em.params.x >= 0.5) continue;
+        vec3 bMin = em.posRadius.xyz - vec3(FV_HEARTH_DOMAIN.x * 0.5, 0.06, FV_HEARTH_DOMAIN.z * 0.5);
+        vec2 hit = fvIntersectAABB(ro, rd, bMin, bMin + FV_HEARTH_DOMAIN, sceneDepth);
+        if (hit.y > hit.x + 0.008) {
+            tStart = min(tStart, hit.x);
+            tEnd   = max(tEnd,   hit.y);
+            hearthMask |= (1u << ei);
+        }
+    }
+
+    bool arenaHit = false;
+    vec2 arenaSpan = vec2(1e6, -1.0);
+    if (uFxSim.arenaBoxMinActive.w > 0.5) {
+        vec3 bMin  = uFxSim.arenaBoxMinActive.xyz;
+        vec3 bSize = uFxSim.arenaBoxSizeVoxel.xyz;
+        arenaSpan = fvIntersectAABB(ro, rd, bMin, bMin + bSize, sceneDepth);
+        if (arenaSpan.y > arenaSpan.x + 0.02) {
+            tStart = min(tStart, arenaSpan.x);
+            tEnd   = max(tEnd,   arenaSpan.y);
+            arenaHit = true;
+        }
+    }
+
+    if (tEnd <= tStart + 0.008) {
+        imageStore(uPyroVolRadTrans, px, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uPyroVolMotionDepth, px, vec4(0.0, 0.0, 1e6, 0.0));
+        return;
+    }
+
+    // Fine 16-Macro-Segment Active-Interval Culling (fast raw-grid density check skips empty air gaps with zero step-phase seams!)
+    const int MACRO_SEGS = 16;
+    float segLen = (tEnd - tStart) / float(MACRO_SEGS);
+    uint activeSegMask = 0u;
+    int firstActSeg = MACRO_SEGS;
+    int lastActSeg  = -1;
+
+    for (int k = 0; k < MACRO_SEGS; ++k) {
+        float tA = tStart + float(k) * segLen;
+        float maxRaw = 0.0;
+        for (int q = 0; q < 3; ++q) {
+            float tProbe = tA + (0.16 + 0.34 * float(q)) * segLen;
+            vec3 wpP = ro + rd * tProbe;
+            if (arenaHit && tProbe >= arenaSpan.x - 0.03 && tProbe <= arenaSpan.y + 0.03) {
+                vec3 uvwA = (wpP - uFxSim.arenaBoxMinActive.xyz) / uFxSim.arenaBoxSizeVoxel.xyz;
+                if (all(greaterThanEqual(uvwA, vec3(0.0))) && all(lessThanEqual(uvwA, vec3(1.0)))) {
+                    vec4 fA = textureLod(uArenaFluidSampler, uvwA, 0.0);
+                    maxRaw = max(maxRaw, fA.x + fA.z + fA.w);
+                }
+            }
+            if (hearthMask != 0u) {
+                for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
+                    if ((hearthMask & (1u << ei)) == 0u) continue;
+                    vec3 lpH = wpP - (particleEmitters[ei].posRadius.xyz - vec3(FV_HEARTH_DOMAIN.x * 0.5, 0.06, FV_HEARTH_DOMAIN.z * 0.5));
+                    vec3 uvwH = lpH / FV_HEARTH_DOMAIN;
+                    if (all(greaterThanEqual(uvwH, vec3(0.0))) && all(lessThanEqual(uvwH, vec3(1.0)))) {
+                        vec4 fH = textureLod(uFireFluidSampler, fvHearthAtlasUvw(uvwH, ei), 0.0);
+                        maxRaw = max(maxRaw, fH.x + fH.z + fH.w);
+                    }
+                }
+            }
+        }
+        if (maxRaw >= 0.012) {
+            int kLo = max(0, k - 1);
+            int kHi = min(MACRO_SEGS - 1, k + 1);
+            for (int kp = kLo; kp <= kHi; ++kp) {
+                activeSegMask |= (1u << uint(kp));
+            }
+            firstActSeg = min(firstActSeg, kLo);
+            lastActSeg  = max(lastActSeg,  kHi);
+        }
+    }
+
+    if (activeSegMask == 0u || lastActSeg < firstActSeg) {
+        imageStore(uPyroVolRadTrans, px, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(uPyroVolMotionDepth, px, vec4(0.0, 0.0, 1e6, 0.0));
+        return;
+    }
+
+    float tActMin = tStart + float(firstActSeg) * segLen;
+    float tActMax = min(tEnd, tStart + float(lastActSeg + 1) * segLen);
+    float spanLen = max(0.02, tActMax - tActMin);
+
+    float lMax        = preExposureLMax();
+    float invLMax     = 1.0 / lMax;
+    float dispEv      = ((uSettings.flags & RF_AUTO_EXPOSURE) != 0u) ? uExposure.adaptedEV100 : uSettings.exposureEV100;
+    float dispLMax    = max(1e-4, 1.2 * exp2(dispEv));
+    float expCompGain = clamp(exp2(uSettings.exposureCompensation), 0.25, 8.0);
+    // Exact inverse of tonemap.comp's `c_stored * preLMax * (1 / dispLMax) * expCompGain`:
+    float agxToStored = dispLMax / max(1e-4, lMax * expCompGain);
+
+    vec3 sunDir = safeNormalize(uSettings.sunDirIntensity.xyz, vec3(0.0, 1.0, 0.0));
+    float sunInt = uSettings.sunDirIntensity.w;
+    vec3 sunIrrPre = uSettings.sunColorTurbidity.rgb * (sunInt * 0.42 * invLMax);
+    float sunPeak = max(sunIrrPre.r, max(sunIrrPre.g, sunIrrPre.b));
+    float maxSunPre = 2.8 * agxToStored;
+    if (sunPeak > maxSunPre) sunIrrPre *= (maxSunPre / sunPeak);
+
+    vec3 skyZenithPre = (uSettings.skyExposure > 0.02 || uSettings.envMapParams.x > 0.01)
+        ? min(evalSkyAtmosphere(vec3(0.0, 0.85, 0.0), false) * invLMax, vec3(1.15 * agxToStored))
+        : vec3(0.008, 0.010, 0.014) * agxToStored;
+
+    uint nDyn = min(uSettings.dynamicLightCount, 16u);
+    vec3 camRight = safeNormalize(uCam.right.xyz, vec3(1.0, 0.0, 0.0));
+    vec3 camUp    = safeNormalize(uCam.up.xyz,    vec3(0.0, 1.0, 0.0));
+
+    // Nyquist-Exact Deterministic Midpoint Quadrature (<=7.5mm = 0.5x fluid voxel steps over C2 Tricubic B-Spline):
+    // Eliminates BOTH screen-pinned IGN corduroy Moiré in camera motion AND 1-SPP white-noise sub-step grain at 0.77x-1.0x Ultra-Quality!
+    int nSteps = clamp(int(ceil(spanLen / 0.0075)), 80, 272);
+    float dtStep = spanLen / float(nSteps);
+    const float stJitter = 0.5;
+
+    vec3 emitAccumNits = vec3(0.0);
+    vec3 scatAccumPre  = vec3(0.0);
+    float T       = 1.0;
+    float wMoment = 0.0;
+    float tMoment = 0.0;
+    vec3  vMoment = vec3(0.0);
+
+    vec2  schlierenIntegral = vec2(0.0);
+    float schlierenW        = 0.0;
+    float schlierenTSum     = 0.0;
+
+    vec3  scatPos[2]   = vec3[2](ro, ro);
+    float scatWSum[2]  = float[2](0.0, 0.0);
+    bool  scatValid[2] = bool[2](false, false);
+
+    for (int s = 0; s < nSteps; ++s) {
+        if (T < 0.005) break;
+        float tCur = tActMin + (float(s) + stJitter) * dtStep;
+        if (tCur >= tActMax) break;
+
+        int segIdx = clamp(int((tCur - tStart) / max(1e-4, segLen)), 0, MACRO_SEGS - 1);
+        if ((activeSegMask & (1u << uint(segIdx))) == 0u) continue;
+
+        // Smooth 1.8cm contact feather right against solid surfaces (prevents sub-voxel step popping on charred wood bark!)
+        float surfFeather = (gpos.w > 0.0) ? smoothstep(0.0, 0.018, sceneDepth - tCur) : 1.0;
+        if (surfFeather <= 0.001) break;
+
+        vec3 wp = ro + rd * tCur;
+        bool inArena = arenaHit && (tCur >= arenaSpan.x - 0.02) && (tCur <= arenaSpan.y + 0.02);
+        PyroMediumSample m;
+        vec4 schlierenGradT;
+        sampleCrispPyroMedium(wp, hearthMask, inArena, m, schlierenGradT);
+
+        // 0. 3D Gladstone-Dale Refractive Thermal Schlieren (`dn/dx ~ -K_GD * rho_0 * T_0 * grad(T) / T^2`):
+        // Integrates across BOTH active thin flame sheets AND rising invisible 400-950 K exhaust plumes!
+        float gradSq = dot(schlierenGradT.xyz, schlierenGradT.xyz);
+        if (gradSq > 1e-3 && sceneDepth > tCur + 0.08) {
+            float leverArm = clamp((sceneDepth - tCur) / max(0.60, sceneDepth), 0.0, 0.88)
+                           * smoothstep(0.06, 0.45, sceneDepth - tCur) * surfFeather;
+            float invT2    = 1.0 / pow(1.0 + 1.65 * schlierenGradT.w, 2.0);
+            vec2 gradPerp  = vec2(dot(schlierenGradT.xyz, camRight), -dot(schlierenGradT.xyz, camUp));
+            vec2 dDeflect  = gradPerp * (T * leverArm * invT2 * dtStep);
+            float dMag     = length(dDeflect);
+            schlierenIntegral += dDeflect;
+            schlierenW        += dMag;
+            schlierenTSum     += tCur * dMag;
+        }
+
+        m.sigmaFlame *= surfFeather;
+        m.sigmaScat  *= surfFeather;
+        m.sigmaAbs   *= surfFeather;
+
+        float sigmaT = m.sigmaFlame + m.sigmaScat + m.sigmaAbs;
+        if (sigmaT <= 0.002) continue;
+
+        // True optically-thin gas radiative transfer:
+        // Active incandescent flame sheets have low soot background absorption (volT ~ 0.86..0.97 so cars, stone & sky remain genuinely visible through the fire!),
+        // while cooled exhaust soot (< 1020 K) exerts full physical scattering + absorption!
+        float emitExt    = m.sigmaFlame;
+        float bgFlameExt = m.sigmaFlame * 0.96 * smoothstep(940.0, 1320.0, m.tempK);
+        float sigmaEmitT = emitExt + m.sigmaScat + m.sigmaAbs;
+        float sigmaBgExt = bgFlameExt + m.sigmaScat + m.sigmaAbs;
+        float stepTrans  = exp(-sigmaBgExt * dtStep);
+        float stepEmitW  = 1.0 - exp(-sigmaEmitT * dtStep);
+        float stepAbs    = 1.0 - stepTrans;
+
+        // 1. Physical CIE-1931 Soot-Mantle Self-Absorbed Planck Spectral Radiance Integral (zero post-integral color-power distortion!)
+        if (m.sigmaFlame > 0.002 && sigmaEmitT > 1e-4) {
+            vec3 bbNits = evalHottelSootNits(m.tempK);
+            float emitWeight = (emitExt / sigmaEmitT) * stepEmitW;
+            emitAccumNits += T * bbNits * emitWeight;
+        }
+
+        // 2. Deterministic 2-Half Centroid Quadrature for Smoke Scattering (eliminates pixel-to-pixel RIS position jitter!)
+        if (m.sigmaScat > 0.003 && sigmaBgExt > 1e-4) {
+            float wScat = T * ((m.sigmaScat / sigmaBgExt) * stepAbs);
+            int slot = (s * 2 >= nSteps) ? 1 : 0;
+            float prevSum = scatWSum[slot];
+            scatWSum[slot] = prevSum + wScat;
+            scatPos[slot]  = (prevSum <= 1e-6) ? wp : mix(scatPos[slot], wp, wScat / scatWSum[slot]);
+            scatValid[slot] = true;
+        }
+
+        // 3. Extinction-weighted 3D smoke motion & optical depth moments (strictly weighted by real opacity stepAbs!)
+        float mW = T * stepAbs;
+        wMoment += mW;
+        tMoment += tCur * mW;
+        vMoment += m.vel * mW;
+
+        T *= stepTrans;
+    }
+
+    // Evaluate smooth Sun + Live 3D CFD Fire-Underglow + Dynamic Lights + Sky/GI at the front & back optical-depth centroids!
+    for (int slot = 0; slot < 2; ++slot) {
+        if (scatValid[slot] && scatWSum[slot] > 1e-4) {
+            vec3 inScat = evalPyroSmokeInscatterPre(
+                scatPos[slot], rd, hearthMask, arenaHit,
+                sunDir, sunInt, sunIrrPre, skyZenithPre, nDyn, invLMax, agxToStored, seed);
+            scatAccumPre += inScat * scatWSum[slot];
+        }
+    }
+
+    // Strictly Linear In-Camera HDR Exposure Coupling (ZERO Reinhard pre-tonemapper, ZERO 4.0 HDR cap, ZERO pow(chrom) red outline!):
+    // Naturally stops down in bright outdoor sunlight vs dark night iris while sending unclamped linear HDR photons
+    // straight into tonemap.comp's physical HDR lens bloom and AgX spectral linear-outset EOTF!
+    float dispWhiteNits = dispLMax / max(1e-4, expCompGain);
+    float sunLuxProxy   = sunInt * max(0.0, sunDir.y) * luminance(uSettings.sunColorTurbidity.rgb);
+    float daylightIris  = clamp(max(smoothstep(600.0, 5000.0, dispWhiteNits), smoothstep(11000.0, 36000.0, sunLuxProxy)), 0.0, 1.0);
+    float sootToCamAgx  = (1.0 / 42000.0) * mix(1.0, 0.78, daylightIris);
+    vec3  emitAgxLinear = emitAccumNits * sootToCamAgx;
+    vec3  emitAccumPre  = emitAgxLinear * agxToStored;
+
+    float emitLumAgx = luminance(emitAgxLinear);
+    vec3 scatDisp = (scatAccumPre / max(1e-5, agxToStored)) * exp(-emitLumAgx * 0.45);
+    float scatPeak = max(scatDisp.r, max(scatDisp.g, scatDisp.b));
+    if (scatPeak > 1e-4) {
+        float scatShaped = (1.08 * scatPeak) / (scatPeak + 0.92);
+        scatDisp *= (scatShaped / scatPeak);
+    }
+
+    vec3 accumPre = (emitAccumPre + scatDisp * agxToStored) * fgGlassAtten;
+
+    T = clamp(T, 0.0, 1.0);
+    if (!isFiniteVec3(accumPre)) accumPre = vec3(0.0);
+    accumPre = clamp(accumPre, vec3(0.0), vec3(1024.0));
+
+    float opacity = 1.0 - T;
+    vec2 schlierenUv = schlierenIntegral * 0.0028;
+    float schMag = length(schlierenUv);
+    if (schMag > 1e-6) {
+        schlierenUv *= (0.0022 * schMag / (0.0022 + schMag)) / schMag;
+    }
+
+    imageStore(uPyroVolRadTrans, px, vec4(accumPre, T));
+
+    if (opacity < 0.26 && schMag > 1.5e-5 && schlierenW > 1e-6) {
+        // Negative .w encodes 3D Gladstone-Dale Schlieren UV deflection (keeps DLSS background surface guides 100% sharp!)
+        float tSchMean = clamp(schlierenTSum / schlierenW, 0.05, sceneDepth);
+        imageStore(uPyroVolMotionDepth, px, vec4(schlierenUv * 1000.0, tSchMean, -clamp(schMag * 450.0, 0.005, 1.0)));
+    } else {
+        vec2 mvVolPx = vec2(0.0);
+        float tMean = 1e6;
+        if (wMoment > 0.002 && opacity > 0.04) {
+            tMean = clamp(tMoment / wMoment, 0.05, sceneDepth);
+            vec3 vMean = vMoment / wMoment;
+            vec3 xCurr = ro + rd * tMean;
+            vec3 xPrev = xCurr - vMean * clamp(uSettings.deltaTime, 0.002, 0.05);
+
+            vec4 prevClip = uCam.prevViewProj * vec4(xPrev, 1.0);
+            if (prevClip.w > 1e-4) {
+                vec2 prevUv = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+                mvVolPx = (prevUv - uv) * vec2(float(uSettings.width), float(uSettings.height));
+                if (any(isnan(mvVolPx)) || any(isinf(mvVolPx))) mvVolPx = vec2(0.0);
+                mvVolPx = clamp(mvVolPx, vec2(-256.0), vec2(256.0));
+            }
+        }
+        imageStore(uPyroVolMotionDepth, px, vec4(mvVolPx, tMean, opacity));
+    }
+}

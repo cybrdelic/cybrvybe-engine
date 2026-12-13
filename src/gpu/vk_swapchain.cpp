@@ -6,8 +6,12 @@
 namespace aether {
 
 bool VkSwapchain::init(const VkContext& ctx, u32 width, u32 height, bool preferHdr) {
+    if (width == 0 || height == 0) return false;
     VkSurfaceCapabilitiesKHR caps{};
     AETHER_CHECK_VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx.physicalDevice(), ctx.surface(), &caps));
+    if (caps.currentExtent.width == 0 || caps.currentExtent.height == 0) {
+        return false; // Window is minimized; skip swapchain creation cleanly
+    }
 
     uint32_t fmtCount = 0;
     vkGetPhysicalDeviceSurfaceFormatsKHR(ctx.physicalDevice(), ctx.surface(), &fmtCount, nullptr);
@@ -48,6 +52,9 @@ bool VkSwapchain::init(const VkContext& ctx, u32 width, u32 height, bool preferH
     } else {
         m_extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         m_extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
+    }
+    if (m_extent.width == 0 || m_extent.height == 0) {
+        return false;
     }
 
     uint32_t pmCount = 0;
@@ -107,10 +114,16 @@ bool VkSwapchain::init(const VkContext& ctx, u32 width, u32 height, bool preferH
     return true;
 }
 
-void VkSwapchain::recreate(const VkContext& ctx, u32 width, u32 height, bool preferHdr) {
+bool VkSwapchain::recreate(const VkContext& ctx, u32 width, u32 height, bool preferHdr) {
+    if (width == 0 || height == 0) return false;
+    VkSurfaceCapabilitiesKHR caps{};
+    if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(ctx.physicalDevice(), ctx.surface(), &caps) != VK_SUCCESS ||
+        caps.currentExtent.width == 0 || caps.currentExtent.height == 0) {
+        return false;
+    }
     vkDeviceWaitIdle(ctx.device());
     shutdown(ctx);
-    init(ctx, width, height, preferHdr);
+    return init(ctx, width, height, preferHdr);
 }
 
 void VkSwapchain::shutdown(const VkContext& ctx) {

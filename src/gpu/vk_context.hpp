@@ -33,6 +33,8 @@ public:
     bool supportsOpacityMicromap() const { return m_supportsOpacityMicromap; }
     u32 maxOmm4StateSubdiv() const { return m_maxOmm4StateSubdiv; }
     bool supportsRayTracingPipeline() const { return m_supportsRayTracingPipeline; }
+    bool supportsInvocationReorder() const { return m_supportsInvocationReorder; }
+    bool serReordersHardware() const { return m_serReordersHardware; }
     bool supportsLowLatency2() const { return m_supportsLowLatency2; }
     u32 rtShaderGroupHandleSize() const { return m_rtShaderGroupHandleSize; }
     u32 rtShaderGroupHandleAlignment() const { return m_rtShaderGroupHandleAlignment; }
@@ -47,6 +49,8 @@ private:
     bool m_supportsOpacityMicromap = false;
     u32 m_maxOmm4StateSubdiv = 0;
     bool m_supportsRayTracingPipeline = false;
+    bool m_supportsInvocationReorder = false;
+    bool m_serReordersHardware = false;
     bool m_supportsLowLatency2 = false;
     u32 m_rtShaderGroupHandleSize = 32;
     u32 m_rtShaderGroupHandleAlignment = 32;

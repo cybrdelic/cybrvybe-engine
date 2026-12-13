@@ -27,6 +27,16 @@
 #include <unordered_set>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace aether {
 
 static std::mutex g_loadProgMutex;
@@ -271,9 +281,193 @@ static bool readStringBin(std::ifstream& ifs, std::string& s) {
     return true;
 }
 
+struct FastPackReader {
+#ifdef _WIN32
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+#else
+    std::FILE* fp = nullptr;
+#endif
+    std::vector<u8> buf;
+    std::size_t bufPos = 0;
+    std::size_t bufLen = 0;
+    u64 fileRemaining = 0;
+    static constexpr std::size_t kChunkSize = 8u * 1024u * 1024u;
+
+    bool open(const std::filesystem::path& path) {
+#ifdef _WIN32
+        hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER li{};
+        if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0) {
+            CloseHandle(hFile);
+            hFile = INVALID_HANDLE_VALUE;
+            return false;
+        }
+        fileRemaining = static_cast<u64>(li.QuadPart);
+        buf.resize(kChunkSize);
+        bufPos = 0;
+        bufLen = 0;
+        return true;
+#else
+        fp = std::fopen(path.string().c_str(), "rb");
+        if (!fp) return false;
+        std::fseek(fp, 0, SEEK_END);
+        long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz <= 0) { std::fclose(fp); fp = nullptr; return false; }
+        fileRemaining = static_cast<u64>(sz);
+        buf.resize(kChunkSize);
+        bufPos = 0;
+        bufLen = 0;
+        return true;
+#endif
+    }
+
+    void close() {
+#ifdef _WIN32
+        if (hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(hFile);
+            hFile = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (fp) {
+            std::fclose(fp);
+            fp = nullptr;
+        }
+#endif
+    }
+
+    ~FastPackReader() { close(); }
+
+    bool rawOsRead(void* dst, std::size_t nBytes) {
+        u8* out = static_cast<u8*>(dst);
+        std::size_t left = nBytes;
+        while (left > 0) {
+            if (fileRemaining == 0) return false;
+#ifdef _WIN32
+            const DWORD ask = static_cast<DWORD>(std::min<u64>({left, fileRemaining, 64ull * 1024ull * 1024ull}));
+            DWORD got = 0;
+            if (!ReadFile(hFile, out, ask, &got, nullptr) || got == 0) return false;
+            out += got;
+            left -= got;
+            fileRemaining -= got;
+#else
+            const std::size_t ask = static_cast<std::size_t>(std::min<u64>(left, fileRemaining));
+            const std::size_t got = std::fread(out, 1, ask, fp);
+            if (got == 0) return false;
+            out += got;
+            left -= got;
+            fileRemaining -= got;
+#endif
+        }
+        return true;
+    }
+
+    bool readBytes(void* dst, u64 nBytes64) {
+        if (nBytes64 == 0) return true;
+        std::size_t left = static_cast<std::size_t>(nBytes64);
+        u8* out = static_cast<u8*>(dst);
+
+        // Drain any bytes already sitting in the 8 MB read-ahead buffer
+        const std::size_t avail = bufLen - bufPos;
+        if (avail > 0) {
+            const std::size_t take = std::min(left, avail);
+            std::memcpy(out, buf.data() + bufPos, take);
+            bufPos += take;
+            out += take;
+            left -= take;
+            if (left == 0) return true;
+        }
+
+        // Large payloads (>= 256 KB textures / vertex / index buffers): DMA directly into destination vector (ZERO extra copy, ZERO page-fault traps!)
+        if (left >= (256u * 1024u)) {
+            return rawOsRead(out, left);
+        }
+
+        // Refill 8 MB sequential read-ahead chunk for small headers / strings / materials
+        const std::size_t refill = static_cast<std::size_t>(std::min<u64>(kChunkSize, fileRemaining));
+        if (refill < left) return false;
+        if (!rawOsRead(buf.data(), refill)) return false;
+        bufPos = left;
+        bufLen = refill;
+        std::memcpy(out, buf.data(), left);
+        return true;
+    }
+
+    const u8* readView(u64 nBytes, std::vector<u8>& scratchBuf) {
+        if (nBytes == 0) return reinterpret_cast<const u8*>("");
+        const std::size_t nb = static_cast<std::size_t>(nBytes);
+        if ((bufLen - bufPos) >= nb) {
+            const u8* ptr = buf.data() + bufPos;
+            bufPos += nb;
+            return ptr;
+        }
+        scratchBuf.resize(nb);
+        if (!readBytes(scratchBuf.data(), nBytes)) return nullptr;
+        return scratchBuf.data();
+    }
+
+    bool readString(std::string& s) {
+        u32 len = 0;
+        if (!readBytes(&len, sizeof(len))) return false;
+        if (len > (1u << 20)) return false;
+        s.resize(len);
+        return (len == 0) || readBytes(s.data(), len);
+    }
+};
+
+static void saveCookedPack(const std::string& gltfPath, const Scene& scene,
+                           u32 texBase, u32 matBase, u32 meshBase,
+                           const std::vector<AetherPackEntity>& entities,
+                           glm::vec3 offset, f32 uniformScale, bool authored,
+                           glm::vec3 sceneMin, glm::vec3 sceneMax);
+
+static u64 compactMeshVertices(MeshData& mesh) {
+    if (mesh.dynamic || mesh.indices.empty() || mesh.vertices.size() <= 64u) return 0ull;
+    const std::size_t oldV = mesh.vertices.size();
+    std::vector<u32> remap(oldV, UINT32_MAX);
+    u32 usedCount = 0;
+    for (u32 idx : mesh.indices) {
+        if (idx < oldV && remap[idx] == UINT32_MAX) {
+            remap[idx] = usedCount++;
+        }
+    }
+    if (usedCount == 0u || usedCount + 256u >= oldV ||
+        static_cast<u64>(usedCount) * 20ull >= static_cast<u64>(oldV) * 17ull) {
+        return 0ull;
+    }
+    std::vector<VertexGPU> compactVerts(usedCount);
+    for (std::size_t oi = 0; oi < oldV; ++oi) {
+        if (remap[oi] != UINT32_MAX) {
+            compactVerts[remap[oi]] = mesh.vertices[oi];
+        }
+    }
+    for (u32& idx : mesh.indices) {
+        idx = (idx < oldV && remap[idx] != UINT32_MAX) ? remap[idx] : 0u;
+    }
+    mesh.vertices = std::move(compactVerts);
+    computeBounds(mesh);
+    return static_cast<u64>(oldV - usedCount) * sizeof(VertexGPU);
+}
+
+static void decomposeWorldMatrixToTransform(const glm::mat4& world, Transform& tf) {
+    tf.position = glm::vec3(world[3]);
+    glm::vec3 sx(glm::length(glm::vec3(world[0])), glm::length(glm::vec3(world[1])), glm::length(glm::vec3(world[2])));
+    if (glm::determinant(glm::mat3(world)) < 0.0f) sx.x = -sx.x;
+    tf.scale = sx;
+    glm::mat3 rotM(
+        glm::vec3(world[0]) / (std::abs(sx.x) > 1e-6f ? sx.x : 1.0f),
+        glm::vec3(world[1]) / (std::abs(sx.y) > 1e-6f ? sx.y : 1.0f),
+        glm::vec3(world[2]) / (std::abs(sx.z) > 1e-6f ? sx.z : 1.0f)
+    );
+    tf.rotation = glm::normalize(glm::quat_cast(rotM));
+}
+
 static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::vec3 offset,
                               f32 uniformScale, const GltfImportOptions& importOptions) {
     const bool authored = importOptions.authoredMaterialsOnly;
+    const f32 yawRad = importOptions.yawRad;
     std::error_code ec;
     if (!std::filesystem::exists(gltfPath, ec)) return false;
     std::filesystem::path packPath = cookedPackPathFor(gltfPath, authored);
@@ -281,23 +475,45 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
 
     u64 srcSize = static_cast<u64>(std::filesystem::file_size(gltfPath, ec));
     i64 srcMtime = static_cast<i64>(std::filesystem::last_write_time(gltfPath, ec).time_since_epoch().count());
+    i64 packMtime = static_cast<i64>(std::filesystem::last_write_time(packPath, ec).time_since_epoch().count());
     if (ec) return false;
 
+    // Also invalidate if a companion .bin buffer file was modified after the cooked .aether pack was written
+    {
+        std::filesystem::path gp(gltfPath);
+        if (gp.extension() == ".gltf") {
+            std::filesystem::path binCand = gp;
+            binCand.replace_extension(".bin");
+            std::error_code binEc;
+            if (std::filesystem::exists(binCand, binEc)) {
+                i64 binMtime = static_cast<i64>(std::filesystem::last_write_time(binCand, binEc).time_since_epoch().count());
+                if (!binEc && binMtime > packMtime) {
+                    return false;
+                }
+            }
+        }
+    }
+
     auto t0 = std::chrono::steady_clock::now();
-    std::ifstream ifs(packPath, std::ios::binary);
-    if (!ifs) return false;
+    FastPackReader reader;
+    if (!reader.open(packPath)) return false;
 
     AetherPackHeader hdr{};
-    if (!ifs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+    if (!reader.readBytes(&hdr, sizeof(hdr))) return false;
     if (std::memcmp(hdr.magic, "AETHPACK", 8) != 0 || (hdr.version != 1u && hdr.version != 2u)) return false;
     if (hdr.authored != (authored ? 1u : 0u)) return false;
     if (hdr.srcFileSize != srcSize || hdr.srcWriteTimeTicks != srcMtime) return false;
-    if (hdr.version == 1u) {
-        if (std::abs(hdr.offset[0] - offset.x) > 1e-5f || std::abs(hdr.offset[1] - offset.y) > 1e-5f ||
-            std::abs(hdr.offset[2] - offset.z) > 1e-5f || std::abs(hdr.uniformScale - uniformScale) > 1e-5f) {
-            return false;
-        }
-    }
+
+    const glm::vec3 hdrOff(hdr.offset[0], hdr.offset[1], hdr.offset[2]);
+    const f32 hdrScale = (std::abs(hdr.uniformScale) > 1e-6f) ? hdr.uniformScale : 1.0f;
+    const bool sameTransform = (glm::length(hdrOff - offset) <= 1e-5f) &&
+                               (std::abs(hdrScale - uniformScale) <= 1e-5f) &&
+                               (std::abs(yawRad) <= 1e-5f);
+    const glm::mat4 deltaRoot = sameTransform ? glm::mat4(1.0f)
+        : (glm::translate(glm::mat4(1.0f), offset)
+           * glm::mat4_cast(glm::angleAxis(yawRad, glm::vec3(0.0f, 1.0f, 0.0f)))
+           * glm::scale(glm::mat4(1.0f), glm::vec3(uniformScale / hdrScale))
+           * glm::translate(glm::mat4(1.0f), -hdrOff));
 
     if (hdr.texCount > 65536u || hdr.matCount > 262144u || hdr.meshCount > 262144u || hdr.entityCount > 10000000u) {
         return false;
@@ -313,14 +529,14 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
     u64 totalTexBytes = 0;
     for (u32 i = 0; i < hdr.texCount; ++i) {
         TextureData td{};
-        if (!readStringBin(ifs, td.name)) return false;
+        if (!reader.readString(td.name)) return false;
         u8 flags[2] = {0, 0};
         u64 dataBytes = 0;
-        if (!ifs.read(reinterpret_cast<char*>(&td.width), sizeof(td.width))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&td.height), sizeof(td.height))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&td.mipLevels), sizeof(td.mipLevels))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(flags), sizeof(flags))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&dataBytes), sizeof(dataBytes))) return false;
+        if (!reader.readBytes(&td.width, sizeof(td.width))) return false;
+        if (!reader.readBytes(&td.height, sizeof(td.height))) return false;
+        if (!reader.readBytes(&td.mipLevels, sizeof(td.mipLevels))) return false;
+        if (!reader.readBytes(flags, sizeof(flags))) return false;
+        if (!reader.readBytes(&dataBytes, sizeof(dataBytes))) return false;
         if (td.width == 0 || td.height == 0 || td.width > 16384u || td.height > 16384u ||
             dataBytes > (256ull * 1024ull * 1024ull) || flags[1] > static_cast<u8>(TextureFormat::BC3)) {
             return false;
@@ -328,7 +544,7 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         td.srgb = (flags[0] != 0);
         td.format = static_cast<TextureFormat>(flags[1]);
         td.pixels.resize(static_cast<std::size_t>(dataBytes));
-        if (dataBytes > 0 && !ifs.read(reinterpret_cast<char*>(td.pixels.data()), static_cast<std::streamsize>(dataBytes))) return false;
+        if (dataBytes > 0 && !reader.readBytes(td.pixels.data(), dataBytes)) return false;
         totalTexBytes += dataBytes;
         tmpTextures.push_back(std::move(td));
     }
@@ -344,8 +560,8 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
     };
     for (u32 i = 0; i < hdr.matCount; ++i) {
         MaterialEntry entry{};
-        if (!readStringBin(ifs, entry.name)) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&entry.gpu), sizeof(entry.gpu))) return false;
+        if (!reader.readString(entry.name)) return false;
+        if (!reader.readBytes(&entry.gpu, sizeof(entry.gpu))) return false;
         if (!rebaseTex(entry.gpu.albedoTex) || !rebaseTex(entry.gpu.normalTex) ||
             !rebaseTex(entry.gpu.mrTex) || !rebaseTex(entry.gpu.emissiveTex)) {
             return false;
@@ -353,105 +569,152 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         tmpMaterials.push_back(std::move(entry));
     }
 
-    // 3. Meshes (precomputed vertices, tangents, indices, AABBs)
+    // 3. Meshes (precomputed vertices, tangents, indices, AABBs + shared-accessor dead-vertex compaction)
     std::vector<MeshData> tmpMeshes;
     tmpMeshes.reserve(hdr.meshCount);
     u64 totalTris = 0;
+    u64 compactedDeadVertBytes = 0;
     for (u32 i = 0; i < hdr.meshCount; ++i) {
         MeshData mesh{};
-        if (!readStringBin(ifs, mesh.name)) return false;
+        if (!reader.readString(mesh.name)) return false;
         u8 flags[2] = {0, 0};
         u32 vCount = 0, iCount = 0;
-        if (!ifs.read(reinterpret_cast<char*>(flags), sizeof(flags))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&mesh.aabbMin), sizeof(mesh.aabbMin))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&mesh.aabbMax), sizeof(mesh.aabbMax))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&vCount), sizeof(vCount))) return false;
-        if (!ifs.read(reinterpret_cast<char*>(&iCount), sizeof(iCount))) return false;
+        if (!reader.readBytes(flags, sizeof(flags))) return false;
+        if (!reader.readBytes(&mesh.aabbMin, sizeof(mesh.aabbMin))) return false;
+        if (!reader.readBytes(&mesh.aabbMax, sizeof(mesh.aabbMax))) return false;
+        if (!reader.readBytes(&vCount, sizeof(vCount))) return false;
+        if (!reader.readBytes(&iCount, sizeof(iCount))) return false;
         if (vCount > 50000000u || iCount > 150000000u) return false;
         mesh.dynamic = (flags[0] != 0);
         mesh.alphaTested = (flags[1] != 0);
         mesh.vertices.resize(vCount);
         mesh.indices.resize(iCount);
-        if (vCount > 0 && !ifs.read(reinterpret_cast<char*>(mesh.vertices.data()), static_cast<std::streamsize>(vCount * sizeof(VertexGPU)))) return false;
-        if (iCount > 0 && !ifs.read(reinterpret_cast<char*>(mesh.indices.data()), static_cast<std::streamsize>(iCount * sizeof(u32)))) return false;
+        if (vCount > 0 && !reader.readBytes(mesh.vertices.data(), static_cast<u64>(vCount) * sizeof(VertexGPU))) return false;
+        if (iCount > 0 && !reader.readBytes(mesh.indices.data(), static_cast<u64>(iCount) * sizeof(u32))) return false;
+        compactedDeadVertBytes += compactMeshVertices(mesh);
         totalTris += iCount / 3u;
         tmpMeshes.push_back(std::move(mesh));
     }
 
-    if (hdr.version == 1u) {
-        // 4. Static Entities (v1) with validation before atomic commit
-        std::vector<AetherPackEntity> ents(hdr.entityCount);
-        if (hdr.entityCount > 0 && !ifs.read(reinterpret_cast<char*>(ents.data()), static_cast<std::streamsize>(hdr.entityCount * sizeof(AetherPackEntity)))) {
-            return false;
+    bool hasAnyEmissiveMat = false;
+    for (const auto& mat : tmpMaterials) {
+        if (glm::dot(mat.gpu.emissive, mat.gpu.emissive) > 1e-6f) {
+            hasAnyEmissiveMat = true;
+            break;
         }
-        for (const auto& pe : ents) {
+    }
+    std::vector<AetherPackEntity> migratedEnts;
+    if (hdr.version == 1u) {
+        // 4. Entities (v1 — zero-copy mapped span validation + contiguous bulk ECS population)
+        if (hdr.entityCount == 0) return false;
+        std::vector<u8> entsFallbackBuf;
+        const u64 entsBytes = static_cast<u64>(hdr.entityCount) * sizeof(AetherPackEntity);
+        const u8* entsRaw = reader.readView(entsBytes, entsFallbackBuf);
+        if (!entsRaw) return false;
+        for (u32 i = 0; i < hdr.entityCount; ++i) {
+            AetherPackEntity pe{};
+            std::memcpy(&pe, entsRaw + static_cast<std::size_t>(i) * sizeof(AetherPackEntity), sizeof(AetherPackEntity));
             if (pe.localMeshId >= hdr.meshCount || pe.localMatId >= hdr.matCount) return false;
         }
-        if (hdr.entityCount == 0) return false;
+
+        // Atomic commit after complete read & validation
         for (auto& td : tmpTextures) scene.addTexture(std::move(td));
         for (auto& mat : tmpMaterials) scene.addMaterial(std::move(mat));
         for (auto& mesh : tmpMeshes) scene.addMesh(std::move(mesh));
-        for (const auto& pe : ents) {
-            Entity e = scene.registry().create();
-            scene.registry().emplace<Transform>(e, pe.tf);
-            scene.registry().emplace<PrevTransform>(e, PrevTransform{pe.prevWorld});
-            scene.registry().emplace<MeshRenderer>(e, MeshRenderer{
-                meshBase + pe.localMeshId, matBase + pe.localMatId, pe.visible != 0u, pe.castShadows != 0u
-            });
+
+        auto& reg = scene.registry();
+        const Entity firstEnt = reg.createContiguous(hdr.entityCount);
+        reg.emplaceContiguous<Transform>(firstEnt, hdr.entityCount, [&](u32 i, Entity) {
+            if (sameTransform) {
+                Transform tf{};
+                std::memcpy(&tf, entsRaw + static_cast<std::size_t>(i) * sizeof(AetherPackEntity) + offsetof(AetherPackEntity, tf), sizeof(Transform));
+                return tf;
+            }
+            glm::mat4 origW(1.0f);
+            std::memcpy(&origW, entsRaw + static_cast<std::size_t>(i) * sizeof(AetherPackEntity) + offsetof(AetherPackEntity, prevWorld), sizeof(glm::mat4));
+            Transform tf{};
+            decomposeWorldMatrixToTransform(deltaRoot * origW, tf);
+            return tf;
+        });
+        reg.emplaceContiguous<PrevTransform>(firstEnt, hdr.entityCount, [&](u32 i, Entity) {
+            PrevTransform pt{};
+            std::memcpy(&pt.matrix, entsRaw + static_cast<std::size_t>(i) * sizeof(AetherPackEntity) + offsetof(AetherPackEntity, prevWorld), sizeof(glm::mat4));
+            if (!sameTransform) {
+                pt.matrix = deltaRoot * pt.matrix;
+            }
+            return pt;
+        });
+        reg.emplaceContiguous<MeshRenderer>(firstEnt, hdr.entityCount, [&](u32 i, Entity) {
+            AetherPackEntity pe{};
+            std::memcpy(&pe, entsRaw + static_cast<std::size_t>(i) * sizeof(AetherPackEntity), sizeof(AetherPackEntity));
+            const bool vis  = (pe.visible & 1u) != 0u;
+            const bool pVis = (pe.visible & 2u) == 0u;
+            const bool sVis = (pe.visible & 4u) == 0u;
+            const bool cShd = (pe.castShadows != 0u);
+            return MeshRenderer{
+                meshBase + pe.localMeshId, matBase + pe.localMatId, vis, cShd, pVis, sVis
+            };
+        });
+
+        // Copy entsVec only if we need to persist a newly compacted .aether pack before closing reader's mapped/buffered view
+        if (compactedDeadVertBytes >= (16ull << 20)) {
+            migratedEnts.resize(hdr.entityCount);
+            std::memcpy(migratedEnts.data(), entsRaw, static_cast<std::size_t>(entsBytes));
         }
     } else {
         // 4. Skeletal Rig + Dynamic Entities (v2 — transform-independent canonical character/rig cache!)
+        compactedDeadVertBytes = 0ull;
         for (auto& td : tmpTextures) scene.addTexture(std::move(td));
         for (auto& mat : tmpMaterials) scene.addMaterial(std::move(mat));
         for (auto& mesh : tmpMeshes) scene.addMesh(std::move(mesh));
 
         u32 hasSkel = 0;
-        if (!ifs.read(reinterpret_cast<char*>(&hasSkel), sizeof(hasSkel))) return false;
+        if (!reader.readBytes(&hasSkel, sizeof(hasSkel))) return false;
         u32 unifiedSkelId = UINT32_MAX;
         u32 initialClipIdx = 0u;
         const std::string wantClip = toLowerCopy(importOptions.initialClipName);
         if (hasSkel != 0u) {
             SkeletonData skel{};
-            if (!readStringBin(ifs, skel.name)) return false;
+            if (!reader.readString(skel.name)) return false;
             u32 jCount = 0;
-            if (!ifs.read(reinterpret_cast<char*>(&jCount), sizeof(jCount))) return false;
+            if (!reader.readBytes(&jCount, sizeof(jCount))) return false;
             skel.joints.resize(jCount);
             for (u32 ji = 0; ji < jCount; ++ji) {
                 Joint& j = skel.joints[ji];
-                if (!readStringBin(ifs, j.name)) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&j.parentIndex), sizeof(j.parentIndex))) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&j.bindTranslation), sizeof(j.bindTranslation))) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&j.bindRotation), sizeof(j.bindRotation))) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&j.bindScale), sizeof(j.bindScale))) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&j.inverseBindMatrix), sizeof(j.inverseBindMatrix))) return false;
+                if (!reader.readString(j.name)) return false;
+                if (!reader.readBytes(&j.parentIndex, sizeof(j.parentIndex))) return false;
+                if (!reader.readBytes(&j.bindTranslation, sizeof(j.bindTranslation))) return false;
+                if (!reader.readBytes(&j.bindRotation, sizeof(j.bindRotation))) return false;
+                if (!reader.readBytes(&j.bindScale, sizeof(j.bindScale))) return false;
+                if (!reader.readBytes(&j.inverseBindMatrix, sizeof(j.inverseBindMatrix))) return false;
             }
             u32 clipCount = 0;
-            if (!ifs.read(reinterpret_cast<char*>(&clipCount), sizeof(clipCount))) return false;
+            if (!reader.readBytes(&clipCount, sizeof(clipCount))) return false;
             skel.clips.resize(clipCount);
             for (u32 ci = 0; ci < clipCount; ++ci) {
                 AnimationClip& clip = skel.clips[ci];
-                if (!readStringBin(ifs, clip.name)) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&clip.duration), sizeof(clip.duration))) return false;
+                if (!reader.readString(clip.name)) return false;
+                if (!reader.readBytes(&clip.duration, sizeof(clip.duration))) return false;
                 u32 chCount = 0;
-                if (!ifs.read(reinterpret_cast<char*>(&chCount), sizeof(chCount))) return false;
+                if (!reader.readBytes(&chCount, sizeof(chCount))) return false;
                 clip.channels.resize(chCount);
                 for (u32 chi = 0; chi < chCount; ++chi) {
                     AnimationChannel& ch = clip.channels[chi];
                     u8 meta[2] = {0, 0};
                     u32 tCount = 0, v3Count = 0, qCount = 0;
-                    if (!ifs.read(reinterpret_cast<char*>(&ch.targetJoint), sizeof(ch.targetJoint))) return false;
-                    if (!ifs.read(reinterpret_cast<char*>(meta), sizeof(meta))) return false;
-                    if (!ifs.read(reinterpret_cast<char*>(&tCount), sizeof(tCount))) return false;
-                    if (!ifs.read(reinterpret_cast<char*>(&v3Count), sizeof(v3Count))) return false;
-                    if (!ifs.read(reinterpret_cast<char*>(&qCount), sizeof(qCount))) return false;
+                    if (!reader.readBytes(&ch.targetJoint, sizeof(ch.targetJoint))) return false;
+                    if (!reader.readBytes(meta, sizeof(meta))) return false;
+                    if (!reader.readBytes(&tCount, sizeof(tCount))) return false;
+                    if (!reader.readBytes(&v3Count, sizeof(v3Count))) return false;
+                    if (!reader.readBytes(&qCount, sizeof(qCount))) return false;
                     ch.path = static_cast<AnimationPath>(meta[0]);
                     ch.interp = static_cast<AnimationInterp>(meta[1]);
                     ch.times.resize(tCount);
                     ch.vec3Values.resize(v3Count);
                     ch.quatValues.resize(qCount);
-                    if (tCount > 0 && !ifs.read(reinterpret_cast<char*>(ch.times.data()), static_cast<std::streamsize>(tCount * sizeof(f32)))) return false;
-                    if (v3Count > 0 && !ifs.read(reinterpret_cast<char*>(ch.vec3Values.data()), static_cast<std::streamsize>(v3Count * sizeof(glm::vec3)))) return false;
-                    if (qCount > 0 && !ifs.read(reinterpret_cast<char*>(ch.quatValues.data()), static_cast<std::streamsize>(qCount * sizeof(glm::quat)))) return false;
+                    if (tCount > 0 && !reader.readBytes(ch.times.data(), static_cast<u64>(tCount) * sizeof(f32))) return false;
+                    if (v3Count > 0 && !reader.readBytes(ch.vec3Values.data(), static_cast<u64>(v3Count) * sizeof(glm::vec3))) return false;
+                    if (qCount > 0 && !reader.readBytes(ch.quatValues.data(), static_cast<u64>(qCount) * sizeof(glm::quat))) return false;
                 }
                 if (!wantClip.empty() && toLowerCopy(clip.name).find(wantClip) != std::string::npos) {
                     initialClipIdx = ci;
@@ -461,29 +724,21 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         }
 
         glm::mat4 rootAdjust = glm::translate(glm::mat4(1.0f), offset)
-                             * glm::mat4_cast(glm::angleAxis(importOptions.yawRad, glm::vec3(0.0f, 1.0f, 0.0f)))
+                             * glm::mat4_cast(glm::angleAxis(yawRad, glm::vec3(0.0f, 1.0f, 0.0f)))
                              * glm::scale(glm::mat4(1.0f), glm::vec3(uniformScale));
 
         for (u32 ei = 0; ei < hdr.entityCount; ++ei) {
             glm::mat4 localWorld(1.0f);
             u32 localMeshId = 0, localMatId = 0;
             u8 flags[3] = {0, 1, 1}; // kind, castShadows, visible
-            if (!ifs.read(reinterpret_cast<char*>(&localWorld), sizeof(localWorld))) return false;
-            if (!ifs.read(reinterpret_cast<char*>(&localMeshId), sizeof(localMeshId))) return false;
-            if (!ifs.read(reinterpret_cast<char*>(&localMatId), sizeof(localMatId))) return false;
-            if (!ifs.read(reinterpret_cast<char*>(flags), sizeof(flags))) return false;
+            if (!reader.readBytes(&localWorld, sizeof(localWorld))) return false;
+            if (!reader.readBytes(&localMeshId, sizeof(localMeshId))) return false;
+            if (!reader.readBytes(&localMatId, sizeof(localMatId))) return false;
+            if (!reader.readBytes(flags, sizeof(flags))) return false;
 
             glm::mat4 world = rootAdjust * localWorld;
             Transform tf{};
-            tf.position = glm::vec3(world[3]);
-            glm::vec3 sx(glm::length(glm::vec3(world[0])), glm::length(glm::vec3(world[1])), glm::length(glm::vec3(world[2])));
-            tf.scale = sx;
-            glm::mat3 rotM(
-                glm::vec3(world[0]) / std::max(1e-6f, sx.x),
-                glm::vec3(world[1]) / std::max(1e-6f, sx.y),
-                glm::vec3(world[2]) / std::max(1e-6f, sx.z)
-            );
-            tf.rotation = glm::normalize(glm::quat_cast(rotM));
+            decomposeWorldMatrixToTransform(world, tf);
 
             const u32 meshId = meshBase + localMeshId;
             const u32 matId  = matBase  + localMatId;
@@ -498,18 +753,18 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
                 sk.skeletonId = unifiedSkelId;
                 sk.activeClip = initialClipIdx;
                 u32 jnmCount = 0, ibmCount = 0, vCount = 0;
-                if (!ifs.read(reinterpret_cast<char*>(&sk.invMeshWorldBind), sizeof(sk.invMeshWorldBind))) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&jnmCount), sizeof(jnmCount))) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&ibmCount), sizeof(ibmCount))) return false;
-                if (!ifs.read(reinterpret_cast<char*>(&vCount), sizeof(vCount))) return false;
+                if (!reader.readBytes(&sk.invMeshWorldBind, sizeof(sk.invMeshWorldBind))) return false;
+                if (!reader.readBytes(&jnmCount, sizeof(jnmCount))) return false;
+                if (!reader.readBytes(&ibmCount, sizeof(ibmCount))) return false;
+                if (!reader.readBytes(&vCount, sizeof(vCount))) return false;
                 sk.jointNodeMap.resize(jnmCount);
                 sk.inverseBindMats.resize(ibmCount);
                 sk.joints.resize(vCount);
                 sk.weights.resize(vCount);
-                if (jnmCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.jointNodeMap.data()), static_cast<std::streamsize>(jnmCount * sizeof(u32)))) return false;
-                if (ibmCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.inverseBindMats.data()), static_cast<std::streamsize>(ibmCount * sizeof(glm::mat4)))) return false;
-                if (vCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.joints.data()), static_cast<std::streamsize>(vCount * sizeof(glm::uvec4)))) return false;
-                if (vCount > 0 && !ifs.read(reinterpret_cast<char*>(sk.weights.data()), static_cast<std::streamsize>(vCount * sizeof(glm::vec4)))) return false;
+                if (jnmCount > 0 && !reader.readBytes(sk.jointNodeMap.data(), static_cast<u64>(jnmCount) * sizeof(u32))) return false;
+                if (ibmCount > 0 && !reader.readBytes(sk.inverseBindMats.data(), static_cast<u64>(ibmCount) * sizeof(glm::mat4))) return false;
+                if (vCount > 0 && !reader.readBytes(sk.joints.data(), static_cast<u64>(vCount) * sizeof(glm::uvec4))) return false;
+                if (vCount > 0 && !reader.readBytes(sk.weights.data(), static_cast<u64>(vCount) * sizeof(glm::vec4))) return false;
                 const auto& mv = scene.meshes()[meshId].vertices;
                 sk.bindPositions.resize(mv.size());
                 sk.bindNormals.resize(mv.size());
@@ -522,7 +777,7 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
                 scene.registry().emplace<SkinnedMesh>(e, std::move(sk));
             } else if (flags[0] == 2u) {
                 u32 nodeIndex = 0;
-                if (!ifs.read(reinterpret_cast<char*>(&nodeIndex), sizeof(nodeIndex))) return false;
+                if (!reader.readBytes(&nodeIndex, sizeof(nodeIndex))) return false;
                 AnimatedNode an{};
                 an.skeletonId = unifiedSkelId;
                 an.nodeIndex = nodeIndex;
@@ -533,9 +788,33 @@ static bool tryLoadCookedPack(const std::string& gltfPath, Scene& scene, glm::ve
         }
     }
 
-    scene.rebuildEmissiveLights();
+    reader.close();
+    if (compactedDeadVertBytes >= (16ull << 20)) {
+        glm::vec3 scMin( std::numeric_limits<f32>::max());
+        glm::vec3 scMax(-std::numeric_limits<f32>::max());
+        for (const auto& pe : migratedEnts) {
+            const MeshData& mRef = scene.meshes()[meshBase + pe.localMeshId];
+            for (int c = 0; c < 8; ++c) {
+                glm::vec3 corner(
+                    (c & 1) ? mRef.aabbMax.x : mRef.aabbMin.x,
+                    (c & 2) ? mRef.aabbMax.y : mRef.aabbMin.y,
+                    (c & 4) ? mRef.aabbMax.z : mRef.aabbMin.z
+                );
+                glm::vec3 wc = glm::vec3(pe.prevWorld * glm::vec4(corner, 1.0f));
+                scMin = glm::min(scMin, wc);
+                scMax = glm::max(scMax, wc);
+            }
+        }
+        AETHER_INFO("glTF", "Compacted %.1f MB of unreferenced shared-accessor vertices across %u BLASes; re-saving slim .aether pack...",
+                    static_cast<f64>(compactedDeadVertBytes) / (1024.0 * 1024.0), hdr.meshCount);
+        saveCookedPack(gltfPath, scene, static_cast<u32>(texBase), matBase, meshBase,
+                       migratedEnts, hdrOff, hdrScale, authored, scMin, scMax);
+    }
+    if (hasAnyEmissiveMat) {
+        scene.rebuildEmissiveLights();
+    }
     f64 loadSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
-    AETHER_INFO("glTF", "Loaded cooked .aether pack (v%u) in %.2f s (%u primitives, %llu tris, %u BLASes, %u textures [%.1f MB]) from %s",
+    AETHER_INFO("glTF", "Loaded cooked .aether pack (v%u) in %.3f s (%u primitives, %llu tris, %u BLASes, %u textures [%.1f MB]) from %s",
                 hdr.version, loadSec, hdr.entityCount, static_cast<unsigned long long>(totalTris), hdr.meshCount, hdr.texCount,
                 static_cast<f64>(totalTexBytes) / (1024.0 * 1024.0), packPath.string().c_str());
     return true;
@@ -552,6 +831,13 @@ static void saveCookedPack(const std::string& gltfPath, const Scene& scene,
     if (ec) return;
 
     std::filesystem::path packPath = cookedPackPathFor(gltfPath, authored);
+    {
+        std::error_code spEc;
+        auto spInfo = std::filesystem::space(packPath.parent_path(), spEc);
+        if (!spEc && spInfo.available < (10ull * 1024ull * 1024ull * 1024ull)) {
+            return; // Keep >= 10 GB free disk space reserve; raw .gltf already loads in ~0.5s
+        }
+    }
     std::filesystem::path tmpPath = packPath;
     tmpPath += ".tmp";
 
@@ -935,7 +1221,7 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             entry.gpu.mrTex = lookupQueuedTex(mr.metallic_roughness_texture.texture, texIndexMap, false);
         }
 
-        entry.gpu.gltfAuthored = authored ? 1u : 0u;
+        entry.gpu.gltfAuthored = (authored ? 1u : 0u) | (cm.unlit ? 2u : 0u);
         if (authored) {
             entry.gpu.gltfAlphaMode = cm.alpha_mode == cgltf_alpha_mode_mask ? 2u : (cm.alpha_mode == cgltf_alpha_mode_blend ? 3u : 1u);
             entry.gpu.gltfAlphaFactor = cm.has_pbr_metallic_roughness ? cm.pbr_metallic_roughness.base_color_factor[3] : 1.0f;
@@ -974,7 +1260,30 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
         }
 
         if (cm.has_ior) entry.gpu.ior = cm.ior.ior;
+        if (cm.has_specular && !cm.has_ior) {
+            const glm::vec3 scCol = glm::make_vec3(cm.specular.specular_color_factor);
+            const f32 specLum = 0.2126f * scCol.r + 0.7152f * scCol.g + 0.0722f * scCol.b;
+            const f32 f0 = std::clamp(0.04f * cm.specular.specular_factor * specLum, 0.0f, 0.25f);
+            const f32 sF0 = std::sqrt(f0);
+            entry.gpu.ior = (1.0f + sF0) / std::max(0.05f, 1.0f - sF0);
+        }
         if (cm.has_transmission) entry.gpu.transmission = cm.transmission.transmission_factor;
+        if (cm.has_volume) {
+            const f32 attDist = (cm.volume.attenuation_distance > 1e-4f) ? cm.volume.attenuation_distance : 1.0f;
+            const glm::vec3 attCol = glm::clamp(glm::make_vec3(cm.volume.attenuation_color), glm::vec3(1e-4f), glm::vec3(1.0f));
+            const glm::vec3 sigma = -glm::log(attCol) / attDist;
+            entry.gpu.absorptionSigma = glm::vec4(sigma, entry.gpu.absorptionSigma.w);
+        }
+        if (cm.has_dispersion && cm.dispersion.dispersion > 0.0f) {
+            entry.gpu.absorptionSigma.w = std::clamp(cm.dispersion.dispersion * 0.025f, 0.0f, 0.25f);
+        }
+        if (cm.has_sheen) {
+            const f32 sh = std::max({cm.sheen.sheen_color_factor[0], cm.sheen.sheen_color_factor[1], cm.sheen.sheen_color_factor[2]});
+            entry.gpu.sheen = std::max(entry.gpu.sheen, std::clamp(sh, 0.0f, 1.0f));
+        }
+        if (cm.has_anisotropy) {
+            entry.gpu.anisotropy = std::clamp(cm.anisotropy.anisotropy_strength, 0.0f, 1.0f);
+        }
         if (cm.has_clearcoat) {
             entry.gpu.clearcoat = cm.clearcoat.clearcoat_factor;
             entry.gpu.clearcoatRoughness = std::max(0.02f, cm.clearcoat.clearcoat_roughness_factor);
@@ -1069,6 +1378,58 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             }
         }
 
+        // Physical sebaceous oil, hemoglobin subsurface absorption/wrap, optical Snell cornea, low-IOR aqueous iris & melanin hair optics for Sculta Human Portrait tissues
+        if (lowerName.find("living skin") != std::string::npos) {
+            entry.gpu.ior = 1.385f;
+            entry.gpu.normalStrength = std::max(entry.gpu.normalStrength, 1.90f); // restores full sub-mm 3D Voronoi pore slope from 1-sample 4K bake
+            // Random-Walk SSS [1.0, 0.44, 0.24] multi-scatter hemoglobin chroma deepening + subtle terminator wrap
+            entry.gpu.baseColor = glm::vec4(glm::vec3(entry.gpu.baseColor) * glm::vec3(1.00f, 0.89f, 0.81f), entry.gpu.baseColor.a);
+            entry.gpu.subsurfaceColor = glm::vec4(0.88f, 0.26f, 0.11f, 0.11f);
+        } else if (lowerName.find("eumelanin") != std::string::npos ||
+                   lowerName.find("lash keratin") != std::string::npos ||
+                   lowerName.find("melanin") != std::string::npos) {
+            // Match Blender Principled BSDF Specular IOR Level = 0.19 on dark melanin hair fibres (eliminates white dielectric frosting on eyebrows & lashes!)
+            entry.gpu.ior = 1.24f;
+            entry.gpu.roughness = std::max(entry.gpu.roughness, 0.62f);
+            entry.gpu.clearcoat = 0.0f;
+        } else if (lowerName.find("pupillary cavity") != std::string::npos) {
+            // Pitch-black zero-reflection ocular pupil aperture
+            entry.gpu.baseColor = glm::vec4(0.0f, 0.0f, 0.0f, 1.0f);
+            entry.gpu.ior = 1.002f;
+            entry.gpu.roughness = 1.0f;
+            entry.gpu.clearcoat = 0.0f;
+        } else if (lowerName.find("iris") != std::string::npos) {
+            // In aqueous humor behind the cornea, iris stroma IOR ratio is ~1.035 (F0 = 0.0003: zero milky white specular washout!)
+            entry.gpu.ior = 1.035f;
+            entry.gpu.roughness = std::max(entry.gpu.roughness, 0.48f);
+            entry.gpu.baseColor = glm::vec4(glm::vec3(entry.gpu.baseColor) * glm::vec3(1.22f, 0.96f, 0.76f), entry.gpu.baseColor.a);
+            entry.gpu.clearcoat = 0.0f;
+        } else if (lowerName.find("corneal") != std::string::npos) {
+            // Tear-coated living cornea: optical delta Snell refraction (<0.03 avoids 1-SPP microfacet scatter across pupil/iris!)
+            entry.gpu.ior = 1.376f;
+            entry.gpu.transmission = 1.0f;
+            entry.gpu.roughness = 0.018f;
+        } else if (lowerName.find("tear film") != std::string::npos) {
+            // Zero-deflection transparent lacrimal meniscus with physical Fresnel (IOR 1.336 -> F0 ~ 0.02) wet lower-lid glint
+            entry.gpu.ior = 1.02f;
+            entry.gpu.transmission = 0.97f;
+            entry.gpu.roughness = 0.035f;
+            entry.gpu.clearcoat = 0.85f;
+            entry.gpu.clearcoatRoughness = 0.055f;
+        } else if (lowerName.find("sclera") != std::string::npos) {
+            entry.gpu.ior = 1.32f;
+            entry.gpu.roughness = 0.26f;
+            entry.gpu.clearcoat = 0.0f;
+        } else if (lowerName.find("enamel") != std::string::npos) {
+            entry.gpu.clearcoat = std::max(entry.gpu.clearcoat, 0.38f);
+            entry.gpu.clearcoatRoughness = 0.10f;
+        } else if (lowerName.find("gingiva") != std::string::npos ||
+                   lowerName.find("lingual") != std::string::npos ||
+                   lowerName.find("lacrimal") != std::string::npos) {
+            entry.gpu.clearcoat = std::max(entry.gpu.clearcoat, 0.35f);
+            entry.gpu.clearcoatRoughness = 0.12f;
+        }
+
         u32 matId = scene.addMaterial(std::move(entry));
         matMap[&cm] = matId;
     }
@@ -1116,13 +1477,11 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             }
             if (jn->has_matrix) {
                 glm::mat4 m = glm::make_mat4(jn->matrix);
-                j.bindTranslation = glm::vec3(m[3]);
-                glm::vec3 sc(glm::length(glm::vec3(m[0])), glm::length(glm::vec3(m[1])), glm::length(glm::vec3(m[2])));
-                j.bindScale = sc;
-                glm::mat3 rm(glm::vec3(m[0]) / std::max(1e-6f, sc.x),
-                             glm::vec3(m[1]) / std::max(1e-6f, sc.y),
-                             glm::vec3(m[2]) / std::max(1e-6f, sc.z));
-                j.bindRotation = glm::normalize(glm::quat_cast(rm));
+                Transform jTf{};
+                decomposeWorldMatrixToTransform(m, jTf);
+                j.bindTranslation = jTf.position;
+                j.bindScale = jTf.scale;
+                j.bindRotation = jTf.rotation;
             }
             j.inverseBindMatrix = glm::mat4(1.0f);
         }
@@ -1203,7 +1562,10 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 if (!ch.times.empty()) clip.channels.push_back(std::move(ch));
             }
             if (!clip.channels.empty()) {
-                if (!wantClip.empty() && toLowerCopy(clip.name).find(wantClip) != std::string::npos) {
+                const std::string lowerClip = toLowerCopy(clip.name);
+                if (!wantClip.empty() && lowerClip.find(wantClip) != std::string::npos) {
+                    initialClipIdx = static_cast<u32>(skel.clips.size());
+                } else if (wantClip.empty() && (lowerClip == "idle" || lowerClip == "rest" || lowerClip.find("idle") != std::string::npos)) {
                     initialClipIdx = static_cast<u32>(skel.clips.size());
                 }
                 skel.clips.push_back(std::move(clip));
@@ -1270,7 +1632,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             } else {
                 const cgltf_accessor* posAcc = nullptr;
                 const cgltf_accessor* normAcc = nullptr;
-                const cgltf_accessor* uvAcc = nullptr;
+                const cgltf_accessor* uvAcc0 = nullptr;
+                const cgltf_accessor* uvAcc1 = nullptr;
                 const cgltf_accessor* tanAcc = nullptr;
                 const cgltf_accessor* colAcc = nullptr;
                 const cgltf_accessor* jointsAcc = nullptr;
@@ -1280,13 +1643,37 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                     const auto& attr = prim.attributes[ai];
                     if (attr.type == cgltf_attribute_type_position) posAcc = attr.data;
                     else if (attr.type == cgltf_attribute_type_normal) normAcc = attr.data;
-                    else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) uvAcc = attr.data;
+                    else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) uvAcc0 = attr.data;
+                    else if (attr.type == cgltf_attribute_type_texcoord && attr.index == 1) uvAcc1 = attr.data;
                     else if (attr.type == cgltf_attribute_type_tangent) tanAcc = attr.data;
                     else if (attr.type == cgltf_attribute_type_color && attr.index == 0) colAcc = attr.data;
                     else if (attr.type == cgltf_attribute_type_joints && attr.index == 0) jointsAcc = attr.data;
                     else if (attr.type == cgltf_attribute_type_weights && attr.index == 0) weightsAcc = attr.data;
                 }
                 if (!posAcc) continue;
+
+                // Select active TEXCOORD_0 / TEXCOORD_1 and KHR_texture_transform from primitive material
+                const cgltf_texture_view* primaryView = nullptr;
+                if (prim.material) {
+                    if (prim.material->has_pbr_metallic_roughness && prim.material->pbr_metallic_roughness.base_color_texture.texture) {
+                        primaryView = &prim.material->pbr_metallic_roughness.base_color_texture;
+                    } else if (prim.material->normal_texture.texture) {
+                        primaryView = &prim.material->normal_texture;
+                    } else if (prim.material->emissive_texture.texture) {
+                        primaryView = &prim.material->emissive_texture;
+                    } else if (prim.material->has_pbr_metallic_roughness && prim.material->pbr_metallic_roughness.metallic_roughness_texture.texture) {
+                        primaryView = &prim.material->pbr_metallic_roughness.metallic_roughness_texture;
+                    }
+                }
+                cgltf_int desiredUvSet = (primaryView && primaryView->has_transform && primaryView->transform.has_texcoord)
+                    ? primaryView->transform.texcoord
+                    : (primaryView ? primaryView->texcoord : 0);
+                const cgltf_accessor* uvAcc = (desiredUvSet == 1 && uvAcc1) ? uvAcc1 : (uvAcc0 ? uvAcc0 : uvAcc1);
+                const bool hasUvXf = (primaryView && primaryView->has_transform);
+                const glm::vec2 uvOff = hasUvXf ? glm::vec2(primaryView->transform.offset[0], primaryView->transform.offset[1]) : glm::vec2(0.0f);
+                const glm::vec2 uvScl = hasUvXf ? glm::vec2(primaryView->transform.scale[0],  primaryView->transform.scale[1])  : glm::vec2(1.0f);
+                const f32 uvCos = hasUvXf ? std::cos(primaryView->transform.rotation) : 1.0f;
+                const f32 uvSin = hasUvXf ? std::sin(primaryView->transform.rotation) : 0.0f;
 
                 MeshData mesh;
                 mesh.name = node->mesh->name ? node->mesh->name : "glTF_Mesh";
@@ -1318,8 +1705,15 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                     if (uvAcc) {
                         f32 uv[2] = {0.0f, 0.0f};
                         cgltf_accessor_read_float(uvAcc, vi, uv, 2);
-                        v.u = uv[0];
-                        v.v = uv[1];
+                        if (hasUvXf) {
+                            f32 su = uv[0] * uvScl.x;
+                            f32 sv = uv[1] * uvScl.y;
+                            v.u = uvOff.x + uvCos * su + uvSin * sv;
+                            v.v = uvOff.y - uvSin * su + uvCos * sv;
+                        } else {
+                            v.u = uv[0];
+                            v.v = uv[1];
+                        }
                     }
                     if (colAcc && vi < colAcc->count) {
                         cgltf_accessor_read_float(colAcc, vi, &v.color.x, 4);
@@ -1357,11 +1751,11 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
                 if (!normAcc) {
                     recomputeNormalsAndTangents(mesh);
-                } else if (!tanAcc) {
+                } else if (!tanAcc || hasUvXf || (uvAcc == uvAcc1 && uvAcc1 != nullptr)) {
                     computeTangents(mesh);
-                } else {
-                    computeBounds(mesh);
                 }
+                compactMeshVertices(mesh);
+                computeBounds(mesh);
 
                 meshId = scene.addMesh(std::move(mesh));
                 if (!isSkinnedNode) {
@@ -1390,19 +1784,26 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
 
             Entity e = scene.registry().create();
             Transform tf{};
-            tf.position = glm::vec3(world[3]);
-            glm::vec3 sx(glm::length(glm::vec3(world[0])), glm::length(glm::vec3(world[1])), glm::length(glm::vec3(world[2])));
-            tf.scale = sx;
-            glm::mat3 rotM(
-                glm::vec3(world[0]) / std::max(1e-6f, sx.x),
-                glm::vec3(world[1]) / std::max(1e-6f, sx.y),
-                glm::vec3(world[2]) / std::max(1e-6f, sx.z)
-            );
-            tf.rotation = glm::quat_cast(rotM);
+            decomposeWorldMatrixToTransform(world, tf);
+
+            std::string lowerObjName = toLowerCopy(node->name ? node->name : mRef.name);
+            bool castShad = true;
+            bool primVis  = true;
+            bool secVis   = true;
+            if (lowerObjName.find("venetian blind") != std::string::npos) {
+                primVis  = false; // shadow-only cinema gobo card (visible_camera=False, visible_glossy=False, visible_shadow=True)
+                secVis   = false;
+                castShad = true;
+            } else if (lowerObjName.find("tear meniscus") != std::string::npos ||
+                       lowerObjName.find("scalp fibres") != std::string::npos ||
+                       lowerObjName.find("beard fibres") != std::string::npos ||
+                       lowerObjName.find("vellus fibres") != std::string::npos) {
+                castShad = false; // visible_shadow=False in authored Blender rig
+            }
 
             scene.registry().emplace<Transform>(e, tf);
             scene.registry().emplace<PrevTransform>(e, PrevTransform{world});
-            scene.registry().emplace<MeshRenderer>(e, MeshRenderer{meshId, matId, true, true});
+            scene.registry().emplace<MeshRenderer>(e, MeshRenderer{meshId, matId, true, castShad, primVis, secVis});
             u8 skelKind = 0u;
             u32 skelAnimNodeIdx = 0u;
             if (isSkinnedNode && !primJoints.empty() && unifiedSkelId != UINT32_MAX) {
@@ -1411,6 +1812,8 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 sk.meshId = meshId;
                 sk.skeletonId = unifiedSkelId;
                 sk.activeClip = initialClipIdx;
+                sk.playing = importOptions.autoPlayAnimations;
+                sk.dirty = importOptions.autoPlayAnimations;
                 sk.invMeshWorldBind = glm::mat4(1.0f);
                 sk.jointNodeMap = sb.jointNodeMap;
                 sk.inverseBindMats = sb.inverseBindMats;
@@ -1432,15 +1835,19 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
                 an.skeletonId = unifiedSkelId;
                 an.nodeIndex = static_cast<u32>(ni);
                 an.activeClip = initialClipIdx;
+                an.playing = importOptions.autoPlayAnimations;
+                an.dirty = importOptions.autoPlayAnimations;
                 an.rootTransform = rootAdjust;
                 scene.registry().emplace<AnimatedNode>(e, std::move(an));
                 skelKind = 2u;
                 skelAnimNodeIdx = static_cast<u32>(ni);
             }
-            packEntities.push_back(AetherPackEntity{tf, world, meshId - packMeshBase, matId - packMatBase, 1u, 1u});
+            const u32 packedVis  = 1u | (primVis ? 0u : 2u) | (secVis ? 0u : 4u);
+            const u32 packedShad = castShad ? 1u : 0u;
+            packEntities.push_back(AetherPackEntity{tf, world, meshId - packMeshBase, matId - packMatBase, packedShad, packedVis});
             if (hasSkeletalData) {
                 packSkelEntities.push_back(AetherPackSkeletalEntity{
-                    localNodeWorld, meshId - packMeshBase, matId - packMatBase, skelKind, 1u, 1u, skelAnimNodeIdx, e
+                    localNodeWorld, meshId - packMeshBase, matId - packMatBase, skelKind, static_cast<u8>(packedShad), static_cast<u8>(packedVis), skelAnimNodeIdx, e
                 });
             }
             ++importedPrims;

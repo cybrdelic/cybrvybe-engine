@@ -37,9 +37,8 @@ if (-not (Test-Path $VcVars)) {
     $VcVars = "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
 }
 
-$Targets = if ($All) { @("cybrvybe_engine", "cybrvybe_studio") }
-           elseif ($Studio) { @("cybrvybe_studio") }
-           else { @("cybrvybe_engine") }
+$Targets = if ($Studio -and -not $All) { @("cybrvybe_studio") }
+           else { @("cybrvybe_engine", "cybrvybe_studio") }
 $TargetArgs = ($Targets | ForEach-Object { "--target $_" }) -join " "
 
 $t0 = Get-Date

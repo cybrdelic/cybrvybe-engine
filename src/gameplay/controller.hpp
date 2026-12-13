@@ -46,6 +46,12 @@ public:
     bool fireRequested = false;
     bool burstRequested = false;
     bool clearProjectilesRequested = false;
+    bool castFireballRequested = false;
+    bool castFlameJetRequested = false;
+    bool castFireNovaRequested = false;
+    bool castFireVortexRequested = false;
+    bool blockViewportLmbOrbit = false;
+    bool blockViewportWheelZoom = false;
 
     void enterPlayMode(GLFWwindow* window, PhysicalCamera& cam, Scene& scene, EngineActions& actions);
     void exitPlayMode(GLFWwindow* window, PhysicalCamera& cam);
@@ -75,6 +81,14 @@ private:
     bool m_qDown = false;
     bool m_pDown = false;
     bool m_rDown = false;
+    bool m_1Down = false;
+    bool m_2Down = false;
+    bool m_3Down = false;
+    bool m_4Down = false;
+    bool m_bDown = false;
+    bool m_qDown = false;
+    bool m_xDown = false;
+    bool m_zDown = false;
     bool m_f5Down = false;
     bool m_f12Down = false;
     bool m_lmbDown = false;

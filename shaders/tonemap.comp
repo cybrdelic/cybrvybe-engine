@@ -98,15 +98,18 @@ vec3 toneMapAgX(vec3 val) {
         -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
         -0.0990297440797205, -0.0989611768448433, 1.15107367264116
     );
-    val = agxMat * max(val, vec3(0.0));
+    vec3 linIn = max(val, vec3(0.0));
+    val = agxMat * linIn;
     const float minEv = -12.47393;
     const float maxEv = 4.026069;
     val = clamp(log2(max(val, vec3(1e-6))), minEv, maxEv);
     val = (val - minEv) / (maxEv - minEv);
     val = agxDefaultContrastApprox(val);
+    // Exact AgX linear-light outset EOTF (Wrensch/Sobotka reference): decode AgX 2.2 curve to linear BEFORE linear chromaticity outset matrix!
+    // Preserves neutral luminance 100% identically while rendering pure unmodified SI Planckian fire/gems with zero post-AgX pixel-sniffing hacks!
+    val = pow(max(val, vec3(0.0)), vec3(2.2));
     val = agxInvMat * val;
-    val = max(val, vec3(0.0));
-    return clamp(val, 0.0, 1.0);
+    return pow(clamp(max(val, vec3(0.0)), 0.0, 1.0), vec3(1.0 / 2.2));
 }
 
 vec3 toneMapACES(vec3 x) {
@@ -188,51 +191,27 @@ vec3 linearNitsToPQ(vec3 rec709Linear, float paperWhiteNits) {
     return pow((c1 + c2 * Lm1) / (1.0 + c3 * Lm1), vec3(m2));
 }
 
-vec3 hash33Dust(vec3 p3) {
-    p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
-    p3 += dot(p3, p3.yxz + 33.33);
-    return fract((p3.xxy + p3.yxx) * p3.zyx);
-}
-
-// World-anchored floating 3D dust motes that drift smoothly across frames (zero 1-frame popping flashes!)
-float evalLitDustMotes(vec2 sampleUv, float sceneDepth) {
-    if (sceneDepth < 1.80 || uSettings.fogParams.x <= 0.007) return 0.0;
-    vec2 ndc = sampleUv * 2.0 - 1.0;
-    vec4 vt = uCam.invProj * vec4(ndc, 1.0, 1.0);
-    vec3 rd = normalize(mat3(uCam.invView) * normalize(vt.xyz / max(1e-6, vt.w)));
-    vec3 ro = uCam.position.xyz;
-    vec3 drift = vec3(uSettings.time * 0.05, uSettings.time * 0.035, -uSettings.time * 0.04);
-
-    // Anchor depth slabs in world space along dominant camera forward so motes stay fixed in 3D space as camera dollies
-    vec3 camFwd = normalize(mat3(uCam.invView) * vec3(0.0, 0.0, -1.0));
-    float cosRay = max(0.35, dot(rd, camFwd));
-    float baseProj = dot(ro, camFwd);
-    const float slabStep = 1.65;
-    float k0 = floor((baseProj + 2.2) / slabStep);
-
-    float sparkle = 0.0;
-    for (int i = 0; i < 3; ++i) {
-        float zPlane = (k0 + float(i)) * slabStep;
-        float t = (zPlane - baseProj) / cosRay;
-        if (t < 1.85 || t > min(6.6, sceneDepth - 0.35)) continue;
-        float depthWin = smoothstep(1.85, 3.10, t) * smoothstep(6.60, 4.90, t);
-        if (depthWin <= 0.005) continue;
-        // 2D world-plane coordinates orthogonal to camFwd stay 100% locked across camera motion (zero depth-slice pops!)
-        vec3 wp = (ro + rd * t + drift) * 4.4;
-        vec3 cell = floor(wp);
-        vec3 fr = fract(wp);
-        vec3 rnd = hash33Dust(cell);
-        if (rnd.x > 0.89) {
-            vec3 pt = 0.22 + 0.56 * hash33Dust(cell + 17.3);
-            vec3 d = fr - pt;
-            // Perpendicular distance to ray (eliminates slicing through tiny 1.4cm spheres in 1 frame!)
-            vec3 dPerp = d - rd * dot(d, rd);
-            float r2 = dot(dPerp, dPerp);
-            float twinkle = 0.55 + 0.45 * sin(uSettings.time * (1.8 + rnd.y * 2.4) + rnd.z * 6.28318);
-            sparkle += exp(-r2 * 95.0) * twinkle * depthWin * 0.24;
+float resolveTonemapFogDepth(ivec2 ip) {
+    float rawD = imageLoad(uGPosDepth, ip).w;
+    float d = (rawD <= 0.0) ? 500.0 : rawD;
+    if (rawD > 0.0 && rawD < 30.0) {
+        uint matId = floatBitsToUint(imageLoad(uMotionId, ip).w) & 0x7FFFFFFFu;
+        MaterialGPU mat = materials[matId];
+        if (mat.transmission > 0.5 && mat.ior < 1.38 && mat.absorptionSigma.w < 0.012) {
+            float specT = clamp(imageLoad(uSpecRaw, ip).w, 0.0, 400.0);
+            float bgD = d + specT;
+            if (rawD < 18.0) {
+                ivec2 gLim = ivec2(int(uSettings.width), int(uSettings.height)) - 1;
+                const ivec2 rOff[4] = ivec2[4](ivec2(3, 0), ivec2(-3, 0), ivec2(0, 3), ivec2(0, -3));
+                for (int rk = 0; rk < 4; ++rk) {
+                    float nd = imageLoad(uGPosDepth, clamp(ip + rOff[rk], ivec2(0), gLim)).w;
+                    bgD = max(bgD, (nd <= 0.0) ? 500.0 : nd);
+                }
+            }
+            d = min(500.0, bgD);
         }
     }
-    return min(sparkle, 0.32);
+    return d;
 }
 
 vec3 applyFroxelVolumetrics(vec3 cPre, vec2 sampleUv, bool doDither) {
@@ -240,18 +219,25 @@ vec3 applyFroxelVolumetrics(vec3 cPre, vec2 sampleUv, bool doDither) {
         return cPre;
     }
     ivec2 gSize = ivec2(int(uSettings.width), int(uSettings.height));
-    ivec2 gpx = clamp(ivec2(sampleUv * vec2(gSize)), ivec2(0), gSize - 1);
-    float rawD = imageLoad(uGPosDepth, gpx).w;
-    float sceneDepth = (rawD <= 0.0) ? 500.0 : rawD;
+    bool hasGbufJit = (uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u);
+    vec2 gJit = hasGbufJit ? cameraJitter(uSettings.frameIndex) : vec2(0.5);
+    vec2 gf = sampleUv * vec2(gSize) - gJit;
+    ivec2 gp00 = clamp(ivec2(floor(gf)), ivec2(0), gSize - 1);
+    ivec2 gp11 = clamp(gp00 + ivec2(1, 1), ivec2(0), gSize - 1);
+    vec2 gFrac = clamp(gf - floor(gf), vec2(0.0), vec2(1.0));
+    float d00 = resolveTonemapFogDepth(gp00);
+    float d10 = resolveTonemapFogDepth(ivec2(gp11.x, gp00.y));
+    float d01 = resolveTonemapFogDepth(ivec2(gp00.x, gp11.y));
+    float d11 = resolveTonemapFogDepth(gp11);
+    float dMin4 = min(min(d00, d10), min(d01, d11));
+    float dMax4 = max(max(d00, d10), max(d01, d11));
+    float sceneDepth = ((dMax4 - dMin4) > max(0.05, dMin4 * 0.04))
+                     ? dMin4
+                     : mix(mix(d00, d10, gFrac.x), mix(d01, d11, gFrac.x), gFrac.y);
 
-    float dither = 0.0;
-    if (doDither) {
-        vec2 outPx = sampleUv * vec2(imageSize(uOutputLDR));
-        float ign = fract(52.9829189 * fract(dot(outPx, vec2(0.06711056, 0.00583715))));
-        // Strictly in-front slice dither [-0.45, 0] prevents foreground silhouettes from bleeding into backlit fog behind them
-        dither = -fract(ign + float(uSettings.frameIndex & 63u) * 0.61803399) * 0.45;
-    }
-    float texW = volDepthToTexW(sceneDepth, dither);
+    // Deterministic -0.5 slice front-bias keeps trilinear lookup C1-smooth (zero post-DLSS IGN checkerboard stipple!) while preventing backlit fog bleed across silhouettes.
+    float sliceBias = doDither ? -0.5 : -0.25;
+    float texW = volDepthToTexW(sceneDepth, sliceBias);
     vec4 vol = texture(uVolFroxelAccumSampler, vec3(sampleUv, texW));
     vec3 inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
     float trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
@@ -292,27 +278,30 @@ vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
 }
 
 vec3 flareHotspot(vec2 fUv, float thresh, float cap) {
-    vec3 c = texture(uBloomTex, clamp(fUv, vec2(0.002), vec2(0.998))).rgb;
+    vec3 c = textureLod(uBloomTex, clamp(fUv, vec2(0.002), vec2(0.998)), 3.0).rgb;
     float l = luminance(c);
     float excess = max(0.0, l - thresh);
     return (l > 1e-4) ? (c * (min(excess, cap) / l)) : vec3(0.0);
 }
 
 vec3 sampleAnamorphicFlare(vec2 uv, float lMax) {
-    float thresh = lMax * 7.5;
-    float cap = lMax * 10.0;
+    float thresh = lMax * 13.5;
+    float cap = lMax * 8.0;
     vec3 streak = vec3(0.0);
-    const float offsets[6] = float[6](-0.16, -0.09, -0.04, 0.04, 0.09, 0.16);
-    const float weights[6] = float[6](0.18, 0.34, 0.55, 0.55, 0.34, 0.18);
-    for (int i = 0; i < 6; ++i) {
-        streak += flareHotspot(uv + vec2(offsets[i], 0.0), thresh, cap) * weights[i];
+    // Dense overlapping multi-tap Gaussian anamorphic kernel on blurred bloom mip (eliminates discrete cloned hotspot ghosts!)
+    for (int i = -6; i <= 6; ++i) {
+        if (i == 0) continue;
+        float fi = float(i);
+        float off = fi * 0.018;
+        float w = exp(-0.085 * fi * fi) * 0.30;
+        streak += flareHotspot(uv + vec2(off, 0.0), thresh, cap) * w;
     }
     vec2 g1 = mix(vec2(0.5), 1.0 - uv, 0.65);
     vec2 g2 = mix(vec2(0.5), 1.0 - uv, 0.32);
     float edgeFade = clamp(1.0 - length(uv - 0.5) * 1.4, 0.0, 1.0);
-    vec3 ghosts = (flareHotspot(g1, thresh * 1.4, cap) * vec3(0.55, 0.78, 1.20) * 0.045
-                 + flareHotspot(g2, thresh * 1.6, cap) * vec3(1.15, 0.85, 0.55) * 0.035) * edgeFade;
-    return streak * vec3(0.70, 0.88, 1.35) * 0.08 + ghosts;
+    vec3 ghosts = (flareHotspot(g1, thresh * 1.3, cap) * vec3(0.55, 0.78, 1.20) * 0.035
+                 + flareHotspot(g2, thresh * 1.5, cap) * vec3(1.15, 0.85, 0.55) * 0.025) * edgeFade;
+    return streak * vec3(0.75, 0.88, 1.28) * 0.065 + ghosts;
 }
 
 vec3 applyFilmicGrade(vec3 c, float lum) {
@@ -637,19 +626,6 @@ void main() {
             ? mix(0.32, 0.72, clamp((scaleRatio - 1.0) / 0.85, 0.0, 1.0))
             : 1.0);
     vec3 sharpened = max(vec3(0.0), taaClean + casDelta * (rcasScale * (1.0 - 0.55 * aaMask)));
-
-    // Subtle 3D parallax dust motes glinting ONLY inside bright lit volumetric beams (skipped if scene_fx_prep already composited them!)
-    if (!isHdrOut && uSettings.debugView == 0u && (uSettings.flags & (RF_POST_FX_HDR | RF_POST_DOF_HDR)) == 0u && (uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.007) {
-        float rawD = imageLoad(uGPosDepth, internalPx).w;
-        float sceneDepth = (rawD <= 0.0) ? 500.0 : rawD;
-        vec4 vol = texture(uVolFroxelAccumSampler, vec3(sampleUv, volDepthToTexW(sceneDepth, 0.0)));
-        float vLum = isFiniteVec3(vol.rgb) ? luminance(max(vec3(0.0), vol.rgb)) : 0.0;
-        if (vLum > 0.025) {
-            float dust = evalLitDustMotes(sampleUv, sceneDepth);
-            vec3 tint = vol.rgb / max(1e-4, max(vol.r, max(vol.g, vol.b)));
-            sharpened = clamp(sharpened + tint * (dust * min(vLum * 1.4, 0.55)), vec3(0.0), vec3(1.0));
-        }
-    }
 
     if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
         float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);

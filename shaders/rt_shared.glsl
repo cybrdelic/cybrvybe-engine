@@ -146,12 +146,15 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
         float tanSign = (abs(v0.tangent.w) > 0.5) ? sign(v0.tangent.w) : 1.0;
 
-        vec3 edgeCross = cross(v1.position - v0.position, v2.position - v0.position);
-        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-12) ? normalize(edgeCross) : vec3(0.0, 1.0, 0.0);
+        vec3 localNFallback = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : vec3(0.0, 1.0, 0.0);
+        vec3 edgeCross = cross((v1.position - v0.position) * 256.0, (v2.position - v0.position) * 256.0);
+        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-20) ? normalize(edgeCross) : localNFallback;
         vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
 
         mat3 m3 = mat3(inst.model);
-        mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
+        vec3 c0 = cross(m3[1], m3[2]);
+        float detSign = (dot(m3[0], c0) < 0.0) ? -1.0 : 1.0;
+        mat3 normMat = mat3(c0 * detSign, cross(m3[2], m3[0]) * detSign, cross(m3[0], m3[1]) * detSign);
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
         vec3 prevLocalPos = localPos;
         if (inst.prevVertexAddress != uint64_t(0)) {
@@ -175,11 +178,12 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         if (dot(res.normal, res.geomN) < 0.0) {
             res.normal = -res.normal;
         }
-        vec3 worldT = mat3(inst.model) * rawT;
+        vec3 worldT = m3 * rawT;
         worldT -= res.normal * dot(res.normal, worldT);
         if (dot(worldT, worldT) > 1e-8) {
             res.tangent = normalize(worldT);
-            res.bitangent = normalize(cross(res.normal, res.tangent)) * tanSign;
+            float faceSign = res.frontFace ? 1.0 : -1.0;
+            res.bitangent = normalize(cross(res.normal, res.tangent)) * (tanSign * detSign * faceSign);
         } else {
             buildONB(res.normal, res.tangent, res.bitangent);
         }
@@ -258,12 +262,15 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         vec3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
         vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
 
-        vec3 edgeCross = cross(v1.position - v0.position, v2.position - v0.position);
-        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-12) ? normalize(edgeCross) : vec3(0.0, 1.0, 0.0);
+        vec3 localNFallback = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : vec3(0.0, 1.0, 0.0);
+        vec3 edgeCross = cross((v1.position - v0.position) * 256.0, (v2.position - v0.position) * 256.0);
+        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-20) ? normalize(edgeCross) : localNFallback;
         vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
 
         mat3 m3 = mat3(inst.model);
-        mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
+        vec3 c0 = cross(m3[1], m3[2]);
+        float detSign = (dot(m3[0], c0) < 0.0) ? -1.0 : 1.0;
+        mat3 normMat = mat3(c0 * detSign, cross(m3[2], m3[0]) * detSign, cross(m3[0], m3[1]) * detSign);
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
         res.prevWorldPos = res.pos;
         res.geomN = safeNormalize(normMat * localGeomN, vec3(0.0, 1.0, 0.0));
@@ -282,7 +289,21 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         if (dot(res.normal, res.geomN) < 0.0) {
             res.normal = -res.normal;
         }
-        buildONB(res.normal, res.tangent, res.bitangent);
+        if (!forceOpaque) {
+            vec3 rawT = v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z;
+            float tanSign = (abs(v0.tangent.w) > 0.5) ? sign(v0.tangent.w) : 1.0;
+            vec3 worldT = m3 * rawT;
+            worldT -= res.normal * dot(res.normal, worldT);
+            if (dot(worldT, worldT) > 1e-8) {
+                res.tangent = normalize(worldT);
+                float faceSign = res.frontFace ? 1.0 : -1.0;
+                res.bitangent = normalize(cross(res.normal, res.tangent)) * (tanSign * detSign * faceSign);
+            } else {
+                buildONB(res.normal, res.tangent, res.bitangent);
+            }
+        } else {
+            buildONB(res.normal, res.tangent, res.bitangent);
+        }
     }
     return res;
 }
@@ -299,12 +320,12 @@ bool traceShadowOpaque(vec3 origin, vec3 dir, float maxDist) {
 }
 
 bool traceShadow(vec3 origin, vec3 dir, float maxDist) {
-    if (!(maxDist > 0.0016) || isinf(maxDist) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
+    if (!(maxDist > 0.0006) || isinf(maxDist) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
         return true;
     }
     rayQueryEXT rq;
     rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT,
-                          0x02u, origin, 0.0015, dir, maxDist);
+                          0x02u, origin, 0.0004, dir, maxDist);
     uint zeroRng = 0u;
     uint rqIter = 0u;
     while (rayQueryProceedEXT(rq)) {
@@ -319,6 +340,53 @@ bool traceShadow(vec3 origin, vec3 dir, float maxDist) {
         if (++rqIter >= 128u) break;
     }
     return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+// Flux-conserving dielectric droplet & splash-crown shadow transmittance + focal refractive caustic heart (R-W7)
+vec3 traceShadowTransmittance(vec3 origin, vec3 dir, float maxDist) {
+    if (!traceShadow(origin, dir, maxDist)) return vec3(0.0);
+    if (uSettings.weatherFx.z <= 0.01 && uSettings.weatherFx.w <= 0.01) return vec3(1.0);
+
+    vec3 toCam = origin - uCam.position.xyz;
+    if (dot(toCam, toCam) > 95.0) return vec3(1.0);
+
+    float searchMax = min(maxDist, 3.2);
+    if (searchMax <= 0.003) return vec3(1.0);
+
+    vec3 trans = vec3(1.0);
+    uint hits = 0u;
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, 0u, 0x01u, origin, 0.002, dir, searchMax);
+    uint rqIter = 0u;
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint ci = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            InstanceGPU inst = instances[ci];
+            if ((inst.flags & 2u) != 0u) {
+                MaterialGPU dMat = materials[inst.materialId];
+                if (dMat.transmission > 0.5) {
+                    uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+                    VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+                    IndexBuffer  ib = IndexBuffer(inst.indexAddress);
+                    vec3 p0 = vb.v[ib.i[pi * 3u + 0u]].position;
+                    vec3 p1 = vb.v[ib.i[pi * 3u + 1u]].position;
+                    vec3 p2 = vb.v[ib.i[pi * 3u + 2u]].position;
+                    mat3 m3 = mat3(inst.model);
+                    vec3 nW = cross(m3 * (p1 - p0), m3 * (p2 - p0));
+                    float nL = length(nW);
+                    float cosInc = (nL > 1e-10) ? abs(dot(nW / nL, dir)) : 0.7;
+                    // Grazing rim bends collimated light outward (dark Fresnel shadow ring); central meniscus focuses light into bright caustic core
+                    float rimShadow  = mix(0.28, 1.0, smoothstep(0.08, 0.56, cosInc));
+                    float lensFocus  = mix(1.0, 1.62, smoothstep(0.68, 0.98, cosInc));
+                    vec3 beer        = exp(-dMat.absorptionSigma.rgb * 0.0035);
+                    trans = clamp(trans * (rimShadow * lensFocus) * beer, vec3(0.08), vec3(2.35));
+                    if (++hits >= 4u) break;
+                }
+            }
+        }
+        if (++rqIter >= 64u) break;
+    }
+    return trans;
 }
 
 // Primary-ray exact ray-differential helper: computes world-space UV partial derivatives (dUVdx, dUVdy)
@@ -379,12 +447,15 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
         vec2 hitUv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
         float tanSign = (abs(v0.tangent.w) > 0.5) ? sign(v0.tangent.w) : 1.0;
 
-        vec3 edgeCross = cross(v1.position - v0.position, v2.position - v0.position);
-        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-12) ? normalize(edgeCross) : vec3(0.0, 1.0, 0.0);
+        vec3 localNFallback = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : vec3(0.0, 1.0, 0.0);
+        vec3 edgeCross = cross((v1.position - v0.position) * 256.0, (v2.position - v0.position) * 256.0);
+        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-20) ? normalize(edgeCross) : localNFallback;
         vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
 
         mat3 m3 = mat3(inst.model);
-        mat3 normMat = mat3(cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1]));
+        vec3 c0 = cross(m3[1], m3[2]);
+        float detSign = (dot(m3[0], c0) < 0.0) ? -1.0 : 1.0;
+        mat3 normMat = mat3(c0 * detSign, cross(m3[2], m3[0]) * detSign, cross(m3[0], m3[1]) * detSign);
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
         vec3 prevLocalPos = localPos;
         if (inst.prevVertexAddress != uint64_t(0)) {
@@ -412,18 +483,20 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
         worldT -= res.normal * dot(res.normal, worldT);
         if (dot(worldT, worldT) > 1e-8) {
             res.tangent = normalize(worldT);
-            res.bitangent = normalize(cross(res.normal, res.tangent)) * tanSign;
+            float faceSign = res.frontFace ? 1.0 : -1.0;
+            res.bitangent = normalize(cross(res.normal, res.tangent)) * (tanSign * detSign * faceSign);
         } else {
             buildONB(res.normal, res.tangent, res.bitangent);
         }
 
         // Exact world-space barycentric UV gradients for hardware 16x anisotropic textureGrad()
-        vec3 e1 = m3 * (v1.position - v0.position);
-        vec3 e2 = m3 * (v2.position - v0.position);
+        // Pre-scale triangle edges by 256.0 (exact power-of-2 float32 exponent shift) so sub-millimeter sculpted faces/fibres never underflow nSq!
+        vec3 e1 = (m3 * (v1.position - v0.position)) * 256.0;
+        vec3 e2 = (m3 * (v2.position - v0.position)) * 256.0;
         vec3 nC = cross(e1, e2);
         float nSq = dot(nC, nC);
-        if (nSq > 1e-12) {
-            float invNSq = 1.0 / nSq;
+        if (nSq > 1e-20) {
+            float invNSq = 256.0 / nSq;
             vec3 dB1 = cross(e2, nC) * invNSq;
             vec3 dB2 = cross(nC, e1) * invNSq;
             vec2 duv1 = vec2(v1.u - v0.u, v1.v - v0.v);
@@ -457,6 +530,51 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
     }
 }
 
+bool traceShadowOpaqueRange(vec3 origin, vec3 dir, float tMin, float maxDist) {
+    if (!(maxDist > tMin + 0.001) || isinf(maxDist) || !isFiniteVec3(origin) || !isFiniteVec3(dir) || !(dot(dir, dir) > 1e-8)) {
+        return true;
+    }
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+                          0x02u, origin, max(0.0015, tMin), dir, maxDist);
+    rayQueryProceedEXT(rq);
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+float evalSoftRainExposure(vec3 pos, vec3 geomN) {
+    // Near-vertical storm shelter cone (tMax = 8.6m): ground-floor colonnade vaults (y ~ 4.0m) block 100% of rain,
+    // while open central courtyards (roof parapet at y >= 12m) stay 100% uniformly exposed without mid-aisle cutouts!
+    // On horizontal street/floor surfaces (geomN.y >= 0.45), tMin = 1.75m ignores low 0.4-1.45m parked vehicle bodies so
+    // street puddle runoff flows naturally underneath parked cars without stamping a sharp rectangular dry "floor mat" box!
+    const vec3 baseDir = vec3(0.048, 0.998, -0.036);
+    vec3 o = pos + geomN * 0.035;
+    if (geomN.y < 0.45) {
+        float wN = (valueNoise2D(pos.xz * 1.35 + pos.y * 0.4) - 0.5) * 0.10;
+        vec3 d = normalize(baseDir + vec3(wN, 0.0, -wN * 0.7));
+        return traceShadowOpaque(o, d, 8.6) ? 1.0 : 0.0;
+    }
+
+    float nA = valueNoise2D(pos.xz * 0.85 + vec2(3.1, -1.7)) - 0.5;
+    float nB = valueNoise2D(pos.xz * 2.10 + vec2(-5.4, 2.9)) - 0.5;
+    vec2 jTilt = vec2(nA * 0.055, nB * 0.055);
+
+    // 2 steep direct-rain rays (gate standing puddles cleanly at roof eaves) +
+    // 2 wide 21-deg wind-mist/capillary wicking rays (wick damp stone ~1.4m under low hanging curtains & arch borders in ANY scene!)
+    const vec2 outerOff[4] = vec2[4](
+        vec2( 0.115,  0.038),
+        vec2(-0.115, -0.038),
+        vec2(-0.135,  0.355),
+        vec2( 0.135, -0.355)
+    );
+    const float rayW[4] = float[4](0.34, 0.34, 0.16, 0.16);
+    float s1 = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec3 d = normalize(vec3(baseDir.x + outerOff[i].x + jTilt.x, baseDir.y, baseDir.z + outerOff[i].y + jTilt.y));
+        s1 += traceShadowOpaqueRange(o, d, 1.75, 8.6) ? rayW[i] : 0.0;
+    }
+    return clamp(s1, 0.0, 1.0);
+}
+
 SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2 dUVdx, vec2 dUVdy, bool hasGrad) {
     SurfaceSample surf;
     surf.albedo = mat.baseColor.rgb * h.color.rgb;
@@ -465,34 +583,51 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
     surf.normal = h.normal;
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
 
+    float skyExposed = 1.0;
+    bool checkWet = (uSettings.weatherFx.x > 1e-4) && (mat.transmission <= 0.25) && (h.geomN.y > -0.15);
+    if (checkWet && uSettings.weatherFx.z > 0.05) {
+        skyExposed = evalSoftRainExposure(h.pos, h.geomN);
+    }
+
+    // Genuine dual-layer standing water refraction is ray-traced directly inside pathtrace_spec_body.glsl (zero fake 2D UV shift here!)
+    vec2 sampleUV = h.uv;
+    vec3 samplePos = h.pos;
+
     bool staticAccum = (uSettings.accumFrameCount > 1u);
     if (hasGrad) {
         // Hardware 16x anisotropic mipmap filtering using exact ray differentials!
         // Slight +0.20 mip filter on normal/roughness maps eliminates grazing 4K normal aliasing under Halton jitter
         // while keeping diffuse albedo razor-sharp at native output display resolution.
-        float albScale  = staticAccum ? 0.72 : 1.0;
-        float normScale = staticAccum ? 0.85 : ((uSettings.renderScale < 0.75) ? 1.25 : 1.08);
+        float albScale  = staticAccum ? 0.72 : ((uSettings.renderScale >= 0.95) ? 0.82 : 1.0);
+        float normScale = staticAccum ? 0.85 : ((uSettings.renderScale >= 0.95) ? ((mat.gltfAuthored != 0u && h.t < 2.2) ? 0.78 : 0.95) : ((uSettings.renderScale < 0.75) ? 1.25 : 1.08));
         vec2 adx = dUVdx * albScale,  ady = dUVdy * albScale;
         vec2 ndx = dUVdx * normScale, ndy = dUVdy * normScale;
         if (mat.albedoTex >= 0) {
-            surf.albedo *= textureGrad(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, adx, ady).rgb;
+            surf.albedo *= textureGrad(uTextures[nonuniformEXT(mat.albedoTex)], sampleUV, adx, ady).rgb;
         }
         if (mat.mrTex >= 0) {
-            vec4 mr = textureGrad(uTextures[nonuniformEXT(mat.mrTex)], h.uv, ndx, ndy);
+            vec4 mr = textureGrad(uTextures[nonuniformEXT(mat.mrTex)], sampleUV, ndx, ndy);
             surf.roughness *= mr.g;
             surf.metallic *= mr.b;
         }
         if (mat.normalTex >= 0) {
-            vec3 nTex = textureGrad(uTextures[nonuniformEXT(mat.normalTex)], h.uv, ndx, ndy).xyz * 2.0 - 1.0;
+            vec3 nTex = textureGrad(uTextures[nonuniformEXT(mat.normalTex)], sampleUV, ndx, ndy).xyz * 2.0 - 1.0;
             nTex.xy *= mat.normalStrength;
             surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
             float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
-            if (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u) {
-                surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.24, normDev * 0.38)));
+            // Micro-cavity self-shadowing inside sub-millimeter sculpted pores & creases on close-up non-metallic authored surfaces
+            if (mat.gltfAuthored != 0u && surf.metallic < 0.10 && mat.transmission < 0.05 && h.t < 2.2) {
+                surf.albedo *= (1.0 - clamp(normDev * 0.42, 0.0, 0.22));
+            }
+            // Preserve razor-sharp 4K pore & micro-bump specular relief on close-up authored assets (h.t < 2.6 m);
+            // apply distant Toksvig specular anti-aliasing only on unauthored assets or distant surfaces
+            float toksvigFade = (mat.gltfAuthored != 0u) ? clamp((h.t - 2.4) * 0.5, 0.0, 1.0) : 1.0;
+            if (toksvigFade > 0.001 && (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u)) {
+                surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + toksvigFade * min(0.24, normDev * 0.38)));
             }
         }
         if (mat.emissiveTex >= 0) {
-            surf.emissive *= textureGrad(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, adx, ady).rgb;
+            surf.emissive *= textureGrad(uTextures[nonuniformEXT(mat.emissiveTex)], sampleUV, adx, ady).rgb;
         }
     } else {
         float incidence = max(0.25, abs(dot(h.geomN, V)));
@@ -501,29 +636,38 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
         float normBias   = (uSettings.renderScale < 0.75) ? 0.25 : 0.0;
         float normMipLod = staticAccum ? clamp(baseLod - 0.70, 0.0, 1.2) : clamp(baseLod + normBias, 0.0, 3.2);
         if (mat.albedoTex >= 0) {
-            surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], h.uv, mipLod).rgb;
+            surf.albedo *= textureLod(uTextures[nonuniformEXT(mat.albedoTex)], sampleUV, mipLod).rgb;
         }
         if (mat.mrTex >= 0) {
-            vec4 mr = textureLod(uTextures[nonuniformEXT(mat.mrTex)], h.uv, normMipLod);
+            vec4 mr = textureLod(uTextures[nonuniformEXT(mat.mrTex)], sampleUV, normMipLod);
             surf.roughness *= mr.g;
             surf.metallic *= mr.b;
         }
         if (mat.normalTex >= 0) {
-            vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, normMipLod).xyz * 2.0 - 1.0;
+            vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], sampleUV, normMipLod).xyz * 2.0 - 1.0;
             nTex.xy *= mat.normalStrength;
             surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
             float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
-            if (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u) {
-                surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + min(0.24, normDev * 0.38)));
+            // Micro-cavity self-shadowing inside sub-millimeter sculpted pores & creases on close-up non-metallic authored surfaces
+            if (mat.gltfAuthored != 0u && surf.metallic < 0.10 && mat.transmission < 0.05 && h.t < 2.2) {
+                surf.albedo *= (1.0 - clamp(normDev * 0.42, 0.0, 0.22));
+            }
+            // Preserve razor-sharp 4K pore & micro-bump specular relief on close-up authored assets (h.t < 2.6 m);
+            // apply distant Toksvig specular anti-aliasing only on unauthored assets or distant surfaces
+            float toksvigFade = (mat.gltfAuthored != 0u) ? clamp((h.t - 2.4) * 0.5, 0.0, 1.0) : 1.0;
+            if (toksvigFade > 0.001 && (mat.gltfAuthored == 0u || (uSettings.flags & RF_RESTIR_DI) != 0u)) {
+                surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + toksvigFade * min(0.24, normDev * 0.38)));
             }
         }
         if (mat.emissiveTex >= 0) {
-            surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, mipLod).rgb;
+            surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], sampleUV, mipLod).rgb;
         }
     }
 
-    evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
-    applyDynamicWetnessAndPuddles(h.pos, h.geomN, mat.transmission, surf);
+    evaluateProceduralSurface(mat, samplePos, sampleUV, h.tangent, h.bitangent, surf);
+    if (checkWet) {
+        applyDynamicWetnessAndPuddles(h.pos, h.geomN, mat.transmission, skyExposed, surf);
+    }
 
     if (dot(surf.normal, h.geomN) < 0.18) {
         surf.normal = normalize(mix(h.geomN, surf.normal, 0.4));

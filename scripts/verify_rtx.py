@@ -89,23 +89,45 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-sync", action="store_true", help="Skip copying shaders/ to output shaders/")
     ap.add_argument("--skip-fps", action="store_true", help="Skip strict FPS floors (useful when sharing the GPU)")
+    ap.add_argument("--fast", action="store_true", help="Fast ~12s 540p Compute-RT 6-gate verification mode for rapid iteration")
+    ap.add_argument("--compute-rt", action="store_true", help="Use Compute-RayQuery (skips 13s nvoglv64 .rgen JIT)")
     ap.add_argument("--legacy-raw", action="store_true", help="Use legacy 5-process .raw disk-dump path")
-    ap.add_argument("--frames", type=int, default=45, help="Measured frames per scene gate")
+    ap.add_argument("--width", type=int, default=0, help="Output width override (default 1920, or 960 with --fast)")
+    ap.add_argument("--height", type=int, default=0, help="Output height override (default 1080, or 540 with --fast)")
+    ap.add_argument("--frames", type=int, default=0, help="Measured frames per scene gate (default 45, or 16 with --fast)")
     args = ap.parse_args()
 
-    if not os.path.exists(EXE_PATH):
-        print(f"ERROR: {EXE_PATH} not found. Build Release first.", file=sys.stderr)
+    exe_path = locate_exe()
+    if not os.path.exists(exe_path):
+        print(f"ERROR: {exe_path} not found. Build Release first.", file=sys.stderr)
         return 2
 
     if not args.no_sync:
-        sync_shaders()
+        src = os.path.join(REPO_ROOT, "shaders")
+        dst_dir = os.path.join(os.path.dirname(exe_path), "shaders")
+        os.makedirs(dst_dir, exist_ok=True)
+        for fn in os.listdir(src):
+            if fn.endswith((".comp", ".glsl", ".rgen", ".rahit", ".rmiss")):
+                s = os.path.join(src, fn)
+                d = os.path.join(dst_dir, fn)
+                if not os.path.exists(d) or os.path.getmtime(s) > os.path.getmtime(d):
+                    shutil.copy2(s, d)
 
     # Fast single-process path: 1 Vulkan/NGX init, 1 Sponza load for RR+SR, zero 1.44 GB .raw disk I/O!
+    # Note: Keep HW-RT + Ada SER enabled by default (loads from vulkan_pipelines.bin in ~1.5s and runs 2-3x faster than Compute-RT).
     if not args.legacy_raw:
-        cmd = [EXE_PATH, "--verify-rtx", "--width", "1920", "--height", "1080", "--frames", str(args.frames)]
-        if args.skip_fps:
+        vw = args.width if args.width > 0 else 1920
+        vh = args.height if args.height > 0 else 1080
+        vf = args.frames if args.frames > 0 else (28 if args.fast else 45)
+        cmd = [exe_path, "--verify-rtx", "--width", str(vw), "--height", str(vh), "--frames", str(vf)]
+        if args.fast:
+            cmd.append("--fast-gates")
+        if args.skip_fps or args.fast:
             cmd.append("--skip-fps")
-        res = subprocess.run(cmd, cwd=REPO_ROOT)
+        run_env = os.environ.copy()
+        if args.compute_rt:
+            run_env["AETHER_COMPUTE_RT"] = "1"
+        res = subprocess.run(cmd, cwd=REPO_ROOT, env=run_env)
         return res.returncode
 
     print("=== 1. Running --self-test ===")

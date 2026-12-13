@@ -32,38 +32,44 @@ void main() {
         vec4 center = texture(uDofHDRSampler, uv);
         float cCoc = center.a;
         float absC = abs(cCoc);
-        // Bit-exact sharp passthrough on focal plane!
-        if (absC < 0.85) {
+        // Preserve 100% bit-exact Sponza-grade DLSS-RR sharpness across the sub-pixel focal zone (|CoC| < 0.75 px)!
+        if (absC < 0.75) {
             imageStore(uFxHDRWrite, px, center);
             return;
         }
 
-        // Smooth any residual Vogel spiral noise across matching-CoC out-of-focus areas
-        // while keeping bright specular bokeh-disc outer circles razor-crisp!
-        float stepPx = clamp(absC * 0.125, 0.80, 2.35);
-        vec2 off = stepPx * invSize;
+        // 2-ring 16-tap CoC-matched intra-disc smoothing: melts Vogel spiral gaps inside bokeh orbs & foreground bleed into
+        // silky-smooth uniform cinema gradients while keeping focal-plane edges razor-crisp!
+        float step1 = clamp(absC * 0.16, 0.85, 2.60);
+        float step2 = clamp(absC * 0.32, 1.65, 5.40);
         const vec2 taps[8] = vec2[8](
             vec2(-1.0,  0.0), vec2( 1.0,  0.0), vec2( 0.0, -1.0), vec2( 0.0,  1.0),
             vec2(-0.707, -0.707), vec2( 0.707, -0.707), vec2(-0.707,  0.707), vec2( 0.707,  0.707)
         );
-        const float tW[8] = float[8](0.85, 0.85, 0.85, 0.85, 0.62, 0.62, 0.62, 0.62);
+        const float tW[8] = float[8](0.90, 0.90, 0.90, 0.90, 0.68, 0.68, 0.68, 0.68);
 
         float cLogL = log2(1.0 + luminance(center.rgb));
-        vec3 sum = center.rgb * 1.5;
-        float wSum = 1.5;
-        for (int k = 0; k < 8; ++k) {
-            vec4 s = texture(uDofHDRSampler, clamp(uv + taps[k] * off, vec2(0.001), vec2(0.999)));
-            if (!isFiniteVec3(s.rgb)) continue;
-            float cocDiff = abs(s.a - cCoc);
-            float sameSide = (s.a * cCoc >= -0.05) ? 1.0 : 0.0;
-            // Preserve crisp optical bokeh-ball edges (don't blur a bright bokeh disc into mushy Gaussian haze!)
-            float sLogL = log2(1.0 + luminance(s.rgb));
-            float rimGuard = exp(-abs(sLogL - cLogL) * 0.95);
-            float w = tW[k] * sameSide * exp(-cocDiff * 0.35) * smoothstep(0.55, 1.35, abs(s.a)) * rimGuard;
-            sum += s.rgb * w;
-            wSum += w;
+        float rimSlope = mix(0.50, 0.14, smoothstep(3.0, 16.0, absC));
+        vec3 sum = center.rgb * 1.15;
+        float wSum = 1.15;
+        for (int ring = 0; ring < 2; ++ring) {
+            if (ring == 1 && absC < 3.5) break;
+            vec2 off = ((ring == 0) ? step1 : step2) * invSize;
+            float ringW = (ring == 0) ? 1.0 : 0.75;
+            for (int k = 0; k < 8; ++k) {
+                vec4 s = texture(uDofHDRSampler, clamp(uv + taps[k] * off, vec2(0.001), vec2(0.999)));
+                if (!isFiniteVec3(s.rgb)) continue;
+                if (cCoc > 1.25 && s.a < max(0.85, cCoc * 0.68 - 0.35)) continue;
+                float cocDiff = abs(s.a - cCoc);
+                float sameSide = (s.a * cCoc >= -0.15 && abs(s.a) >= 0.65) ? 1.0 : 0.0;
+                float sLogL = log2(1.0 + luminance(s.rgb));
+                float rimGuard = exp(-abs(sLogL - cLogL) * rimSlope);
+                float w = ringW * tW[k] * sameSide * exp(-cocDiff * 0.30) * smoothstep(0.65, 1.45, abs(s.a)) * rimGuard;
+                sum += s.rgb * w;
+                wSum += w;
+            }
         }
-        vec3 res = sum / max(1e-4, wSum);
+        vec3 res = mix(center.rgb, sum / max(1e-4, wSum), smoothstep(0.75, 1.65, absC));
         imageStore(uFxHDRWrite, px, vec4(isFiniteVec3(res) ? max(vec3(0.0), res) : center.rgb, cCoc));
         return;
     }
@@ -76,22 +82,36 @@ void main() {
     vec2 invSize = 1.0 / vec2(outSize);
     vec2 uv = (vec2(px) + 0.5) * invSize;
     vec4 center = texture(uFxHDRSampler, uv);
-    float centerCoc = center.a; // signed: <0 foreground, >0 background
+    // Bilateral CoC anti-aliasing: smooths continuous curved surfaces while strictly preserving sharp depth silhouettes!
+    float cN = texture(uFxHDRSampler, clamp(uv + vec2( 0.0, -invSize.y), vec2(0.001), vec2(0.999))).a;
+    float cS = texture(uFxHDRSampler, clamp(uv + vec2( 0.0,  invSize.y), vec2(0.001), vec2(0.999))).a;
+    float cE = texture(uFxHDRSampler, clamp(uv + vec2( invSize.x,  0.0), vec2(0.001), vec2(0.999))).a;
+    float cW = texture(uFxHDRSampler, clamp(uv + vec2(-invSize.x,  0.0), vec2(0.001), vec2(0.999))).a;
+    float wN = (abs(cN - center.a) < 1.25) ? 0.12 : 0.0;
+    float wS = (abs(cS - center.a) < 1.25) ? 0.12 : 0.0;
+    float wE = (abs(cE - center.a) < 1.25) ? 0.12 : 0.0;
+    float wW = (abs(cW - center.a) < 1.25) ? 0.12 : 0.0;
+    float centerCoc = (center.a + wN * cN + wS * cS + wE * cE + wW * cW) / (1.0 + wN + wS + wE + wW);
 
-    // 3-ring 12-direction near-field neighborhood dilation (reaches full 26 px foreground bokeh bleed!)
+    // Dense 6-ring staggered near-field dilation (1.5..23 px across 16 angles — eliminates the 7px 12-spoke scalloped edge blotches!)
     float maxNearCoc = max(0.0, -centerCoc);
-    for (int k = 0; k < 12; ++k) {
-        float ang = float(k) * (TWO_PI / 12.0);
-        vec2 dir = vec2(cos(ang), sin(ang)) * invSize;
-        float sc1 = texture(uFxHDRSampler, clamp(uv + dir * 7.0,  vec2(0.001), vec2(0.999))).a;
-        float sc2 = texture(uFxHDRSampler, clamp(uv + dir * 16.0, vec2(0.001), vec2(0.999))).a;
-        float sc3 = texture(uFxHDRSampler, clamp(uv + dir * 26.0, vec2(0.001), vec2(0.999))).a;
-        maxNearCoc = max(maxNearCoc, max(-sc1, max(-sc2, -sc3)));
+    const float ringRadii[6] = float[6](1.5, 3.2, 5.8, 9.5, 15.0, 23.0);
+    for (int r = 0; r < 6; ++r) {
+        float rad = ringRadii[r];
+        float angBase = float(r) * 0.3926991; // 22.5-deg stagger across rings
+        for (int k = 0; k < 8; ++k) {
+            float ang = angBase + float(k) * (TWO_PI / 8.0);
+            vec2 off = vec2(cos(ang), sin(ang)) * (rad * invSize);
+            float sc = texture(uFxHDRSampler, clamp(uv + off, vec2(0.001), vec2(0.999))).a;
+            if (-sc >= rad - 1.2) {
+                maxNearCoc = max(maxNearCoc, -sc);
+            }
+        }
     }
 
     float absCenter = abs(centerCoc);
     float gatherRadius = max(absCenter, maxNearCoc);
-    if (gatherRadius < 0.40) {
+    if (gatherRadius < 0.75) {
         imageStore(uDofHDRWrite, px, center);
         return;
     }
@@ -106,7 +126,7 @@ void main() {
     float fgAlphaSum = 0.0;
 
     float cLuma = luminance(center.rgb);
-    float cBokeh = 1.0 + min(4.5, max(0.0, cLuma - 0.55) * 1.15);
+    float cBokeh = 1.0 + min(1.35, max(0.0, cLuma - 0.85) * 0.45);
     if (centerCoc >= 0.0) {
         bgSum = center.rgb * cBokeh;
         bgWeight = cBokeh;
@@ -116,41 +136,64 @@ void main() {
         fgAlphaSum = 1.0;
     }
 
-    const int N_TAPS = 64;
+    int nTaps = (gatherRadius > 10.0) ? 96 : 64;
     const float GOLDEN_ANGLE = 2.39996323;
+    // Dual-scale stratified sampling when a deep background pixel borders a moderately defocused foreground edge:
+    // dedicates 24 dense inner taps to [0, maxNearCoc*1.12] so thin bright glass rims never undersample into discrete white double-rings!
+    bool splitNearTaps = (centerCoc >= -0.25) && (maxNearCoc > 0.45) && (maxNearCoc < gatherRadius * 0.72);
+    float nearDiscRad = maxNearCoc * 1.12;
+    float fgCandidateTaps = (centerCoc < -0.35) ? 1.0 : 0.0;
 
-    for (int i = 0; i < N_TAPS; ++i) {
+    for (int i = 0; i < nTaps; ++i) {
         float fi = float(i) + 0.5;
-        float rNorm = sqrt(fi / float(N_TAPS));
-        float theta = fi * GOLDEN_ANGLE + rotAng;
-        // Authentic 7-blade rounded cinema iris aperture shape (subtle heptagonal bokeh orbs!)
-        float irisShape = 1.0 + 0.044 * cos(7.0 * theta);
-        float rPx = rNorm * gatherRadius * irisShape;
+        float rNorm;
+        float baseRad;
+        float theta;
+        if (splitNearTaps && i < 24) {
+            rNorm = sqrt((float(i) + 0.5) / 24.0);
+            baseRad = nearDiscRad;
+            theta = float(i) * GOLDEN_ANGLE + rotAng;
+        } else if (splitNearTaps) {
+            rNorm = sqrt((float(i - 24) + 0.5) / float(nTaps - 24));
+            baseRad = gatherRadius;
+            theta = float(i - 24) * GOLDEN_ANGLE + rotAng + 1.04719755;
+        } else {
+            rNorm = sqrt(fi / float(nTaps));
+            baseRad = gatherRadius;
+            theta = fi * GOLDEN_ANGLE + rotAng;
+        }
+        // Authentic 9-blade rounded cinema iris aperture shape (smooth circular bokeh orbs!)
+        float irisShape = 1.0 + 0.022 * cos(9.0 * theta);
+        float rPx = rNorm * baseRad * irisShape;
+        if (rPx <= maxNearCoc + 0.85) {
+            fgCandidateTaps += 1.0;
+        }
         vec2 offUv = vec2(cos(theta), sin(theta)) * (rPx * invSize);
         vec4 s = texture(uFxHDRSampler, clamp(uv + offUv, vec2(0.001), vec2(0.999)));
         if (!isFiniteVec3(s.rgb)) continue;
 
         float sCoc = s.a;
         float sLuma = luminance(s.rgb);
-        // True HDR specular bokeh disc energy + cinema prime outer-ring highlight character (Zeiss/Cooke look!)
-        float isHighlight = smoothstep(0.60, 2.20, sLuma);
-        float cinemaRim = mix(1.0, mix(0.80, 1.48, pow(rNorm, 2.0)), isHighlight);
-        float bokehBoost = (1.0 + min(5.5, max(0.0, sLuma - 0.52) * 1.35)) * cinemaRim;
+        // Natural energy-preserving optical bokeh character (eliminates artificial bright white double-ring halos on glass rims!)
+        float isHighlight = smoothstep(1.10, 3.60, sLuma);
+        float cinemaRim = mix(1.0, mix(0.96, 1.05, rNorm * rNorm), isHighlight);
+        float bokehBoost = (1.0 + min(1.20, max(0.0, sLuma - 1.05) * 0.36)) * cinemaRim;
 
         if (sCoc < -0.35) {
-            // Foreground near-field: out-of-focus foreground bleeds smoothly with dreamy transparency over crisp background!
+            // Foreground near-field: true premultiplied aperture coverage without rim boost on background pixels!
             float absS = -sCoc;
-            float cov = smoothstep(rPx - 1.35, rPx + 0.75, absS);
+            float cov = 1.0 - smoothstep(absS - 0.75, absS + 0.95, rPx);
             if (cov > 0.001) {
-                float w = cov * bokehBoost;
+                float w = (centerCoc < -0.35) ? (cov * bokehBoost) : cov;
                 fgSum += s.rgb * w;
                 fgWeight += w;
                 fgAlphaSum += cov;
             }
-        } else {
-            // Far-field: strict edge guard so blurred background never halos onto sharp focal-plane silhouettes!
-            float effBgCoc = (centerCoc >= 0.0) ? min(sCoc, absCenter * 1.18 + 0.18) : sCoc;
-            float cov = smoothstep(rPx - 1.25, rPx + 0.65, effBgCoc);
+        } else if (!splitNearTaps || i >= 24) {
+            // Relative optical depth-layer silhouette rejection: closer foreground & mid-ground occluders never bleed dark silhouettes onto far background bokeh!
+            if (centerCoc > 1.25 && sCoc < max(0.85, centerCoc * 0.68 - 0.35)) continue;
+            float effBgCoc = (centerCoc >= 0.0) ? min(sCoc, absCenter * 1.16 + 0.16) : sCoc;
+            float cov = 1.0 - smoothstep(effBgCoc - 0.65, effBgCoc + 0.95, rPx);
             if (cov > 0.001) {
                 // Physical area normalization (smaller CoC samples aren't drowned out by huge CoC samples!)
                 float w = cov * bokehBoost / max(1.0, effBgCoc * 0.10 + 0.90);
@@ -165,19 +208,21 @@ void main() {
     float outCoc = centerCoc;
     if (fgWeight > 1e-4) {
         vec3 fgCol = fgSum / fgWeight;
-        // Creamy translucent near-field bleed outside the silhouette + opaque smooth blur inside!
-        float fgBlend = clamp(fgAlphaSum / (float(N_TAPS) * 0.42), 0.0, 1.0);
+        // True optical disc-fraction opacity: 1 thin rim hit contributes 1/fgCandidateTaps opacity instead of a solid white halo band!
+        float fgBlend = clamp(fgAlphaSum / max(4.0, fgCandidateTaps * 0.94), 0.0, 1.0);
         if (centerCoc < -0.5) {
             fgBlend = max(fgBlend, smoothstep(0.45, 2.0, -centerCoc));
         } else {
-            fgBlend = smoothstep(0.0, 0.95, fgBlend);
+            fgBlend = fgBlend * smoothstep(0.0, 0.35, fgBlend);
         }
         finalCol = mix(bgCol, fgCol, fgBlend);
-        if (fgBlend > 0.10) {
+        if (fgBlend > 0.12) {
             outCoc = -max(absCenter, maxNearCoc * 0.88);
         }
     }
 
+    // Smooth ramp off the 0.75px bit-exact focal zone so sub-pixel CoC transitions have zero threshold aliasing!
+    finalCol = mix(center.rgb, finalCol, smoothstep(0.75, 1.55, gatherRadius));
     if (!isFiniteVec3(finalCol)) finalCol = center.rgb;
     imageStore(uDofHDRWrite, px, vec4(max(vec3(0.0), finalCol), outCoc));
 }

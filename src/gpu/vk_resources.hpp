@@ -33,6 +33,7 @@ void destroyBuffer(const VkContext& ctx, GpuBuffer& buf);
 void uploadBufferStaged(const VkContext& ctx, GpuBuffer& dst, const void* data, VkDeviceSize size);
 
 GpuImage createImage2D(const VkContext& ctx, u32 width, u32 height, VkFormat format, VkImageUsageFlags usage, u32 mipLevels = 1);
+GpuImage createImage2DArray(const VkContext& ctx, u32 width, u32 height, u32 layers, VkFormat format, VkImageUsageFlags usage);
 GpuImage createImage3D(const VkContext& ctx, u32 width, u32 height, u32 depth, VkFormat format, VkImageUsageFlags usage);
 void destroyImage(const VkContext& ctx, GpuImage& img);
 

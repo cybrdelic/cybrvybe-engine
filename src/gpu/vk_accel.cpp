@@ -272,6 +272,7 @@ struct PendingBlasWork {
     bool dynamic = false;
     bool hasOmmBuild = false;
     bool attachOmm = false;
+    bool ommFromCache = false;
     bool wantCompact = false;
     u32 compactQueryIdx = 0;
     VkDeviceSize origBlasSize = 0;
@@ -325,30 +326,44 @@ u64 hashOmmInputs(const MeshData& meshData, const TextureData& tex, u32 subdiv, 
         return h;
     };
     u64 h = 14695981039346656037ull;
-    const u32 meta[6] = {
+    const u32 meta[7] = {
         subdiv, tex.width, tex.height, static_cast<u32>(tex.format),
-        static_cast<u32>(useVertAlpha ? 1u : 0u), static_cast<u32>(meshData.indices.size())
+        static_cast<u32>(useVertAlpha ? 1u : 0u),
+        static_cast<u32>(meshData.indices.size()),
+        static_cast<u32>(meshData.vertices.size())
     };
     h = fnv(h, meta, sizeof(meta));
+    h = fnv(h, &meshData.aabbMin, sizeof(meshData.aabbMin));
+    h = fnv(h, &meshData.aabbMax, sizeof(meshData.aabbMax));
     h = fnv(h, &alphaFactor, sizeof(alphaFactor));
     h = fnv(h, &alphaCutoff, sizeof(alphaCutoff));
     if (!tex.pixels.empty()) {
-        // Fast stride-aware hash over texture alpha data (full hash up to 2 MB, 64-byte strided above)
-        const std::size_t step = (tex.pixels.size() > (2u << 20)) ? 64u : 1u;
-        if (step == 1u) {
-            h = fnv(h, tex.pixels.data(), tex.pixels.size());
-        } else {
-            for (std::size_t i = 0; i < tex.pixels.size(); i += step) {
-                h = fnv(h, &tex.pixels[i], std::min<std::size_t>(16u, tex.pixels.size() - i));
-            }
+        const std::size_t step = (tex.pixels.size() > (256u << 10)) ? 64u : 16u;
+        for (std::size_t i = 0; i < tex.pixels.size(); i += step) {
+            h = fnv(h, &tex.pixels[i], std::min<std::size_t>(16u, tex.pixels.size() - i));
         }
+        const std::size_t tail = std::min<std::size_t>(16u, tex.pixels.size());
+        h = fnv(h, tex.pixels.data() + (tex.pixels.size() - tail), tail);
     }
     if (!meshData.indices.empty()) {
-        h = fnv(h, meshData.indices.data(), meshData.indices.size() * sizeof(u32));
+        const std::size_t nIdx = meshData.indices.size();
+        const std::size_t idxStep = std::max<std::size_t>(1u, nIdx / 4096u);
+        for (std::size_t i = 0; i < nIdx; i += idxStep) {
+            h = fnv(h, &meshData.indices[i], sizeof(u32));
+        }
+        h = fnv(h, &meshData.indices[nIdx - 1u], sizeof(u32));
     }
-    for (const auto& v : meshData.vertices) {
-        f32 uva[3] = {v.u, v.v, v.color.a};
-        h = fnv(h, uva, sizeof(uva));
+    if (!meshData.vertices.empty()) {
+        const std::size_t nVert = meshData.vertices.size();
+        const std::size_t vertStep = std::max<std::size_t>(1u, nVert / 4096u);
+        for (std::size_t i = 0; i < nVert; i += vertStep) {
+            const auto& v = meshData.vertices[i];
+            const f32 uva[3] = {v.u, v.v, v.color.a};
+            h = fnv(h, uva, sizeof(uva));
+        }
+        const auto& vl = meshData.vertices[nVert - 1u];
+        const f32 uval[3] = {vl.u, vl.v, vl.color.a};
+        h = fnv(h, uval, sizeof(uval));
     }
     return h;
 }
@@ -716,13 +731,16 @@ void prepareMeshWork(const VkContext& ctx, const Scene& scene, const MeshData& m
                     work.triOmm.pUsageCounts = (numIndexed > 0) ? &work.ommUsage : nullptr;
                     work.triOmm.micromap = gpuMesh.omm;
                     work.attachOmm = true;
+                    work.ommFromCache = cacheHit;
 
-                    AETHER_INFO("OMM", "Built L=%u 4-state OMM for '%s' (%u tris, %u indexed): %.1f%% HW-resolved (%.1f%% opaque, %.1f%% trans, %.1f%% unk)",
-                        subdiv, meshData.name.c_str(), primitiveCount, numIndexed, hwPct,
-                        100.0f * static_cast<f32>(cntOpaque) / std::max<u64>(1, totalMicro),
-                        100.0f * static_cast<f32>(cntTrans)  / std::max<u64>(1, totalMicro),
-                        100.0f * static_cast<f32>(cntUnk)    / std::max<u64>(1, totalMicro));
-                } else if (totalMicro > 0) {
+                    if (!cacheHit) {
+                        AETHER_INFO("OMM", "Built L=%u 4-state OMM for '%s' (%u tris, %u indexed): %.1f%% HW-resolved (%.1f%% opaque, %.1f%% trans, %.1f%% unk)",
+                            subdiv, meshData.name.c_str(), primitiveCount, numIndexed, hwPct,
+                            100.0f * static_cast<f32>(cntOpaque) / std::max<u64>(1, totalMicro),
+                            100.0f * static_cast<f32>(cntTrans)  / std::max<u64>(1, totalMicro),
+                            100.0f * static_cast<f32>(cntUnk)    / std::max<u64>(1, totalMicro));
+                    }
+                } else if (totalMicro > 0 && !cacheHit) {
                     AETHER_INFO("OMM", "Skipped OMM for '%s' (%u tris): %.1f%% HW-resolved (< %.0f%% threshold; keeping any-hit alpha test)",
                         meshData.name.c_str(), primitiveCount, hwPct, kMinOmmHwResolvedPct);
                 }
@@ -991,15 +1009,19 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
 
     m_meshes.resize(sceneMeshes.size());
 
-    constexpr std::size_t kMaxBatchMeshes = 32u;
-    constexpr VkDeviceSize kMaxBatchStagingBytes = 64ull * 1024ull * 1024ull;
+    constexpr std::size_t kMaxBatchMeshes = 64u;
+    constexpr VkDeviceSize kMaxBatchStagingBytes = 192ull * 1024ull * 1024ull;
     std::deque<PendingBlasWork> batch;
     VkDeviceSize batchStagingBytes = 0;
+    u32 cachedOmmCount = 0;
 
     for (std::size_t i = startIdx; i < sceneMeshes.size(); ++i) {
         batch.emplace_back();
         batch.back().meshIdx = i;
         prepareMeshWork(ctx, scene, sceneMeshes[i], meshSingleMat[i], m_meshes[i], batch.back(), batchStagingBytes);
+        if (batch.back().attachOmm && batch.back().ommFromCache) {
+            ++cachedOmmCount;
+        }
         sceneMeshes[i].gpuDirty = false;
         if (batch.size() >= kMaxBatchMeshes || batchStagingBytes >= kMaxBatchStagingBytes) {
             flushMeshBatch(ctx, batch, m_meshes);
@@ -1008,6 +1030,9 @@ void VkAccelManager::syncSceneMeshes(const VkContext& ctx, Scene& scene) {
     }
     if (!batch.empty()) {
         flushMeshBatch(ctx, batch, m_meshes);
+    }
+    if (cachedOmmCount > 0) {
+        AETHER_INFO("OMM", "Attached %u cached 4-state Ada OMMs", cachedOmmCount);
     }
 
     m_syncedClearVersion = scene.clearVersion();
@@ -1040,6 +1065,12 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         VkDeviceSize vbSize = gm.vertexCount * sizeof(VertexGPU);
         std::memcpy(dstVB.mapped, sceneMeshes[i].vertices.data(), static_cast<std::size_t>(vbSize));
         vmaFlushAllocation(ctx.allocator(), dstVB.allocation, 0, vbSize);
+        if (sceneMeshes[i].resetPrevVb) {
+            const GpuBuffer& prevVB = gm.prevVB();
+            std::memcpy(prevVB.mapped, sceneMeshes[i].vertices.data(), static_cast<std::size_t>(vbSize));
+            vmaFlushAllocation(ctx.allocator(), prevVB.allocation, 0, vbSize);
+            sceneMeshes[i].resetPrevVb = false;
+        }
 
         VkAccelerationStructureGeometryTrianglesDataKHR triData{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR};
         triData.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
@@ -1090,7 +1121,9 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     outInstances.clear();
     const auto& reg = scene.registry();
     const auto mrView = reg.view<MeshRenderer>();
-    if (m_tlas != VK_NULL_HANDLE && !anyRefit && !m_tlasHasDynamic && !scene.materialsDirty() && mrView.size() == m_lastMeshRendererCount) {
+    if (m_tlas != VK_NULL_HANDLE && !anyRefit && !m_tlasHasDynamic && !m_hadMotionLastFrame &&
+        !scene.materialsDirty() && m_lastTransformVersion == scene.transformVersion() &&
+        scene.heroDroplets().empty() && !scene.hasActiveStormRain() && mrView.size() == m_lastMeshRendererCount) {
         ++m_tlasSkipTotal;
         return;
     }
@@ -1099,7 +1132,8 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
     std::vector<VkAccelerationStructureInstanceKHR> vkInstances;
     vkInstances.reserve(mrView.size());
     outInstances.reserve(mrView.size());
-    bool hasDynamicObjects = anyRefit;
+    bool hasDynamicObjects = anyRefit || !scene.heroDroplets().empty() || scene.hasActiveStormRain();
+    bool anyMotionThisFrame = false;
 
     for (Entity e : mrView) {
         const auto& mr = reg.get<MeshRenderer>(e);
@@ -1121,7 +1155,8 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         instGpu.indexAddress = gm.indexBuffer.address;
         instGpu.materialId = mr.materialId;
         instGpu.entityId = e + 1; // 0 reserved for sky miss
-        bool isDynEnt = gm.dynamic || reg.has<RigidBody>(e) || reg.has<SkinnedMesh>(e) || reg.has<AnimatedNode>(e);
+        bool isDynEnt = gm.dynamic || reg.has<RigidBody>(e) || reg.has<SkinnedMesh>(e) || reg.has<AnimatedNode>(e) || (prevModel != model);
+        if (prevModel != model) anyMotionThisFrame = true;
         instGpu.flags = (mr.castShadows ? 1u : 0u) | (isDynEnt ? 2u : 0u);
         instGpu.prevVertexAddress = (gm.dynamic && gm.hasPrevVb && gm.refitThisFrame) ? gm.prevVB().address : 0ull;
         outInstances.push_back(instGpu);
@@ -1136,9 +1171,17 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
         const bool isTransparentGlass = (mr.materialId < scene.materials().size())
                                      && (scene.materials()[mr.materialId].gpu.transmission > 0.70f);
         vkInst.instanceCustomIndex = idx;
-        // Bit 0x01: Primary/Specular | Bit 0x02: Shadow rays | Bit 0x04: Diffuse GI indirect rays
-        // Transparent glass transmits both direct shadows and diffuse GI rays instead of acting as opaque white spheres
-        vkInst.mask = isTransparentGlass ? 0x01 : (mr.castShadows ? 0xFF : 0x05);
+        // Bit 0x08: Primary camera | Bit 0x01: Specular/Refraction | Bit 0x02: Shadow rays | Bit 0x04: Diffuse GI indirect rays
+        // Transparent glass transmits direct shadows and diffuse GI rays; shadow-only gobos (!primaryVisible) set 0x02 only;
+        // camera-only backdrop cards (!secondaryVisible) set 0x08 only so they never flood characters with stray bounce light!
+        const u8 camBits  = mr.primaryVisible ? 0x08u : 0x00u;
+        const u8 secBits  = mr.secondaryVisible ? (isTransparentGlass ? 0x01u : 0xF5u) : 0x00u;
+        const u8 shadBits = (!isTransparentGlass && mr.castShadows) ? 0x02u : 0x00u;
+        vkInst.mask = camBits | secBits | shadBits;
+        if (vkInst.mask == 0u) {
+            outInstances.pop_back();
+            continue;
+        }
         vkInst.instanceShaderBindingTableRecordOffset = 0;
         // Disable backface culling on refractive/double-sided cloth meshes
         vkInst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
@@ -1163,10 +1206,14 @@ void VkAccelManager::updateDynamicMeshesAndBuildTLAS(const VkContext& ctx, VkCom
 
     if (m_tlas != VK_NULL_HANDLE && !anyRefit && count == m_tlasBuiltCount && instHash == m_lastTlasHash) {
         m_tlasHasDynamic = hasDynamicObjects;
+        m_hadMotionLastFrame = anyMotionThisFrame;
         m_lastMeshRendererCount = mrView.size();
+        m_lastTransformVersion = scene.transformVersion();
         ++m_tlasSkipTotal;
         return;
     }
+    m_hadMotionLastFrame = anyMotionThisFrame;
+    m_lastTransformVersion = scene.transformVersion();
 
     if (count > m_tlasCapacity) {
         m_tlasCapacity = std::max(count * 2, 64u);

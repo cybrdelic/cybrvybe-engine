@@ -26,20 +26,26 @@ layout(set = 1, binding = 13, rgba32f) uniform readonly image2D uPrevNormalDepth
 layout(set = 1, binding = 14, rgba32f) uniform readonly image2D uDirectRadiance;
 layout(set = 1, binding = 17, rgba32f) uniform image2D uSpecRaw;
 
-float computeGITargetPHat(vec3 surfN, vec3 geomN, vec3 dir, vec3 Lo, float thinTrans) {
-    float cosN = dot(surfN, dir);
-    float cosG = dot(geomN, dir);
-    if (cosN > 0.0 && cosG > 0.0) {
-        return luminance(Lo) * cosN * INV_PI;
-    }
-    if (thinTrans > 0.05 && cosG <= 0.0) {
-        return luminance(Lo) * abs(cosN) * thinTrans * INV_PI;
-    }
-    return 0.0;
+// specParams: x = (hasRoughSpec ? diffLum : -1.0), y = f0Lum, z = alpha, w = sheenW
+vec4 packPixelPTParams(MaterialGPU mat, vec3 albedo, float metallic, float roughness) {
+    bool needSpec = needsDedicatedSpecularRay(mat, metallic, roughness);
+    float sheenW = mat.sheen * clamp(1.0 - metallic * 2.8, 0.0, 1.0);
+    bool hasRoughSpec = !needSpec && (roughness < 0.68 || metallic > 0.15 || sheenW > 0.02);
+    float albLum = max(0.04, luminance(albedo));
+    float diffLum = max(0.08, albLum * (1.0 - metallic));
+    float f0Lum = mix(0.04, albLum, metallic);
+    float rClamped = clamp(roughness, 0.18, 1.0);
+    return vec4(hasRoughSpec ? diffLum : -1.0, f0Lum, rClamped * rClamped, sheenW);
 }
 
-// Reconnect neighbor reservoir secondary hit x_s from neighbor qPos to current shading point rPos with clamped Jacobian
-float evalReconnectedTarget(vec3 rPos, vec3 surfN, vec3 geomN, vec3 qPos, GIReservoirGPU src, float thinTrans,
+float computeGITargetPHat(vec3 pos, vec3 surfN, vec3 geomN, vec3 dir, vec3 Lo, float thinTrans, vec4 specParams) {
+    vec3 V = normalize(uCam.position.xyz - pos);
+    return evalReSTIRPTTargetPHat(surfN, geomN, V, dir, Lo, thinTrans,
+                                  max(0.08, specParams.x), specParams.y, specParams.z, specParams.w, (specParams.x > 0.0));
+}
+
+// Reconnect neighbor reservoir secondary hit x_s from neighbor qPos to current shading point rPos with invertible Jacobian
+float evalReconnectedTarget(vec3 rPos, vec3 surfN, vec3 geomN, vec3 qPos, GIReservoirGPU src, float thinTrans, vec4 rSpecParams,
                             out float outInvJ, out vec3 outDirR, out float outDistR) {
     outInvJ = 1.0;
     bool isSky = (uint(src.meta.w + 0.5) & 1u) != 0u;
@@ -49,7 +55,7 @@ float evalReconnectedTarget(vec3 rPos, vec3 surfN, vec3 geomN, vec3 qPos, GIRese
     outDistR = sqrt(max(1e-6, distR2));
     outDirR = toXs / outDistR;
 
-    float targetPHat = computeGITargetPHat(surfN, geomN, outDirR, src.radiancePHat.rgb, thinTrans);
+    float targetPHat = computeGITargetPHat(rPos, surfN, geomN, outDirR, src.radiancePHat.rgb, thinTrans, rSpecParams);
     if (targetPHat <= 1e-6) return 0.0;
 
     if (!isSky) {
@@ -85,7 +91,7 @@ void mergeGI(inout GIReservoirGPU dst, GIReservoirGPU src, float targetPHat, flo
 }
 
 GIReservoirGPU runSpatialGIReuse(
-    ivec2 px, vec4 posDepth, vec3 surfN, vec3 geomN, vec4 mot, MaterialGPU mat,
+    ivec2 px, vec4 posDepth, vec3 surfN, vec3 geomN, vec4 mot, MaterialGPU mat, vec4 cSpecParams,
     bool isCloth, bool isFoliage, bool isDlssRR, bool isDarkShadow, bool readPrev, int spatStage, float wCap,
     GIReservoirGPU rCanon, inout uint seed)
 {
@@ -105,13 +111,14 @@ GIReservoirGPU runSpatialGIReuse(
     // Pass 1 runs ONE single temporally-independent wide-ring spatial RIS pass (4 fresh candidates static / 6 dynamic)
     // reading directly from pathtrace.comp's fresh giResCurr -> <0.3% neighbor overlap (0 clouds) & 0 dark-alcove white boiling!
     bool isCheckerUntraced = isDlssRR && (Mc <= 0.0);
-    int maxTries = isDlssRR ? (isDarkShadow ? 7 : ((isDynPix || isCheckerUntraced) ? 7 : 5)) : 3;
-    int targetQ  = isDlssRR ? (isDarkShadow ? 4 : (isDynPix ? 4 : 3)) : 3;
+    int maxTries = isDlssRR ? (isDynPix ? 5 : 4) : 3;
+    int targetQ  = isDlssRR ? (isDynPix ? 3 : 2) : 3;
 
     vec3 qPosArr[8];
     vec3 qSurfNArr[8];
     vec3 qGeomNArr[8];
     float qFlagsArr[8];
+    vec4 qSpecArr[8];
     GIReservoirGPU qResArr[8];
     int qCount = 0;
     float M_sum_n = 0.0;
@@ -121,8 +128,9 @@ GIReservoirGPU runSpatialGIReuse(
         float ang = isDlssRR ? (rand01(seed) * TWO_PI) : (baseAng + float(tries) * (TWO_PI / float(targetQ)));
         float radMin, radScale;
         if (isDlssRR) {
-            radMin   = isCloth ? 3.5 : (isDynPix ? 4.0 : 6.5);
-            radScale = isCloth ? 8.5 : (isDynPix ? 10.0 : 18.0);
+            // Tight correlation-safe spatial radius (100% pixels are now traced natively -> zero 40-80px blotchy clouds on shadowed walls!)
+            radMin   = isCloth ? 2.0 : (isDynPix ? 2.5 : 2.0);
+            radScale = isCloth ? 4.5 : (isDynPix ? 5.5 : 5.0);
         } else {
             // Balanced cache-coherent ring for TSR/DLSS-SR: breaks 1px neighbor correlation while staying fast (40+ FPS!)
             radMin   = isCloth ? 3.0 : 2.0;
@@ -147,18 +155,22 @@ GIReservoirGPU runSpatialGIReuse(
         GIReservoirGPU qr = readPrev ? giResPrev[qIdx] : giResCurr[qIdx];
         if (qr.samplePosLen.w <= 0.0 || (uint(qr.meta.w + 0.5) & 30u) != 0u) continue;
 
-        qr.samplePosLen.w = min(qr.samplePosLen.w, isDlssRR ? 6.0 : 4.0);
-        qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
+        qr.samplePosLen.w = min(qr.samplePosLen.w, isDlssRR ? 4.0 : 4.0);
+        float neighWCap = (isDlssRR && isDarkShadow) ? min(wCap, 6.5) : wCap;
+        qr.sampleNormalW.w = min(qr.sampleNormalW.w, neighWCap);
 
         vec4 qMot = imageLoad(uMotionId, q);
         if ((qMot.z < 0.0) != isDynPix) continue; // never bleed reservoirs across dynamic limb / static background silhouettes
         uint qMatId; bool qFF;
         unpackPrimaryHitMeta(qMot.w, qMatId, qFF);
 
+        vec4 qAlb = imageLoad(uAlbedo, q);
+        MaterialGPU qMat = materials[qMatId];
         qPosArr[qCount]   = qPos.xyz;
         qSurfNArr[qCount] = qSurf.xyz;
         qGeomNArr[qCount] = qGeom.xyz;
-        qFlagsArr[qCount] = materials[qMatId].flags;
+        qFlagsArr[qCount] = qMat.flags;
+        qSpecArr[qCount]  = packPixelPTParams(qMat, qAlb.rgb, qAlb.a, qGeom.w);
         qResArr[qCount]   = qr;
         M_sum_n += qr.samplePosLen.w;
         qCount++;
@@ -187,10 +199,13 @@ GIReservoirGPU runSpatialGIReuse(
             qr.sampleNormalW.w = min(qr.sampleNormalW.w, wCap);
             uint qMatId; bool qFF;
             unpackPrimaryHitMeta(qMot.w, qMatId, qFF);
+            vec4 qAlb = imageLoad(uAlbedo, q);
+            MaterialGPU qMat = materials[qMatId];
             qPosArr[qCount]   = qPos.xyz;
             qSurfNArr[qCount] = imageLoad(uNormalDepth, q).xyz;
             qGeomNArr[qCount] = qGeom.xyz;
-            qFlagsArr[qCount] = materials[qMatId].flags;
+            qFlagsArr[qCount] = qMat.flags;
+            qSpecArr[qCount]  = packPixelPTParams(qMat, qAlb.rgb, qAlb.a, qGeom.w);
             qResArr[qCount]   = qr;
             M_sum_n += qr.samplePosLen.w;
             qCount++;
@@ -217,7 +232,7 @@ GIReservoirGPU runSpatialGIReuse(
             // Canonical pairwise MIS share for pair (c, i) with smart coplanar reverse-visibility skip
             if (Mc > 0.0 && pHatC > 1e-6 && Wc > 0.0) {
                 float invJc2i; vec3 dQ; float distQ;
-                float pIofC = evalReconnectedTarget(qPosArr[i], qSurfNArr[i], qGeomNArr[i], posDepth.xyz, rCanon, qFlagsArr[i], invJc2i, dQ, distQ);
+                float pIofC = evalReconnectedTarget(qPosArr[i], qSurfNArr[i], qGeomNArr[i], posDepth.xyz, rCanon, qFlagsArr[i], qSpecArr[i], invJc2i, dQ, distQ);
                 if (pIofC > 1e-6 && !sameCluster && !fastPrePass) {
                     bool needRevVis = isCloth || (dot(geomN, qGeomNArr[i]) < 0.985)
                                    || (abs(dot(qPosArr[i] - posDepth.xyz, geomN)) > 0.008)
@@ -240,7 +255,7 @@ GIReservoirGPU runSpatialGIReuse(
             // neighbors (prevents occluded sunlit slits behind curtains/pillars from winning RIS and zeroing the pixel!)
             if (qr.radiancePHat.w > 1e-6 && qr.sampleNormalW.w > 0.0) {
                 float invJi2c; vec3 dR; float distR;
-                float pCofI = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPosArr[i], qr, mat.flags, invJi2c, dR, distR);
+                float pCofI = evalReconnectedTarget(posDepth.xyz, surfN, geomN, qPosArr[i], qr, mat.flags, cSpecParams, invJi2c, dR, distR);
                 if (pCofI > 1e-6) {
                     bool visOk = true;
                     bool checkInlineVis = !sameCluster && (!fastPrePass
@@ -437,11 +452,13 @@ void main() {
     vec4 nd = imageLoad(uNormalDepth, px);
     vec4 gnd = imageLoad(uGGeomNormal, px);
     vec4 mot = imageLoad(uMotionId, px);
+    vec4 gAlbPx = imageLoad(uAlbedo, px);
     vec3 surfN = nd.xyz;
     vec3 geomN = gnd.xyz;
     uint matId; bool ff;
     unpackPrimaryHitMeta(mot.w, matId, ff);
     MaterialGPU mat = materials[matId];
+    vec4 cSpecParams = packPixelPTParams(mat, gAlbPx.rgb, gAlbPx.a, gnd.w);
 
     uint seed = seedPixel(px, uSettings.frameIndex, 29u + uint(pc.pass) * 541u);
 
@@ -488,7 +505,7 @@ void main() {
                         vec3 dR = vec3(0.0, 1.0, 0.0); float distR = 0.0;
                         if (Wp > 0.0 && pHatPrevNative > 1e-6) {
                             float invJ;
-                            pHatPrevAtC = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, invJ, dR, distR);
+                            pHatPrevAtC = evalReconnectedTarget(posDepth.xyz, surfN, geomN, posDepth.xyz, prevR, mat.flags, cSpecParams, invJ, dR, distR);
                         }
                         if (Mc <= 0.0) {
                             // Checkerboard untraced pixel: carry valid own-pixel history cleanly with zero bias
@@ -513,7 +530,7 @@ void main() {
                             float pPrevOfC = 0.0;
                             if (Wc > 0.0 && pHatC > 1e-6) {
                                 vec3 dirC = normalize(r.samplePosLen.xyz - posDepth.xyz);
-                                pPrevOfC = computeGITargetPHat(prevN, prevN, dirC, r.radiancePHat.rgb, mat.flags);
+                                pPrevOfC = computeGITargetPHat(posDepth.xyz, prevN, prevN, dirC, r.radiancePHat.rgb, mat.flags, cSpecParams);
                             }
 
                             float mCurr = (pHatC > 1e-6)
@@ -555,7 +572,7 @@ void main() {
         giResCurr[idx] = r;
     } else {
         // PASS 1: Spatial Reuse (SVGF/DLSS-SR) or Uncorrelated Direct Combine (DLSS-RR, with 2-px bootstrap ONLY on frame-1 disocclusions)
-        vec4 gAlb = imageLoad(uAlbedo, px);
+        vec4 gAlb = gAlbPx;
         vec3 diffDirect = imageLoad(uDirectRadiance, px).rgb;
 
         if (r.samplePosLen.w <= 0.0 && (metaFlags & 16u) == 0u) {
@@ -567,7 +584,7 @@ void main() {
         if (pc.pass == 1) {
             // Single non-persistent spatial RIS pass (never written back to giResCurr -> zero multi-pass cloud correlation!)
             bool isDarkShadow = (dot(diffDirect, vec3(1.0)) < 1e-3);
-            r = runSpatialGIReuse(px, posDepth, surfN, geomN, mot, mat, isCloth, isFoliage, isDlssRR, isDarkShadow, false, 1, wCap, r, seed);
+            r = runSpatialGIReuse(px, posDepth, surfN, geomN, mot, mat, cSpecParams, isCloth, isFoliage, isDlssRR, isDarkShadow, false, 1, wCap, r, seed);
         } else {
             r.sampleNormalW.w = (r.samplePosLen.w > 0.0 && r.radiancePHat.w > 1e-6) ? min(r.sampleNormalW.w, wCap) : 0.0;
         }
@@ -630,6 +647,14 @@ void main() {
                 float combHitT = ((uSettings.flags & RF_DLSS_RR) != 0u) ? prevSpec.w : min(prevSpec.w, outHitT);
                 imageStore(uSpecRaw, px, vec4(isFiniteVec3(combSpec) ? combSpec : prevSpec.rgb, combHitT));
             }
+        }
+
+        if (mat.transmission <= 0.25 && geomN.y > 0.72 && uSettings.weatherFx.x > 1e-4) {
+            float wDepth, sFilm, pWet, cRough, rMask;
+            vec3 wN;
+            float skyExp = (uSettings.weatherFx.z > 0.05) ? evalSoftRainExposure(posDepth.xyz, geomN) : 1.0;
+            evalStandingWaterField(posDepth.xyz, geomN, skyExp, 0.38, wDepth, sFilm, pWet, cRough, wN, rMask);
+            totalDiff *= (1.0 - sFilm);
         }
 
         vec3 viewRd = normalize(posDepth.xyz - uCam.position.xyz);

@@ -58,6 +58,7 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/glfw/glfw.git
     GIT_TAG 3.4
     GIT_SHALLOW TRUE
+    BINARY_DIR "${CMAKE_BINARY_DIR}/_deps_local/glfw-build"
 )
 
 # 3. GLM
@@ -104,6 +105,7 @@ FetchContent_Declare(
     GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git
     GIT_TAG 15.0.0
     GIT_SHALLOW TRUE
+    BINARY_DIR "${CMAKE_BINARY_DIR}/_deps_local/glslang-build"
 )
 
 FetchContent_MakeAvailable(
@@ -197,6 +199,7 @@ set(AETHER_CORE_SOURCES
     src/scene/gltf_loader.cpp
     src/scene/scene.cpp
     src/scene/showcases.cpp
+    src/scene/codex_kino_and_spawner.cpp
     src/physics/physics.cpp
     src/physics/active_ragdoll_bridge.cpp
     src/gpu/vk_context.cpp
@@ -214,9 +217,10 @@ set(AETHER_CORE_SOURCES
     src/gameplay/controller.cpp
     src/editor/scene_modifiers.cpp
     src/editor/ui.cpp
+    src/app_entry.cpp
 )
 
-add_library(aether_core STATIC ${AETHER_CORE_SOURCES})
+add_library(aether_core OBJECT ${AETHER_CORE_SOURCES})
 
 # Precompiled header for fast incremental C++ compiles (leaves VMA/stb/cgltf impl macros conflict-free)
 target_precompile_headers(aether_core PRIVATE
@@ -303,6 +307,9 @@ endif()
 # Console executable (benchmarks, headless renders, --self-test)
 add_executable(cybrvybe_engine src/main.cpp ${AETHER_WIN32_RC})
 target_link_libraries(cybrvybe_engine PRIVATE aether_core)
+if (MSVC)
+    target_link_options(cybrvybe_engine PRIVATE /INCREMENTAL)
+endif()
 
 # Windows GUI executable (interactive desktop studio without console window)
 add_executable(cybrvybe_studio WIN32 src/main.cpp ${AETHER_WIN32_RC})
@@ -312,21 +319,25 @@ if (MSVC)
 endif()
 
 # Single race-free runtime asset sync target (eliminates parallel MSB3073 copy collisions between engine & studio!)
-set(_AETHER_OUT_DIR "${CMAKE_BINARY_DIR}/$<IF:$<BOOL:${CMAKE_CONFIGURATION_TYPES}>,$<CONFIG>,.>")
+if (CMAKE_CONFIGURATION_TYPES)
+    set(_AETHER_OUT_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>")
+else()
+    set(_AETHER_OUT_DIR "${CMAKE_BINARY_DIR}")
+endif()
 if (AETHER_DLSS_SDK_DIR)
     add_custom_target(aether_runtime_assets
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_AETHER_OUT_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${_AETHER_OUT_DIR}/shaders"
+        COMMAND ${CMAKE_COMMAND} -DSRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders" -DDST_DIR="${_AETHER_OUT_DIR}/shaders" -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/sync_shaders.cmake"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll" "${_AETHER_OUT_DIR}/nvngx_dlss.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll" "${_AETHER_OUT_DIR}/nvngx_dlssd.dll"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${AETHER_DLSS_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssg.dll" "${_AETHER_OUT_DIR}/nvngx_dlssg.dll"
-        COMMENT "Syncing shaders and DLSS runtime DLLs"
+        COMMENT "Syncing shaders (excluding .cache) and DLSS runtime DLLs"
     )
 else()
     add_custom_target(aether_runtime_assets
         COMMAND ${CMAKE_COMMAND} -E make_directory "${_AETHER_OUT_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "${_AETHER_OUT_DIR}/shaders"
-        COMMENT "Syncing shaders"
+        COMMAND ${CMAKE_COMMAND} -DSRC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/shaders" -DDST_DIR="${_AETHER_OUT_DIR}/shaders" -P "${CMAKE_CURRENT_SOURCE_DIR}/scripts/sync_shaders.cmake"
+        COMMENT "Syncing shaders (excluding .cache)"
     )
 endif()
 add_dependencies(cybrvybe_engine aether_runtime_assets)

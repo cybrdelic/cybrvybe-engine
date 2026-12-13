@@ -86,6 +86,14 @@ void recomputeNormalsAndTangents(MeshData& mesh) {
 void computeTangents(MeshData& mesh) {
     std::vector<glm::vec3> tanAccum(mesh.vertices.size(), glm::vec3(0.0f));
     std::vector<glm::vec3> bitanAccum(mesh.vertices.size(), glm::vec3(0.0f));
+    std::vector<glm::vec3> firstTan(mesh.vertices.size(), glm::vec3(0.0f));
+    std::vector<f32> firstSign(mesh.vertices.size(), 1.0f);
+
+    auto cornerAngle = [](const glm::vec3& eA, const glm::vec3& eB) -> f32 {
+        f32 lA = glm::length(eA), lB = glm::length(eB);
+        if (lA < 1e-8f || lB < 1e-8f) return 0.0f;
+        return std::acos(std::clamp(glm::dot(eA, eB) / (lA * lB), -1.0f, 1.0f));
+    };
 
     for (std::size_t i = 0; i + 2 < mesh.indices.size(); i += 3) {
         u32 i0 = mesh.indices[i];
@@ -97,17 +105,36 @@ void computeTangents(MeshData& mesh) {
 
         glm::vec3 e1 = v1.position - v0.position;
         glm::vec3 e2 = v2.position - v0.position;
+        glm::vec3 e12 = v2.position - v1.position;
         f32 du1 = v1.u - v0.u;
         f32 dv1 = v1.v - v0.v;
         f32 du2 = v2.u - v0.u;
         f32 dv2 = v2.v - v0.v;
         f32 det = du1 * dv2 - du2 * dv1;
-        if (std::abs(det) > 1e-8f) {
+        if (std::abs(det) > 1e-10f) {
             f32 inv = 1.0f / det;
-            glm::vec3 t = (e1 * dv2 - e2 * dv1) * inv;
-            glm::vec3 b = (e2 * du1 - e1 * du2) * inv;
-            tanAccum[i0] += t;   tanAccum[i1] += t;   tanAccum[i2] += t;
-            bitanAccum[i0] += b; bitanAccum[i1] += b; bitanAccum[i2] += b;
+            glm::vec3 t = safeNormalize((e1 * dv2 - e2 * dv1) * inv, glm::vec3(0.0f));
+            glm::vec3 b = safeNormalize((e2 * du1 - e1 * du2) * inv, glm::vec3(0.0f));
+            f32 triSign = (det < 0.0f) ? -1.0f : 1.0f;
+            f32 w0 = std::max(1e-4f, cornerAngle(e1, e2));
+            f32 w1 = std::max(1e-4f, cornerAngle(-e1, e12));
+            f32 w2 = std::max(1e-4f, cornerAngle(-e2, -e12));
+
+            const u32 idx[3] = {i0, i1, i2};
+            const f32 wts[3] = {w0, w1, w2};
+            for (int k = 0; k < 3; ++k) {
+                u32 vi = idx[k];
+                if (glm::dot(firstTan[vi], firstTan[vi]) < 1e-8f) {
+                    firstTan[vi] = t;
+                    firstSign[vi] = triSign;
+                } else {
+                    // Prevent mirrored UV-seam triangles with opposite handedness from cancelling tangents to zero!
+                    f32 curSign = (glm::dot(glm::cross(mesh.vertices[vi].normal, tanAccum[vi]), bitanAccum[vi]) < 0.0f) ? -1.0f : 1.0f;
+                    if (curSign * triSign < 0.0f) continue;
+                }
+                tanAccum[vi]   += t * wts[k];
+                bitanAccum[vi] += b * wts[k];
+            }
         }
     }
 
@@ -116,7 +143,13 @@ void computeTangents(MeshData& mesh) {
         mesh.vertices[i].normal = n;
         glm::vec3 t = tanAccum[i];
         glm::vec3 b = bitanAccum[i];
-        f32 sign = (glm::dot(glm::cross(n, t), b) < 0.0f) ? -1.0f : 1.0f;
+        f32 sign = 1.0f;
+        if (glm::dot(t, t) < 1e-10f) {
+            t = firstTan[i];
+            sign = firstSign[i];
+        } else {
+            sign = (glm::dot(glm::cross(n, t), b) < 0.0f) ? -1.0f : 1.0f;
+        }
         mesh.vertices[i].tangent = orthoTangent(n, t, sign);
     }
     computeBounds(mesh);
@@ -165,6 +198,489 @@ MeshData createUVSphere(f32 radius, u32 segsU, u32 segsV) {
             mesh.indices.push_back(a + 1);
             mesh.indices.push_back(b + 1);
             mesh.indices.push_back(b);
+        }
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createWaterDroplet(f32 radius, u32 segsU, u32 segsV) {
+    MeshData mesh;
+    mesh.name = "WaterDroplet";
+    constexpr f32 pi = glm::pi<f32>();
+
+    auto evalDropPos = [radius](f32 v, f32 phi) -> glm::vec3 {
+        f32 theta = v * pi;
+        f32 sinT = std::sin(theta);
+        f32 cosT = std::cos(theta);
+        // Aerodynamic Pruppacher-Pitter raindrop: flattened oblate base, gently tapered teardrop dome
+        f32 yScaled = (cosT < 0.0f)
+            ? (cosT * 0.78f + 0.06f * (1.0f - sinT * sinT))
+            : (cosT * (1.04f + 0.12f * cosT));
+        f32 rHoriz = sinT * ((cosT > 0.0f) ? (1.0f - 0.22f * cosT * cosT) : (1.0f + 0.08f * (1.0f + cosT)));
+        return glm::vec3(rHoriz * std::cos(phi), yScaled, rHoriz * std::sin(phi)) * radius;
+    };
+
+    for (u32 iy = 0; iy <= segsV; ++iy) {
+        f32 v = static_cast<f32>(iy) / static_cast<f32>(segsV);
+        f32 dv = 0.002f;
+        f32 vLo = std::max(0.0f, v - dv);
+        f32 vHi = std::min(1.0f, v + dv);
+
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * 2.0f * pi;
+            glm::vec3 p = evalDropPos(v, phi);
+            glm::vec3 n;
+            if (iy == 0) {
+                n = glm::vec3(0.0f, 1.0f, 0.0f);
+            } else if (iy == segsV) {
+                n = glm::vec3(0.0f, -1.0f, 0.0f);
+            } else {
+                glm::vec3 dPhi = evalDropPos(v, phi + 0.004f) - evalDropPos(v, phi - 0.004f);
+                glm::vec3 dV   = evalDropPos(vHi, phi) - evalDropPos(vLo, phi);
+                n = glm::normalize(glm::cross(dV, dPhi));
+                if (glm::dot(n, p) < 0.0f) n = -n;
+            }
+            glm::vec3 t(-std::sin(phi), 0.0f, std::cos(phi));
+
+            VertexGPU vert{};
+            vert.position = p;
+            vert.u = u;
+            vert.v = v;
+            vert.normal = n;
+            vert.tangent = orthoTangent(n, t, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iy = 0; iy < segsV; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * (segsU + 1) + ix;
+            u32 b = a + segsU + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b + 1);
+            mesh.indices.push_back(b);
+        }
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createStormRaindrop(f32 radius, u32 segsU, u32 segsV) {
+    MeshData mesh;
+    mesh.name = "StormRaindrop";
+    constexpr f32 pi = glm::pi<f32>();
+
+    // Authentic Pruppacher-Pitter equilibrium 3D raindrop: curved upper dome (refracts bright sky) +
+    // plump oblate lower belly (produces crisp Total Internal Reflection of overhead sky & firelight!)
+    auto evalSpindle = [radius](f32 v, f32 phi) -> glm::vec3 {
+        f32 theta = v * pi; // v=0: trailing upper dome (+Y), v=1: leading lower belly (-Y)
+        f32 sinT = std::sin(theta);
+        f32 cosT = std::cos(theta);
+        f32 bellyBulge = (cosT < 0.0f) ? (1.06f + 0.08f * sinT) : (1.0f - 0.22f * cosT * cosT);
+        f32 yVal = (cosT > 0.0f) ? (cosT * 1.24f) : (cosT * 0.82f);
+        f32 rHoriz = sinT * bellyBulge;
+        return glm::vec3(rHoriz * std::cos(phi), yVal, rHoriz * std::sin(phi)) * radius;
+    };
+
+    for (u32 iy = 0; iy <= segsV; ++iy) {
+        f32 v = static_cast<f32>(iy) / static_cast<f32>(segsV);
+        f32 vLo = std::max(0.0f, v - 0.004f);
+        f32 vHi = std::min(1.0f, v + 0.004f);
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * 2.0f * pi;
+            glm::vec3 p = evalSpindle(v, phi);
+            glm::vec3 n;
+            if (iy == 0) {
+                n = glm::vec3(0.0f, 1.0f, 0.0f);
+            } else if (iy == segsV) {
+                n = glm::vec3(0.0f, -1.0f, 0.0f);
+            } else {
+                glm::vec3 dPhi = evalSpindle(v, phi + 0.008f) - evalSpindle(v, phi - 0.008f);
+                glm::vec3 dV   = evalSpindle(vHi, phi) - evalSpindle(vLo, phi);
+                n = glm::normalize(glm::cross(dV, dPhi));
+                if (glm::dot(n, p) < 0.0f) n = -n;
+            }
+            glm::vec3 t(-std::sin(phi), 0.0f, std::cos(phi));
+            VertexGPU vert{};
+            vert.position = p;
+            vert.u = u;
+            vert.v = v;
+            vert.normal = n;
+            vert.tangent = orthoTangent(n, t, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iy = 0; iy < segsV; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * (segsU + 1) + ix;
+            u32 b = a + segsU + 1;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b + 1);
+            mesh.indices.push_back(b);
+        }
+    }
+
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createSplashCrownMorph(f32 radius, f32 height, u32 lobes, f32 phase, u32 segsU, u32 segsV) {
+    MeshData mesh;
+    const f32 ph = std::clamp(phase, 0.0f, 1.0f);
+    mesh.name = "SplashCrownMorph_" + std::to_string(static_cast<int>(std::round(ph * 100.0f)));
+    constexpr f32 pi = glm::pi<f32>();
+    constexpr f32 twoPi = 2.0f * pi;
+
+    auto smStep = [](f32 e0, f32 e1, f32 x) -> f32 {
+        f32 t = std::clamp((x - e0) / std::max(1e-5f, e1 - e0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+
+    const u32 rimSegs = 8u;
+    const u32 wallSegs = std::max(6u, segsV);
+    const u32 totalRows = wallSegs * 2u + rimSegs;
+
+    // Continuous C1-smooth hydrodynamic sheet thinning -> Rayleigh-Plateau rounded capillary bead growth -> neck pinch-off -> Taylor-Culick rim retraction!
+    const f32 uExpand = smStep(0.00f, 0.46f, ph);
+    const f32 uPinch  = smStep(0.24f, 0.56f, ph);
+    const f32 uRecoil = smStep(0.48f, 0.96f, ph);
+
+    const f32 baseThick = glm::mix(glm::mix(0.102f, 0.046f, uExpand), 0.080f, uRecoil);
+    const f32 wallThin  = glm::mix(glm::mix(0.078f, 0.022f, uExpand), 0.054f, uRecoil);
+    const f32 rimBead   = glm::mix(glm::mix(0.080f, 0.056f, uExpand), 0.064f, uRecoil);
+    const f32 flBase    = glm::mix(glm::mix(0.70f,  0.59f,  uExpand), 0.85f,  uRecoil);
+    const f32 flSpan    = glm::mix(glm::mix(0.32f,  0.64f,  uExpand), 0.24f,  uRecoil);
+    const f32 cuspSharp = glm::mix(1.05f, 1.32f, uPinch * (1.0f - 0.72f * uRecoil));
+    // Smooth organic rounded U-scallop valleys & bulbous spherical capillary rim beads (never sharp angular teeth!)
+    const f32 cuspAmp   = glm::mix(0.12f, 0.54f, smStep(0.03f, 0.44f, ph)) * (1.0f - 0.86f * smStep(0.46f, 0.94f, ph));
+    const f32 baseRimH  = glm::mix(0.84f, 0.50f, uExpand) * glm::mix(1.0f, 0.80f, uRecoil);
+    const f32 neckAmp   = 0.58f * std::sin(smStep(0.20f, 0.72f, ph) * pi);
+
+    auto evalCrownProfile = [&](f32 phi, f32 rowF) -> glm::vec3 {
+        f32 lWave = std::sin(0.5f * static_cast<f32>(lobes) * phi + 0.14f * std::sin(3.0f * phi));
+        f32 rawCusp = lWave * lWave;
+        // Soft C2-rounded crest plateau + gentle U-valley so every cusp tip forms a round liquid drop bead!
+        f32 cusp = std::pow(rawCusp, cuspSharp) * (1.16f - 0.16f * rawCusp);
+        f32 asym = 1.0f + 0.11f * std::cos(phi * 3.0f + 0.7f) + 0.09f * std::sin(phi * 5.0f - 1.1f);
+
+        f32 rimMod = (baseRimH + cuspAmp * cusp) * asym;
+        f32 rimH = height * rimMod;
+        f32 halfThickBase = radius * baseThick;
+        f32 halfThickWall = radius * wallThin;
+        f32 halfThickTop  = radius * (rimBead + 0.048f * cusp * (1.0f - 0.82f * uRecoil));
+
+        auto centerline = [&](f32 s) -> glm::vec2 {
+            f32 sc = std::clamp(s, 0.0f, 1.0f);
+            f32 rMid = radius * (flBase + flSpan * std::pow(sc, 1.22f));
+            f32 yMid = rimH * sc + radius * 0.008f;
+            return glm::vec2(rMid, yMid);
+        };
+
+        auto wallHalfThick = [&](f32 s) -> f32 {
+            f32 sc = std::clamp(s, 0.0f, 1.0f);
+            f32 ht = glm::mix(halfThickBase, halfThickWall, std::sqrt(sc));
+            if (sc > 0.76f) {
+                f32 uNeck = (sc - 0.76f) / 0.24f;
+                f32 pinch = 1.0f - neckAmp * std::sin(uNeck * pi) * cusp;
+                ht = glm::mix(ht * pinch, halfThickTop, uNeck * uNeck);
+            }
+            return std::max(radius * 0.013f, ht);
+        };
+
+        f32 rOut = 0.0f;
+        f32 yOut = 0.0f;
+        f32 wEnd = static_cast<f32>(wallSegs);
+        f32 rEnd = static_cast<f32>(wallSegs + rimSegs);
+        f32 tEnd = static_cast<f32>(totalRows);
+
+        if (rowF <= wEnd) {
+            f32 s = std::clamp(rowF / wEnd, 0.0f, 1.0f);
+            glm::vec2 c = centerline(s);
+            f32 ht = wallHalfThick(s);
+            rOut = c.x + ht;
+            yOut = c.y;
+        } else if (rowF <= rEnd) {
+            f32 alpha = std::clamp((rowF - wEnd) / static_cast<f32>(rimSegs), 0.0f, 1.0f) * pi;
+            glm::vec2 c = centerline(1.0f);
+            f32 beadStretch = 1.0f + 0.56f * cusp * (1.0f - 0.78f * uRecoil);
+            rOut = c.x + std::cos(alpha) * halfThickTop;
+            yOut = c.y + std::sin(alpha) * halfThickTop * beadStretch;
+        } else {
+            f32 s = 1.0f - std::clamp((rowF - rEnd) / std::max(1.0f, tEnd - rEnd), 0.0f, 1.0f);
+            glm::vec2 c = centerline(s);
+            f32 ht = wallHalfThick(s);
+            rOut = std::max(radius * 0.12f, c.x - ht);
+            yOut = c.y;
+        }
+        return glm::vec3(rOut * std::cos(phi), yOut, rOut * std::sin(phi));
+    };
+
+    const u32 ringVerts = segsU + 1;
+    for (u32 iy = 0; iy <= totalRows; ++iy) {
+        f32 rowF = static_cast<f32>(iy);
+        f32 rLo = std::max(0.0f, rowF - 0.08f);
+        f32 rHi = std::min(static_cast<f32>(totalRows), rowF + 0.08f);
+        f32 vTex = rowF / static_cast<f32>(totalRows);
+
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * twoPi;
+            glm::vec3 p = evalCrownProfile(phi, rowF);
+            glm::vec3 dPhi = evalCrownProfile(phi + 0.01f, rowF) - evalCrownProfile(phi - 0.01f, rowF);
+            glm::vec3 dRow = evalCrownProfile(phi, rHi) - evalCrownProfile(phi, rLo);
+            glm::vec3 n = glm::cross(dRow, dPhi);
+            n = (glm::dot(n, n) > 1e-12f) ? glm::normalize(n) : glm::vec3(0.0f, 1.0f, 0.0f);
+
+            glm::vec3 t(-std::sin(phi), 0.0f, std::cos(phi));
+            VertexGPU vert{};
+            vert.position = p;
+            vert.u = u;
+            vert.v = vTex;
+            vert.normal = n;
+            vert.tangent = orthoTangent(n, t, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iy = 0; iy < totalRows; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * ringVerts + ix;
+            u32 b = a + ringVerts;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(b + 1);
+        }
+    }
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createSplashCrownStage(f32 radius, f32 height, u32 lobes, u32 stageIdx, u32 segsU, u32 segsV) {
+    f32 ph = std::clamp(static_cast<f32>(stageIdx) / 3.0f, 0.0f, 1.0f);
+    return createSplashCrownMorph(radius, height, lobes, ph, segsU, segsV);
+}
+
+MeshData createWorthingtonJetColumn(f32 radius, f32 height, u32 segsU, u32 segsV) {
+    // Smooth axisymmetric central Worthington rebound liquid column: flared meniscus root -> slender Rayleigh-Plateau neck -> rounded capillary tip!
+    MeshData mesh;
+    mesh.name = "WorthingtonJetColumn";
+    constexpr f32 pi = glm::pi<f32>();
+    constexpr f32 twoPi = 2.0f * pi;
+
+    auto evalR = [&](f32 s) -> glm::vec2 {
+        f32 sc = std::clamp(s, 0.0f, 1.0f);
+        if (sc > 0.86f) {
+            // Rounded hemispherical capillary tip dome
+            f32 a = ((sc - 0.86f) / 0.14f) * (0.5f * pi);
+            f32 tipR = radius * 0.56f;
+            return glm::vec2(std::max(1e-5f, tipR * std::cos(a)), height * 0.86f + tipR * std::sin(a));
+        }
+        f32 uBody = sc / 0.86f;
+        // Flared crater root collar decaying exponentially into cylindrical ligament + subtle Rayleigh-Plateau pinch neck at uBody~0.76
+        f32 collar = 1.35f * std::exp(-uBody * 4.8f);
+        f32 neck   = 1.0f - 0.28f * std::exp(-std::pow((uBody - 0.76f) / 0.12f, 2.0f));
+        f32 r = radius * (0.54f * neck + collar);
+        return glm::vec2(r, height * 0.86f * uBody);
+    };
+
+    const u32 ringVerts = segsU + 1;
+    for (u32 iy = 0; iy <= segsV; ++iy) {
+        f32 s = static_cast<f32>(iy) / static_cast<f32>(segsV);
+        glm::vec2 ry = evalR(s);
+        glm::vec2 ryLo = evalR(std::max(0.0f, s - 0.01f));
+        glm::vec2 ryHi = evalR(std::min(1.0f, s + 0.01f));
+        glm::vec2 tang2D = ryHi - ryLo;
+
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * twoPi;
+            f32 cp = std::cos(phi), sp = std::sin(phi);
+            glm::vec3 p(ry.x * cp, ry.y, ry.x * sp);
+            glm::vec3 n = (iy == segsV)
+                ? glm::vec3(0.0f, 1.0f, 0.0f)
+                : glm::normalize(glm::vec3(tang2D.y * cp, -tang2D.x, tang2D.y * sp));
+            glm::vec3 t(-sp, 0.0f, cp);
+
+            VertexGPU vert{};
+            vert.position = p;
+            vert.u = u;
+            vert.v = s;
+            vert.normal = n;
+            vert.tangent = orthoTangent(n, t, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+    for (u32 iy = 0; iy < segsV; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * ringVerts + ix;
+            u32 b = a + ringVerts;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(b + 1);
+        }
+    }
+    computeBounds(mesh);
+    return mesh;
+}
+
+MeshData createEmberShard(f32 radius) {
+    // Craggy 8-triangle 3D charcoal/spark octahedron shard (elongated along Y so velocity-aligned shards streak naturally in 3D!)
+    MeshData m;
+    m.name = "EmberShard3D";
+    const glm::vec3 pts[6] = {
+        { 0.00f,  1.28f * radius,  0.00f}, // +Y leading tip
+        { 0.00f, -1.12f * radius,  0.00f}, // -Y trailing tail
+        { 0.68f * radius,  0.08f * radius,  0.14f * radius},
+        {-0.62f * radius, -0.06f * radius,  0.18f * radius},
+        {-0.12f * radius,  0.05f * radius,  0.64f * radius},
+        { 0.15f * radius, -0.04f * radius, -0.60f * radius}
+    };
+    const u32 tris[8][3] = {
+        {0, 4, 2}, {0, 2, 5}, {0, 5, 3}, {0, 3, 4},
+        {1, 2, 4}, {1, 5, 2}, {1, 3, 5}, {1, 4, 3}
+    };
+    for (u32 ti = 0; ti < 8; ++ti) {
+        glm::vec3 p0 = pts[tris[ti][0]];
+        glm::vec3 p1 = pts[tris[ti][1]];
+        glm::vec3 p2 = pts[tris[ti][2]];
+        glm::vec3 fn = glm::normalize(glm::cross(p1 - p0, p2 - p0));
+        glm::vec3 ft = glm::normalize(p1 - p0);
+        u32 base = static_cast<u32>(m.vertices.size());
+        const glm::vec2 uvs[3] = {{0.5f, 1.0f}, {0.0f, 0.0f}, {1.0f, 0.0f}};
+        const glm::vec3 triP[3] = {p0, p1, p2};
+        for (int k = 0; k < 3; ++k) {
+            VertexGPU v{};
+            v.position = triP[k];
+            v.normal = fn;
+            v.u = uvs[k].x;
+            v.v = uvs[k].y;
+            v.tangent = orthoTangent(fn, ft, 1.0f);
+            m.vertices.push_back(v);
+        }
+        m.indices.push_back(base + 0);
+        m.indices.push_back(base + 1);
+        m.indices.push_back(base + 2);
+    }
+    computeBounds(m);
+    return m;
+}
+
+MeshData createSplashCrown(f32 radius, f32 height, u32 lobes, u32 segsU, u32 segsV) {
+    MeshData mesh;
+    mesh.name = "SplashCrown";
+    constexpr f32 pi = glm::pi<f32>();
+    constexpr f32 twoPi = 2.0f * pi;
+
+    // Continuous double-walled 3D water crown sheet with plump 180-deg capillary rim bead & cusp droplets
+    const u32 rimSegs = 6u;
+    const u32 wallSegs = std::max(6u, segsV);
+    const u32 totalRows = wallSegs * 2u + rimSegs;
+
+    auto evalCrownProfile = [radius, height, lobes, wallSegs, rimSegs, totalRows](f32 phi, f32 rowF) -> glm::vec3 {
+        f32 lWave = std::sin(0.5f * static_cast<f32>(lobes) * phi + 0.14f * std::sin(3.0f * phi));
+        f32 cusp = std::pow(lWave * lWave, 1.30f);
+        // Multi-harmonic Rayleigh-Plateau rim modulation so crown tips never look like a regular machined gear
+        f32 asym = 1.0f + 0.10f * std::cos(phi * 3.0f + 0.7f) + 0.07f * std::sin(phi * 5.0f - 1.1f);
+        f32 rimMod = (0.62f + 0.40f * cusp) * asym;
+        f32 rimH = height * rimMod;
+        f32 halfThickTop = radius * (0.072f + 0.042f * cusp);
+        f32 halfThickBase = radius * 0.098f;
+
+        auto centerline = [&](f32 s) -> glm::vec2 {
+            f32 sc = std::clamp(s, 0.0f, 1.0f);
+            f32 rMid = radius * (0.64f + 0.56f * std::pow(sc, 1.22f));
+            f32 yMid = rimH * sc + radius * 0.012f;
+            return glm::vec2(rMid, yMid);
+        };
+
+        f32 rOut = 0.0f;
+        f32 yOut = 0.0f;
+        f32 wEnd = static_cast<f32>(wallSegs);
+        f32 rEnd = static_cast<f32>(wallSegs + rimSegs);
+        f32 tEnd = static_cast<f32>(totalRows);
+
+        if (rowF <= wEnd) {
+            f32 s = std::clamp(rowF / wEnd, 0.0f, 1.0f);
+            glm::vec2 c = centerline(s);
+            f32 ht = glm::mix(halfThickBase, halfThickTop, s);
+            rOut = c.x + ht;
+            yOut = c.y;
+        } else if (rowF <= rEnd) {
+            // Smooth 180-degree semicircular capillary rim bead from outer wall (alpha=0) over top (pi/2) to inner wall (pi)
+            f32 alpha = std::clamp((rowF - wEnd) / static_cast<f32>(rimSegs), 0.0f, 1.0f) * pi;
+            glm::vec2 c = centerline(1.0f);
+            rOut = c.x + std::cos(alpha) * halfThickTop;
+            yOut = c.y + std::sin(alpha) * halfThickTop * (1.0f + 0.35f * cusp);
+        } else {
+            f32 s = 1.0f - std::clamp((rowF - rEnd) / std::max(1.0f, tEnd - rEnd), 0.0f, 1.0f);
+            glm::vec2 c = centerline(s);
+            f32 ht = glm::mix(halfThickBase, halfThickTop, s);
+            rOut = std::max(radius * 0.12f, c.x - ht);
+            yOut = c.y;
+        }
+        return glm::vec3(rOut * std::cos(phi), yOut, rOut * std::sin(phi));
+    };
+
+    const u32 ringVerts = segsU + 1;
+    for (u32 iy = 0; iy <= totalRows; ++iy) {
+        f32 rowF = static_cast<f32>(iy);
+        f32 rLo = std::max(0.0f, rowF - 0.08f);
+        f32 rHi = std::min(static_cast<f32>(totalRows), rowF + 0.08f);
+        f32 vTex = rowF / static_cast<f32>(totalRows);
+
+        for (u32 ix = 0; ix <= segsU; ++ix) {
+            f32 u = static_cast<f32>(ix) / static_cast<f32>(segsU);
+            f32 phi = u * twoPi;
+            glm::vec3 p = evalCrownProfile(phi, rowF);
+            glm::vec3 dPhi = evalCrownProfile(phi + 0.01f, rowF) - evalCrownProfile(phi - 0.01f, rowF);
+            glm::vec3 dRow = evalCrownProfile(phi, rHi) - evalCrownProfile(phi, rLo);
+            // Cross(dRow, dPhi) points outward (+radial) on outer wall, upward (+Y) over rim bead, and inward (-radial) on inner wall!
+            glm::vec3 n = glm::cross(dRow, dPhi);
+            if (glm::dot(n, n) > 1e-12f) {
+                n = glm::normalize(n);
+            } else {
+                n = glm::vec3(0.0f, 1.0f, 0.0f);
+            }
+
+            glm::vec3 t(-std::sin(phi), 0.0f, std::cos(phi));
+            VertexGPU vert{};
+            vert.position = p;
+            vert.u = u;
+            vert.v = vTex;
+            vert.normal = n;
+            vert.tangent = orthoTangent(n, t, 1.0f);
+            mesh.vertices.push_back(vert);
+        }
+    }
+
+    for (u32 iy = 0; iy < totalRows; ++iy) {
+        for (u32 ix = 0; ix < segsU; ++ix) {
+            u32 a = iy * ringVerts + ix;
+            u32 b = a + ringVerts;
+            mesh.indices.push_back(a);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(a + 1);
+            mesh.indices.push_back(b);
+            mesh.indices.push_back(b + 1);
         }
     }
 

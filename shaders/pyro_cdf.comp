@@ -1,0 +1,165 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+#include "common.glsl"
+#include "fire_volumes.glsl"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PyroCdfPC {
+    int pass; // 0 = 2048-cell 3D Riemann power integration + atomic compaction, 1 = 64-thread prefix-sum CDF normalization
+} pc;
+
+shared float sBlockSum[64];
+shared float sBlockOffset[64];
+shared float sTotalPower;
+
+bool findNthBrazierEmitter(uint targetRank, out uint outEi, out ParticleEmitterGPU outEm) {
+    uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
+    uint rank = 0u;
+    for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
+        if (particleEmitters[ei].params.x < 0.5) {
+            if (rank == targetRank) {
+                outEi = ei;
+                outEm = particleEmitters[ei];
+                return true;
+            }
+            rank++;
+        }
+    }
+    return false;
+}
+
+void main() {
+    if (pc.pass == 0) {
+        uint tid = gl_GlobalInvocationID.x;
+        if (tid >= PYRO_CDF_MAX_CELLS) return;
+
+        vec3 cellCenter = vec3(0.0);
+        vec3 cellSz     = vec3(0.0);
+        float signedHalfX = 0.0;
+        vec3 sumJ = vec3(0.0);
+
+        if (tid < 512u) {
+            // 4 Hearth Brazier Chambers * (4 x 8 x 4 = 128 sub-cells each) = 512 sub-cells
+            uint bzRank = tid >> 7u;
+            uint subIdx = tid & 127u;
+            uint ei;
+            ParticleEmitterGPU em;
+            if (!findNthBrazierEmitter(bzRank, ei, em)) return;
+
+            uint ix = subIdx & 3u;
+            uint iz = (subIdx >> 2u) & 3u;
+            uint iy = (subIdx >> 4u) & 7u;
+
+            vec3 boxMin = em.posRadius.xyz - vec3(FV_HEARTH_DOMAIN.x * 0.5, 0.06, FV_HEARTH_DOMAIN.z * 0.5);
+            cellSz = FV_HEARTH_DOMAIN / vec3(4.0, 8.0, 4.0);
+            vec3 cellMin = boxMin + vec3(float(ix), float(iy), float(iz)) * cellSz;
+            cellCenter = cellMin + cellSz * 0.5;
+            signedHalfX = -0.5 * cellSz.x;
+
+            float chordLen = min(cellSz.x, cellSz.y) * 0.65;
+            for (int qz = 0; qz < 2; ++qz) {
+                for (int qy = 0; qy < 2; ++qy) {
+                    for (int qx = 0; qx < 2; ++qx) {
+                        vec3 tapPos = cellMin + (vec3(float(qx), float(qy), float(qz)) * 0.5 + 0.25) * cellSz;
+                        PyroMediumSample m = PyroMediumSample(0.0, 0.0, 0.0, 0.0, vec3(0.0));
+                        fvAccumHearthSample(em, ei, tapPos, m);
+                        if (m.tempK >= 820.0 && m.sigmaFlame > 0.01) {
+                            float tau = (m.sigmaFlame + m.sigmaScat + m.sigmaAbs) * chordLen;
+                            float escape = (tau > 1e-3) ? ((1.0 - exp(-tau)) / tau) : 1.0;
+                            sumJ += fvPlanckBlackbodyNits(m.tempK) * (m.sigmaFlame * escape);
+                        }
+                    }
+                }
+            }
+        } else {
+            // Grid 1 World-Anchored Action Arena: 16 x 6 x 16 = 1536 sub-cells
+            if (uFxSim.arenaBoxMinActive.w < 0.5) return;
+            uint subIdx = tid - 512u;
+            uint ix = subIdx & 15u;
+            uint iz = (subIdx >> 4u) & 15u;
+            uint iy = subIdx >> 8u; // 0..5
+
+            vec3 boxMin  = uFxSim.arenaBoxMinActive.xyz;
+            vec3 boxSize = uFxSim.arenaBoxSizeVoxel.xyz;
+            cellSz = boxSize / vec3(16.0, 6.0, 16.0);
+            vec3 cellMin = boxMin + vec3(float(ix), float(iy), float(iz)) * cellSz;
+            cellCenter = cellMin + cellSz * 0.5;
+            signedHalfX = 0.5 * cellSz.x;
+
+            float chordLen = min(cellSz.x, cellSz.y) * 0.55;
+            for (int qz = 0; qz < 2; ++qz) {
+                for (int qy = 0; qy < 2; ++qy) {
+                    for (int qx = 0; qx < 2; ++qx) {
+                        vec3 tapPos = cellMin + (vec3(float(qx), float(qy), float(qz)) * 0.5 + 0.25) * cellSz;
+                        PyroMediumSample m = PyroMediumSample(0.0, 0.0, 0.0, 0.0, vec3(0.0));
+                        fvAccumArenaSample(tapPos, m);
+                        if (m.tempK >= 820.0 && m.sigmaFlame > 0.01) {
+                            float tau = (m.sigmaFlame + m.sigmaScat + m.sigmaAbs) * chordLen;
+                            float escape = (tau > 1e-3) ? ((1.0 - exp(-tau)) / tau) : 1.0;
+                            sumJ += fvPlanckBlackbodyNits(m.tempK) * (m.sigmaFlame * escape);
+                        }
+                    }
+                }
+            }
+        }
+
+        float cellVol = cellSz.x * cellSz.y * cellSz.z;
+        vec3 intensityCd = (sumJ * 0.125) * cellVol;
+        float wLum = luminance(intensityCd);
+        if (wLum > 0.12 && isFiniteVec3(intensityCd)) {
+            uint slot = atomicAdd(uPyroCdf.header.x, 1u);
+            if (slot < PYRO_CDF_MAX_CELLS) {
+                uPyroCdf.cells[slot].posRad   = vec4(cellCenter, signedHalfX);
+                uPyroCdf.cells[slot].powerCdf = vec4(intensityCd, wLum);
+            }
+        }
+        return;
+    }
+
+    // Pass 1: 64-thread shared-memory prefix-sum normalization over min(activeCellCount, 2048) cells
+    uint lid = gl_LocalInvocationIndex;
+    uint n = min(uPyroCdf.header.x, PYRO_CDF_MAX_CELLS);
+    uint baseIdx = lid * 32u;
+
+    float localW[32];
+    float blockAcc = 0.0;
+    for (uint k = 0u; k < 32u; ++k) {
+        uint idx = baseIdx + k;
+        float w = (idx < n) ? max(0.0, uPyroCdf.cells[idx].powerCdf.w) : 0.0;
+        if (isnan(w) || isinf(w)) w = 0.0;
+        localW[k] = w;
+        blockAcc += w;
+    }
+    sBlockSum[lid] = blockAcc;
+    barrier();
+
+    if (lid == 0u) {
+        float run = 0.0;
+        for (uint b = 0u; b < 64u; ++b) {
+            sBlockOffset[b] = run;
+            run += sBlockSum[b];
+        }
+        sTotalPower = run;
+        uPyroCdf.header.x = n;
+        uPyroCdf.header.z = floatBitsToUint(run);
+    }
+    barrier();
+
+    float tot = sTotalPower;
+    if (tot > 1e-5 && n > 0u) {
+        float invTot = 1.0 / tot;
+        float prefix = sBlockOffset[lid];
+        for (uint k = 0u; k < 32u; ++k) {
+            uint idx = baseIdx + k;
+            if (idx >= n) break;
+            prefix += localW[k];
+            float cdfVal = (idx + 1u == n) ? 1.0 : clamp(prefix * invTot, 0.0, 1.0);
+            uPyroCdf.cells[idx].powerCdf.w = cdfVal;
+        }
+    }
+}
