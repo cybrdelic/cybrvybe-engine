@@ -1514,6 +1514,10 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             u32 warmup = 16, rec = 16, refSpp = 16;
             int resetCache = 1;
             int flashlight = 0;
+            f32 envRotDeg = 0.0f;
+            glm::vec3 sunDir{0.0f, 1.0f, 0.0f};
+            bool hasEnvRot = false;
+            bool hasSunDir = false;
         };
         std::vector<AuditShot> shots;
         std::string line;
@@ -1521,12 +1525,18 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             if (line.empty() || line[0] == '#') continue;
             char tagBuf[128]{};
             AuditShot s{};
-            int n = std::sscanf(line.c_str(), "%127s %f %f %f %f %f %f %f %u %u %u %f %f %f %d %d",
+            int n = std::sscanf(line.c_str(), "%127s %f %f %f %f %f %f %f %u %u %u %f %f %f %d %d %f %f %f %f",
                 tagBuf, &s.pos.x, &s.pos.y, &s.pos.z, &s.tgt.x, &s.tgt.y, &s.tgt.z,
                 &s.focal, &s.warmup, &s.rec, &s.refSpp,
-                &s.moveDelta.x, &s.moveDelta.y, &s.moveDelta.z, &s.resetCache, &s.flashlight);
+                &s.moveDelta.x, &s.moveDelta.y, &s.moveDelta.z, &s.resetCache, &s.flashlight,
+                &s.envRotDeg, &s.sunDir.x, &s.sunDir.y, &s.sunDir.z);
             if (n >= 11) {
                 s.tag = tagBuf;
+                if (n >= 17) s.hasEnvRot = true;
+                if (n >= 20 && glm::length(s.sunDir) > 1e-4f) {
+                    s.hasSunDir = true;
+                    s.sunDir = glm::normalize(s.sunDir);
+                }
                 shots.push_back(s);
             }
         }
@@ -1558,6 +1568,8 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         for (const auto& s : shots) {
             runSettings = settings;
             runSettings.flashlightEnabled = (s.flashlight != 0);
+            if (s.hasEnvRot) scene.environment().envMapRotationDeg = s.envRotDeg;
+            if (s.hasSunDir) scene.environment().sunDir = s.sunDir;
             camera.focalLengthMm = s.focal;
             if (s.resetCache != 0) {
                 resetCacheAndExposure(camera.computeManualEV100());
@@ -1589,12 +1601,18 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         }
 
         // Pass 2: Unbiased Reference ground truth for every shot with refSpp > 0 (single 1.0x resize)
+        bool hasAnyRef = false;
+        for (const auto& s : shots) {
+            if (s.refSpp > 0u) { hasAnyRef = true; break; }
+        }
         std::string refPath = outRawPath + ".ref.raw";
-        std::FILE* refFile = std::fopen(refPath.c_str(), "wb");
+        std::FILE* refFile = hasAnyRef ? std::fopen(refPath.c_str(), "wb") : nullptr;
         if (refFile) {
             bool resizedRef = false;
             for (const auto& s : shots) {
                 if (s.refSpp == 0u) continue;
+                if (s.hasEnvRot) scene.environment().envMapRotationDeg = s.envRotDeg;
+                if (s.hasSunDir) scene.environment().sunDir = s.sunDir;
                 if (!resizedRef && std::abs(1.0f - m_activeRenderScale) > 0.01f) {
                     vkDeviceWaitIdle(m_ctx.device());
                     destroyResolutionImages();
@@ -2785,6 +2803,16 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             camera.focusDistance = std::max(6.0f, glm::length(camera.orbitTarget - camera.position) - 4.0f);
             f32 azR = glm::radians(148.0f + 34.0f * s), elR = glm::radians(28.0f + 6.0f * std::sin(u * 3.14159265f));
             scene.environment().sunDir = glm::normalize(glm::vec3(std::cos(elR) * std::cos(azR), std::sin(elR), std::cos(elR) * std::sin(azR)));
+        } else if (camMotionMode.rfind("glide:", 0) == 0) {
+            glm::vec3 endP = basePos, endT = baseTarget;
+            if (std::sscanf(camMotionMode.c_str() + 6, "%f,%f,%f:%f,%f,%f",
+                            &endP.x, &endP.y, &endP.z, &endT.x, &endT.y, &endT.z) == 6) {
+                camera.position = glm::mix(basePos, endP, ease);
+                camera.orbitTarget = glm::mix(baseTarget, endT, ease);
+            } else {
+                camera.position = basePos;
+                camera.orbitTarget = baseTarget;
+            }
         } else if (camMotionMode == "static") {
             camera.position = basePos;
             camera.orbitTarget = baseTarget;

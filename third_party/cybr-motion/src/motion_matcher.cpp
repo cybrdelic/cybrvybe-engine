@@ -120,6 +120,8 @@ void MotionMatcher::reset() {
     m_prevDesVFwd       = 0.0;
     m_prevDesVLat       = 0.0;
     m_prevDesWz         = 0.0;
+    m_prevHardStop      = false;
+    m_prevHardStart     = false;
 }
 
 void MotionMatcher::buildRawFeatureQuery(const MotionMatchQuery& q, float outRaw[kMmFeatDim]) const {
@@ -153,18 +155,16 @@ void MotionMatcher::buildRawFeatureQuery(const MotionMatchQuery& q, float outRaw
         py += vy * kStepDt;
 
         // Facing direction along predicted path:
-        // - If strafe/ADS locked, facing follows commanded desYawAcc
-        // - If moving forward cleanly and not backpedaling/strafing, facing tracks velocity heading smoothly
-        if (q.strafeFacingLock || desSpd < 0.25 || q.desVFwd < -0.25) {
+        // - Keep yaw aligned smoothly with commanded turning arc `desYawAcc` during strafe/ADS/diagonal or zero-turn motion
+        // - Smoothly blend toward velocity heading only when turning & moving forward cleanly (zero hard switch at 0.35 m/s!)
+        const double curSpd = std::hypot(vx, vy);
+        if (q.strafeFacingLock || desSpd < 0.25 || q.desVFwd < -0.25 || std::abs(q.desWz) < 0.08) {
             yaw = desYawAcc;
         } else {
-            const double curSpd = std::hypot(vx, vy);
-            if (curSpd > 0.35) {
-                const double velYaw = std::atan2(vy, vx);
-                yaw = wrapPi(yaw + 0.35 * wrapPi(velYaw - yaw));
-            } else {
-                yaw = desYawAcc;
-            }
+            const double velBlend = clampd((curSpd - 0.25) / 0.45, 0.0, 1.0);
+            const double velYaw = std::atan2(vy, vx);
+            const double targetYaw = wrapPi(desYawAcc + velBlend * wrapPi(velYaw - desYawAcc));
+            yaw = wrapPi(yaw + 0.30 * wrapPi(targetYaw - yaw));
         }
 
         if (step == 10 || step == 20 || step == 30) {
@@ -204,7 +204,7 @@ uint32_t MotionMatcher::searchExactAabb(
     float    bestDist = std::numeric_limits<float>::max();
 
     // Evaluate advancing current clip first with 0.80x continuity bonus (prevents stride chatter!)
-    if (hasCurCandidate && curCandidate < n && m_frames[curCandidate].clipEndDist >= 10) {
+    if (hasCurCandidate && curCandidate < n && m_frames[curCandidate].clipEndDist >= 12) {
         const float* fPtr = m_features.data() + static_cast<std::size_t>(curCandidate) * kMmFeatDim;
         const float  d2   = l2DistSq(qNorm, fPtr, bestDist);
         bestIdx  = curCandidate;
@@ -253,18 +253,24 @@ MotionMatchResult MotionMatcher::step(const MotionMatchQuery& q) {
     const double dWzCmd  = std::abs(q.desWz - m_prevDesWz);
     const double curSpd  = std::hypot(q.curVFwd, q.curVLat);
     const double desSpd  = std::hypot(q.desVFwd, q.desVLat);
-    const bool   hardStop  = (curSpd > 1.35 && desSpd < 0.25);
-    const bool   hardStart = (curSpd < 0.25 && desSpd > 1.25);
-    const bool   sharpTurn = (std::abs(q.desWz) > 1.35 || dWzCmd > 0.90);
+    // Edge-triggered sharp input changes + cooldown so braking/starting NEVER thrashes clips at 50 Hz!
+    const bool   hardStopNow   = (curSpd > 1.35 && desSpd < 0.25);
+    const bool   hardStartNow  = (curSpd < 0.25 && desSpd > 1.25);
+    const bool   hardStopEdge  = hardStopNow  && !m_prevHardStop;
+    const bool   hardStartEdge = hardStartNow && !m_prevHardStart;
+    const bool   sharpTurn     = (std::abs(q.desWz) > 1.35 || dWzCmd > 0.90);
 
-    m_prevDesVFwd = q.desVFwd;
-    m_prevDesVLat = q.desVLat;
-    m_prevDesWz   = q.desWz;
+    m_prevDesVFwd   = q.desVFwd;
+    m_prevDesVLat   = q.desVLat;
+    m_prevDesWz     = q.desWz;
+    m_prevHardStop  = hardStopNow;
+    m_prevHardStart = hardStartNow;
 
     const uint32_t nextNatural = m_hasCur ? (m_curIdx + 1u) : 0u;
-    const bool nearClipEnd = !m_hasCur || (nextNatural >= m_header.numFrames) || (m_frames[nextNatural].clipEndDist < 8);
+    const bool nearClipEnd = !m_hasCur || (nextNatural >= m_header.numFrames) || (m_frames[nextNatural].clipEndDist < 12);
+    const bool cooledDown  = (m_framesSinceSearch >= 5);
     const bool needSearch  = q.forceSearch || nearClipEnd || (m_framesSinceSearch >= 8)
-                          || (dVelCmd > 0.85) || hardStop || hardStart || (sharpTurn && m_framesSinceSearch >= 3);
+                          || (cooledDown && (dVelCmd > 0.85 || hardStopEdge || hardStartEdge || sharpTurn));
 
     if (needSearch) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -281,9 +287,10 @@ MotionMatchResult MotionMatcher::step(const MotionMatchQuery& q) {
         const auto t1 = std::chrono::steady_clock::now();
 
         const bool jumped = !m_hasCur || (bestIdx != nextNatural);
-        // Avoid tiny 1-2 frame self-jumps inside the same clip
+        // Forbid same-clip micro-jumps & backward stutter loops [-20..+4] inside the currently playing stride!
+        const int deltaFrame = static_cast<int>(bestIdx) - static_cast<int>(nextNatural);
         if (m_hasCur && !nearClipEnd && m_frames[bestIdx].clipId == m_frames[nextNatural].clipId &&
-            std::abs(static_cast<int>(bestIdx) - static_cast<int>(nextNatural)) <= 4) {
+            deltaFrame >= -20 && deltaFrame <= 4) {
             m_curIdx = nextNatural;
             res.didTransition = false;
         } else {

@@ -25,6 +25,7 @@ struct SandboxCourseConfig {
     bool actionDemo           = false; // Full Action Mega-Showcase: Circle Run + 3D MK18 Gunfight + Wall Mantle & Ladder Climb + Lotus Seven Vault + Live Moving Charger Impact!
     bool tacticalDemo         = false; // Tactical & Open-World Showcase: Terminal Tap, Loot Pickup, 360 Inspect, 2011 Pistol + MK18 Draw/ADS/Reload, Crouch-Walk Shoot, Low/High Cover Hide+Peek, Dodge Roll, Melee Crate Smash, Articulated Charger Enter/Drive/Exit!
     bool ultimateMegaDemo     = false; // Unbroken 6-Act Ultimate Mega Showcase: Emotes, 360 Flips, Tactical/Weapons/Cover/Dive-Shoot, Boxing/Spin-Kick/Crate-Smash, Charger Drive, Ladder/Seven Vault, Wall-Run/2-Stage Ledge Mantle/Zipline/Pendulum Rope Swing, Moving Charger 0.0N Ragdoll + Victory Finale!
+    bool verticalSliceDemo    = false; // Focused 10s Vertical Slice: Sprint -> Zero-Pinning MuJoCo BackFlip -> CC0 pk_roll Roll -> CC0 Crouch-Walk Shoot!
     f32  startX               = -3.0f;
     f32  startY               = 0.0f;
     f32  startZ               = 0.0f;
@@ -310,6 +311,7 @@ inline bool loadSandboxCourseConfig(const std::string& explicitPath, SandboxCour
     getB("actionDemo",           cfg.actionDemo);
     getB("tacticalDemo",         cfg.tacticalDemo);
     getB("ultimateMegaDemo",     cfg.ultimateMegaDemo);
+    getB("verticalSliceDemo",    cfg.verticalSliceDemo);
     getF("startX",               cfg.startX);
     getF("startY",               cfg.startY);
     getF("startZ",               cfg.startZ);
@@ -400,6 +402,51 @@ inline void stepSandboxCourse(
     const f32 py = charCtrl.position.y;
     const f32 pz = charCtrl.position.z;
     const auto telNow = charCtrl.ragdollTelemetry();
+    if (cfg.verticalSliceDemo) {
+        sbState.skipCircle = true;
+        // Wide side-3/4 tracking camera framed cleanly head-to-toe over unobstructed South Boulevard (z = 13.0)!
+        aimCamYawRad(glm::radians(-146.0f), 0.14f, 1.5f);
+        inp.camZoomBias = +0.55f;
+        const f32 laneZ = cfg.startZ;
+        if (t < 2.15f) {
+            // 0.00-2.15s: Crisp Athletic Sprint East!
+            steerWorldDir(glm::vec3(1.0f, 0.0f, std::clamp((laneZ - pz) * 0.4f, -0.2f, 0.2f)));
+            inp.sprint = true;
+        } else if (t < 2.40f) {
+            // 2.15-2.40s: Quick athletic brake plant!
+        } else if (t < 3.90f) {
+            // 2.40-3.90s: TRUE ZERO-PINNING MUJOCO BALLISTIC 360 BACK-FLIP!
+            inp.tacticalAction = cybr::motion::TacticalAction::AcroBackFlip;
+            inp.actionPhase01  = std::clamp((t - 2.40f) / 1.50f, 0.0f, 1.0f);
+        } else if (t < 4.70f) {
+            // 3.90-4.70s: Explosive sprint-out into Shoulder Roll!
+            steerWorldDir(glm::vec3(1.0f, 0.0f, std::clamp((laneZ - pz) * 0.4f, -0.2f, 0.2f)));
+            inp.sprint = true;
+        } else if (t < 4.90f) {
+            // 4.70-4.90s: Trigger REAL CC0 pk_roll Shoulder Parkour Roll!
+            steerWorldDir(glm::vec3(1.0f, 0.0f, 0.0f));
+            inp.tacticalAction = cybr::motion::TacticalAction::CombatDodgeRoll;
+        } else if (t < 5.72f) {
+            // 4.90-5.72s: Roll finishes cleanly (5.66s) and flows straight into low tactical crouch drop!
+            steerWorldDir(glm::vec3(1.0f, 0.0f, 0.0f));
+            if (t >= 5.68f) {
+                inp.weaponType = 1;
+                inp.crouchHeld = true;
+            }
+        } else {
+            // 5.72-10.00s: TRUE LOW TACTICAL CROUCH-WALK SHOOTING EAST!
+            inp.weaponType        = 1;
+            inp.weaponAds         = true;
+            inp.crouchHeld        = true;
+            inp.strafeLock        = true;
+            inp.hasAimYawOverride = true;
+            inp.aimYawOverrideRad = glm::radians(90.0f);
+            inp.moveForward       = 1.0f;
+            inp.moveRight         = std::clamp((laneZ - pz) * 0.5f, -0.25f, 0.25f);
+            inp.weaponFire        = (t >= 6.10f) && (std::fmod(t - 6.10f, 1.05f) < 0.48f);
+        }
+        return;
+    }
     if (cfg.ultimateMegaDemo) {
         sbState.ultimateMegaMode = true;
         sbState.skipCircle       = true;

@@ -124,6 +124,8 @@ private:
     double   m_prevDesVFwd   = 0.0;
     double   m_prevDesVLat   = 0.0;
     double   m_prevDesWz     = 0.0;
+    bool     m_prevHardStop  = false;
+    bool     m_prevHardStart = false;
 };
 
 } // namespace cybr::motion::detail

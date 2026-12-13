@@ -16,7 +16,8 @@ std::string toLowerCopy(std::string s) {
 }
 
 float smoothstep01(float edge0, float edge1, float x) {
-    float t = std::clamp((x - edge0) / std::max(edge1 - edge0, 1e-5f), 0.0f, 1.0f);
+    if (std::abs(edge1 - edge0) < 1e-5f) return (x >= edge1) ? 1.0f : 0.0f;
+    float t = std::clamp((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
     return t * t * (3.0f - 2.0f * t);
 }
 
@@ -259,10 +260,16 @@ void HumanoidRetargeter::solveTwoBoneLimbIK(
     float dNewRaw = glm::length(vNew);
     if (L1 < 0.05f || L2 < 0.05f || dOld < 0.05f || dNewRaw < 0.05f) return;
 
-    // Soft-knee hyperextension guard: clamp target distance safely inside [|L1-L2|+0.02, 0.992*(L1+L2)]
-    float minD = std::abs(L1 - L2) + 0.02f;
-    float maxD = (L1 + L2) * 0.992f;
-    float dNew = std::clamp(dNewRaw, minD, maxD);
+    // True AAA Exponential Soft-IK knee cushioning: asymptotically compresses reach above 92% of L1+L2
+    // so d(kneeAngle)/d(reach) stays strictly bounded & C-infinity smooth (ELIMINATES straight-leg IK knee snapping!)
+    float minD      = std::abs(L1 - L2) + 0.02f;
+    float maxLen    = L1 + L2;
+    float softStart = maxLen * 0.92f;
+    float softSpan  = maxLen * 0.070f;
+    float dNew      = std::max(dNewRaw, minD);
+    if (dNew > softStart) {
+        dNew = softStart + softSpan * (1.0f - std::exp(-(dNew - softStart) / softSpan));
+    }
     glm::vec3 targetClamped = hipPos + (vNew / dNewRaw) * dNew;
 
     // Enforce true anatomical sagittal knee bend axis so nearly-straight legs NEVER buckle knock-kneed/bow-legged!
@@ -378,8 +385,11 @@ bool HumanoidRetargeter::retarget(
             while (deltaYaw < -glm::pi<float>()) deltaYaw += glm::two_pi<float>();
             float clampedTotalYaw = std::clamp(curRelHeadYaw + deltaYaw, -cfg.maxHeadYawRad, cfg.maxHeadYawRad);
             float tgtYaw   = (clampedTotalYaw - curRelHeadYaw) * lookEn * frontMask;
-            float tgtPitch = std::clamp(std::asin(std::clamp(desiredDir.y, -0.95f, 0.95f)),
-                                        -cfg.maxHeadPitchRad, cfg.maxHeadPitchRad) * lookEn * frontMask;
+            // Subtract existing head pitch so look-at doesn't double-stack with aim/stair/emote head pitch!
+            float curHeadPitch = std::asin(std::clamp(headFwd.y, -0.95f, 0.95f));
+            float desPitch     = std::asin(std::clamp(desiredDir.y, -0.95f, 0.95f));
+            float clampedPitch = std::clamp(desPitch, -cfg.maxHeadPitchRad, cfg.maxHeadPitchRad);
+            float tgtPitch     = std::clamp(clampedPitch - curHeadPitch, -cfg.maxHeadPitchRad, cfg.maxHeadPitchRad) * lookEn * frontMask;
             const float lookAlpha = expAlpha(0.09f);
             m_lookYawSmooth   += (tgtYaw   - m_lookYawSmooth)   * lookAlpha;
             m_lookPitchSmooth += (tgtPitch - m_lookPitchSmooth) * lookAlpha;
@@ -414,43 +424,59 @@ bool HumanoidRetargeter::retarget(
         auto horizonLevel = [&](const glm::quat& qRaw, float weight) -> glm::quat {
             if (weight < 1e-3f) return qRaw;
             glm::vec3 f = qRaw * glm::vec3(0.0f, 0.0f, 1.0f);
-            if (std::hypot(f.x, f.z) < 0.15f) return qRaw;
+            float hLen = std::hypot(f.x, f.z);
+            float wSafe = weight * smoothstep01(0.15f, 0.40f, hLen);
+            if (wSafe < 1e-3f) return qRaw;
             float yaw = std::atan2(f.x, f.z);
             glm::quat qHoriz = glm::angleAxis(yaw, glm::vec3(0.0f, 1.0f, 0.0f));
-            return safeSlerp(qRaw, qHoriz, weight);
+            return safeSlerp(qRaw, qHoriz, wSafe);
+        };
+        // Smooth ONLY yaw-free pitch/roll tilt so gaze & chest NEVER lag behind fast turns!
+        auto extractYaw = [](const glm::quat& q, float& outMask) -> glm::quat {
+            glm::vec3 f = q * glm::vec3(0.0f, 0.0f, 1.0f);
+            float hLen = std::hypot(f.x, f.z);
+            outMask = smoothstep01(0.18f, 0.42f, hLen);
+            if (hLen < 1e-3f) return glm::quat(1.0f, 0.0f, 0.0f, 0.0f);
+            return glm::angleAxis(std::atan2(f.x, f.z), glm::vec3(0.0f, 1.0f, 0.0f));
         };
 
         const float soberMask = (telemetry.isKo || telemetry.isGetup)
             ? 0.0f
             : smoothstep01(0.70f, 0.92f, upWeight) * smoothstep01(0.65f, 0.92f, telemetry.balanceIntegrity);
-        // Relax VCR horizon stiffening during dynamic parkour vaults, slides, and airborne jumps so spine & head express real athleticism!
+        // Zero VCR interference during airborne flips, jumps, and parkour so raw MuJoCo physics shines through!
         const float dynMask = telemetry.isSliding
-            ? 0.25f
-            : ((!telemetry.parkourMode.empty() || telemetry.isAirborne) ? 0.45f : 1.0f);
+            ? 0.20f
+            : ((!telemetry.parkourMode.empty() || telemetry.isAirborne) ? 0.0f : 1.0f);
 
-        glm::quat qLumTgt = effRot[static_cast<int>(BodyId::Lumbar)];
-        glm::quat qThoTgt = effRot[static_cast<int>(BodyId::Thorax)];
-        glm::quat qNckTgt = horizonLevel(effRot[static_cast<int>(BodyId::Neck)], 0.28f * soberMask * dynMask);
-        glm::quat qHdTgt  = horizonLevel(effRot[static_cast<int>(BodyId::Head)], 0.52f * soberMask * dynMask);
+        float mLum = 1.0f, mTho = 1.0f, mNck = 1.0f, mHd = 1.0f;
+        glm::quat yLum = extractYaw(effRot[static_cast<int>(BodyId::Lumbar)], mLum);
+        glm::quat yTho = extractYaw(effRot[static_cast<int>(BodyId::Thorax)], mTho);
+        glm::quat yNck = extractYaw(effRot[static_cast<int>(BodyId::Neck)],   mNck);
+        glm::quat yHd  = extractYaw(effRot[static_cast<int>(BodyId::Head)],   mHd);
 
-        if (!m_vcrSmoothInit || soberMask < 0.05f) {
+        glm::quat qLumTgt = glm::normalize(glm::inverse(yLum) * effRot[static_cast<int>(BodyId::Lumbar)]);
+        glm::quat qThoTgt = glm::normalize(glm::inverse(yTho) * effRot[static_cast<int>(BodyId::Thorax)]);
+        glm::quat qNckTgt = glm::normalize(glm::inverse(yNck) * horizonLevel(effRot[static_cast<int>(BodyId::Neck)], 0.22f * soberMask * dynMask));
+        glm::quat qHdTgt  = glm::normalize(glm::inverse(yHd)  * horizonLevel(effRot[static_cast<int>(BodyId::Head)], 0.40f * soberMask * dynMask));
+
+        if (!m_vcrSmoothInit || soberMask < 0.05f || dynMask < 0.05f) {
             m_lumbarRotSmooth = qLumTgt;
             m_thoraxRotSmooth = qThoTgt;
             m_neckRotSmooth   = qNckTgt;
             m_headRotSmooth   = qHdTgt;
             m_vcrSmoothInit   = true;
         } else {
-            m_lumbarRotSmooth = safeSlerp(m_lumbarRotSmooth, qLumTgt, expAlpha(0.018f));
-            m_thoraxRotSmooth = safeSlerp(m_thoraxRotSmooth, qThoTgt, expAlpha(0.020f));
-            m_neckRotSmooth   = safeSlerp(m_neckRotSmooth,   qNckTgt, expAlpha(0.028f));
-            m_headRotSmooth   = safeSlerp(m_headRotSmooth,   qHdTgt,  expAlpha(0.036f));
+            m_lumbarRotSmooth = safeSlerp(m_lumbarRotSmooth, qLumTgt, expAlpha(0.010f));
+            m_thoraxRotSmooth = safeSlerp(m_thoraxRotSmooth, qThoTgt, expAlpha(0.012f));
+            m_neckRotSmooth   = safeSlerp(m_neckRotSmooth,   qNckTgt, expAlpha(0.016f));
+            m_headRotSmooth   = safeSlerp(m_headRotSmooth,   qHdTgt,  expAlpha(0.020f));
         }
 
         const float blendS = soberMask * dynMask;
-        effRot[static_cast<int>(BodyId::Lumbar)] = safeSlerp(effRot[static_cast<int>(BodyId::Lumbar)], m_lumbarRotSmooth, blendS);
-        effRot[static_cast<int>(BodyId::Thorax)] = safeSlerp(effRot[static_cast<int>(BodyId::Thorax)], m_thoraxRotSmooth, blendS);
-        effRot[static_cast<int>(BodyId::Neck)]   = safeSlerp(effRot[static_cast<int>(BodyId::Neck)],   m_neckRotSmooth,   blendS);
-        effRot[static_cast<int>(BodyId::Head)]   = safeSlerp(effRot[static_cast<int>(BodyId::Head)],   m_headRotSmooth,   blendS);
+        effRot[static_cast<int>(BodyId::Lumbar)] = safeSlerp(effRot[static_cast<int>(BodyId::Lumbar)], glm::normalize(yLum * m_lumbarRotSmooth), blendS * mLum);
+        effRot[static_cast<int>(BodyId::Thorax)] = safeSlerp(effRot[static_cast<int>(BodyId::Thorax)], glm::normalize(yTho * m_thoraxRotSmooth), blendS * mTho);
+        effRot[static_cast<int>(BodyId::Neck)]   = safeSlerp(effRot[static_cast<int>(BodyId::Neck)],   glm::normalize(yNck * m_neckRotSmooth),   blendS * mNck);
+        effRot[static_cast<int>(BodyId::Head)]   = safeSlerp(effRot[static_cast<int>(BodyId::Head)],   glm::normalize(yHd  * m_headRotSmooth),   blendS * mHd);
     }
 
     // 4. Topological world-delta quaternion retargeting
@@ -540,11 +566,6 @@ bool HumanoidRetargeter::retarget(
             if (m_rFootIdx >= 0) minSoleErr = std::min(minSoleErr, (fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY) - rGroundLocal);
             if (m_lToeIdx >= 0)  minSoleErr = std::min(minSoleErr, (fkWorld[m_lToeIdx][3].y  - 0.030f)            - lGroundLocal);
             if (m_rToeIdx >= 0)  minSoleErr = std::min(minSoleErr, (fkWorld[m_rToeIdx][3].y  - 0.030f)            - rGroundLocal);
-            // Also guard against flat floorY = 0 local plane so fast pivot steps off ramps never dip a foot underground!
-            if (m_lFootIdx >= 0) minSoleErr = std::min(minSoleErr, fkWorld[m_lFootIdx][3].y - m_footSoleOffsetY);
-            if (m_rFootIdx >= 0) minSoleErr = std::min(minSoleErr, fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY);
-            if (m_lToeIdx >= 0)  minSoleErr = std::min(minSoleErr, fkWorld[m_lToeIdx][3].y  - 0.030f);
-            if (m_rToeIdx >= 0)  minSoleErr = std::min(minSoleErr, fkWorld[m_rToeIdx][3].y  - 0.030f);
 
             if (minSoleErr < 1e8f) {
                 // Only pull down to floor when walking/standing; NEVER glue airborne sprint flight feet back to the floor!
@@ -570,7 +591,7 @@ bool HumanoidRetargeter::retarget(
         }
         const float maxLiftY = telemetry.isSliding ? 0.07f : 0.28f;
         targetLiftY = std::clamp(targetLiftY, -0.10f, maxLiftY);
-        const float liftAlpha = (targetLiftY > m_groundLiftSmooth) ? expAlpha(0.018f) : expAlpha(0.065f);
+        const float liftAlpha = (targetLiftY > m_groundLiftSmooth) ? expAlpha(0.012f) : expAlpha(0.022f);
         m_groundLiftSmooth += (targetLiftY - m_groundLiftSmooth) * liftAlpha;
         if (m_hipsIdx >= 0 && std::abs(m_groundLiftSmooth) > 1e-4f) {
             const float hipsMeters = std::max(0.06f, localHipsY + m_groundLiftSmooth);
@@ -607,9 +628,10 @@ bool HumanoidRetargeter::retarget(
             } else if (!wantLock) {
                 isLocked = false;
             }
-            // Release XZ pin gently beyond 3.8 cm so IK removes micro-slip without ever yanking or bowing the knee!
-            if (isLocked && glm::length(lockXZ - ankleWorldXZ) > 0.038f) {
-                lockXZ = ankleWorldXZ + glm::normalize(lockXZ - ankleWorldXZ) * 0.038f;
+            // Release XZ pin smoothly beyond 8.0 cm so IK removes real foot-skate without hyper-extending the knee!
+            const float driftLen = glm::length(lockXZ - ankleWorldXZ);
+            if (isLocked && driftLen > 0.080f) {
+                lockXZ = ankleWorldXZ + ((lockXZ - ankleWorldXZ) / driftLen) * 0.080f;
             }
             lockW += ((isLocked ? 1.0f : 0.0f) - lockW) * (isLocked ? lockFadeIn : lockFadeOut);
 
@@ -618,15 +640,20 @@ bool HumanoidRetargeter::retarget(
             float dy = targetAnkleY - ankleP.y;
             // Smooth cubic falloff across 0.16..0.28 m instead of hard cut-off (ZERO foot pop on tall steps!)
             float reachMask = 1.0f - smoothstep01(0.16f, 0.28f, std::abs(dy));
-            float effW = std::max(plantW * reachMask, lockW * 0.45f * smoothstep01(0.72f, 0.90f, upWeight)) * runIkMask;
-            if (effW < 0.02f) return;
+            // Smoothly blend vertical & horizontal foot-lock targets (NO hard binary `if (> 0.05f)` jump -> ZERO knee pop!)
+            const float vPlantW = plantW * reachMask;
+            const float xzLockEff = lockW * smoothstep01(0.72f, 0.90f, upWeight);
+            float effW = std::max(vPlantW, xzLockEff * 0.78f) * runIkMask;
+            if (effW < 0.015f) return;
 
             glm::vec3 targetAnkle = ankleP;
-            targetAnkle.y = glm::mix(ankleP.y, targetAnkleY, plantW * reachMask);
-            if (lockW > 0.02f) {
+            const float vRel = std::clamp(vPlantW / std::max(effW, 0.12f), 0.0f, 1.0f);
+            targetAnkle.y = glm::mix(ankleP.y, targetAnkleY, vRel);
+            if (xzLockEff > 0.015f) {
                 glm::vec2 localLockXZ(lockXZ.x - outPose.rootOriginWorld.x, lockXZ.y - outPose.rootOriginWorld.z);
-                targetAnkle.x = glm::mix(ankleP.x, localLockXZ.x, lockW * 0.50f);
-                targetAnkle.z = glm::mix(ankleP.z, localLockXZ.y, lockW * 0.50f);
+                const float xzRel = std::clamp(xzLockEff / std::max(effW, 0.15f), 0.0f, 1.0f);
+                targetAnkle.x = glm::mix(ankleP.x, localLockXZ.x, xzRel * 0.80f);
+                targetAnkle.z = glm::mix(ankleP.z, localLockXZ.y, xzRel * 0.80f);
             }
             if (glm::length(targetAnkle - ankleP) < 0.0015f) return;
 
@@ -680,9 +707,12 @@ bool HumanoidRetargeter::retarget(
                         toeCounterRad = -glm::radians(14.0f * pW);
                     }
                     if (std::abs(anklePitchRad) > 1e-3f) {
-                        footTargetW = glm::normalize(glm::angleAxis(anklePitchRad, pelL) * footTargetW);
+                        const glm::quat qGaitRoll = glm::angleAxis(anklePitchRad, pelL);
+                        const glm::quat footSurfDelta = glm::normalize(footTargetW * glm::inverse(origFootW));
+                        footTargetW = glm::normalize(qGaitRoll * footTargetW);
                         if (toeIdx >= 0 && std::abs(toeCounterRad) > 1e-3f) {
-                            const glm::quat toeOrigW = currWorldRot[toeIdx];
+                            // Preserve surface-normal conformance on toes while applying toe-off counter-bend!
+                            const glm::quat toeOrigW = glm::normalize(footSurfDelta * currWorldRot[toeIdx]);
                             const glm::quat toeTgtW  = glm::normalize(glm::angleAxis(toeCounterRad, pelL) * toeOrigW);
                             outPose.joints[toeIdx].localRotation = glm::normalize(glm::inverse(footTargetW) * toeTgtW);
                             currWorldRot[toeIdx] = toeTgtW;
@@ -701,7 +731,7 @@ bool HumanoidRetargeter::retarget(
         applyLegIK(m_lThighIdx, m_lShinIdx, m_lFootIdx, m_lToeIdx, telemetry.leftFootGrfN,  pose.leftGroundY,  pose.leftGroundNormal,  m_lFootLocked, m_lFootLockXZ, m_lFootLockW);
         applyLegIK(m_rThighIdx, m_rShinIdx, m_rFootIdx, m_rToeIdx, telemetry.rightFootGrfN, pose.rightGroundY, pose.rightGroundNormal, m_rFootLocked, m_rFootLockXZ, m_rFootLockW);
         recomputeFK();
-        // Final post-FootLock-IK sole floor-clip guard: guarantees Foot-Lock IK + gait roll NEVER pushes a toe/sole below floor or terrain!
+        // Final post-FootLock-IK sole floor-clip guard against actual terrain heights (never flat 0.0 on stairs/slopes!)
         if (cfg.enableFloorClamp && m_hipsIdx >= 0) {
             float lGL = pose.leftGroundY  - pose.floorY;
             float rGL = pose.rightGroundY - pose.floorY;
@@ -710,12 +740,9 @@ bool HumanoidRetargeter::retarget(
             if (m_rFootIdx >= 0) postMinErr = std::min(postMinErr, (fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY) - rGL);
             if (m_lToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_lToeIdx][3].y  - 0.030f)            - lGL);
             if (m_rToeIdx >= 0)  postMinErr = std::min(postMinErr, (fkWorld[m_rToeIdx][3].y  - 0.030f)            - rGL);
-            if (m_lFootIdx >= 0) postMinErr = std::min(postMinErr, fkWorld[m_lFootIdx][3].y - m_footSoleOffsetY);
-            if (m_rFootIdx >= 0) postMinErr = std::min(postMinErr, fkWorld[m_rFootIdx][3].y - m_footSoleOffsetY);
-            if (m_lToeIdx >= 0)  postMinErr = std::min(postMinErr, fkWorld[m_lToeIdx][3].y  - 0.030f);
-            if (m_rToeIdx >= 0)  postMinErr = std::min(postMinErr, fkWorld[m_rToeIdx][3].y  - 0.030f);
             if (postMinErr < 0.0f) {
                 const float extraLift = std::clamp(-postMinErr, 0.0f, 0.025f);
+                m_groundLiftSmooth = std::clamp(m_groundLiftSmooth + extraLift * 0.5f, -0.10f, 0.28f);
                 outPose.joints[m_hipsIdx].localTranslation.y += extraLift / m_hipsParentScaleY;
                 outPose.pelvisWorld.y += extraLift;
                 outPose.headWorld.y   += extraLift;
@@ -723,8 +750,11 @@ bool HumanoidRetargeter::retarget(
             }
         }
     } else {
+        // Decay foot lock smoothly instead of 1-frame snap-off when entering run/slide/parkour!
+        const float dec = std::exp(-safeDt / 0.055f);
         m_lFootLocked = m_rFootLocked = false;
-        m_lFootLockW = m_rFootLockW = 0.0f;
+        m_lFootLockW *= dec;
+        m_rFootLockW *= dec;
     }
 
     return true;

@@ -435,6 +435,15 @@ void evaluateProceduralSurface(MaterialGPU mat, vec3 worldPos, vec2 uv, vec3 T, 
         vec3 hotOrg   = vec3(1.00, 0.28, 0.012);
         vec3 coalGlow = mix(deepRed, hotOrg, emberHeat * emberHeat);
         surf.emissive = coalGlow * (mat.emissive.w * emberHeat * emberHeat * pulse * 0.12);
+    } else if (ptype == 9u) {
+        // 9: World-Space Macro Weathering (breaks multi-meter architectural & ground tiling without added micro normal grit)
+        float mWide = fbm3D(p * 0.055);
+        float mMed  = fbm3D(p * 0.22 + vec3(7.3, 2.1, 4.9));
+        float mFine = valueNoise3D(p * 0.85);
+        float w = mWide * 0.55 + mMed * 0.35 + mFine * 0.10;
+        vec3 drift = mix(vec3(0.90, 0.90, 0.88), vec3(1.08, 1.07, 1.04), w);
+        surf.albedo = clamp(surf.albedo * drift, vec3(0.0), vec3(0.95));
+        surf.roughness = clamp(surf.roughness + (mMed - 0.5) * 0.18 + (mWide - 0.5) * 0.08, 0.18, 0.96);
     }
 }
 

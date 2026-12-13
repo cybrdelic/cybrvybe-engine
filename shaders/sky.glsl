@@ -23,29 +23,29 @@ float phaseHG(float cosT, float g) {
 }
 
 float skyHash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
+    vec2 q = mod(p, 289.0);
+    return fract(sin(dot(q, vec2(127.1, 311.7))) * 43758.5453123);
 }
 
 float skyNoise2(vec2 p) {
     vec2 i = floor(p);
     vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
+    // Quintic C2 smoothstep eliminates derivative kinks / bilinear lattice seams completely
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     float a = skyHash21(i);
     float b = skyHash21(i + vec2(1.0, 0.0));
     float c = skyHash21(i + vec2(0.0, 1.0));
     float d = skyHash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
 float fbmClouds(vec2 p) {
     float s = 0.0;
     float a = 0.5;
     mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         s += a * skyNoise2(p);
-        p = rot * p * 2.07 + vec2(13.1, 7.7);
+        p = rot * p * 2.03 + vec2(17.3, 29.1);
         a *= 0.5;
     }
     return s;
@@ -165,15 +165,49 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
     sky = mix(earthBounce, sky, horizonFade);
     sky = mix(sky, horizonHaze * 0.8 + sky * 0.35, exp(-max(0.0, viewDir.y) * 14.0) * 0.35);
 
-    // High-altitude sunlit cirrus & cumulus wisps
-    if (rd.y > 0.02) {
-        vec2 cloudUV = rd.xz / (rd.y + 0.16) * 0.48 + vec2(uSettings.time * 0.0025, 0.0);
-        float density = smoothstep(0.46, 0.78, fbmClouds(cloudUV * 2.1));
-        float cloudFade = smoothstep(0.02, 0.24, rd.y);
-        float forwardScatter = 0.65 + 0.95 * pow(max(0.0, cosTheta), 5.0);
-        vec3 cloudCol = mix(vec3(0.42, 0.49, 0.60), uSettings.sunColorTurbidity.rgb * 1.18, 0.68)
-                      * forwardScatter * sunElevFactor * skyScale * 1.15;
-        sky = mix(sky, cloudCol, density * cloudFade * mix(0.22, 0.45, warmHaze));
+    // Seamless domain-warped sunlit coastal cumulus & high-altitude cirrus
+    if (rd.y > 0.015) {
+        vec2 cloudUV = rd.xz / (rd.y + 0.22) * 0.68 + vec2(37.2 + uSettings.time * 0.0020, 91.7);
+        vec2 warp = vec2(fbmClouds(cloudUV * 0.85 + vec2(5.2, 1.3)), fbmClouds(cloudUV * 0.85 + vec2(-3.7, 8.4))) - 0.5;
+        vec2 wUV = cloudUV + warp * 0.55;
+        float cShape = fbmClouds(wUV * 1.35);
+        float density = smoothstep(0.49, 0.77, cShape);
+        vec2 sunStep = normalize(sunDir.xz + vec2(1e-4)) * 0.075;
+        float cSun = fbmClouds((wUV + sunStep) * 1.35);
+        float selfShadow = clamp(1.0 - smoothstep(0.46, 0.78, cSun) * 0.62, 0.38, 1.0);
+        float cloudFade = smoothstep(0.015, 0.20, rd.y) * (1.0 - 0.15 * smoothstep(0.75, 0.98, rd.y));
+        float forwardScatter = 0.82 + 0.72 * pow(max(0.0, cosTheta), 4.0);
+        vec3 cloudShadowCol = mix(vec3(0.36, 0.44, 0.56), vec3(0.58, 0.58, 0.60), warmHaze);
+        vec3 cloudLitCol = uSettings.sunColorTurbidity.rgb * 1.22;
+        vec3 cloudCol = mix(cloudShadowCol, cloudLitCol, clamp(selfShadow * 0.80 + 0.20, 0.0, 1.0))
+                      * forwardScatter * sunElevFactor * skyScale * 1.12;
+        sky = mix(sky, cloudCol, density * cloudFade * mix(0.62, 0.42, warmHaze));
+    }
+
+    // Distant Northern Santa Ynez Mountain Range silhouette (coastal daylight turbidity < 3.0; strictly -Z inland horizon)
+    if (turbidity < 3.0 && rd.y > -0.02 && rd.y < 0.095 && rd.z < -0.10) {
+        float az = atan(rd.x, -rd.z); // 0 = due North (-Z), +-PI/2 = East/West
+        float northMask = smoothstep(1.38, 0.72, abs(az));
+        if (northMask > 0.001) {
+            float ridge = 0.014
+                        + 0.022 * (0.5 + 0.5 * sin(az * 4.2 + 0.6))
+                        + 0.012 * skyNoise2(vec2(az * 6.5 + 11.3, 2.7))
+                        + 0.006 * skyNoise2(vec2(az * 16.0 + 4.1, 7.9))
+                        + 0.003 * skyNoise2(vec2(az * 34.0 + 9.2, 13.4));
+            float ridgeH = ridge * northMask;
+            if (rd.y < ridgeH) {
+                float slopeT = clamp(rd.y / max(0.004, ridgeH), 0.0, 1.0);
+                float sunSlope = 0.5 + 0.5 * sin(az * 14.0 + sunDir.x * 2.2);
+                vec3 mtnBase = mix(vec3(0.11, 0.14, 0.16), vec3(0.24, 0.22, 0.19), slopeT * 0.65 + sunSlope * 0.35);
+                vec3 mtnRad = mtnBase * sunElevFactor * skyScale * 0.72;
+                // Coastal aerial perspective blends distant mountains softly into atmospheric haze
+                vec3 hazeCol = horizonHaze * 0.92;
+                float aerial = mix(0.64, 0.48, slopeT);
+                vec3 mtnFinal = mix(mtnRad, hazeCol, aerial);
+                float edgeAA = smoothstep(ridgeH, ridgeH - 0.0018, rd.y);
+                sky = mix(sky, mtnFinal, edgeAA);
+            }
+        }
     }
 
     // Limb-darkened physical solar disk

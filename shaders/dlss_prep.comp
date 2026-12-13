@@ -124,7 +124,8 @@ void main() {
                 // Smooth overhead daylight sky & pure sun+sky courtyard bounces pass unclipped (zero shadow energy bias vs REF!),
                 // while local emissive/point-light 1/dist^2 interior fireflies are suppressed before DLSS-RR!
                 float dTrim = (dSum - dMax1) / max(1.0, nbW - 1.0);
-                bool hasLocalLights = (uSettings.emissiveCount > 0u) || (uSettings.dynamicLightCount > 0u);
+                bool hasLocalLights = (uSettings.sunDirIntensity.w < 10000.0) &&
+                                      ((uSettings.emissiveCount > 0u) || (uSettings.dynamicLightCount > 0u));
                 float dFloor = (!hasLocalLights || rawD.w >= 490.0) ? (44.0 + 0.50 * dTrim) : (6.5 + 0.25 * dTrim);
                 float dCap = max(dTrim * 10.0 + dFloor, dMax2 * 2.5 + dFloor);
                 float cdL = fireflyMetric(cDiff);

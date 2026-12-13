@@ -1016,13 +1016,24 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             entry.gpu.emissive = glm::vec4(1.0f, 0.56f, 0.20f, 35000.0f);
         }
 
-        // Thin-walled backlit & sky-transmitting translucency for built-in showcase material names.
+        // Thin-walled backlit & sky-transmitting translucency for vegetation & curtain material names.
         if (!authored) {
             if (lowerName.find("ivyleaf") != std::string::npos ||
                 lowerName.find("moss") != std::string::npos ||
                 lowerName.find("leaf") != std::string::npos ||
                 lowerName.find("leaves") != std::string::npos) {
                 entry.gpu.flags = 0.35f;
+            } else if (lowerName.find("frond") != std::string::npos ||
+                       lowerName.find("foliage") != std::string::npos ||
+                       lowerName.find("canopy") != std::string::npos ||
+                       lowerName.find("hedge") != std::string::npos ||
+                       lowerName.find("cypress") != std::string::npos ||
+                       lowerName.find("oak") != std::string::npos ||
+                       lowerName.find("pine") != std::string::npos ||
+                       lowerName.find("maple") != std::string::npos ||
+                       lowerName.find("agave") != std::string::npos ||
+                       lowerName.find("bush") != std::string::npos) {
+                entry.gpu.flags = 0.32f;
             } else if (lowerName.find("grass") != std::string::npos ||
                        lowerName.find("shrub") != std::string::npos ||
                        lowerName.find("sorrel") != std::string::npos) {
@@ -1030,6 +1041,31 @@ bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset, f32 
             } else if (lowerName.find("curtain_") != std::string::npos) {
                 entry.gpu.flags = 0.03f;
                 entry.gpu.sheen = 0.12f;
+            }
+        }
+
+        // World-space macro-weathering breakup on outdoor architectural, paving & terrain materials (breaks large-surface tiling)
+        if (!authored && entry.gpu.proceduralType == 0u && entry.gpu.transmission <= 0.05f && entry.gpu.metallic < 0.35f) {
+            auto hasAny = [&](std::initializer_list<const char*> keys) -> bool {
+                for (const char* k : keys) {
+                    if (lowerName.find(k) != std::string::npos) return true;
+                }
+                return false;
+            };
+            const bool isMacroMat = hasAny({
+                "stucco", "concrete", "asphalt", "grass", "turf", "moss", "plaster", "brick", "stone",
+                "sand", "gravel", "bark", "mulch", "soil", "wood", "siding", "clapboard", "roof",
+                "tile", "shingle", "paver", "cobble", "bluff", "cliff", "plinth", "wall", "facade",
+                "patio", "curb", "slab", "paving", "road"
+            });
+            const bool isExcluded = hasAny({
+                "sign", "letter", "mural", "chalkboard", "logo", "emissive", "glass", "water",
+                "lagoon", "pond", "pacific", "leaf", "leaves", "frond", "foliage", "rav4",
+                "jeep", "car", "vehicle", "tire", "skin", "head", "eye"
+            });
+            if (isMacroMat && !isExcluded) {
+                entry.gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::MacroWeathering);
+                entry.gpu.proceduralScale = 1.0f;
             }
         }
 

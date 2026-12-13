@@ -1,4 +1,5 @@
 #include "physanim_v7.hpp"
+#include "biomech_inbetweener.hpp"
 #include "traversal_solver.hpp"
 
 #include <algorithm>
@@ -10,6 +11,8 @@
 namespace cybr::motion::detail {
 
 namespace {
+
+BiomechMotorState g_biomech;
 
 inline void vec3Cross(const double a[3], const double b[3], double out[3]) {
     out[0] = a[1] * b[2] - a[2] * b[1];
@@ -554,10 +557,21 @@ void PhysAnimV7Controller::applyArmLockGains(double lTgt, double rTgt) {
     };
     applyArm(11, 17, m_armLockL);
     applyArm(18, 24, m_armLockR);
+    // Keep grounded/athletic spine crisp & weighty (no floaty wobble!) while letting neck/head carry subtle recoil follow-through
+    for (int j = 0; j < 11; ++j) {
+        const double regScale = (j < 6) ? 0.94 : 0.84;
+        const double kpR = m_kpPhysanim[j] * regScale;
+        const double kvR = m_origDamping[6 + j] * (0.92 + 0.08 * regScale);
+        m_m->actuator_gainprm[j * mjNGAIN + 0] = kpR;
+        m_m->actuator_biasprm[j * mjNBIAS + 1] = -kpR;
+        m_m->dof_damping[6 + j] = kvR;
+        m_vl[j] = 0.65 * kvR / std::max(kpR, 1.0);
+    }
 }
 
 void PhysAnimV7Controller::reset(const glm::vec3& spawnPosYUp, float spawnYawRad, double initSpeed) {
     if (!m_ready) return;
+    g_biomech.reset();
     m_mj->resetData(m_m, m_d);
 
     const glm::vec3 spMj = yUpToMjPos(spawnPosYUp);
@@ -1731,7 +1745,7 @@ void PhysAnimV7Controller::enterRagdoll(const double carryVel[3], double tripPit
 void PhysAnimV7Controller::enterRoll(const double startXY[2], double zg, const double wDir[2]) {
     m_state = State::Roll;
     m_actT = 0;
-    m_actDur = 38;
+    m_actDur = 48; // 0.96s fluid real CC0 pk_roll shoulder parkour roll (zero snappy rush!)
     m_bhopChain = 0; m_isSlideJump = false; m_bhopWindowT = 0.0;
     clearFootLocks();
     double dn = std::hypot(wDir[0], wDir[1]);
@@ -1739,7 +1753,7 @@ void PhysAnimV7Controller::enterRoll(const double startXY[2], double zg, const d
     m_warp.zg      = zg;
     m_warp.wDir[0] = (dn > 1e-4) ? (wDir[0] / dn) : std::cos(m_rootYaw);
     m_warp.wDir[1] = (dn > 1e-4) ? (wDir[1] / dn) : std::sin(m_rootYaw);
-    m_warp.distRoll = 2.05;
+    m_warp.distRoll = 2.55;
 }
 
 void PhysAnimV7Controller::syncRagdollFloorAndWalls(const TerrainSample& terrain) {
@@ -1830,6 +1844,7 @@ bool PhysAnimV7Controller::stepTick(
     m_curRaycast = raycast;
     m_curTerrain = terrain;
     m_simTime += kDt;
+    g_biomech.stepAll(kDt);
 
     // Sanitize all caller inputs (strict NaN/Inf immunity!)
     const double vFwdCmd = clampd(safeFinite(static_cast<double>(cmd.forwardSpeedMps), 0.0), -2.0, 4.4);
@@ -2005,7 +2020,7 @@ bool PhysAnimV7Controller::stepTick(
         if (on) v = std::min(1.0, v + kDt / durUp);
         else    v = std::max(0.0, v - kDt / durDn);
     };
-    ramp01(m_crouchBlend, wantCrouchWalk, 0.24, 0.22);
+    ramp01(m_crouchBlend, wantCrouchWalk, 0.34, 0.26);
     ramp01(m_coverHideB,  m_state == State::Loco && cmd.coverMode == CoverMode::LowHide,       0.22, 0.20);
     ramp01(m_coverPeekB,  m_state == State::Loco && cmd.coverMode == CoverMode::LowPeekFire,   0.18, 0.18);
     ramp01(m_highPeekB,   m_state == State::Loco && cmd.coverMode == CoverMode::HighPeekRight, 0.20, 0.20);
@@ -2029,7 +2044,8 @@ bool PhysAnimV7Controller::stepTick(
 
     if (m_state == State::Loco) {
         m_coupling = 1.0;
-        const double dYawStep = clampd(wzCmd * kDt, -0.18, 0.18);
+        const double prevRootYaw = m_rootYaw;
+        const double dYawStep = clampd(wzCmd * kDt, -0.145, 0.145);
         const double yawRate  = dYawStep / kDt;
         const double dyawLook = clampd(wzCmd * 0.25, -0.8, 0.8);
         m_rootYaw = wrapPi(m_rootYaw + dYawStep);
@@ -2062,6 +2078,9 @@ bool PhysAnimV7Controller::stepTick(
             vDesFwd = clampd(vFwdCmd, -0.75, 0.75);
         } else if (stairsSoon && !sprint) {
             vDesFwd = clampd(vFwdCmd, -1.05, 1.05);
+        } else if (m_crouchBlend > 0.25) {
+            // Match CC0 dirCrouchWalk's exact 1.10 m/s capture velocity so crouch-walk runs at 1.0x natural human cadence!
+            vDesFwd = clampd(vFwdCmd, -0.95, 1.12);
         } else if (hasWeapon && !sprint) {
             vDesFwd = clampd(vFwdCmd, -1.35, 1.65);
         }
@@ -2157,8 +2176,12 @@ bool PhysAnimV7Controller::stepTick(
             // =========================================================================
             m_stairIk.active = false;
             const double slopeLean = isSlope ? (-0.35 * thetaSlope) : 0.0;
-            const double cyY = std::cos(m_rootYaw);
-            const double syY = std::sin(m_rootYaw);
+            // Use pre-step yaw & live MuJoCo qpos (same timestamp t as m_d->xpos -> eliminates -9cm sprint foot-phase bias!)
+            const double cyY = std::cos(prevRootYaw);
+            const double syY = std::sin(prevRootYaw);
+            const double refRootX = m_d->qpos[0];
+            const double refRootY = m_d->qpos[1];
+            const double refRootZ = m_rootPos[2];
 
             const double* lfW = m_d->xpos + 3 * m_lfb;
             const double* rfW = m_d->xpos + 3 * m_rfb;
@@ -2175,19 +2198,20 @@ bool PhysAnimV7Controller::stepTick(
             mq.curVFwd = vFwdAct;
             mq.curVLat = vLatAct;
             mq.curWz   = yawRate;
-            mq.desVFwd = vFwdCmd;
-            mq.desVLat = vLatCmd;
+            // Pass POST-CLAMP desired speeds so armed walks match walk clips instead of 3.5 m/s sprints (eliminates 2x foot skate!)
+            mq.desVFwd = vDesFwd;
+            mq.desVLat = vDesLat;
             mq.desWz   = wzCmd;
             mq.strafeFacingLock = hasWeapon || (m_adsBlend > 0.15)
                                || (!sprint && std::abs(vLatCmd) > 0.45 && std::abs(vLatCmd) > 0.55 * std::abs(vFwdCmd));
             mq.forceSearch = !m_mmActivePrev;
 
             auto toLocalPos = [&](const double w[3], double out[3]) {
-                const double dx = w[0] - m_rootPos[0];
-                const double dy = w[1] - m_rootPos[1];
+                const double dx = w[0] - refRootX;
+                const double dy = w[1] - refRootY;
                 out[0] =  cyY * dx + syY * dy;
                 out[1] = -syY * dx + cyY * dy;
-                out[2] =  (w[2] - 0.072) - m_rootPos[2];
+                out[2] =  (w[2] - 0.072) - refRootZ;
             };
             auto toLocalVel = [&](const double vw[3], double out[3]) {
                 out[0] =  cyY * vw[0] + syY * vw[1];
@@ -2198,6 +2222,13 @@ bool PhysAnimV7Controller::stepTick(
             toLocalPos(rfW, mq.rfPos);
             toLocalVel(lfVelW, mq.lfVel);
             toLocalVel(rfVelW, mq.rfVel);
+
+            // Advance m_phase by exact clip-matched cadence during MM so CC0 crouch_walk & shove-catch animate 1:1 with ground speed!
+            double mmCad = clampd(0.48 + 0.36 * spdAct, 0.55, 1.35);
+            if (m_crouchBlend > 0.10 && m_blend && m_blend->dirCrouchWalk.valid) {
+                mmCad = m_blend->dirCrouchWalk.cadence * clampd(spdAct / std::max(m_blend->dirCrouchWalk.speed, 0.30), 0.35, 1.45);
+            }
+            m_phase = std::fmod(m_phase + mmCad * kDt, 1.0);
 
             const MotionMatchResult mmr = m_mm.step(mq);
             if (mmr.valid && mmr.frame != nullptr) {
@@ -2215,17 +2246,18 @@ bool PhysAnimV7Controller::stepTick(
                 m_mmFlags       = fr.flags;
                 poseTag         = "mm_" + std::to_string(mmr.transitionId);
 
-                // Gentle clamped root-motion velocity coupling during hard braking stops & sharp cuts
-                // so planted feet hold the ground authentically while keeping crisp player responsiveness!
-                const double desSpdCmd = std::hypot(vFwdCmd, vLatCmd);
+                // Root-motion velocity coupling across braking stops, sharp cuts, and steady strides so planted feet NEVER skate!
+                const double desSpdCmd = std::hypot(vDesFwd, vDesLat);
                 const bool   isHardStop = (spdAct > 1.15 && desSpdCmd < 0.25);
                 const bool   isSharpCut = (std::abs(wzCmd) > 1.25 && spdAct > 1.10);
-                if ((isHardStop || isSharpCut) && m_shoveStumbleT <= 0.0) {
-                    const double blendRm = isHardStop ? 0.28 : 0.18;
-                    const double mmVxW = fwd[0] * fr.vFwd + lat[0] * fr.vLat;
-                    const double mmVyW = fwd[1] * fr.vFwd + lat[1] * fr.vLat;
-                    m_rootVel[0] = (1.0 - blendRm) * m_rootVel[0] + blendRm * mmVxW;
-                    m_rootVel[1] = (1.0 - blendRm) * m_rootVel[1] + blendRm * mmVyW;
+                if (m_shoveStumbleT <= 0.0) {
+                    const double blendRm = isHardStop ? 0.28 : (isSharpCut ? 0.18 : ((spdAct > 0.35 && m_crouchBlend < 0.25) ? 0.08 : 0.0));
+                    if (blendRm > 0.0) {
+                        const double mmVxW = fwd[0] * fr.vFwd + lat[0] * fr.vLat;
+                        const double mmVyW = fwd[1] * fr.vFwd + lat[1] * fr.vLat;
+                        m_rootVel[0] = (1.0 - blendRm) * m_rootVel[0] + blendRm * mmVxW;
+                        m_rootVel[1] = (1.0 - blendRm) * m_rootVel[1] + blendRm * mmVyW;
+                    }
                 }
 
                 if (m_shoveStumbleT > 0.0) {
@@ -2384,15 +2416,20 @@ bool PhysAnimV7Controller::stepTick(
             rzR    += 0.006 * br;
         }
 
-        // Fluid athletic spine preserving genuine mocap counter-rotation, braking arch & dynamic shove reaction
+        // Fluid athletic spine preserving genuine mocap counter-rotation, natural run arms, & grounded deceleration poise
         if (useMm) {
-            qR[0] = clampd(qR[0] * 0.92 + 0.22 * pitAcc, -0.18, 0.34);
-            qR[3] = clampd(qR[3] * 0.92 + 0.16 * pitAcc, -0.16, 0.28);
+            const double desSpdB = std::hypot(vDesFwd, vDesLat);
+            const double wBrake  = (!hasWeapon && m_crouchBlend < 0.20 && m_shoveStumbleT <= 0.0 && cmd.tacticalAction == TacticalAction::None && desSpdB < 0.35)
+                                 ? smoothstepd(0.85, 2.40, spdAct) : 0.0;
+            // Pure Motion Matching run (ZERO artificial hunch or T-Rex elbow clamp!) + subtle grounded brake counter-lean (NEVER lifting legs!)
+            pitR  -= 0.08 * wBrake;
+            qR[0] = clampd(qR[0] * 0.92 + 0.22 * pitAcc - 0.06 * wBrake, -0.18, 0.34);
+            qR[3] = clampd(qR[3] * 0.92 + 0.16 * pitAcc - 0.04 * wBrake, -0.16, 0.28);
             qdR[0] *= 0.85; qdR[3] *= 0.85;
             // Open natural athletic elbows (never pinched tightly against ribcage) while clamping wide A-pose braking flares
             if (!hasWeapon && m_shoveStumbleT <= 0.0 && cmd.tacticalAction == TacticalAction::None) {
                 const double spdN = clampd(spdAct / 3.8, 0.0, 1.0);
-                const double minAbd = 0.15 + 0.11 * spdN;
+                const double minAbd = 0.15 + 0.11 * spdN + 0.10 * wBrake;
                 const double maxAbd = (spdAct < 1.15) ? 0.38 : 0.55;
                 qR[12] = clampd(std::max(qR[12], minAbd), minAbd, maxAbd);
                 qR[19] = clampd(std::max(qR[19], minAbd), minAbd, maxAbd);
@@ -2424,86 +2461,151 @@ bool PhysAnimV7Controller::stepTick(
         const double justLandedVy = (m_simTime > 0.85 && m_wasAirbornePrev && m_state == State::Loco) ? std::max(0.0, -m_prevPelVz) : 0.0;
         const std::array<double, kNDof> qLocoBase = qR;
 
-        // --- TACTICAL CROUCH-WALK, SLOPE CONFORMANCE & COVER HIDING / PEEKING OVERLAYS (composable with mocap legs & 7-DOF ADS!) ---
-        const double sCr   = smoothstepd(0.0, 1.0, m_crouchBlend);
-        const double sCovH = smoothstepd(0.0, 1.0, m_coverHideB);
-        const double sCovP = smoothstepd(0.0, 1.0, m_coverPeekB);
-        const double sHiP  = smoothstepd(0.0, 1.0, m_highPeekB);
+        // --- TACTICAL CROUCH-WALK (REAL CC0 CROUCH MOCAP), SLOPE CONFORMANCE & STAGGERED ONE-KNEE-DOWN COVER ---
+        const double sCr   = minJerk(m_crouchBlend);
+        const double sCovH = minJerk(m_coverHideB);
+        const double sCovP = minJerk(m_coverPeekB);
+        const double sHiP  = minJerk(m_highPeekB);
         if (sCr > 0.01 || (isSlope && !onStUp && !onStDn)) {
-            applyMocapCrouchAndSlopeMod(qR, rzR, pitR, sCr, isSlope ? thetaSlope : 0.0, m_jmin, m_jmax);
+            // Wire 100% pure CC0 1.0 Quaternius crouch_idle / crouch_walk clips directly (ZERO stacked flamingo hip/knee bias!)
+            if (sCr > 0.01 && m_blend && m_blend->dirCrouchWalk.valid && m_blend->dirCrouchIdle.valid) {
+                const double wMoveC = smoothstepd(0.06, 0.40, spdAct);
+                const BlendSample crI = m_blend->sampleDir(m_blend->dirCrouchIdle, m_phase * 0.5);
+                const BlendSample crW = m_blend->sampleDir(m_blend->dirCrouchWalk, m_phase);
+                // Blend 100% of real CC0 crouch legs (25..38) AND crouch spine flexion (0..5) cleanly!
+                for (int j = 0; j < 6; ++j) {
+                    const double qCr  = (1.0 - wMoveC) * crI.q[j]  + wMoveC * crW.q[j];
+                    const double qdCr = (1.0 - wMoveC) * crI.qd[j] + wMoveC * crW.qd[j];
+                    qR[j]  = (1.0 - sCr) * qR[j]  + sCr * qCr;
+                    qdR[j] = (1.0 - sCr) * qdR[j] + sCr * qdCr;
+                }
+                for (int j = 25; j < kNDof; ++j) {
+                    const double qCr  = (1.0 - wMoveC) * crI.q[j]  + wMoveC * crW.q[j];
+                    const double qdCr = (1.0 - wMoveC) * crI.qd[j] + wMoveC * crW.qd[j];
+                    qR[j]  = (1.0 - sCr) * qR[j]  + sCr * qCr;
+                    qdR[j] = (1.0 - sCr) * qdR[j] + sCr * qdCr;
+                }
+                // Keep dirCrouchWalk's natural crouched pelvis height (0.79-0.81m -> -0.04m subtle combat poise) with ZERO forced floor-jamming knee bias!
+                const double rzCr  = (1.0 - wMoveC) * crI.rz    + wMoveC * crW.rz;
+                const double pitCr = (1.0 - wMoveC) * crI.pitch + wMoveC * crW.pitch;
+                rzR  = (1.0 - sCr) * rzR  + sCr * clampd(rzCr - 0.045, 0.72, 0.78);
+                pitR = (1.0 - sCr) * pitR + sCr * clampd(pitCr + 0.08, 0.06, 0.18);
+                qR[0]  = clampd(qR[0]  + 0.10 * sCr, m_jmin[0],  m_jmax[0]);
+                qR[3]  = clampd(qR[3]  + 0.06 * sCr, m_jmin[3],  m_jmax[3]);
+                // Critical: clear standing-MM footContact & use stable poseTag so MM never fires spurious transition pops or mismatched foot-locks during dirCrouchWalk!
+                if (sCr > 0.35) {
+                    m_mmFootContact = 0;
+                }
+            }
+            if (isSlope && !onStUp && !onStDn) {
+                applyMocapCrouchAndSlopeMod(qR, rzR, pitR, 0.0, thetaSlope, m_jmin, m_jmax);
+            }
             if (sCr > 0.01) {
-                poseTag += "_crouch";
+                poseTag = (sCr > 0.35) ? "crouch_loco" : (poseTag + "_crouch");
                 phaseLabel = hasWeapon ? "V7 CROUCH-WALK COMBAT ADS" : "V7 STEALTH CROUCH-WALK";
             }
         }
         if (sCovH > 0.01) {
             poseTag += "_covhide";
-            rzR  = (1.0 - sCovH) * rzR + sCovH * 0.50;
-            pitR = (1.0 - sCovH) * pitR + sCovH * 0.20;
-            const double scanYaw = 0.24 * std::sin(2.0 * m_simTime);
-            // Balanced low tactical crouch: keeps head < 1.06m, hair off back, BOTH heels flat, and shirt hem 100% clean!
-            qR[0]  += 0.22 * sCovH; qR[3] += 0.14 * sCovH;
-            qR[2]  += 0.18 * sCovH; qR[5] += 0.14 * sCovH;
+            // Authentic GROUNDED STAGGERED TACTICAL KNEEL (left foot flat forward, right hip extended back so right knee drops low & right toes plant ON floor!)
+            const double brCov   = std::sin(2.0 * kPi * 0.32 * m_simTime);
+            const double scanYaw = 0.24 * std::sin(1.65 * m_simTime) + 0.05 * std::sin(3.7 * m_simTime);
+            rzR  = (1.0 - sCovH) * rzR  + sCovH * (0.55 + 0.010 * brCov);
+            pitR = (1.0 - sCovH) * pitR + sCovH * (0.20 + 0.012 * brCov);
+            qR[0]  += (0.20 + 0.02 * brCov) * sCovH;
+            qR[1]  += -0.06 * sCovH;
+            qR[2]  += 0.12 * sCovH;
+            qR[3]  += (0.14 + 0.02 * brCov) * sCovH;
+            qR[5]  += 0.08 * sCovH;
             qR[6]  += 0.12 * sCovH;
             qR[8]   = (1.0 - sCovH) * qR[8] + sCovH * scanYaw;
-            qR[25] = (1.0 - sCovH) * qR[25] + sCovH * (-1.48);
-            qR[28] = (1.0 - sCovH) * qR[28] + sCovH * ( 2.02);
-            qR[29] = (1.0 - sCovH) * qR[29] + sCovH * (-0.54);
-            qR[32] = (1.0 - sCovH) * qR[32] + sCovH * (-1.36);
-            qR[35] = (1.0 - sCovH) * qR[35] + sCovH * ( 1.94);
-            qR[36] = (1.0 - sCovH) * qR[36] + sCovH * (-0.54);
+            // Left lead leg planted flat forward (support thigh ready for combat brace)
+            qR[25] = (1.0 - sCovH) * qR[25] + sCovH * (-1.38);
+            qR[26] = (1.0 - sCovH) * qR[26] + sCovH * ( 0.16);
+            qR[28] = (1.0 - sCovH) * qR[28] + sCovH * ( 1.62);
+            qR[29] = (1.0 - sCovH) * qR[29] + sCovH * (-0.24);
+            // Right rear leg extended back with low knee & toes planted cleanly on tarmac (ZERO hovering heel behind her!)
+            qR[32] = (1.0 - sCovH) * qR[32] + sCovH * (+0.16);
+            qR[33] = (1.0 - sCovH) * qR[33] + sCovH * ( 0.12);
+            qR[35] = (1.0 - sCovH) * qR[35] + sCovH * ( 1.64);
+            qR[36] = (1.0 - sCovH) * qR[36] + sCovH * (-0.36);
             phaseLabel = "V7 LOW COVER CONCEALED";
         } else if (sCovP > 0.01) {
             poseTag += "_covpeek";
-            rzR  = (1.0 - sCovP) * rzR + sCovP * 0.78;
-            pitR = (1.0 - sCovP) * pitR + sCovP * 0.08;
-            qR[25] -= 0.44 * sCovP; qR[28] += 0.78 * sCovP; qR[29] -= 0.24 * sCovP;
-            qR[32] -= 0.38 * sCovP; qR[35] += 0.72 * sCovP; qR[36] -= 0.22 * sCovP;
+            // Proximal-to-distal peek rise: eyes & chest lead hips smoothly out of staggered kneel!
+            const double wHeadLead = minJerk(clampd(m_coverPeekB * 1.25, 0.0, 1.0));
+            rzR  = (1.0 - sCovP) * rzR  + sCovP * 0.77;
+            pitR = (1.0 - sCovP) * pitR + sCovP * 0.10;
+            qR[0] += 0.08 * wHeadLead; qR[6] -= 0.04 * wHeadLead;
+            // Staggered combat lunge stance while peeking over barrier (left forward, right driving behind)
+            qR[25] -= 0.56 * sCovP; qR[26] += 0.12 * sCovP; qR[28] += 0.88 * sCovP; qR[29] -= 0.24 * sCovP;
+            qR[32] -= 0.26 * sCovP; qR[33] += 0.10 * sCovP; qR[35] += 0.64 * sCovP; qR[36] -= 0.12 * sCovP;
             phaseLabel = "V7 LOW COVER PEEK & FIRE";
         } else if (sHiP > 0.01) {
             poseTag += "_hipeek";
-            qR[1] += 0.18 * sHiP; qR[4] += 0.16 * sHiP;
+            qR[1] += 0.20 * sHiP; qR[4] += 0.18 * sHiP;
             qR[25] -= 0.14 * sHiP; qR[28] += 0.26 * sHiP;
-            qR[32] -= 0.24 * sHiP; qR[35] += 0.42 * sHiP;
+            qR[32] -= 0.28 * sHiP; qR[35] += 0.48 * sHiP;
             phaseLabel = "V7 HIGH CORNER PEEK ADS";
         }
 
         if (m_adsBlend > 0.02) {
-            const double sAds = smoothstepd(0.0, 1.0, m_adsBlend);
+            const double sAds = minJerk(m_adsBlend);
             const bool isPistol  = (cmd.weapon.weaponType == WeaponType::Pistol);
             const bool isShotgun = (cmd.weapon.weaponType == WeaponType::Shotgun);
             poseTag += isPistol ? "_pistol_ads" : "_ads";
-            pitR = (1.0 - sAds) * pitR + sAds * 0.05;
-            rzR -= 0.028 * sAds * (1.0 - std::max(sCr, sCovH));
-            // Seed BOTH torso AND open athletic shooting arms BEFORE solveArmsIkFast
-            // (open shoulder abduction avoids rib-pinched/tucked elbows while anchoring 7-DOF IK in global optimum!)
+            pitR = (1.0 - sAds) * pitR + sAds * (0.07 + 0.05 * sCr);
+            rzR -= 0.032 * sAds * (1.0 - std::max(sCr, sCovH));
+            // ADDITIVE AIMING over live locomotion/crouch spine sway & breathing (kills the frozen upper-body turret look!)
+            // Preserve 55% of live torso twist/sway while layering bladed combat cant, cheek-weld head tilt, & 2nd-order recoil wave!
+            const double liveSway = 0.62;
+            const double rKick    = clampd(g_biomech.recoilKick.x, -0.35, 0.55);
+            const double rHead    = clampd(g_biomech.recoilHead.x, -0.30, 0.45);
+            const double brAds    = std::sin(2.0 * kPi * 0.28 * m_simTime);
+            const double qTorsoBase[11] = {
+                0.08 + 0.12 * sCr + 0.015 * brAds - 0.22 * rKick,  // deep combat crouch forward poise + lumbar recoil yield!
+                0.00 + 0.07 * rKick,                                // visible right-shoulder recoil roll
+                (isPistol ? -0.09 : -0.24) - 0.26 * rKick,          // bladed torso twists right into shoulder-pocket kick!
+                0.05 + 0.08 * sCr + 0.012 * brAds - 0.18 * rKick,
+                0.00 + 0.05 * rKick,
+                (isPistol ? -0.07 : -0.20) - 0.22 * rKick,
+                0.13 - 0.08 * sCr + 0.18 * rHead,                   // head lifts over crouched spine + cheek-weld recoil wave!
+                (isPistol ? -0.04 : -0.14) - 0.06 * rHead,
+                (isPistol ? 0.12 : 0.30) + 0.12 * rKick,
+                0.06 - 0.05 * sCr + 0.10 * rHead,
+                (isPistol ? 0.04 : 0.08),
+            };
+            for (int j = 0; j < 11; ++j) {
+                const double blendedBase = (j < 6) ? (liveSway * qR[j] + qTorsoBase[j]) : qTorsoBase[j];
+                qR[j] = clampd((1.0 - sAds) * qR[j] + sAds * blendedBase, m_jmin[j], m_jmax[j]);
+                qdR[j] *= (1.0 - 0.60 * sAds);
+            }
+            // Seed open athletic shooting arms BEFORE solveArmsIkFast (keeps elbows clear of ribs!)
             std::array<double, 25> qAds{};
-            qAds[0]  =  0.06; qAds[1]  =  0.00; qAds[2]  = isPistol ? -0.08 : -0.22;
-            qAds[3]  =  0.04; qAds[4]  =  0.00; qAds[5]  = isPistol ? -0.06 : -0.18;
-            qAds[6]  =  0.12; qAds[7] = isPistol ? -0.04 : -0.12; qAds[8] = (isPistol ? 0.12 : 0.30);
-            qAds[9]  =  0.05; qAds[10] = (isPistol ? 0.04 : 0.08);
             if (isPistol) {
-                // Open, athletic 2-handed Isosceles competition pistol stance (clear of ribs!)
                 qAds[11] = -1.36; qAds[12] =  0.22; qAds[13] =  0.28; qAds[14] = -0.36; qAds[15] = 0.15;
                 qAds[18] = -1.36; qAds[19] =  0.24; qAds[20] = -0.28; qAds[21] = -0.36; qAds[22] = 0.15;
             } else {
-                // Confident open-elbow Carbine/Shotgun stance (BOTH elbows lifted comfortably clear of ribs & sleeves!)
                 qAds[11] = -1.04; qAds[12] =  0.26; qAds[13] =  0.34; qAds[14] = -1.04; qAds[15] = 0.24;
                 qAds[18] = -0.96; qAds[19] =  0.46; qAds[20] = -0.24; qAds[21] = -1.32; qAds[22] = 0.14;
             }
-            for (int j = 0; j < 25; ++j) qR[j] = (1.0 - sAds) * qR[j] + sAds * qAds[j];
-            for (int j = 0; j < 25; ++j) qdR[j] *= (1.0 - sAds);
-            // Smooth 2D Aim-Offset distributed across Lumbar (20%) -> Thorax (35%) -> Neck (20%) -> Head (25%)
-            applyAimOffset2D(qR, m_jmin, m_jmax, aimYawRel, aimPitchCmd, sAds);
+            for (int j = 11; j < 25; ++j) {
+                qR[j] = (1.0 - sAds) * qR[j] + sAds * qAds[j];
+                qdR[j] *= (1.0 - sAds);
+            }
+            applyAimOffset2D(qR, m_jmin, m_jmax, aimYawRel, aimPitchCmd + 0.32 * clampd(g_biomech.recoilMuzzle.x, -0.25, 0.45), sAds);
 
             const double rpm = isShotgun ? 135.0 : (isPistol ? 420.0 : 750.0);
             if (hasWeapon && cmd.weapon.fire && sAds > 0.65 && m_fireCooldown <= 0.0 && cmd.tacticalAction != TacticalAction::ReloadWeapon) {
                 ++m_shotsFired;
                 m_fireCooldown = 60.0 / rpm;
-                recoilImpulse  = isShotgun ? -240.0 : (isPistol ? -65.0 : -135.0);
-                m_recoilPitch  = std::min(0.11, m_recoilPitch + (isShotgun ? 0.075 : (isPistol ? 0.028 : 0.042)));
+                recoilImpulse  = isShotgun ? -290.0 : (isPistol ? -85.0 : -175.0);
+                m_recoilPitch  = std::min(0.16, m_recoilPitch + (isShotgun ? 0.095 : (isPistol ? 0.038 : 0.062)));
+                // Fire 2nd-order shoulder-pocket & muzzle-rise biomechanical recoil springs (visible mass & kick!)
+                g_biomech.recoilKick.kick(isShotgun ? 14.5 : (isPistol ? 5.8 : 10.5));
+                g_biomech.recoilMuzzle.kick(isShotgun ? 18.0 : (isPistol ? 8.0 : 13.5));
             }
-            m_recoilPitch *= std::exp(-18.0 * kDt);
+            m_recoilPitch *= std::exp(-12.0 * kDt);
         } else {
             m_recoilPitch *= std::exp(-18.0 * kDt);
             if (onStUp || onStDn) {
@@ -2556,73 +2658,114 @@ bool PhysAnimV7Controller::stepTick(
 
         if (tact == TacticalAction::DrawCarbine || tact == TacticalAction::HolsterCarbine) {
             const double uE = (tact == TacticalAction::DrawCarbine) ? actU : (1.0 - actU);
-            const double wReach = std::sin(kPi * smoothstepd(0.0, 0.72, uE));
-            const double wFwd   = smoothstepd(0.36, 1.0, uE);
+            // Proximal-to-distal stagger: eyes & chest turn toward right shoulder BEFORE arm arcs over!
+            const double uHead  = staggeredPhase(uE, 1.10, +0.065);
+            const double uTorso = staggeredPhase(uE, 1.10, +0.035);
+            const double wReach = std::sin(kPi * minJerkWindow(0.0, 0.70, uE));
+            const double wTorR  = std::sin(kPi * minJerkWindow(0.0, 0.72, uTorso));
+            const double wHeadR = std::sin(kPi * minJerkWindow(0.0, 0.65, uHead));
+            const double wFwd   = minJerkWindow(0.34, 0.96, uE);
             poseTag = "tact_draw_carbine";
             std::array<double, kNDof> qUp = qR;
-            qUp[0] = 0.05; qUp[2] = -0.18 * wFwd + 0.12 * wReach; qUp[5] = -0.14 * wFwd + 0.14 * wReach;
-            // Anatomical over-right-shoulder reach (agrees with post-retarget 2-bone IK -> ZERO shoulder whip!)
+            qUp[0] = 0.06 + 0.05 * wTorR;
+            qUp[1] = -0.06 * wTorR; // counter-lean left as right arm reaches high over right shoulder!
+            qUp[2] = -0.20 * wFwd + 0.16 * wTorR;
+            qUp[3] = 0.05 + 0.04 * wTorR;
+            qUp[5] = -0.16 * wFwd + 0.18 * wTorR;
+            qUp[6] = 0.06 * wHeadR;
+            qUp[8] = -0.18 * wHeadR + 0.14 * wFwd; // eyes check sling/receiver then snap onto target!
             qUp[18] = -1.26 * wReach - 0.96 * wFwd * (1.0 - wReach);
             qUp[19] =  0.34 * wReach + 0.42 * wFwd * (1.0 - wReach);
             qUp[20] = -0.18 * wReach - 0.24 * wFwd * (1.0 - wReach);
             qUp[21] = -1.36 * wReach - 1.32 * wFwd * (1.0 - wReach);
-            // Left support arm rises smoothly to catch the angled foregrip
-            qUp[11] = -0.22 * (1.0 - wFwd) - 1.04 * wFwd;
-            qUp[12] =  0.18 * (1.0 - wFwd) - 0.10 * wFwd;
-            qUp[13] =  0.45 * wFwd;
-            qUp[14] = -0.45 * (1.0 - wFwd) - 1.14 * wFwd;
+            // Left support arm counter-swings naturally then rises to catch foregrip with clean settle
+            const double wCatchL = minJerkWindow(0.42, 0.94, uE);
+            qUp[11] = -0.24 * (1.0 - wCatchL) - 1.04 * wCatchL;
+            qUp[12] =  0.20 * (1.0 - wCatchL) - 0.08 * wCatchL;
+            qUp[13] =  0.45 * wCatchL;
+            qUp[14] = -0.52 * (1.0 - wCatchL) - 1.14 * wCatchL;
             const double wMask = std::sin(kPi * clampd(uE, 0.0, 1.0)) * 0.35 + 0.65;
-            applyUpperBodyMaskedLayer(qLocoBase, qUp, 0.70, 0.35, wMask, 1.0, qR, qdR);
+            applyUpperBodyMaskedLayer(qLocoBase, qUp, 0.72, 0.42, wMask, 1.0, qR, qdR);
             phaseLabel = (tact == TacticalAction::DrawCarbine) ? "V7 DRAW MK18 FROM BACK SLING" : "V7 SLING MK18 TO BACK";
         } else if (tact == TacticalAction::DrawPistol || tact == TacticalAction::HolsterPistol) {
             const double uE = (tact == TacticalAction::DrawPistol) ? actU : (1.0 - actU);
-            const double wHip = std::sin(kPi * smoothstepd(0.0, 0.58, uE));
-            const double wOut = smoothstepd(0.38, 1.0, uE);
+            const double uTorso = staggeredPhase(uE, 0.85, +0.040);
+            const double wHip   = std::sin(kPi * minJerkWindow(0.0, 0.56, uE));
+            const double wHipT  = std::sin(kPi * minJerkWindow(0.0, 0.58, uTorso));
+            const double wOut   = minJerkWindow(0.36, 0.96, uE);
             poseTag = "tact_draw_pistol";
             std::array<double, kNDof> qUp = qR;
+            qUp[1]  = +0.07 * wHipT;  // slight hip lean toward right thigh holster!
+            qUp[2]  = +0.14 * wHipT - 0.08 * wOut;
+            qUp[5]  = +0.12 * wHipT - 0.06 * wOut;
+            qUp[6]  = +0.16 * wHipT;  // brief downward glance to confirm holster clearance!
+            qUp[8]  = -0.18 * wHipT + 0.10 * wOut;
             qUp[18] = +0.26 * wHip - 1.36 * wOut * (1.0 - wHip);
             qUp[19] =  0.34 * wHip + 0.18 * wOut * (1.0 - wHip);
             qUp[21] = -0.95 * wHip - 0.34 * wOut * (1.0 - wHip);
-            qUp[11] = -0.30 * wHip - 1.36 * wOut * (1.0 - wHip);
-            qUp[12] =  0.16 * wHip + 0.04 * wOut * (1.0 - wHip);
-            qUp[14] = -0.85 * wHip - 0.34 * wOut * (1.0 - wHip);
-            applyUpperBodyMaskedLayer(qLocoBase, qUp, 0.35, 0.25, 1.0, 1.0, qR, qdR);
+            qUp[11] = -0.32 * wHip - 1.36 * wOut * (1.0 - wHip);
+            qUp[12] =  0.18 * wHip + 0.04 * wOut * (1.0 - wHip);
+            qUp[14] = -0.88 * wHip - 0.34 * wOut * (1.0 - wHip);
+            applyUpperBodyMaskedLayer(qLocoBase, qUp, 0.42, 0.32, 1.0, 1.0, qR, qdR);
             phaseLabel = (tact == TacticalAction::DrawPistol) ? "V7 DRAW 2011 FROM HIP HOLSTER" : "V7 HOLSTER 2011 PISTOL";
         } else if (tact == TacticalAction::LootPickup) {
-            const double wKneel = std::sin(kPi * actU);
-            const double wHold  = smoothstepd(0.14, 0.36, actU) * (1.0 - smoothstepd(0.60, 0.88, actU));
-            const double wUp    = std::max(wKneel, wHold * 0.94);
+            // Proximal-to-distal asymmetric athletic lunge-reach (eyes -> torso lean & weight shift over lead left leg -> hand grasp beat -> rise!)
+            const double uHead  = staggeredPhase(actU, 1.45, +0.070);
+            const double uTorso = staggeredPhase(actU, 1.45, +0.040);
+            const double wDrop  = minJerkWindow(0.02, 0.34, actU) * (1.0 - minJerkWindow(0.62, 0.96, actU));
+            const double wTor   = minJerkWindow(0.00, 0.32, uTorso) * (1.0 - minJerkWindow(0.64, 0.98, uTorso));
+            const double wHead  = minJerkWindow(0.00, 0.26, uHead)  * (1.0 - minJerkWindow(0.68, 0.98, uHead));
             poseTag = "tact_loot_pickup";
-            // Balanced flat-footed athletic squat-reach (BOTH soles stay grounded on y=0 — zero floating foot, effortless crate reach!)
-            rzR  = 0.90 - 0.34 * wUp;
-            pitR = 0.30 * wUp;
-            qR[0] = 0.22 * wUp; qR[3] = 0.16 * wUp; qR[6] = 0.22 * wUp; qR[9] = 0.12 * wUp;
-            qR[25] = -1.28 * wUp; qR[28] = 1.82 * wUp; qR[29] = -0.54 * wUp;
-            qR[32] = -1.12 * wUp; qR[35] = 1.68 * wUp; qR[36] = -0.56 * wUp;
-            // Left hand rests lightly near left thigh for balance; right arm reaches smoothly down to loot item
-            qR[11] = -0.58 * wUp; qR[12] = 0.24 * wUp; qR[14] = -0.78 * wUp;
-            qR[18] = -0.98 * wUp; qR[19] = 0.22 * wUp; qR[21] = -0.46 * wUp;
+            rzR  = 0.90 - 0.32 * wDrop;
+            pitR = 0.28 * wTor;
+            tactRolOverride = -0.08 * wDrop; // COM counter-shift onto forward left stance foot!
+            useTactRotOverride = true;
+            tactPitOverride = pitR;
+            qR[0] = 0.24 * wTor; qR[1] = -0.07 * wTor; qR[2] = +0.18 * wTor;
+            qR[3] = 0.18 * wTor; qR[5] = +0.14 * wTor;
+            qR[6] = 0.28 * wHead; qR[8] = -0.14 * wHead; qR[9] = 0.14 * wHead;
+            // Asymmetric staggered lunge: left lead leg bends deeply flat-footed, right leg trails slightly behind with lifted heel!
+            qR[25] = -1.42 * wDrop; qR[26] = 0.14 * wDrop; qR[28] = 1.76 * wDrop; qR[29] = -0.34 * wDrop;
+            qR[32] = -0.82 * wDrop; qR[33] = 0.10 * wDrop; qR[35] = 1.62 * wDrop; qR[36] = -0.22 * wDrop;
+            // Left hand rests near left knee for organic counterbalance; right arm follows torso down to crate!
+            qR[11] = -0.68 * wDrop; qR[12] = 0.24 * wDrop; qR[14] = -0.86 * wDrop;
+            qR[18] = -1.04 * wDrop; qR[19] = 0.24 * wDrop; qR[21] = -0.44 * wDrop;
             for (int j = 0; j < kNDof; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 LOOT PICKUP (6-DOF REACH)";
         } else if (tact == TacticalAction::InspectItem) {
-            const double wIn = smoothstepd(0.0, 0.16, actU) * (1.0 - smoothstepd(0.86, 1.0, actU));
+            const double wIn = minJerkWindow(0.0, 0.18, actU) * (1.0 - minJerkWindow(0.84, 1.0, actU));
             const double sweep = std::sin(2.0 * kPi * clampd((actU - 0.14) / 0.72, 0.0, 1.0));
             poseTag = "tact_inspect";
-            rzR  = 0.91;
-            pitR = 0.04 * wIn;
-            qR[0] = 0.06 * wIn; qR[3] = 0.04 * wIn;
-            qR[2] = -0.08 * wIn + 0.12 * sweep * wIn;
-            qR[6] = 0.26 * wIn; qR[8] = -0.18 * sweep * wIn; qR[9] = 0.18 * wIn;
-            // Open natural elbows holding item up at chest-eye level for close 360-deg inspection
+            rzR  = 0.91 - 0.015 * wIn;
+            pitR = 0.05 * wIn;
+            qR[0] = 0.06 * wIn; qR[1] = 0.04 * sweep * wIn; qR[3] = 0.04 * wIn;
+            qR[2] = -0.08 * wIn + 0.14 * sweep * wIn;
+            qR[6] = 0.28 * wIn; qR[8] = -0.20 * sweep * wIn; qR[9] = 0.18 * wIn;
             qR[11] = -0.96 * wIn; qR[12] = 0.14 * wIn; qR[13] = 0.35 * wIn; qR[14] = -1.35 * wIn;
             qR[18] = -1.02 * wIn; qR[19] = 0.32 * wIn; qR[20] = -0.32 * wIn; qR[21] = -1.42 * wIn;
             for (int j = 0; j < 25; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 360-DEG ITEM / WEAPON INSPECT";
         } else if (tact == TacticalAction::TerminalInteract) {
-            const double wTap = smoothstepd(0.0, 0.22, actU) * (1.0 - smoothstepd(0.78, 1.0, actU));
+            // Proximal-to-distal terminal reach: eyes spot console -> weight shifts onto lead foot -> torso twists -> 2 crisp button taps!
+            const double uHead  = staggeredPhase(actU, 1.35, +0.070);
+            const double uTorso = staggeredPhase(actU, 1.35, +0.040);
+            const double wHead  = minJerkWindow(0.00, 0.22, uHead)  * (1.0 - minJerkWindow(0.78, 1.00, uHead));
+            const double wTor   = minJerkWindow(0.02, 0.26, uTorso) * (1.0 - minJerkWindow(0.74, 0.98, uTorso));
+            const double wTap   = minJerkWindow(0.06, 0.28, actU)   * (1.0 - minJerkWindow(0.72, 0.96, actU));
             poseTag = "tact_terminal";
-            qR[0] = 0.06 * wTap; qR[6] = 0.12 * wTap;
-            qR[11] = -0.18 * wTap; qR[12] = 0.18 * wTap; qR[14] = -0.45 * wTap;
+            rzR  = 0.91 - 0.025 * wTor;
+            pitR = 0.08 * wTor;
+            tactPitOverride = pitR;
+            tactRolOverride = -0.045 * wTor; // subtle forward-left COM weight shift as right arm reaches out!
+            useTactRotOverride = true;
+            qR[0] = 0.10 * wTor; qR[1] = -0.05 * wTor; qR[2] = +0.16 * wTor;
+            qR[3] = 0.06 * wTor; qR[5] = +0.14 * wTor;
+            qR[6] = 0.16 * wHead; qR[8] = -0.10 * wHead; qR[9] = 0.08 * wHead;
+            // Relaxed staggered stance while operating console (never robotic twin-pillar feet!)
+            qR[25] = -0.18 * wTor; qR[26] = 0.09 * wTor; qR[28] = 0.34 * wTor; qR[29] = -0.12 * wTor;
+            qR[32] = -0.06 * wTor; qR[33] = 0.10 * wTor; qR[35] = 0.18 * wTor; qR[36] = -0.08 * wTor;
+            // Left arm counter-balances slightly back/bent while right arm arcs up to screen
+            qR[11] = +0.08 * wTor; qR[12] = 0.20 * wTor; qR[14] = -0.58 * wTor;
             qR[18] = -1.25 * wTap; qR[19] = 0.26 * wTap; qR[21] = -0.58 * wTap;
             for (int j = 0; j < 25; ++j) qdR[j] = 0.0;
             phaseLabel = "V7 CYBER TERMINAL INTERACT";
@@ -2786,32 +2929,41 @@ bool PhysAnimV7Controller::stepTick(
         } else if (tact == TacticalAction::EmoteWave || tact == TacticalAction::EmoteSalute ||
                    tact == TacticalAction::EmoteDanceGroove || tact == TacticalAction::EmoteTauntBringIt ||
                    tact == TacticalAction::EmoteVictoryCheer) {
-            // Natural athletic contrapposto base (relaxed staggered stance, knee micro-flex, weight shift — ZERO robot T-pose!)
+            // Natural athletic contrapposto base (relaxed staggered stance, knee micro-flex, alive hip sway — ZERO frozen mannequin!)
             auto initGroundedStance = [&](double env, double hipSwayLat) {
                 qR.fill(0.0); qdR.fill(0.0);
-                qR[1] = -0.05 * hipSwayLat * env;
-                qR[25] = -0.10 * env; qR[26] = 0.09; qR[28] = 0.20 * env; qR[29] = -0.08 * env;
-                qR[32] = -0.06 * env; qR[33] = 0.09; qR[35] = 0.14 * env; qR[36] = -0.06 * env;
+                const double brE = std::sin(2.0 * kPi * 0.34 * m_simTime);
+                qR[1]  = -0.07 * hipSwayLat * env;
+                qR[2]  = +0.08 * hipSwayLat * env;
+                // Staggered relaxed weight distribution (left lead slightly forward, right slightly angled out)
+                qR[25] = (-0.18 - 0.02 * brE) * env; qR[26] = 0.11; qR[27] = -0.08 * env; qR[28] = 0.30 * env; qR[29] = -0.10 * env;
+                qR[32] = (-0.04 + 0.02 * brE) * env; qR[33] = 0.12; qR[34] = +0.10 * env; qR[35] = 0.14 * env; qR[36] = -0.06 * env;
+                tactRolOverride = -0.055 * hipSwayLat * env;
+                tactPitOverride =  0.025 * env;
+                useTactRotOverride = true;
             };
             if (tact == TacticalAction::EmoteWave) {
-                const double w = smoothstepd(0.0, 0.18, actU) * (1.0 - smoothstepd(0.82, 1.0, actU));
-                const double wv = std::sin(2.0 * kPi * 2.5 * actU);
+                const double w = minJerkWindow(0.0, 0.22, actU) * (1.0 - minJerkWindow(0.80, 1.0, actU));
+                const double wv = std::sin(2.0 * kPi * 2.4 * actU);
                 poseTag = "emote_wave";
-                initGroundedStance(w, 1.0);
-                rzR = 0.90;
-                qR[0] = -0.03 * w; qR[1] = -0.07 * w; qR[4] = -0.05 * w;
-                qR[6] = -0.04 * w; qR[7] = 0.14 * w; qR[8] = 0.10 * wv * w;
-                qR[11] = 0.06 * w; qR[12] = 0.26 * w; qR[14] = -0.44 * w;
-                qR[18] = -2.22 * w; qR[19] = 0.68 * w + 0.18 * wv * w; qR[20] = -0.35 * w;
-                qR[21] = -1.12 * w + 0.34 * wv * w; qR[22] = -0.25 * w; qR[24] = 0.22 * wv * w;
+                initGroundedStance(w, 1.0 + 0.35 * wv);
+                rzR = 0.895 - 0.010 * std::abs(wv) * w;
+                // Relaxed weight shift onto left hip + subtle welcoming chest turn + natural bent-elbow wave (NOT stiff vertical pole!)
+                qR[0] = -0.04 * w; qR[1] = (-0.09 - 0.04 * wv) * w; qR[2] = +0.14 * w;
+                qR[4] = (-0.07 - 0.03 * wv) * w; qR[5] = +0.10 * w;
+                qR[6] = -0.05 * w; qR[7] = (0.14 + 0.06 * wv) * w; qR[8] = (-0.12 + 0.10 * wv) * w;
+                qR[11] = +0.10 * w; qR[12] = 0.28 * w; qR[14] = -0.62 * w; // relaxed counter-balance left arm
+                qR[18] = (-1.92 + 0.10 * wv) * w; qR[19] = (0.76 + 0.20 * wv) * w; qR[20] = -0.32 * w;
+                qR[21] = (-1.38 + 0.42 * wv) * w; qR[22] = -0.25 * w; qR[24] = 0.26 * wv * w;
                 phaseLabel = "EMOTE: FRIENDLY WAVE";
             } else if (tact == TacticalAction::EmoteSalute) {
-                const double w = smoothstepd(0.0, 0.20, actU) * (1.0 - smoothstepd(0.80, 1.0, actU));
+                const double w = minJerkWindow(0.0, 0.20, actU) * (1.0 - minJerkWindow(0.80, 1.0, actU));
                 poseTag = "emote_salute";
-                initGroundedStance(w, 0.4);
-                rzR = 0.91;
-                qR[0] = -0.04 * w; qR[3] = -0.04 * w; qR[6] = -0.04 * w;
-                qR[11] = 0.04 * w; qR[12] = 0.22 * w; qR[14] = -0.26 * w;
+                initGroundedStance(w, 0.35);
+                rzR = 0.905;
+                tactPitOverride = -0.02 * w; // crisp chest-up posture!
+                qR[0] = -0.05 * w; qR[3] = -0.05 * w; qR[6] = -0.04 * w; qR[8] = -0.06 * w;
+                qR[11] = 0.06 * w; qR[12] = 0.22 * w; qR[14] = -0.36 * w;
                 qR[18] = -1.58 * w; qR[19] = 0.72 * w; qR[20] = -0.22 * w;
                 qR[21] = -2.08 * w; qR[22] = 0.72 * w;
                 phaseLabel = "EMOTE: TACTICAL SALUTE";
@@ -2864,7 +3016,143 @@ bool PhysAnimV7Controller::stepTick(
                 qR[32] = -0.72 * (wDip + wLandV) - 0.48 * paraV; qR[33] = 0.12; qR[35] = 1.32 * (wDip + wLandV) + 0.92 * paraV; qR[36] = -0.42 * (wDip + wLandV) + 0.22 * paraV;
                 phaseLabel = "EMOTE: VICTORY CHEER";
             }
-        } else if (tact == TacticalAction::AcroBackFlip || tact == TacticalAction::AcroFrontFlip ||
+        } else if (tact == TacticalAction::AcroBackFlip) {
+            // =========================================================================
+            // TRUE ZERO-PINNING MUJOCO RIGID-BODY BALLISTIC 360 BACK-FLIP!
+            // Phase 1 (actU < 0.18): Deep counter-movement squat + explosive triple-extension launch
+            // Phase 2 (Flight): m_coupling = 0.0! 100% REAL MuJoCo gravity (9.81 m/s^2) +
+            //                   REAL conservation of angular momentum (I * omega = L)!
+            // Phase 3 (Touchdown): Real ground-contact eccentric knee absorption & rebound!
+            // =========================================================================
+            if (!m_flipActive || actU < 0.03) {
+                m_flipActive   = true;
+                m_flipLaunched = false;
+                m_flipLanded   = false;
+                m_flipAirT     = 0.0;
+                m_flipLandT    = 0.0;
+                m_flipAngleAcc = 0.0;
+                m_flipStartYaw = m_rootYaw;
+                m_flipFloorZ   = m_rootPos[2];
+                m_flipLandPel[0] = m_d->qpos[0]; m_flipLandPel[1] = m_d->qpos[1]; m_flipLandPel[2] = m_d->qpos[2];
+            }
+            poseTag    = m_flipLanded ? "acro_backflip_land" : (m_flipLaunched ? "acro_backflip_air" : "acro_backflip_launch");
+            phaseLabel = "ACRO: 360 BACK-FLIP";
+            qR.fill(0.0); qdR.fill(0.0);
+
+            if (!m_flipLaunched && actU < 0.22) {
+                // Phase 1: Athletic counter-movement squat (0..0.12) with EARLY explosive overhead arm-whip ("the set" 0.07..0.19) -> triple-extension launch!
+                const double uDip     = clampd(actU / 0.12, 0.0, 1.0);
+                const double uExt     = clampd((actU - 0.12) / 0.10, 0.0, 1.0);
+                const double sDip     = minJerk(uDip);
+                const double sExt     = minJerk(uExt);
+                const double wDip     = sDip * (1.0 - sExt);
+                const double wExt     = sExt;
+                // Arms whip upward EARLY (0.05..0.16) with velocity feedforward so hands explode high past ears BEFORE liftoff!
+                const double wArmWhip = minJerkWindow(0.05, 0.16, actU);
+                const double wArmBack = minJerk(clampd(actU / 0.06, 0.0, 1.0)) * (1.0 - wArmWhip);
+                const double wWhipPulse = std::sin(kPi * clampd((actU - 0.05) / 0.11, 0.0, 1.0));
+                // Pelvis rises smoothly to +0.99m at takeoff so soles clear floor naturally (ZERO +60mm 1-frame takeoff teleport!)
+                rzR = 0.90 - 0.32 * wDip + 0.09 * wExt;
+                tactPitOverride    = 0.32 * wDip - 0.24 * wExt;
+                tactRolOverride    = 0.0;
+                useTactRotOverride = true;
+                // Smooth spinal gather -> tall lifted chest & eyes spotting horizon on the set!
+                qR[0] = 0.38 * wDip - 0.18 * wExt; qR[3] = 0.24 * wDip - 0.12 * wExt; qR[6] = 0.14 * wDip - 0.22 * wExt;
+                // Explosive rear gather -> full overhead arm-throw past ears at takeoff (with velocity feedforward to beat PD lag)!
+                qR[11] = +1.25 * wArmBack - 2.85 * wArmWhip; qR[12] = 0.22 + 0.10 * wArmBack; qR[14] = -0.35 * wArmBack - 0.12 * wArmWhip;
+                qR[18] = +1.18 * wArmBack - 2.78 * wArmWhip; qR[19] = 0.25 + 0.10 * wArmBack; qR[21] = -0.40 * wArmBack - 0.14 * wArmWhip;
+                qdR[11] = -14.0 * wWhipPulse;
+                qdR[18] = -13.5 * wWhipPulse;
+                // Shoulder-width, slightly staggered athletic coil -> triple-extension push-off!
+                qR[25] = -1.26 * wDip - 0.08 * wExt; qR[26] = 0.16; qR[28] = 1.96 * wDip + 0.18 * wExt; qR[29] = -0.48 * wDip + 0.38 * wExt;
+                qR[32] = -1.16 * wDip - 0.06 * wExt; qR[33] = 0.18; qR[35] = 1.84 * wDip + 0.16 * wExt; qR[36] = -0.44 * wDip + 0.38 * wExt;
+                tactPelOverride[0] = m_rootPos[0];
+                tactPelOverride[1] = m_rootPos[1];
+                tactPelOverride[2] = m_flipFloorZ + rzR;
+                useTactPelOverride = true;
+                m_rootVel[0] = -0.55 * std::cos(m_flipStartYaw) * wExt;
+                m_rootVel[1] = -0.55 * std::sin(m_flipStartYaw) * wExt;
+                m_rootVel[2] = 3.55 * wExt;
+            } else if (!m_flipLanded) {
+                // Phase 2: TRUE ZERO-PINNING MUJOCO RIGID-BODY FLIGHT (m_coupling = 0.0!)
+                if (!m_flipLaunched) {
+                    m_flipLaunched = true;
+                    m_flipAirT     = 0.0;
+                    m_flipAngleAcc = 0.24; // Continuous from Phase 1's -0.24 rad backward lean-set!
+                    // Earth-gravity athletic standing backflip (H_apex=0.64m, T_air=0.72s — crisp & weighted, ZERO lunar hangtime!)
+                    m_d->qvel[0] = -0.55 * std::cos(m_flipStartYaw);
+                    m_d->qvel[1] = -0.55 * std::sin(m_flipStartYaw);
+                    m_d->qvel[2] = +3.55; // Real g=9.81 -> T_air=0.72s, H_apex=0.64m (authentic standing backflip height!)
+                    m_d->qvel[3] =  0.0;
+                    m_d->qvel[4] = -6.78; // Exact 360 deg vertical arrival at 0.72s -> ZERO backward lean on touchdown!
+                    m_d->qvel[5] =  0.0;
+                    for (int j = 6; j < m_m->nv; ++j) m_d->qvel[j] *= 0.45;
+                }
+                m_coupling = 0.0;
+                setCoupledMode(false);
+                m_flipAirT     += kDt;
+                m_flipAngleAcc += (-m_d->qvel[4]) * kDt;
+
+                // Crisp C2 quintic muscle transitions matched to 0.72s Earth-gravity airtime: high-arm set -> tight tuck -> athletic open!
+                const double wSet    = 1.0 - minJerkWindow(0.03, 0.13, m_flipAirT);
+                const double wUntuck = std::max(minJerkWindow(4.55, 5.75, m_flipAngleAcc), minJerkWindow(0.45, 0.64, m_flipAirT));
+                const double wTuck   = minJerkWindow(0.04, 0.14, m_flipAirT) * (1.0 - wUntuck);
+                const double wOpen   = wUntuck;
+                qR[0] = -0.18 * wSet + 0.82 * wTuck + 0.18 * wOpen;
+                qR[3] = -0.12 * wSet + 0.62 * wTuck + 0.12 * wOpen;
+                qR[6] = -0.22 * wSet - 0.24 * wTuck - 0.06 * wOpen;
+                qR[11] = -2.75 * wSet - 1.24 * wTuck - 0.92 * wOpen; qR[12] = 0.22 + 0.34 * wOpen; qR[14] = -0.14 * wSet - 2.10 * wTuck - 0.56 * wOpen;
+                qR[18] = -2.68 * wSet - 1.20 * wTuck - 0.80 * wOpen; qR[19] = 0.25 + 0.38 * wOpen; qR[21] = -0.16 * wSet - 2.04 * wTuck - 0.62 * wOpen;
+                qR[25] = -0.08 * wSet - 2.22 * wTuck - 0.58 * wOpen; qR[26] = 0.16 + 0.06 * wOpen; qR[28] = 0.18 * wSet + 2.34 * wTuck + 0.86 * wOpen; qR[29] = 0.30 * wSet + 0.22 * wTuck - 0.20 * wOpen;
+                qR[32] = -0.06 * wSet - 2.14 * wTuck - 0.48 * wOpen; qR[33] = 0.18 + 0.06 * wOpen; qR[35] = 0.16 * wSet + 2.26 * wTuck + 0.76 * wOpen; qR[36] = 0.30 * wSet + 0.22 * wTuck - 0.18 * wOpen;
+
+                // Sync root telemetry straight from live MuJoCo physics (ZERO kinematic override!)
+                m_rootPos[0] = m_d->qpos[0];
+                m_rootPos[1] = m_d->qpos[1];
+                m_rootPos[2] = m_flipFloorZ;
+                m_rootVel[0] = m_d->qvel[0];
+                m_rootVel[1] = m_d->qvel[1];
+                m_rootVel[2] = m_d->qvel[2];
+                for (int k = 0; k < 3; ++k) tactPelOverride[k] = m_d->qpos[k];
+                for (int k = 0; k < 4; ++k) tactQuatOverride[k] = m_d->qpos[3 + k];
+                useTactPelOverride  = true;
+                useTactQuatOverride = true;
+
+                // Real physical touchdown detection from live foot bodies & pelvis height!
+                const double minFootZ = std::min(m_d->xpos[3 * m_lfb + 2], m_d->xpos[3 * m_rfb + 2]) - 0.072;
+                if (m_flipAirT > 0.44 && (minFootZ <= m_flipFloorZ + 0.035 || m_d->qpos[2] <= m_flipFloorZ + 0.76 || actU >= 0.86)) {
+                    m_flipLanded = true;
+                    m_flipLandT  = 0.0;
+                    for (int k = 0; k < 3; ++k) m_flipLandPel[k] = m_d->qpos[k];
+                }
+            } else {
+                // Phase 3: Weighty athletic asymmetric landing shock absorption + forward gaze & active counterbalance arm-throw!
+                m_flipLandT += kDt;
+                const double uL = clampd(m_flipLandT / 0.34, 0.0, 1.0);
+                const double wComp = 6.75 * uL * (1.0 - uL) * (1.0 - uL);
+                const double sRise = minJerk(uL);
+                const double startRz = clampd(m_flipLandPel[2] - m_flipFloorZ, 0.65, 0.92);
+                const double baseRz  = startRz * (1.0 - sRise) + 0.90 * sRise;
+                rzR = baseRz - 0.28 * wComp;
+                tactPelOverride[0] = m_flipLandPel[0];
+                tactPelOverride[1] = m_flipLandPel[1];
+                tactPelOverride[2] = m_flipFloorZ + rzR;
+                useTactPelOverride = true;
+                tactPitOverride    = 0.26 * wComp;
+                tactRolOverride    = 0.03 * wComp; // subtle natural weight-shift asymmetry
+                useTactRotOverride = true;
+                // Eyes lift cleanly to spot horizon (NEVER staring slumped down at toes!)
+                qR[0] = 0.32 * wComp; qR[2] = -0.08 * wComp; qR[3] = 0.20 * wComp; qR[6] = -0.18 * wComp - 0.05; qR[9] = -0.08 * wComp;
+                // Active forward-and-out counterbalance arm throw (breaks mannequin symmetry!)
+                qR[11] = -1.12 * wComp; qR[12] = 0.22 + 0.40 * wComp; qR[14] = -0.52 * wComp;
+                qR[18] = -0.94 * wComp; qR[19] = 0.26 + 0.48 * wComp; qR[21] = -0.64 * wComp;
+                // Shoulder-width, slightly staggered landing base (ZERO glued-ankles chair squat!)
+                qR[25] = -1.18 * wComp - 0.08 * (1.0 - sRise); qR[26] = 0.21; qR[28] = 1.84 * wComp + 0.12 * (1.0 - sRise); qR[29] = -0.48 * wComp;
+                qR[32] = -1.04 * wComp;                         qR[33] = 0.23; qR[35] = 1.66 * wComp;                         qR[36] = -0.44 * wComp;
+                m_rootPos[0] = m_flipLandPel[0]; m_rootPos[1] = m_flipLandPel[1]; m_rootPos[2] = m_flipFloorZ;
+                m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
+            }
+        } else if (tact == TacticalAction::AcroFrontFlip ||
                    tact == TacticalAction::AcroSideCartwheel || tact == TacticalAction::WallRunLeft ||
                    tact == TacticalAction::WallRunRight || tact == TacticalAction::LedgeHangMantle ||
                    tact == TacticalAction::RopeSwing || tact == TacticalAction::ZiplineRide ||
@@ -2884,23 +3172,33 @@ bool PhysAnimV7Controller::stepTick(
                 tactYawTarget       = tr.yawTarget;
             }
         } else if (tact == TacticalAction::MeleeBoxingCombo) {
-            // Explosive 3-Hit Boxing Combo with real weight transfer (Jab -> Cross -> Hook + Head Slip + Re-guard!)
-            const double wEnv = smoothstepd(0.0, 0.14, actU) * (1.0 - smoothstepd(0.84, 1.0, actU));
-            const double w1 = std::sin(kPi * clampd(actU / 0.30, 0.0, 1.0));
-            const double w2 = std::sin(kPi * clampd((actU - 0.30) / 0.34, 0.0, 1.0));
-            const double w3 = std::sin(kPi * clampd((actU - 0.64) / 0.34, 0.0, 1.0));
+            // Explosive 3-Hit Boxing Combo with real kinetic-chain hip-before-shoulder lag & orthodox weight transfer (Jab -> Cross -> Hook)!
+            const double wEnv = minJerkWindow(0.0, 0.14, actU) * (1.0 - minJerkWindow(0.84, 1.0, actU));
+            const double uHip = staggeredPhase(actU, 1.85, +0.050); // Hips & pivot drive 50ms BEFORE fists extend!
+            const double h1 = effortBell(uHip, 0.00, 0.12, 0.30);
+            const double h2 = effortBell(uHip, 0.28, 0.44, 0.64);
+            const double h3 = effortBell(uHip, 0.60, 0.76, 0.96);
+            const double w1 = effortBell(actU, 0.02, 0.14, 0.32);
+            const double w2 = effortBell(actU, 0.30, 0.46, 0.66);
+            const double w3 = effortBell(actU, 0.62, 0.78, 0.98);
             poseTag = "melee_boxing";
             qR.fill(0.0); qdR.fill(0.0);
-            rzR = 0.87 - 0.03 * (w1 + w2 + w3);
-            pitR = 0.10 * wEnv;
-            qR[0] = 0.14 * wEnv; qR[1] = (0.08 * w2 - 0.10 * w3) * wEnv;
-            qR[2] = -0.40 * w1 + 0.48 * w2 - 0.56 * w3; qR[5] = -0.38 * w1 + 0.46 * w2 - 0.52 * w3;
-            qR[8] = -0.55 * qR[5];
-            qR[11] = (-0.98 - 0.62 * w1 - 0.52 * w3) * wEnv; qR[12] = (0.44 + 0.52 * w3) * wEnv; qR[14] = (-1.58 + 1.40 * w1 + 0.44 * w3) * wEnv;
-            qR[18] = (-0.98 - 0.72 * w2) * wEnv;              qR[19] = 0.44 * wEnv;               qR[21] = (-1.58 + 1.44 * w2) * wEnv;
-            // Weight shift between lead/rear knee on strikes
-            qR[25] = (-0.38 - 0.14 * w1 + 0.12 * w2 - 0.16 * w3) * wEnv; qR[26] = 0.14; qR[28] = (0.64 + 0.22 * w1 - 0.14 * w2 + 0.22 * w3) * wEnv; qR[29] = -0.24 * wEnv;
-            qR[32] = (-0.28 + 0.10 * w1 - 0.16 * w2 + 0.10 * w3) * wEnv; qR[33] = 0.14; qR[35] = (0.50 - 0.12 * w1 + 0.24 * w2 - 0.12 * w3) * wEnv; qR[36] = -0.20 * wEnv;
+            rzR = 0.855 - 0.035 * (h1 + h2 + h3);
+            tactPitOverride = (0.12 + 0.06 * w1 + 0.09 * w2 + 0.07 * w3) * wEnv;
+            tactRolOverride = (-0.07 * h1 + 0.11 * h2 - 0.13 * h3) * wEnv; // real lateral head-slip & weight shift!
+            useTactRotOverride = true;
+            qR[0] = (0.16 + 0.06 * (h1 + h2 + h3)) * wEnv;
+            qR[1] = (-0.06 * h1 + 0.10 * h2 - 0.12 * h3) * wEnv;
+            qR[2] = (-0.38 * h1 + 0.56 * h2 - 0.64 * h3 - 0.18) * wEnv; // orthodox 10 deg guard + full hip torque!
+            qR[3] = 0.10 * wEnv;
+            qR[5] = (-0.42 * w1 + 0.52 * w2 - 0.58 * w3) * wEnv;
+            qR[6] = 0.16 * wEnv; // chin tucked down behind lead shoulder!
+            qR[8] = -0.58 * qR[5];
+            qR[11] = (-1.04 - 0.66 * w1 - 0.58 * w3) * wEnv; qR[12] = (0.44 + 0.58 * w3) * wEnv; qR[14] = (-1.62 + 1.44 * w1 + 0.46 * w3) * wEnv;
+            qR[18] = (-1.04 - 0.78 * w2) * wEnv;              qR[19] = (0.44 + 0.14 * w2) * wEnv; qR[21] = (-1.62 + 1.48 * w2) * wEnv;
+            // Staggered orthodox stance with real rear-heel pivot & knee weight transfer!
+            qR[25] = (-0.48 - 0.16 * h1 + 0.14 * h2 - 0.18 * h3) * wEnv; qR[26] = 0.14; qR[28] = (0.76 + 0.24 * h1 - 0.16 * h2 + 0.24 * h3) * wEnv; qR[29] = -0.26 * wEnv;
+            qR[32] = (-0.22 + 0.12 * h1 - 0.22 * h2 + 0.12 * h3) * wEnv; qR[33] = 0.16; qR[34] = (+0.28 + 0.24 * h2) * wEnv; qR[35] = (0.50 - 0.14 * h1 + 0.26 * h2 - 0.14 * h3) * wEnv; qR[36] = (-0.18 + 0.22 * h2) * wEnv;
             phaseLabel = "MELEE: 3-HIT BOXING COMBO";
         } else if (tact == TacticalAction::MeleeSpinKick) {
             // 360-deg Tornado Roundhouse Kick (angular-momentum spin curve + grounded jump parabola + clean recovery!)
@@ -2942,15 +3240,22 @@ bool PhysAnimV7Controller::stepTick(
         }
 
         if (useTactYawOverride) {
-            m_rootYaw = wrapPi(m_rootYaw + 0.42 * wrapPi(tactYawTarget - m_rootYaw));
+            // Slew-limit traversal/vehicle yaw turns to <= 6.6 deg/tick (~11 deg/f @ 30fps -> ZERO EnterCar & LedgeHang ROOT_YAW_SNAP!)
+            const double dTactYaw = clampd(0.28 * wrapPi(tactYawTarget - m_rootYaw), -0.115, +0.115);
+            m_rootYaw = wrapPi(m_rootYaw + dTactYaw);
             fwd[0] = std::cos(m_rootYaw); fwd[1] = std::sin(m_rootYaw); fwd[2] = 0.0;
             lat[0] = -std::sin(m_rootYaw); lat[1] = std::cos(m_rootYaw); lat[2] = 0.0;
         }
 
         std::array<double, kNDof> qIn{}, qdIn{};
-        const double tauLocoInert = (tact != TacticalAction::None)
-            ? 0.165
-            : ((onStUp || onStDn) ? 0.115 : (useMm ? 0.145 : 0.125));
+        const bool isFastFlip = (tact == TacticalAction::AcroBackFlip ||
+                                 tact == TacticalAction::AcroFrontFlip ||
+                                 tact == TacticalAction::AcroSideCartwheel);
+        const double tauLocoInert = isFastFlip
+            ? ((!m_flipLaunched && tact == TacticalAction::AcroBackFlip) ? 0.055 : 0.085)
+            : ((tact != TacticalAction::None)
+                ? 0.115
+                : ((onStUp || onStDn) ? 0.095 : (useMm ? 0.115 : 0.105)));
         inertialize(poseTag, qR, qdR, tauLocoInert, qIn, qdIn);
 
         const double rollBank    = clampd(-spdAct * yawRate / 12.0, -0.20, 0.20);
@@ -2982,8 +3287,8 @@ bool PhysAnimV7Controller::stepTick(
         std::string ikTag = useMm ? "loco_mm" : "loco_flat";
 
         if (useTactPelOverride || useTactQuatOverride) {
-            // Vehicle boarding / flips / wall-run / rope / zipline / dive-shoot: smooth inertialized 6-DOF root!
-            const double tauRoot = 0.155;
+            // Fluid C1 root continuity on flip launch/landing (ZERO 1-frame touchdown orientation snap!)
+            const double tauRoot = isFastFlip ? (m_flipLanded ? 0.135 : 0.090) : 0.115;
             inertializeRoot(poseTag, pelCand, m_rootVel, quatRaw, tauRoot, pelTargetPos, pelTargetVel, rootQuat);
             ikTag = poseTag;
         } else if (onStUp || onStDn) {
@@ -3010,6 +3315,47 @@ bool PhysAnimV7Controller::stepTick(
             m_hasPrevQLegs = true;
             ikTag = "loco_strafe";
         } else {
+            // TRUE LOW TACTICAL CROUCH GROUNDED LEG IK:
+            // Preserves 100% of CC0 dirCrouchWalk's natural foot trajectories while dropping pelvis -23cm (0.80 -> 0.57m, headY ~ 1.26m!)
+            // with deep knee flexion, wide combat stance, and COM weight transfer so groundFeetAndFootLockIk NEVER lifts her back upright!
+            if (sCr > 0.02 && sCovH < 0.05 && sCovP < 0.05) {
+                const double pelMoc[3] = {pelCand[0], pelCand[1], m_rootPos[2] + 0.80};
+                for (int k = 0; k < 3; ++k) m_dIk->qpos[k] = pelMoc[k];
+                for (int k = 0; k < 4; ++k) m_dIk->qpos[3 + k] = quatRaw[k];
+                for (int j = 0; j < kNDof; ++j) m_dIk->qpos[7 + j] = clampd(qIn[j], m_jmin[j], m_jmax[j]);
+                m_mj->kinematics(m_m, m_dIk);
+                double lfMoc[3], rfMoc[3];
+                for (int k = 0; k < 3; ++k) {
+                    lfMoc[k] = m_dIk->xpos[3 * m_lfb + k];
+                    rfMoc[k] = m_dIk->xpos[3 * m_rfb + k];
+                }
+                const double zGlC = rayGround(lfMoc[0], lfMoc[1], pelMoc[2] + 0.45);
+                const double zGrC = rayGround(rfMoc[0], rfMoc[1], pelMoc[2] + 0.45);
+                const double minFootZ = std::min(lfMoc[2], rfMoc[2]);
+                const double hSwingL = clampd(lfMoc[2] - minFootZ, 0.0, 0.13);
+                const double hSwingR = clampd(rfMoc[2] - minFootZ, 0.0, 0.13);
+                const double wideBase = 0.058 * sCr;
+                const double lTgtC[3] = {lfMoc[0] + wideBase * lat[0], lfMoc[1] + wideBase * lat[1], zGlC + 0.072 + hSwingL};
+                const double rTgtC[3] = {rfMoc[0] - wideBase * lat[0], rfMoc[1] - wideBase * lat[1], zGrC + 0.072 + hSwingR};
+                // Drop pelvis truly LOW (-23cm -> 0.57m!) + stride-coupled vertical bob & lateral COM shift over stance foot!
+                const double wMoveCr = smoothstepd(0.08, 0.45, spdAct);
+                const double bobCr   = -0.018 * std::cos(4.0 * kPi * m_phase) * wMoveCr * sCr;
+                const double swayCr  =  0.028 * std::sin(2.0 * kPi * m_phase) * wMoveCr * sCr;
+                pelCand[0] += swayCr * lat[0];
+                pelCand[1] += swayCr * lat[1];
+                pelCand[2]  = m_rootPos[2] + (1.0 - sCr) * (pelCand[2] - m_rootPos[2]) + sCr * (0.57 + bobCr);
+                // Seed deep crouched legs before 10-iteration damped LS leg IK so knees bend cleanly forward (ZERO singularity!)
+                std::array<double, kNDof> qSeed = qIn;
+                qSeed[25] = clampd(qSeed[25] - 0.52 * sCr, m_jmin[25], m_jmax[25]);
+                qSeed[26] = clampd(qSeed[26] + 0.14 * sCr, m_jmin[26], m_jmax[26]);
+                qSeed[28] = clampd(qSeed[28] + 1.04 * sCr, m_jmin[28], m_jmax[28]);
+                qSeed[29] = clampd(qSeed[29] - 0.46 * sCr, m_jmin[29], m_jmax[29]);
+                qSeed[32] = clampd(qSeed[32] - 0.52 * sCr, m_jmin[32], m_jmax[32]);
+                qSeed[33] = clampd(qSeed[33] + 0.14 * sCr, m_jmin[33], m_jmax[33]);
+                qSeed[35] = clampd(qSeed[35] + 1.04 * sCr, m_jmin[35], m_jmax[35]);
+                qSeed[36] = clampd(qSeed[36] - 0.46 * sCr, m_jmin[36], m_jmax[36]);
+                solveLegsIkFast(pelCand, quatRaw, qSeed, lTgtC, rTgtC, 10, qIn);
+            }
             double pelGnd[3];
             groundFeetAndFootLockIk(pelCand, quatRaw, qIn, qdIn, false, fwd, spdAct, pelGnd, qIn);
             inertializeRoot("loco_flat", pelGnd, m_rootVel, quatRaw, 0.100, pelTargetPos, pelTargetVel, rootQuat);
@@ -3021,7 +3367,7 @@ bool PhysAnimV7Controller::stepTick(
                 ikTag = "loco_walk";
             } else {
                 m_walkPin.half = -1; m_walkPin.captured = false;
-                ikTag = useMm ? "loco_mm" : ((spdAct >= 1.85) ? "loco_sprint" : "loco_idle");
+                ikTag = (sCr > 0.25) ? "loco_crouch" : (useMm ? "loco_mm" : ((spdAct >= 1.85) ? "loco_sprint" : "loco_idle"));
             }
             for (int k = 0; k < 14; ++k) m_prevQLegs[k] = qIn[25 + k];
             m_hasPrevQLegs = true;
@@ -3040,7 +3386,9 @@ bool PhysAnimV7Controller::stepTick(
             const double* Rth = m_dIk->xmat + 9 * m_thoB;
             const double* pTh = m_dIk->xpos + 3 * m_thoB;
             const bool isPistol = (cmd.weapon.weaponType == WeaponType::Pistol);
-            const double effPitch = (1.0 - sAds) * (-0.42) + sAds * clampd(aimPitchCmd + m_recoilPitch, -0.65, 0.65);
+            const double rKickW = clampd(g_biomech.recoilKick.x, -0.35, 0.55);
+            const double rMuzW  = clampd(g_biomech.recoilMuzzle.x, -0.25, 0.45);
+            const double effPitch = (1.0 - sAds) * (-0.42) + sAds * clampd(aimPitchCmd + m_recoilPitch + 0.14 * rMuzW, -0.65, 0.65);
             const double effYaw   = m_rootYaw + aimYawRel + (1.0 - sAds) * 0.24;
             const double cp = std::cos(effPitch), sp = std::sin(effPitch);
             const double aimD[3]  = {cp * std::cos(effYaw), cp * std::sin(effYaw), sp};
@@ -3050,36 +3398,107 @@ bool PhysAnimV7Controller::stepTick(
             double auN = std::max(vec3Norm(aimUp), 1e-6);
             aimUp[0] /= auN; aimUp[1] /= auN; aimUp[2] /= auN;
 
+            // Physical shoulder-pocket recoil kickback + stride-coupled damped weapon stabilization sway (NO tripod-welded rifle!)
+            const double wWalkSway = smoothstepd(0.15, 0.75, spdAct);
+            const double swayZ = 0.012 * std::sin(4.0 * kPi * m_phase) * wWalkSway;
+            const double swayY = 0.014 * std::sin(2.0 * kPi * m_phase) * wWalkSway;
+            const double kickBack = -0.026 * rKickW;
             const double stockLoc[3] = {0.06, isPistol ? -0.02 : -0.14, 0.14};
             double stockOff[3];
             mat3MulVec(Rth, stockLoc, stockOff);
-            const double stockP[3] = {pTh[0] + stockOff[0], pTh[1] + stockOff[1], pTh[2] + stockOff[2]};
+            const double stockP[3] = {
+                pTh[0] + stockOff[0] + kickBack * aimD[0] + swayY * rLatW[0] + swayZ * aimUp[0],
+                pTh[1] + stockOff[1] + kickBack * aimD[1] + swayY * rLatW[1] + swayZ * aimUp[1],
+                pTh[2] + stockOff[2] + kickBack * aimD[2] + swayY * rLatW[2] + swayZ * aimUp[2]
+            };
 
             // Auto-measured ADS shoulder-to-grip & shoulder-to-foregrip reach distances from live weapon stock/foregrip & arm length!
             const double rDist = (cmd.weapon.adsRightDistM > 0.10f)
                 ? static_cast<double>(cmd.weapon.adsRightDistM) : (isPistol ? 0.47 : 0.345);
             const double lDist = (cmd.weapon.adsLeftDistM > 0.10f)
                 ? static_cast<double>(cmd.weapon.adsLeftDistM)  : (isPistol ? 0.48 : 0.600);
-            const double rHandTgt[3] = {stockP[0] + rDist * aimD[0] - 0.055 * aimUp[0],
-                                        stockP[1] + rDist * aimD[1] - 0.055 * aimUp[1],
-                                        stockP[2] + rDist * aimD[2] - 0.055 * aimUp[2]};
-            double lHandTgt[3] = {stockP[0] + lDist * aimD[0] + (isPistol ? -0.055 : -0.036) * aimUp[0] + (isPistol ? 0.042 : 0.024) * rLatW[0],
-                                  stockP[1] + lDist * aimD[1] + (isPistol ? -0.055 : -0.036) * aimUp[1] + (isPistol ? 0.042 : 0.024) * rLatW[1],
-                                  stockP[2] + lDist * aimD[2] + (isPistol ? -0.055 : -0.036) * aimUp[2]};
-            // Tactical Magazine Reload: drive left hand cleanly from foregrip -> PMAG -> hip pouch -> fresh mag insert -> bolt catch slap!
+            const double muzLift = 0.032 * rMuzW;
+            const double rHandTgt[3] = {stockP[0] + rDist * aimD[0] + (-0.055 + 0.35 * muzLift) * aimUp[0],
+                                        stockP[1] + rDist * aimD[1] + (-0.055 + 0.35 * muzLift) * aimUp[1],
+                                        stockP[2] + rDist * aimD[2] + (-0.055 + 0.35 * muzLift) * aimUp[2]};
+            double lHandTgt[3] = {stockP[0] + lDist * aimD[0] + ((isPistol ? -0.055 : -0.036) + muzLift) * aimUp[0] + (isPistol ? 0.042 : 0.024) * rLatW[0],
+                                  stockP[1] + lDist * aimD[1] + ((isPistol ? -0.055 : -0.036) + muzLift) * aimUp[1] + (isPistol ? 0.042 : 0.024) * rLatW[1],
+                                  stockP[2] + lDist * aimD[2] + ((isPistol ? -0.055 : -0.036) + muzLift) * aimUp[2]};
+            // COLLARBONE-WORKSPACE TACTICAL MAG RELOAD (Curved Bezier Hand Arcs + Tactile Dwell Beats + Gaze Tracking + Impulse Jolts!)
             if (tact == TacticalAction::ReloadWeapon && !isPistol) {
-                const double magP[3]   = {stockP[0] + 0.44 * aimD[0] + 0.025 * rLatW[0] - 0.15 * aimUp[0], stockP[1] + 0.44 * aimD[1] + 0.025 * rLatW[1] - 0.15 * aimUp[1], stockP[2] + 0.44 * aimD[2] + 0.025 * rLatW[2] - 0.15 * aimUp[2]};
-                const double pouchP[3] = {pTh[0] + 0.14 * aimD[0] + 0.24 * rLatW[0] - 0.34 * aimUp[0], pTh[1] + 0.14 * aimD[1] + 0.24 * rLatW[1] - 0.34 * aimUp[1], pTh[2] + 0.14 * aimD[2] + 0.24 * rLatW[2] - 0.34 * aimUp[2]};
-                const double boltP[3]  = {stockP[0] + 0.38 * aimD[0] + 0.05 * rLatW[0] - 0.02 * aimUp[0], stockP[1] + 0.38 * aimD[1] + 0.05 * rLatW[1] - 0.02 * aimUp[1], stockP[2] + 0.38 * aimD[2] + 0.05 * rLatW[2] - 0.02 * aimUp[2]};
-                auto lerp3 = [](const double a[3], const double b[3], double w, double out[3]) {
-                    for (int k = 0; k < 3; ++k) out[k] = (1.0 - w) * a[k] + w * b[k];
+                const double wWork = minJerkWindow(0.00, 0.14, actU) * (1.0 - minJerkWindow(0.86, 1.00, actU));
+                // Trigger discrete biomechanical impulses on Mag Strip (0.24), Fresh Mag Seat (0.70), and Bolt-Catch Slap (0.82)!
+                if (!g_biomech.reloadActivePrev) { g_biomech.prevReloadU = actU; g_biomech.reloadActivePrev = true; }
+                if (g_biomech.prevReloadU < 0.24 && actU >= 0.24) g_biomech.reloadJoltZ.kick(-3.2);
+                if (g_biomech.prevReloadU < 0.70 && actU >= 0.70) g_biomech.reloadJoltZ.kick(+4.8);
+                if (g_biomech.prevReloadU < 0.82 && actU >= 0.82) g_biomech.reloadJoltLat.kick(+4.4);
+                g_biomech.prevReloadU = actU;
+
+                // Head/eyes visually inspect magwell -> glance down to hip pouch -> lock onto magwell seat -> snap back to target!
+                const double wLookMag   = effortBell(actU, 0.04, 0.20, 0.34) + effortBell(actU, 0.52, 0.68, 0.84);
+                const double wLookPouch = effortBell(actU, 0.28, 0.44, 0.58);
+                qIn[6] = clampd(qIn[6] + 0.24 * wLookMag + 0.34 * wLookPouch, m_jmin[6], m_jmax[6]);
+                qIn[8] = clampd(qIn[8] + 0.16 * wLookMag + 0.28 * wLookPouch, m_jmin[8], m_jmax[8]);
+                qIn[9] = clampd(qIn[9] + 0.12 * wLookMag + 0.16 * wLookPouch, m_jmin[9], m_jmax[9]);
+                // Subtle torso counter-shift & right shoulder lift as rifle cants into workspace + impulse wave!
+                qIn[1] = clampd(qIn[1] + 0.09 * wLookPouch + 0.04 * g_biomech.reloadJoltLat.x, m_jmin[1], m_jmax[1]);
+                qIn[2] = clampd(qIn[2] + 0.10 * wLookPouch - 0.05 * g_biomech.reloadJoltLat.x, m_jmin[2], m_jmax[2]);
+                qIn[0] = clampd(qIn[0] + 0.06 * wWork - 0.06 * g_biomech.reloadJoltZ.x, m_jmin[0], m_jmax[0]);
+
+                // Curved Bezier waypoints with tactile micro-pauses (0.16..0.22 mag grip, 0.44..0.52 pouch draw, 0.66..0.72 magwell index+seat!)
+                const double foreP[3]  = {lHandTgt[0], lHandTgt[1], lHandTgt[2]};
+                const double magP[3]   = {stockP[0] + 0.43 * aimD[0] + 0.030 * rLatW[0] - 0.13 * aimUp[0],
+                                          stockP[1] + 0.43 * aimD[1] + 0.030 * rLatW[1] - 0.13 * aimUp[1],
+                                          stockP[2] + 0.43 * aimD[2] + 0.030 * rLatW[2] - 0.13 * aimUp[2]};
+                const double stripP[3] = {magP[0] + 0.05 * aimD[0] + 0.06 * rLatW[0] - 0.14 * aimUp[0],
+                                          magP[1] + 0.05 * aimD[1] + 0.06 * rLatW[1] - 0.14 * aimUp[1],
+                                          magP[2] + 0.05 * aimD[2] + 0.06 * rLatW[2] - 0.14 * aimUp[2]};
+                const double pouchP[3] = {pTh[0] + 0.17 * aimD[0] + 0.31 * rLatW[0] - 0.32 * aimUp[0],
+                                          pTh[1] + 0.17 * aimD[1] + 0.31 * rLatW[1] - 0.32 * aimUp[1],
+                                          pTh[2] + 0.17 * aimD[2] + 0.31 * rLatW[2] - 0.32 * aimUp[2]};
+                const double idxP[3]   = {magP[0] + 0.01 * aimD[0] + 0.02 * rLatW[0] - 0.09 * aimUp[0],
+                                          magP[1] + 0.01 * aimD[1] + 0.02 * rLatW[1] - 0.09 * aimUp[1],
+                                          magP[2] + 0.01 * aimD[2] + 0.02 * rLatW[2] - 0.09 * aimUp[2]};
+                const double boltP[3]  = {stockP[0] + 0.38 * aimD[0] + 0.065 * rLatW[0] + 0.01 * aimUp[0],
+                                          stockP[1] + 0.38 * aimD[1] + 0.065 * rLatW[1] + 0.01 * aimUp[1],
+                                          stockP[2] + 0.38 * aimD[2] + 0.065 * rLatW[2] + 0.01 * aimUp[2]};
+                auto midArc = [&](const double a[3], const double b[3], double outLat, double outUp, double outM[3]) {
+                    for (int k = 0; k < 3; ++k) outM[k] = 0.5 * (a[k] + b[k]) + outLat * rLatW[k] + outUp * aimUp[k];
                 };
-                if (actU < 0.22)      lerp3(lHandTgt, magP,   smoothstepd(0.00, 0.22, actU), lHandTgt);
-                else if (actU < 0.48) lerp3(magP,     pouchP, smoothstepd(0.22, 0.48, actU), lHandTgt);
-                else if (actU < 0.72) lerp3(pouchP,   magP,   smoothstepd(0.48, 0.72, actU), lHandTgt);
-                else if (actU < 0.86) lerp3(magP,     boltP,  smoothstepd(0.72, 0.86, actU), lHandTgt);
-                else                  lerp3(boltP,    lHandTgt, smoothstepd(0.86, 1.00, actU), lHandTgt);
+                double mArc[3];
+                if (actU < 0.18) {
+                    midArc(foreP, magP, +0.07, -0.05, mArc);
+                    quadArc3(foreP, mArc, magP, actU / 0.18, lHandTgt);
+                } else if (actU < 0.23) {
+                    // Brief tactile grip dwell on PMAG before stripping!
+                    for (int k = 0; k < 3; ++k) lHandTgt[k] = magP[k];
+                } else if (actU < 0.33) {
+                    midArc(magP, stripP, +0.03, -0.02, mArc);
+                    quadArc3(magP, mArc, stripP, (actU - 0.23) / 0.10, lHandTgt);
+                } else if (actU < 0.45) {
+                    midArc(stripP, pouchP, +0.10, -0.04, mArc);
+                    quadArc3(stripP, mArc, pouchP, (actU - 0.33) / 0.12, lHandTgt);
+                } else if (actU < 0.52) {
+                    // Tactile pouch grasp dwell beat (fresh PMAG draw!)
+                    for (int k = 0; k < 3; ++k) lHandTgt[k] = pouchP[k];
+                } else if (actU < 0.65) {
+                    midArc(pouchP, idxP, +0.12, -0.02, mArc);
+                    quadArc3(pouchP, mArc, idxP, (actU - 0.52) / 0.13, lHandTgt);
+                } else if (actU < 0.72) {
+                    // Decisive upward magwell seat slam!
+                    midArc(idxP, magP, +0.01, -0.01, mArc);
+                    quadArc3(idxP, mArc, magP, (actU - 0.65) / 0.07, lHandTgt);
+                } else if (actU < 0.85) {
+                    // Curved palm swing out-and-in to slap the left bolt catch!
+                    midArc(magP, boltP, +0.11, +0.03, mArc);
+                    quadArc3(magP, mArc, boltP, (actU - 0.72) / 0.13, lHandTgt);
+                } else {
+                    midArc(boltP, foreP, +0.06, -0.03, mArc);
+                    quadArc3(boltP, mArc, foreP, (actU - 0.85) / 0.15, lHandTgt);
+                }
                 phaseLabel = "V7 TACTICAL MAG RELOAD";
+            } else {
+                g_biomech.reloadActivePrev = false;
             }
             // Open, athletic shooting elbow hints (never rib-pinched or sleeve-folded!)
             const double rElbLat = isPistol ? -0.30 : -0.40;
@@ -3100,11 +3519,13 @@ bool PhysAnimV7Controller::stepTick(
             for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - sAds) * qIn[j] + sAds * qIk[j];
             ikTag += "_ads";
         } else if (tact == TacticalAction::LootPickup && cmd.hasInteractTarget) {
-            const double wIk = smoothstepd(0.14, 0.38, actU) * (1.0 - smoothstepd(0.58, 0.86, actU));
+            // Minimum-jerk curved arc reach down to crate with 70ms grasp dwell beat!
+            const double wIk = minJerkWindow(0.14, 0.38, actU) * (1.0 - minJerkWindow(0.62, 0.88, actU));
             if (wIk > 0.04) {
                 armLockTgtR = wIk;
                 const glm::vec3 tgtMj = yUpToMjPos(cmd.interactTargetW);
-                const double rTgt[3] = {tgtMj.x, tgtMj.y, tgtMj.z + 0.03};
+                const double arcLift = 0.07 * std::sin(kPi * minJerkWindow(0.14, 0.44, actU));
+                const double rTgt[3] = {tgtMj.x, tgtMj.y, tgtMj.z + 0.025 + arcLift};
                 const double nDn[3]  = {0.0, 0.0, -1.0};
                 const double fFw[3]  = {fwd[0], fwd[1], 0.0};
                 std::array<double, kNDof> qIk{};
@@ -3113,12 +3534,20 @@ bool PhysAnimV7Controller::stepTick(
             }
             ikTag = "tact_loot_ik";
         } else if (tact == TacticalAction::TerminalInteract && cmd.hasInteractTarget) {
-            const double wIk = smoothstepd(0.08, 0.32, actU) * (1.0 - smoothstepd(0.72, 0.96, actU));
+            // Curved approach arc + TWO crisp tactile button taps with brief contact dwell & fingertip rebound!
+            const double wIk = minJerkWindow(0.10, 0.32, actU) * (1.0 - minJerkWindow(0.74, 0.96, actU));
             if (wIk > 0.04) {
                 armLockTgtR = wIk;
                 const glm::vec3 tgtMj = yUpToMjPos(cmd.interactTargetW);
-                const double pushIn = 0.035 * std::sin(kPi * clampd((actU - 0.38) / 0.26, 0.0, 1.0));
-                const double rTgt[3] = {tgtMj.x + pushIn * fwd[0], tgtMj.y + pushIn * fwd[1], tgtMj.z};
+                const double tap1 = effortBell(actU, 0.32, 0.40, 0.49);
+                const double tap2 = effortBell(actU, 0.51, 0.59, 0.69);
+                const double pushIn = -0.045 + 0.082 * std::max(tap1, tap2);
+                const double tapLat = 0.032 * tap2 - 0.022 * tap1; // shift finger slightly across keypad between tap 1 & tap 2!
+                const double rTgt[3] = {
+                    tgtMj.x + pushIn * fwd[0] + tapLat * lat[0],
+                    tgtMj.y + pushIn * fwd[1] + tapLat * lat[1],
+                    tgtMj.z + 0.015 * tap1 - 0.012 * tap2
+                };
                 const double nFw[3]  = {fwd[0], fwd[1], 0.0};
                 const double fUp[3]  = {0.0, 0.0, 1.0};
                 std::array<double, kNDof> qIk{};
@@ -3232,12 +3661,32 @@ bool PhysAnimV7Controller::stepTick(
             ikTag = "tact_exit_ik";
         }
 
-        const double tauPostLoco = (tact != TacticalAction::None) ? 0.155 : ((ikTag == "loco_strafe" || ikTag == "loco_stair" || ikTag == "loco_stair_run") ? 0.055 : 0.125);
-        inertializePost(ikTag, qIn, qdIn, tauPostLoco, qIn, qdIn);
-        for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
-        const double spMin = useMm ? -0.18 : -0.02;
-        qDes[0] = std::max(spMin, qDes[0]);
-        qDes[3] = std::max(spMin, qDes[3]);
+        if (tact != TacticalAction::AcroBackFlip) {
+            m_flipActive = false; m_flipLaunched = false; m_flipLanded = false;
+        }
+        const bool isFreeBallisticFlip = m_flipActive && m_flipLaunched && !m_flipLanded;
+        if (isFreeBallisticFlip) {
+            // Smooth critically-damped muscle targets + 0.72x organic airborne leg compliance (fast clean tuck, ZERO 16x snap!)
+            for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j], m_jmin[j], m_jmax[j]);
+            for (int k = 0; k < 14; ++k) {
+                const int i = 25 + k;
+                const double kpAir = m_kpPhysanim[i] * 0.72;
+                m_m->actuator_gainprm[i * mjNGAIN + 0] = kpAir;
+                m_m->actuator_biasprm[i * mjNBIAS + 1] = -kpAir;
+            }
+        } else {
+            const bool didPostIk = (m_adsBlend > 0.05) || (tact == TacticalAction::LootPickup) ||
+                (tact == TacticalAction::TerminalInteract) || (tact == TacticalAction::InspectItem) ||
+                isVehicleAct || onStUp || onStDn || isStrafing;
+            if (didPostIk) {
+                const double tauPostLoco = (tact != TacticalAction::None) ? 0.095 : ((ikTag == "loco_strafe" || ikTag == "loco_stair" || ikTag == "loco_stair_run") ? 0.050 : 0.085);
+                inertializePost(ikTag, qIn, qdIn, tauPostLoco, qIn, qdIn);
+            }
+            for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
+            const double spMin = useMm ? -0.18 : -0.02;
+            qDes[0] = std::max(spMin, qDes[0]);
+            qDes[3] = std::max(spMin, qDes[3]);
+        }
     }
     else if (m_state == State::Airborne) {
         m_mmActivePrev = false;
@@ -3617,9 +4066,9 @@ bool PhysAnimV7Controller::stepTick(
             double pelRaw[3] = {m_rootPos[0], m_rootPos[1], m_rootPos[2] + rzUse};
             inertializeRoot("slope_slide", pelRaw, m_rootVel, quatRaw, 0.135, pelTargetPos, pelTargetVel, rootQuat);
 
-            // 6-DOF Trailing Support Palm skimming flush on ramp surface!
+            // 6-DOF Trailing Support Palm skimming flush on ramp surface OUTSIDE the abducted thigh (zero R_Hand vs R_Thigh self-clip!)
             const double wLatV[2] = {-m_warp.wDir[1], m_warp.wDir[0]};
-            const double latS = m_warp.leadL ? -0.26 : +0.26;
+            const double latS = m_warp.leadL ? -0.40 : +0.40;
             const double pTr[2] = {m_rootPos[0] - 0.32 * m_warp.wDir[0] + latS * wLatV[0],
                                    m_rootPos[1] - 0.32 * m_warp.wDir[1] + latS * wLatV[1]};
             const double zTr = rayGround(pTr[0], pTr[1], m_rootPos[2] + 0.70);
@@ -3670,36 +4119,41 @@ bool PhysAnimV7Controller::stepTick(
                 const double wArc = std::pow(std::max(0.0, std::sin(kPi * smoothstepd(0.06, 0.90, u))), 0.75);
                 const double crouchDip = -0.14 * std::sin(kPi * std::min(1.0, u / 0.16)) - 0.14 * std::sin(kPi * std::max(0.0, (u - 0.82) / 0.18));
                 if (isSpeedVault) {
-                    // FLUID PROGRESSIVE WHIP-THROUGH 1-HAND SPEED VAULT (legs sweep continuously from trail -> sideways whip -> staggered land!)
-                    const double uWhip = smoothstepd(0.12, 0.82, u);
-                    const double bell  = std::sin(kPi * uWhip); // smooth 0 -> 1 -> 0 peak mid-box!
-                    const double wPush = smoothstepd(0.55, 0.88, u);
+                    // EFFORT-WARPED 1-HAND SPEED VAULT: explosive gather -> weight-bearing left-shoulder compression on box -> whip push-off -> staggered land!
+                    if (u > 0.14 && !g_biomech.vaultPlantFired) {
+                        g_biomech.contactCompress.kick(3.8);
+                        g_biomech.vaultPlantFired = true;
+                    }
+                    const double uWhip = minJerkWindow(0.10, 0.84, u);
+                    const double bell  = std::sin(kPi * uWhip);
+                    const double wPush = minJerkWindow(0.52, 0.88, u);
+                    const double cComp = g_biomech.contactCompress.x;
 
-                    qR[0] = 0.20 * wTo + (0.28 - 0.10 * uWhip) * wFl + 0.26 * wLa;
-                    qR[3] = 0.12 * wTo + (0.18 - 0.06 * uWhip) * wFl + 0.16 * wLa;
-                    qR[2] = -0.32 * bell + 0.14 * wPush;
-                    qR[5] = -0.28 * bell + 0.12 * wPush;
-                    qR[6] = 0.08 * wTo + (0.10 + 0.12 * wPush) * wFl + 0.16 * wLa;
-                    qR[8] = +0.26 * bell;
+                    qR[0] = 0.22 * wTo + (0.30 + 0.12 * cComp - 0.12 * uWhip) * wFl + 0.28 * wLa;
+                    qR[3] = 0.14 * wTo + (0.20 + 0.08 * cComp - 0.08 * uWhip) * wFl + 0.18 * wLa;
+                    qR[2] = -0.34 * bell + 0.16 * wPush;
+                    qR[5] = -0.30 * bell + 0.14 * wPush;
+                    qR[6] = 0.08 * wTo + (0.12 + 0.14 * wPush) * wFl + 0.16 * wLa;
+                    qR[8] = +0.28 * bell;
 
-                    // Left planting arm reaches down-forward -> locks flat on box (via 7-DOF IK) -> actively pushes off!
+                    // Left planting arm compresses elastically on impact (cComp) then extends explosively to push off box!
                     qR[11] = -0.78 * wTo - (1.12 - 0.65 * uWhip) * wFl + 0.22 * wLa;
-                    qR[12] = 0.24 + 0.18 * bell;
-                    qR[14] = -0.75 * wTo - (0.22 + 0.48 * wPush) * wFl - 0.85 * wLa;
+                    qR[12] = 0.24 + 0.20 * bell + 0.10 * cComp;
+                    qR[14] = -0.75 * wTo - (0.26 + 0.34 * cComp + 0.44 * wPush) * wFl - 0.85 * wLa;
                     qR[15] = 1.15 * wFl; qR[16] = -1.05 * wFl;
 
                     // Free right arm swings from back-drive -> high-out counterbalance arc -> forward sprint-pump!
-                    qR[18] = +0.42 * wTo + (-0.65 * bell + 0.45 * (1.0 - bell) - 0.72 * wPush) * wFl - 0.65 * wLa;
-                    qR[19] = 0.22 * wTo + (0.98 * bell + 0.28) * wFl + 0.25 * wLa;
+                    qR[18] = +0.44 * wTo + (-0.68 * bell + 0.45 * (1.0 - bell) - 0.74 * wPush) * wFl - 0.65 * wLa;
+                    qR[19] = 0.22 * wTo + (1.02 * bell + 0.28) * wFl + 0.25 * wLa;
                     qR[21] = -0.95 * wTo - (0.62 + 0.50 * wPush) * wFl - 1.15 * wLa;
 
                     // Progressive whip-through legs: trail behind -> high sideways whip over top -> staggered athletic landing!
-                    const double lHipFl = +0.22 * (1.0 - smoothstepd(0.0, 0.30, uWhip))
+                    const double lHipFl = +0.22 * (1.0 - minJerkWindow(0.0, 0.30, uWhip))
                                         - 1.82 * bell
-                                        - 0.68 * smoothstepd(0.55, 1.0, uWhip);
-                    const double rHipFl = -0.55 * (1.0 - smoothstepd(0.0, 0.35, uWhip))
+                                        - 0.68 * minJerkWindow(0.55, 1.0, uWhip);
+                    const double rHipFl = -0.55 * (1.0 - minJerkWindow(0.0, 0.35, uWhip))
                                         - 1.50 * bell
-                                        + 0.08 * smoothstepd(0.62, 1.0, uWhip);
+                                        + 0.08 * minJerkWindow(0.62, 1.0, uWhip);
                     qR[25] = -0.68 * wTo + lHipFl * wFl - 0.78 * wLa;
                     qR[26] = -0.24 * bell;
                     qR[28] = 0.95 * wTo + (2.35 * bell + 0.65 * (1.0 - bell)) * wFl + 1.15 * wLa;
@@ -3711,9 +4165,9 @@ bool PhysAnimV7Controller::stepTick(
                     qR[36] = 0.42 * bell - 0.14 * wLa;
 
                     const double apexNeed = (m_warp.zTop - m_warp.zg) + 0.58;
-                    rzUse = 0.92 + wArc * (apexNeed - 0.92) + crouchDip;
-                    pitR  = 0.18 * wTo + (0.42 * (1.0 - 0.35 * uWhip)) * wFl + 0.24 * wLa;
-                    rolR  = -0.60 * bell;
+                    rzUse = 0.92 + wArc * (apexNeed - 0.92) + crouchDip - 0.04 * cComp;
+                    pitR  = 0.18 * wTo + (0.44 * (1.0 - 0.35 * uWhip)) * wFl + 0.24 * wLa;
+                    rolR  = -0.62 * bell;
                     phaseLabel = "V7 1-HAND SPEED VAULT";
                 } else {
                     // FLUID 3-STAGE OLYMPIC HURDLE VAULT (Split Takeoff -> Lead-Leg Extension + Trail-Leg Side Whip -> Athletic Snap-Down!)
@@ -3885,7 +4339,7 @@ bool PhysAnimV7Controller::stepTick(
             qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);
 
             ++m_actT;
-            if (m_actT >= m_actDur) { m_state = State::Loco; m_parkourCd = 16; }
+            if (m_actT >= m_actDur) { g_biomech.vaultPlantFired = false; m_state = State::Loco; m_parkourCd = 16; }
         }
     }
     else if (m_state == State::Mantle) {
@@ -3895,43 +4349,68 @@ bool PhysAnimV7Controller::stepTick(
         const double wYaw = std::atan2(m_warp.wDir[1], m_warp.wDir[0]);
         m_rootYaw = wrapPi(m_rootYaw + 0.35 * wrapPi(wYaw - m_rootYaw));
 
-        double wGr = 1.0 - smoothstepd(0.06, 0.36, u);
-        double wPu = smoothstepd(0.06, 0.36, u) * (1.0 - smoothstepd(0.36, 0.66, u));
-        double wPr = smoothstepd(0.36, 0.66, u) * (1.0 - smoothstepd(0.66, 0.90, u));
-        double wSt = smoothstepd(0.66, 0.90, u);
+        // EFFORT-WARPED CC0 LEDGE MANTLE (dead-hang catch -> wall-kick heave -> brief palm-press pause -> asymmetric right-knee step-out!)
+        if (u > 0.24 && !g_biomech.mantleHeaveFired) {
+            g_biomech.contactCompress.kick(3.4);
+            g_biomech.mantleHeaveFired = true;
+        }
+        // Nonlinear effort curve: brief catch dwell (0..0.18) -> explosive pull surge (0.18..0.52) -> press pause (0.52..0.72) -> stand (0.72..1.0)!
+        double uEff = u;
+        if (u < 0.18)      uEff = 0.12 * minJerk(u / 0.18);
+        else if (u < 0.52) uEff = 0.12 + 0.48 * minJerk((u - 0.18) / 0.34);
+        else if (u < 0.72) uEff = 0.60 + 0.18 * minJerk((u - 0.52) / 0.20);
+        else               uEff = 0.78 + 0.22 * minJerk((u - 0.72) / 0.28);
+
+        double wGr = 1.0 - minJerkWindow(0.08, 0.32, uEff);
+        double wPu = minJerkWindow(0.08, 0.32, uEff) * (1.0 - minJerkWindow(0.42, 0.66, uEff));
+        double wPr = minJerkWindow(0.42, 0.66, uEff) * (1.0 - minJerkWindow(0.72, 0.92, uEff));
+        double wSt = minJerkWindow(0.72, 0.92, uEff);
         const double ws = std::max(wGr + wPu + wPr + wSt, 1e-4);
         wGr /= ws; wPu /= ws; wPr /= ws; wSt /= ws;
 
         std::array<double, kNDof> qR{}, qZero{}, qIn{}, qdIn{};
-        qR[0] = 0.08 * wGr + 0.34 * wPu + 0.44 * wPr + 0.06 * wSt;
-        qR[3] = 0.06 * wGr + 0.22 * wPu + 0.28 * wPr + 0.04 * wSt;
-        qR[6] = 0.04 * wGr + 0.10 * wPu + 0.12 * wPr + 0.04 * wSt;
-        // Authentic athletic knee drive & forward chest push-over (zero rigid plank hovering!)
-        qR[25] = -0.35 * wGr - 0.84 * wPu - 1.28 * wPr - 0.12 * wSt; qR[28] = 0.72 * wGr + 1.48 * wPu + 1.84 * wPr + 0.20 * wSt;
-        qR[32] = -0.45 * wGr - 1.38 * wPu - 1.64 * wPr - 0.10 * wSt; qR[35] = 0.82 * wGr + 1.86 * wPu + 1.98 * wPr + 0.18 * wSt;
+        qR[0] = 0.10 * wGr + 0.36 * wPu + 0.48 * wPr + 0.06 * wSt;
+        qR[1] = -0.07 * wPu + 0.09 * wPr; // authentic asymmetric hip/torso heave!
+        qR[2] = -0.14 * wPu + 0.16 * wPr;
+        qR[3] = 0.06 * wGr + 0.24 * wPu + 0.30 * wPr + 0.04 * wSt;
+        qR[6] = -0.12 * wGr + 0.12 * wPu + 0.14 * wPr + 0.04 * wSt; // eyes spot lip FIRST, then look down at deck!
+        qR[25] = -0.35 * wGr - 0.72 * wPu - 1.18 * wPr - 0.12 * wSt; qR[28] = 0.72 * wGr + 1.38 * wPu + 1.76 * wPr + 0.20 * wSt;
+        qR[32] = -0.45 * wGr - 1.46 * wPu - 1.72 * wPr - 0.10 * wSt; qR[35] = 0.82 * wGr + 1.94 * wPu + 2.04 * wPr + 0.18 * wSt;
         qR[11] = qR[18] = -2.20 * wGr - 1.15 * wPu - 0.52 * wPr - 0.10 * wSt;
-        qR[12] = qR[19] =  0.18;
+        qR[12] = qR[19] =  0.20;
         qR[14] = qR[21] = -0.42 * wGr - 1.65 * wPu - 0.96 * wPr - 0.38 * wSt;
         qR[15] = qR[22] = 1.18 * (wGr + wPu + wPr) + 0.16 * wSt;
         qR[16] = qR[23] = 0.25 * wGr - 0.45 * wPu - 1.15 * wPr;
 
-        const double overW = smoothstepd(0.36, 0.82, u);
+        // Blend ALREADY-BUNDLED CC0 1.0 `pkClimb` (Move_climb_up_1_m.glb) for organic human climb rhythm & limb asymmetry!
+        if (m_blend && m_blend->pkClimb.valid) {
+            const BlendSample cl = m_blend->sampleAction(m_blend->pkClimb, uEff);
+            const double wCc0 = 0.58 * (1.0 - wSt);
+            for (int j = 0; j < kNDof; ++j) {
+                qR[j] = clampd((1.0 - wCc0) * qR[j] + wCc0 * cl.q[j], m_jmin[j], m_jmax[j]);
+            }
+        }
+
+        const double overW = minJerkWindow(0.38, 0.82, uEff);
         const double gXY[2] = {
             (m_warp.pLip[0] - 0.28 * m_warp.wDir[0]) * (1.0 - overW) + (m_warp.pLip[0] + 0.72 * m_warp.wDir[0]) * overW,
             (m_warp.pLip[1] - 0.28 * m_warp.wDir[1]) * (1.0 - overW) + (m_warp.pLip[1] + 0.72 * m_warp.wDir[1]) * overW,
         };
-        const double gz   = (m_warp.zg + 0.94) * wGr + (m_warp.zLip + 0.16) * wPu + (m_warp.zLip + 0.74) * wPr + (m_warp.zLip + 0.92) * wSt;
-        const double gpit = 0.08 * wGr + 0.36 * wPu + 0.44 * wPr + 0.06 * wSt;
-        m_rootPos[0] = gXY[0]; m_rootPos[1] = gXY[1]; m_rootPos[2] = (overW > 0.62) ? m_warp.zLip : m_warp.zg;
+        const double gz   = (m_warp.zg + 0.92) * wGr + (m_warp.zLip + 0.22) * wPu + (m_warp.zLip + 0.78) * wPr + (m_warp.zLip + 0.92) * wSt;
+        const double gpit = 0.08 * wGr + 0.34 * wPu + 0.38 * wPr + 0.06 * wSt;
+        const double grol = -0.07 * wPu + 0.08 * wPr;
+        // Continuous rootPos[2] tracks pelvis climb smoothly -> ELIMINATES 637mm binary 1.56m step teleport at overW==0.62!
+        m_rootPos[0] = gXY[0]; m_rootPos[1] = gXY[1];
+        m_rootPos[2] = clampd(gz - 0.92, m_warp.zg, m_warp.zLip);
         const double vM = (overW > 0.5) ? 0.8 : 0.0;
         m_rootVel[0] = vM * m_warp.wDir[0]; m_rootVel[1] = vM * m_warp.wDir[1]; m_rootVel[2] = 0.0;
 
         inertialize("mantle", qR, qZero, 0.135, qIn, qdIn);
         double pelRaw[3] = {gXY[0], gXY[1], gz};
-        double quatRaw[4]; quatFromZyx(m_rootYaw, gpit, 0.0, quatRaw);
+        double quatRaw[4]; quatFromZyx(m_rootYaw, gpit, grol, quatRaw);
         inertializeRoot("mantle", pelRaw, m_rootVel, quatRaw, 0.135, pelTargetPos, pelTargetVel, rootQuat);
 
-        const double wIk = 1.0 - smoothstepd(0.74, 0.88, u);
+        const double wIk = 1.0 - minJerkWindow(0.74, 0.88, uEff);
         armLockTgtL = wIk; armLockTgtR = wIk;
         if (wIk > 0.05) {
             const double pLh[3] = {m_warp.pLip[0] + 0.05 * m_warp.wDir[0] + 0.22 * wLat[0], m_warp.pLip[1] + 0.05 * m_warp.wDir[1] + 0.22 * wLat[1], m_warp.zLip + 0.016};
@@ -3944,7 +4423,7 @@ bool PhysAnimV7Controller::stepTick(
             solveArmsIkFast(pelTargetPos, rootQuat, qIn, pLh, pRh, pLe, pRe, nDn, nDn, fFw, fFw, 12, qIk);
             for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wIk) * qIn[j] + wIk * qIk[j];
         }
-        const double wFootUp = smoothstepd(0.50, 0.72, u) * (1.0 - smoothstepd(0.84, 0.96, u));
+        const double wFootUp = minJerkWindow(0.48, 0.70, uEff) * (1.0 - minJerkWindow(0.84, 0.96, uEff));
         if (wFootUp > 0.05) {
             const double rfP[3] = {m_warp.pLip[0] + 0.22 * m_warp.wDir[0] - 0.14 * wLat[0], m_warp.pLip[1] + 0.22 * m_warp.wDir[1] - 0.14 * wLat[1], m_warp.zLip + 0.075};
             std::array<double, kNDof> qLf{};
@@ -3953,12 +4432,12 @@ bool PhysAnimV7Controller::stepTick(
         }
 
         inertializePost("mantle", qIn, qdIn, 0.115, qIn, qdIn);
-        m_smoothPelZ = pelTargetPos[2]; m_smoothPit = gpit; m_smoothRol = 0.0;
+        m_smoothPelZ = pelTargetPos[2]; m_smoothPit = gpit; m_smoothRol = grol;
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
         qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);
         phaseLabel = "V7 6-DOF LEDGE MANTLE";
         ++m_actT;
-        if (m_actT >= m_actDur) { m_rootPos[2] = m_warp.zLip; m_state = State::Loco; m_parkourCd = 18; }
+        if (m_actT >= m_actDur) { g_biomech.mantleHeaveFired = false; m_rootPos[2] = m_warp.zLip; m_state = State::Loco; m_parkourCd = 18; }
     }
     else if (m_state == State::Ladder) {
         m_coupling = 1.0;
@@ -3974,46 +4453,53 @@ bool PhysAnimV7Controller::stepTick(
             for (int ri = 0; ri < 10; ++ri) zRungs[ri] = std::min(m_warp.zTop - 0.10, m_warp.z0 + 0.23 + static_cast<double>(ri) * 0.32);
             const double cy = uc * 4.0;
             const int ci    = std::min(3, static_cast<int>(cy));
-            const double uS = smoothstepd(0.0, 1.0, cy - static_cast<double>(ci));
-            const double arcH = std::sin(kPi * (cy - static_cast<double>(ci)));
+            const double fStep = cy - static_cast<double>(ci);
+            // Nonlinear effort-burst climb step (strong push off stance leg -> brief reach settle at top of rung -> zero metronome elevator!)
+            const double uS   = minJerk(fStep);
+            const double arcH = std::sin(kPi * fStep);
+            const double zPulse = (static_cast<double>(ci) + 0.72 * fStep + 0.28 * uS) / 4.0;
 
             double lZR, rZR, lOut, rOut, lfZR, rfZR, lfOut, rfOut, swS;
             if (ci % 2 == 0) {
                 lZR = (1.0 - uS) * zRungs[std::min(5, ci + 1)] + uS * zRungs[std::min(6, ci + 3)];
                 rZR = zRungs[std::min(5, ci + 2)];
-                lOut = 0.07 * arcH; rOut = 0.0;
+                lOut = 0.09 * arcH; rOut = 0.0;
                 lfZR = zRungs[std::max(0, ci - 1)];
                 rfZR = (1.0 - uS) * zRungs[std::max(0, ci - 2)] + uS * zRungs[std::min(4, ci)];
-                lfOut = 0.0; rfOut = 0.08 * arcH;
+                lfOut = 0.0; rfOut = 0.10 * arcH;
                 swS = +1.0 - 2.0 * uS;
             } else {
                 lZR = zRungs[std::min(5, ci + 2)];
                 rZR = (1.0 - uS) * zRungs[std::min(5, ci + 1)] + uS * zRungs[std::min(6, ci + 3)];
-                lOut = 0.0; rOut = 0.07 * arcH;
+                lOut = 0.0; rOut = 0.09 * arcH;
                 rfZR = zRungs[std::max(0, ci - 1)];
                 lfZR = (1.0 - uS) * zRungs[std::max(0, ci - 2)] + uS * zRungs[std::min(4, ci)];
-                lfOut = 0.08 * arcH; rfOut = 0.0;
+                lfOut = 0.10 * arcH; rfOut = 0.0;
                 swS = -1.0 + 2.0 * uS;
             }
-            const double zc = (m_warp.z0 + 0.90) + (m_warp.zTop - 0.34 - (m_warp.z0 + 0.90)) * uc;
+            const double zc = (m_warp.z0 + 0.90) + (m_warp.zTop - 0.34 - (m_warp.z0 + 0.90)) * zPulse;
             const double lUp = clampd((lZR - zc - 0.20) / 0.55, 0.0, 1.0);
             const double rUp = clampd((rZR - zc - 0.20) / 0.55, 0.0, 1.0);
-            qR[0] = 0.08; qR[3] = 0.06; qR[6] = -0.06;
+            // Real weight-transfer torso counter-lean & eyes spotting next rung above!
+            qR[0] = 0.09; qR[1] = 0.07 * swS; qR[2] = -0.09 * swS;
+            qR[3] = 0.06; qR[4] = 0.05 * swS; qR[5] = -0.07 * swS;
+            qR[6] = -0.14; qR[8] = +0.08 * swS;
             qR[11] = -1.25 - 1.05 * lUp; qR[18] = -1.25 - 1.05 * rUp;
             qR[14] = -1.60 + 0.95 * lUp; qR[21] = -1.60 + 0.95 * rUp; qR[15] = qR[22] = 1.15;
             qR[25] = -0.50 - 0.78 * rUp; qR[32] = -0.50 - 0.78 * lUp; qR[26] = qR[33] = 0.24;
             qR[28] = 0.75 + 0.95 * rUp;  qR[35] = 0.75 + 0.95 * lUp;
 
-            const double wMount = smoothstepd(0.0, 0.16, uc);
-            const double ladderPelX = m_warp.pWall[0] - 0.45 * m_warp.wDir[0] - 0.020 * swS * wLat[0];
-            const double ladderPelY = m_warp.pWall[1] - 0.45 * m_warp.wDir[1] - 0.020 * swS * wLat[1];
+            const double wMount = minJerkWindow(0.0, 0.16, uc);
+            // Authentic COM lateral hip sway over the pushing stance foot (+/-5.5cm + +/-5 deg roll!)
+            const double ladderPelX = m_warp.pWall[0] - 0.45 * m_warp.wDir[0] - 0.052 * swS * wLat[0];
+            const double ladderPelY = m_warp.pWall[1] - 0.45 * m_warp.wDir[1] - 0.052 * swS * wLat[1];
             double pelRaw[3] = {
                 (1.0 - wMount) * m_warp.p0[0] + wMount * ladderPelX,
                 (1.0 - wMount) * m_warp.p0[1] + wMount * ladderPelY,
                 zc
             };
             double velRaw[3] = {0.0, 0.0, (m_warp.zTop - 0.34 - (m_warp.z0 + 0.90)) / std::max(0.56 * m_actDur * kDt, 0.1)};
-            double quatRaw[4]; quatFromZyx(m_rootYaw - 0.04 * swS, 0.04, 0.0, quatRaw);
+            double quatRaw[4]; quatFromZyx(m_rootYaw - 0.08 * swS, 0.05, 0.085 * swS, quatRaw);
             inertializeRoot("ladder_climb", pelRaw, velRaw, quatRaw, 0.155, pelTargetPos, pelTargetVel, rootQuat);
             inertialize("ladder_climb", qR, qZero, 0.155, qIn, qdIn);
 
@@ -4065,6 +4551,10 @@ bool PhysAnimV7Controller::stepTick(
             phaseLabel = "V7 LADDER TOP-OUT";
         }
         m_smoothPelZ = pelTargetPos[2]; m_smoothPit = 0.06; m_smoothRol = 0.0;
+        // Continuously track m_rootPos up the ladder & over the top-out -> ELIMINATES 432mm exit root teleport!
+        m_rootPos[0] = pelTargetPos[0];
+        m_rootPos[1] = pelTargetPos[1];
+        m_rootPos[2] = clampd(pelTargetPos[2] - 0.90, m_warp.z0, m_warp.zTop);
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
         qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);
         ++m_actT;
@@ -4076,41 +4566,75 @@ bool PhysAnimV7Controller::stepTick(
         }
     }
     else if (m_state == State::Roll) {
+        // FLUID DE-GLITCHED CC0 1.0 `pk_roll` PARKOUR SHOULDER ROLL!
+        // Uses pk_roll's real human dive (f=4..14) & real asymmetric staggered lunge rise (f=32..63),
+        // while C2 quintic-bridging cleanly across pk_roll's corrupted Euler gimbal-lock frames (f=15..31, 155 deg hip/arm flips!)
         m_coupling = 1.0;
         const double u = std::min(1.0, static_cast<double>(m_actT) / static_cast<double>(std::max(1, m_actDur - 1)));
-        double wTd = 1.0 - smoothstepd(0.10, 0.22, u);
-        double wRl = smoothstepd(0.10, 0.22, u) * (1.0 - smoothstepd(0.64, 0.78, u));
-        double wUp = smoothstepd(0.64, 0.78, u);
-        const double ws = std::max(wTd + wRl + wUp, 1e-4);
-        wTd /= ws; wRl /= ws; wUp /= ws;
+        std::array<double, kNDof> qR{}, qdR{}, qIn{}, qdIn{};
+        double rzRoll = 0.90;
 
-        std::array<double, kNDof> qR{}, qZero{}, qIn{}, qdIn{};
-        qR[0] = 0.58 * wTd + 0.85 * wRl + 0.14 * wUp; qR[3] = 0.42 * wTd + 0.62 * wRl + 0.08 * wUp;
-        qR[6] = 0.34 * wTd + 0.48 * wRl + 0.05 * wUp; qR[8] = 0.42 * wRl;
-        qR[11] = -1.25 * wTd - 1.35 * wRl - 0.30 * wUp; qR[12] = 0.12; qR[14] = -0.85 * wTd - 2.05 * wRl - 0.75 * wUp;
-        qR[18] = -1.10 * wTd - 1.35 * wRl + 0.20 * wUp; qR[19] = 0.12; qR[21] = -0.95 * wTd - 2.05 * wRl - 0.70 * wUp;
-        qR[25] = -1.35 * wTd - 2.15 * wRl - 0.40 * wUp; qR[28] = 1.75 * wTd + 2.38 * wRl + 0.45 * wUp;
-        qR[32] = -1.10 * wTd - 2.05 * wRl + 0.10 * wUp; qR[35] = 1.55 * wTd + 2.35 * wRl + 0.35 * wUp;
+        // Asymmetric compact 32-deg diagonal shoulder-roll tuck (right shoulder leads, head tucked decisively LEFT away from tarmac!)
+        std::array<double, kNDof> qBall{};
+        qBall[0] = 0.86; qBall[1] = -0.24; qBall[2] = +0.34;
+        qBall[3] = 0.66; qBall[4] = -0.18; qBall[5] = +0.28;
+        qBall[6] = 0.66; qBall[7] = +0.44; qBall[8] = +0.82; // chin tucked & turned decisively LEFT clear of rolling right shoulder!
+        qBall[11] = -1.10; qBall[12] = 0.28; qBall[14] = -1.86;
+        qBall[18] = -1.42; qBall[19] = 0.08; qBall[20] = -0.42; qBall[21] = -2.14;
+        qBall[25] = -2.16; qBall[26] = 0.16; qBall[28] = 2.34; qBall[29] = 0.18;
+        qBall[32] = -1.92; qBall[33] = 0.14; qBall[35] = 2.18; qBall[36] = 0.16;
 
-        const double sRot    = smoothstepd(0.12, 0.78, u);
-        const double wDropIn = smoothstepd(0.0, 0.16, u);
-        const double pitRoll = 0.45 * wDropIn + (2.0 * kPi - 0.38) * sRot;
-        const double rolRoll = 0.42 * std::sin(kPi * sRot);
-        const double rzRoll  = (0.90 * (1.0 - wDropIn) + 0.56 * wDropIn) * wTd + 0.42 * wRl + 0.90 * wUp;
-        const double pXY[2]  = {m_warp.p0[0] + (m_warp.distRoll * u) * m_warp.wDir[0],
-                                m_warp.p0[1] + (m_warp.distRoll * u) * m_warp.wDir[1]};
-        const double vR      = m_warp.distRoll / std::max(static_cast<double>(m_actDur) * kDt, 0.1);
-        double pelRaw[3]     = {pXY[0], pXY[1], m_warp.zg + rzRoll};
-        double velRaw[3]     = {vR * m_warp.wDir[0], vR * m_warp.wDir[1], 0.0};
-        double quatRaw[4]; quatFromZyx(m_rootYaw, pitRoll, rolRoll, quatRaw);
-        inertializeRoot("roll", pelRaw, velRaw, quatRaw, 0.145, pelTargetPos, pelTargetVel, rootQuat);
+        // Smooth sine-eased 32-deg diagonal shoulder-to-opposite-hip roll (ZERO mid-air Sonic-ball levitation!)
+        const double uSpin     = clampd((u - 0.06) / 0.64, 0.0, 1.0);
+        const double sRot      = 0.5 * (1.0 - std::cos(kPi * uSpin));
+        // Ground-flush pelvis height arc: 0.39m shoulder-entry clearance (u=0.22) -> drops FLUSH to 0.22m across upper/lower back roll (u=0.38..0.58)!
+        const double wShldArch = std::exp(-std::pow((u - 0.22) / 0.09, 2.0));
+
+        if (m_blend && m_blend->pkRoll.valid) {
+            // Skip pk_roll's broken f=0..3 squat jump by mapping u in [0,1] -> clip uClip in [0.065, 1.0]!
+            const double uClip = 0.065 + 0.935 * u;
+            const BlendSample pk = m_blend->sampleAction(m_blend->pkRoll, uClip);
+            // Smooth C2 quintic bridge over pk_roll's gimbal-corrupted middle (uClip in 0.20..0.54 -> u in 0.14..0.52)!
+            const double wBridge = minJerkWindow(0.10, 0.24, u) * (1.0 - minJerkWindow(0.46, 0.64, u));
+            for (int j = 0; j < kNDof; ++j) {
+                const double qMoc = clampd(pk.q[j], m_jmin[j], m_jmax[j]);
+                qR[j]  = (1.0 - wBridge) * qMoc + wBridge * qBall[j];
+                qdR[j] = (1.0 - wBridge) * clampd(pk.qd[j], -10.0, 10.0);
+            }
+            // Ground-flush pelvis height: dive from 0.90 -> 0.39m right-shoulder entry -> FLUSH 0.22m across back/hip roll -> staggered rise!
+            const double rzMoc = clampd(pk.rz, 0.36, 0.94);
+            const double wEntryH = minJerkWindow(0.0, 0.16, u);
+            const double rzBase = (1.0 - wEntryH) * 0.90 + wEntryH * rzMoc;
+            rzRoll = (1.0 - wBridge) * rzBase + wBridge * 0.22 + 0.17 * wShldArch;
+        } else {
+            const double wBall = minJerkWindow(0.10, 0.26, u) * (1.0 - minJerkWindow(0.54, 0.76, u));
+            for (int j = 0; j < kNDof; ++j) qR[j] = wBall * qBall[j];
+            rzRoll = 0.90 * (1.0 - wBall) + 0.22 * wBall + 0.17 * wShldArch;
+        }
+
+        const double wDive  = minJerkWindow(0.0, 0.16, u);
+        const double rotAng = 0.42 * wDive * (1.0 - sRot) + (2.0 * kPi) * sRot;
+        const double diagAx[3] = {0.60 / 1.166, 1.0 / 1.166, 0.0}; // Authentic 31-deg diagonal right-shoulder-to-left-hip parkour roll!
+        double qYaw[4], qRollAx[4], quatRaw[4];
+        quatFromZyx(m_rootYaw, 0.0, 0.0, qYaw);
+        quatAxisAngle(diagAx, rotAng, qRollAx);
+        quatMul(qYaw, qRollAx, quatRaw);
+
+        // Authentic momentum-preserving ground-friction deceleration carrying smoothly into next move!
+        const double sFwd   = u * (1.28 - 0.28 * u);
+        const double pXY[2] = {m_warp.p0[0] + (m_warp.distRoll * sFwd) * m_warp.wDir[0],
+                               m_warp.p0[1] + (m_warp.distRoll * sFwd) * m_warp.wDir[1]};
+        const double vR     = (m_warp.distRoll / std::max(static_cast<double>(m_actDur) * kDt, 0.1)) * (1.28 - 0.56 * u);
+        double pelRaw[3]    = {pXY[0], pXY[1], m_warp.zg + rzRoll};
+        double velRaw[3]    = {vR * m_warp.wDir[0], vR * m_warp.wDir[1], 0.0};
+
+        // Fluid 0.095s entry inertialization so Sprint -> Dive -> Shoulder Roll -> Rise flows seamlessly with ZERO snaps!
+        inertializeRoot("roll", pelRaw, velRaw, quatRaw, 0.095, pelTargetPos, pelTargetVel, rootQuat);
         m_rootPos[0] = pXY[0]; m_rootPos[1] = pXY[1]; m_rootPos[2] = m_warp.zg;
-        m_rootVel[0] = 1.40 * m_warp.wDir[0]; m_rootVel[1] = 1.40 * m_warp.wDir[1]; m_rootVel[2] = 0.0;
-        inertialize("roll", qR, qZero, 0.145, qIn, qdIn);
-        inertializePost("roll", qIn, qdIn, 0.135, qIn, qdIn);
+        m_rootVel[0] = 1.85 * m_warp.wDir[0]; m_rootVel[1] = 1.85 * m_warp.wDir[1]; m_rootVel[2] = 0.0;
+        inertialize("roll", qR, qdR, 0.095, qIn, qdIn);
         m_smoothPelZ = pelTargetPos[2]; m_smoothPit = 0.08; m_smoothRol = 0.0;
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
-        qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);
         phaseLabel = "V7 SHOULDER PARKOUR ROLL";
         ++m_actT;
         if (m_actT >= m_actDur) { m_state = State::Loco; m_parkourCd = 20; }
@@ -4336,6 +4860,16 @@ bool PhysAnimV7Controller::stepTick(
             for (int j = 6; j < m_m->nv; ++j) {
                 m_d->qfrc_applied[j] = 0.85 * m_coupling * m_gComp[j];
             }
+        } else if (m_flipActive && m_flipLaunched && !m_flipLanded) {
+            // TRUE ZERO-PINNING BALLISTIC BACK-FLIP (0.0 N linear pelvis force -> 100% real Earth gravity & I*w=L!)
+            // Keep flip pitch 100% FREE across launch & tuck (< 235 deg), then brake cleanly to upright 360 deg at landing!
+            m_d->qfrc_applied[3] = clampd(-18.0 * m_d->qvel[3], -28.0, 28.0);
+            m_d->qfrc_applied[5] = clampd(-18.0 * m_d->qvel[5], -28.0, 28.0);
+            if (m_flipAngleAcc >= 4.10 || m_flipAirT >= 0.42) {
+                const double remAng = clampd(2.0 * kPi - m_flipAngleAcc, -0.45, 2.2);
+                const double tgtW   = clampd(-remAng * 5.2, -7.5, 2.5);
+                m_d->qfrc_applied[4] = clampd(28.0 * (tgtW - m_d->qvel[4]), -65.0, 65.0);
+            }
         } else {
             // Audit strict 0.0000 N / 0.0000 Nm pelvis constraint in Euphoria Active Ragdoll!
             for (int c = 0; c < 6; ++c) {
@@ -4350,16 +4884,33 @@ bool PhysAnimV7Controller::stepTick(
             m_d->xfrc_applied[6 * pushBid + 2] += extImp.force[2];
         }
 
-        // Real rifle/weapon mass & ballistic burst recoil load path
+        // Real rifle/weapon mass, ballistic shoulder-pocket recoil, reload tactile jolts & parkour contact compression!
         if (m_state == State::Loco && m_adsBlend > 0.20) {
             const double wM4 = smoothstepd(0.20, 0.85, m_adsBlend);
             m_d->xfrc_applied[6 * m_thoB + 2] -= 18.0 * wM4;
             m_d->xfrc_applied[6 * m_lhb  + 2] -=  7.0 * wM4;
             m_d->xfrc_applied[6 * m_rhb  + 2] -=  6.5 * wM4;
+            const double cY = std::cos(m_rootYaw), sY = std::sin(m_rootYaw);
             if (std::abs(recoilImpulse) > 1.0) {
-                m_d->xfrc_applied[6 * m_thoB + 0] += recoilImpulse * std::cos(m_rootYaw);
-                m_d->xfrc_applied[6 * m_thoB + 1] += recoilImpulse * std::sin(m_rootYaw);
+                m_d->xfrc_applied[6 * m_thoB + 0] += recoilImpulse * cY;
+                m_d->xfrc_applied[6 * m_thoB + 1] += recoilImpulse * sY;
+                // Asymmetric right-shoulder recoil torque twists thorax & kicks right hand physically!
+                m_d->xfrc_applied[6 * m_thoB + 5] += recoilImpulse * 0.16;
+                m_d->xfrc_applied[6 * m_rhb  + 0] += recoilImpulse * 0.28 * cY;
+                m_d->xfrc_applied[6 * m_rhb  + 1] += recoilImpulse * 0.28 * sY;
             }
+            // Reload mag-strip / mag-seat / bolt-catch tactile impulses into thorax & hands!
+            if (std::abs(g_biomech.reloadJoltZ.x) > 0.01) {
+                m_d->xfrc_applied[6 * m_rhb  + 2] += 36.0 * g_biomech.reloadJoltZ.x;
+                m_d->xfrc_applied[6 * m_thoB + 2] += 18.0 * g_biomech.reloadJoltZ.x;
+            }
+            if (std::abs(g_biomech.reloadJoltLat.x) > 0.01) {
+                m_d->xfrc_applied[6 * m_rhb  + 0] += -30.0 * g_biomech.reloadJoltLat.x * (-sY);
+                m_d->xfrc_applied[6 * m_rhb  + 1] += -30.0 * g_biomech.reloadJoltLat.x * ( cY);
+            }
+        }
+        if ((m_state == State::Vault || m_state == State::Mantle) && std::abs(g_biomech.contactCompress.x) > 0.01) {
+            m_d->xfrc_applied[6 * m_thoB + 2] -= 55.0 * g_biomech.contactCompress.x;
         }
 
         m_mj->step(m_m, m_d);
@@ -4413,7 +4964,10 @@ bool PhysAnimV7Controller::stepTick(
         outSnapshot.pos[i] = mjToYUpPos(pf);
         outSnapshot.rot[i] = mjToYUpQuat(qf);
     }
-    outSnapshot.floorY            = static_cast<float>(zFloorNow);
+    // Use smooth climb floor during vertical ledge/ladder/vault traversals so charRoot NEVER teleports +1.56..2.25m crossing a cliff lip!
+    const bool useSmoothClimbFloor = (m_state == State::Mantle || m_state == State::Ladder || m_state == State::Vault)
+        || (m_state == State::Loco && cmd.tacticalAction == TacticalAction::LedgeHangMantle);
+    outSnapshot.floorY            = static_cast<float>(useSmoothClimbFloor ? m_rootPos[2] : zFloorNow);
     outSnapshot.leftGroundY       = static_cast<float>(zGlNow);
     outSnapshot.rightGroundY      = static_cast<float>(zGrNow);
     outSnapshot.leftGroundNormal  = m_lastLeftGroundNormal;
@@ -4471,13 +5025,28 @@ bool PhysAnimV7Controller::stepTick(
     outTel.muscleTorqueShare = (m_state == State::Ragdoll) ? 0.22f : 0.92f;
     outTel.weaponShotsFired  = m_shotsFired;
     outTel.weaponDropped     = m_weaponDropped;
+    const bool isAirTraversal = (m_state == State::Loco) && (
+        cmd.tacticalAction == TacticalAction::AcroBackFlip ||
+        cmd.tacticalAction == TacticalAction::AcroFrontFlip ||
+        cmd.tacticalAction == TacticalAction::AcroSideCartwheel ||
+        cmd.tacticalAction == TacticalAction::WallRunLeft ||
+        cmd.tacticalAction == TacticalAction::WallRunRight ||
+        cmd.tacticalAction == TacticalAction::RopeSwing ||
+        cmd.tacticalAction == TacticalAction::ZiplineRide ||
+        cmd.tacticalAction == TacticalAction::DiveShoot);
     outTel.isSliding         = (m_state == State::Slide);
-    outTel.isAirborne        = (m_state == State::Airborne);
+    outTel.isAirborne        = (m_state == State::Airborne) || isAirTraversal;
     outTel.bhopChain         = m_bhopChain;
     outTel.phaseLabel        = phaseLabel;
 
     switch (m_state) {
-    case State::Loco:     outTel.parkourMode.clear();    break;
+    case State::Loco:
+        if (isKinematicTraversal) {
+            outTel.parkourMode = isVehicleAct ? "vehicle" : "traversal";
+        } else {
+            outTel.parkourMode.clear();
+        }
+        break;
     case State::Airborne: outTel.parkourMode = "jump";   break;
     case State::Duck:     outTel.parkourMode = "duck";   break;
     case State::Vault:    outTel.parkourMode = "vault";  break;

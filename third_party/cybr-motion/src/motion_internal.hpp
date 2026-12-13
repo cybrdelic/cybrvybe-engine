@@ -595,7 +595,7 @@ struct NativeBlendSpace {
 
     DirClip dirIdle, dirCrouchIdle, dirCrouchWalk, dirBack, dirStrafeL, dirStrafeR;
     DirClip dirStairUp, dirStairDn;
-    DirClip pkJStart, pkJAir, pkJLand, pkClimb, pkHitC;
+    DirClip pkJStart, pkJAir, pkJLand, pkClimb, pkRoll, pkHitC;
 
     bool load(const std::filesystem::path& npzPath, std::string& errOut) {
         std::unordered_map<std::string, NpyFloatArray> m;
@@ -710,6 +710,7 @@ struct NativeBlendSpace {
         loadDir("pk_jair", "pk_jair_meta", pkJAir);
         loadDir("pk_jland", "pk_jland_meta", pkJLand);
         loadDir("pk_climb", "pk_climb_meta", pkClimb);
+        loadDir("pk_roll", "pk_roll_meta", pkRoll);
         loadDir("pk_hit_c", "pk_hit_c_meta", pkHitC);
         return true;
     }

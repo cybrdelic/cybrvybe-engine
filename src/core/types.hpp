@@ -26,7 +26,8 @@ enum class ProceduralMaterialType : u32 {
     WaterRipples = 5,
     VelvetCloth = 6,
     StudioFloor = 7,
-    CharredCoals = 8
+    CharredCoals = 8,
+    MacroWeathering = 9
 };
 
 enum class ToneMapperMode : u32 {

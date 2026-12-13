@@ -1,0 +1,23 @@
+{
+  // CYBRVYBE 10-Second Motion Realism Vertical Slice (300 frames @ 30 FPS) — Open South Boulevard:
+  //   0.00-2.20s: Crisp Athletic Sprint (Motion Matching, stripped redundant filters)
+  //   2.20-3.95s: Plant -> TRUE ZERO-PINNING MUJOCO BALLISTIC 360 BACK-FLIP (m_coupling=0.0 in flight!)
+  //   3.95-6.05s: Sprint-Out -> REAL CC0 pk_roll Parkour Shoulder Roll
+  //   6.05-10.0s: REAL CC0 dirCrouchWalk Crouch-Walk Shooting (MK18 ADS + live recoil)
+  "useZeroRoot": false,
+  "skipCircle": true,
+  "actionDemo": false,
+  "tacticalDemo": false,
+  "ultimateMegaDemo": false,
+  "verticalSliceDemo": true,
+
+  "startX": 32.50,
+  "startY": 0.0,
+  "startZ": 13.00,
+  "startYawDeg": 90.0,
+  "idleHoldSec": 0.05,
+
+  "camInitYawDeg": -146.0,
+  "camInitPitchRad": -0.04,
+  "camSpringArmDist": 4.20
+}

@@ -470,6 +470,19 @@ int main(int argc, char** argv) {
     f32 hdrRotate = 0.0f, hdrStrength = 1.0f, lensShiftY = 0.0f;
     glm::vec3 hdrSunDir(0.0f,1.0f,0.0f);
     bool hasHdrPeakDir = false;
+    std::string envMapOverride;
+    f32 envIntensityOverride = -1.0f;
+    f32 envRotOverride = 1e9f;
+    bool hasSunDirOverride = false;
+    glm::vec3 sunDirOverride(0.0f, 1.0f, 0.0f);
+    f32 sunIntensityOverride = -1.0f;
+    bool hasSunColorOverride = false;
+    glm::vec3 sunColorOverride(1.0f);
+    f32 skyExposureOverride = -1.0f;
+    f32 expCompOverride = 1e9f;
+    int toneMapperOverride = -1;
+    f32 contrastOverride = -1.0f;
+    f32 saturationOverride = -1.0f;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -531,6 +544,22 @@ int main(int argc, char** argv) {
         else if (arg == "--lens-shift-up-ndc" && i + 1 < argc) lensShiftY = std::stof(argv[++i]);
         else if (arg == "--scene-exposure-scale" && i + 1 < argc)
             sceneExposureScale = std::stof(argv[++i]);
+        else if (arg == "--env-map" && i + 1 < argc) envMapOverride = argv[++i];
+        else if (arg == "--env-intensity" && i + 1 < argc) envIntensityOverride = std::max(0.0f, std::stof(argv[++i]));
+        else if (arg == "--env-rot" && i + 1 < argc) envRotOverride = std::stof(argv[++i]);
+        else if (arg == "--sun-dir" && i + 1 < argc) hasSunDirOverride = parseVec3(argv[++i], sunDirOverride);
+        else if (arg == "--sun-intensity" && i + 1 < argc) sunIntensityOverride = std::max(0.0f, std::stof(argv[++i]));
+        else if (arg == "--sun-color" && i + 1 < argc) hasSunColorOverride = parseVec3(argv[++i], sunColorOverride);
+        else if (arg == "--sky-exposure" && i + 1 < argc) skyExposureOverride = std::max(0.0f, std::stof(argv[++i]));
+        else if (arg == "--exp-comp" && i + 1 < argc) expCompOverride = std::clamp(std::stof(argv[++i]), -8.0f, 8.0f);
+        else if (arg == "--tone-mapper" && i + 1 < argc) {
+            std::string tm = argv[++i];
+            if (tm == "agx") toneMapperOverride = 0;
+            else if (tm == "aces") toneMapperOverride = 1;
+            else if (tm == "reinhard") toneMapperOverride = 2;
+        }
+        else if (arg == "--contrast" && i + 1 < argc) contrastOverride = std::clamp(std::stof(argv[++i]), 0.5f, 2.0f);
+        else if (arg == "--saturation" && i + 1 < argc) saturationOverride = std::clamp(std::stof(argv[++i]), 0.0f, 2.5f);
     }
 
     const bool interactiveMode = (!benchmark && !headless && !headlessPhysics && !verifyRtx && !daemonMode && recordRawPath.empty() && recordBatchPath.empty());
@@ -864,6 +893,36 @@ int main(int argc, char** argv) {
         if (forceDof) settings.dofEnabled = true;
         if (debugViewOverride >= 0) {
             settings.debugView = static_cast<DebugViewMode>(debugViewOverride);
+        }
+        if (!neutralGltf) {
+            auto& env = scene.environment();
+            if (!envMapOverride.empty()) {
+                env.envMapPath = envMapOverride;
+                env.envMapPreserveRadiance = false;
+                env.envMapAutoPeakDir = false;
+                if (env.envMapIntensity <= 2.0f && envIntensityOverride < 0.0f) env.envMapIntensity = 12000.0f;
+            }
+            if (envIntensityOverride >= 0.0f) env.envMapIntensity = envIntensityOverride;
+            if (envRotOverride < 1e8f) env.envMapRotationDeg = envRotOverride;
+            if (hasSunDirOverride && glm::length(sunDirOverride) > 1e-4f) env.sunDir = glm::normalize(sunDirOverride);
+            if (sunIntensityOverride >= 0.0f) env.sunIntensity = sunIntensityOverride;
+            if (hasSunColorOverride) env.sunColor = sunColorOverride;
+            if (skyExposureOverride >= 0.0f) env.skyExposure = skyExposureOverride;
+            if (expCompOverride < 1e8f) {
+                env.defaultExpComp = expCompOverride;
+                camera.exposureCompensation = expCompOverride;
+            }
+        }
+        if (toneMapperOverride >= 0) {
+            settings.toneMapper = static_cast<ToneMapperMode>(toneMapperOverride);
+        }
+        if (contrastOverride > 0.0f) {
+            settings.colorContrast = contrastOverride;
+            settings.colorGradingEnabled = true;
+        }
+        if (saturationOverride >= 0.0f) {
+            settings.colorSaturation = saturationOverride;
+            settings.colorGradingEnabled = true;
         }
     };
 

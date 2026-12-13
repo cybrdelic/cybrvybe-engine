@@ -406,6 +406,17 @@ private:
     int32_t        m_prevLayerShots  = 0;
     glm::vec3      m_lastLeftGroundNormal{0.0f, 1.0f, 0.0f};
     glm::vec3      m_lastRightGroundNormal{0.0f, 1.0f, 0.0f};
+
+    // True Zero-Pinning MuJoCo Ballistic Flip state (m_coupling = 0.0 in flight!)
+    bool           m_flipActive      = false;
+    bool           m_flipLaunched    = false;
+    bool           m_flipLanded      = false;
+    double         m_flipAirT        = 0.0;
+    double         m_flipLandT       = 0.0;
+    double         m_flipAngleAcc    = 0.0;
+    double         m_flipStartYaw    = 0.0;
+    double         m_flipFloorZ      = 0.0;
+    double         m_flipLandPel[3]  = {0.0, 0.0, 0.90};
 };
 
 } // namespace cybr::motion::detail
