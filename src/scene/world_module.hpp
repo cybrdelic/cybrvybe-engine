@@ -24,6 +24,7 @@ struct RendererSettings;
 class PhysicalCamera;
 class GameplayController;
 class SceneModifiers;
+struct AssetCatalogEntry;
 enum class ShowcaseSceneId : u32;
 
 // Declarative world capability flags replacing hardcoded ShowcaseSceneId checks across engine systems.
@@ -220,6 +221,9 @@ public:
     virtual std::vector<WorldMapLabel> mapLabels() const { return {}; }
     virtual std::filesystem::path resolveWorldAsset(std::string_view logicalRelPath) const {
         (void)logicalRelPath; return {};
+    }
+    virtual void registerCatalogEntries(std::vector<AssetCatalogEntry>& out) const {
+        (void)out;
     }
     virtual IWorldLiveHost* liveHost() { return nullptr; }
 

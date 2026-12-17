@@ -70,6 +70,9 @@ struct AssetCatalogEntry {
     std::string category;
     std::string label;
     f32 defaultScale = 1.0f;
+    std::string gltfRelPath{};
+    bool authoredMaterials = true;
+    bool autoPlayAnimations = false;
 };
 
 struct PlacedAssetGroup {

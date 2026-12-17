@@ -1,5 +1,6 @@
 #include "core/engine_config.hpp"
 #include "scene/scene.hpp"
+#include "scene/world_module.hpp"
 #include "scene/gltf_loader.hpp"
 #include "core/log.hpp"
 
@@ -607,7 +608,8 @@ void Scene::buildKinoCodexVehicleScene(ShowcaseSceneId id) {
 // =================================================================================================
 
 const std::vector<AssetCatalogEntry>& Scene::assetCatalog() {
-    static const std::vector<AssetCatalogEntry> kCatalog = {
+    ensureBuiltInWorldsRegistered();
+    static const std::vector<AssetCatalogEntry> kBaseCatalog = {
         // 1. Humans (Codex 01a26228 Sculta Human Performance Study + Rigged Engine Characters)
         {"human_be_neutral",     "Humans (Codex 01a26228 & Rigged)", "Human: Sculta Portrait Bust — Neutral (Codex 01a26228)",     1.0f},
         {"human_be_night_train", "Humans (Codex 01a26228 & Rigged)", "Human: Sculta Portrait — Night Train Gaze (Codex 01a26228)", 1.0f},
@@ -649,7 +651,17 @@ const std::vector<AssetCatalogEntry>& Scene::assetCatalog() {
         {"fx_neon_magenta",      "Live Volumetric FX & Lighting",    "Live FX: Cyberpunk Neon Tube Fixture (Magenta)",             1.0f},
         {"fx_neon_cyan",         "Live Volumetric FX & Lighting",    "Live FX: Cyberpunk Neon Tube Fixture (Electric Cyan)",       1.0f},
     };
-    return kCatalog;
+    static std::vector<AssetCatalogEntry> sCatalog;
+    static std::size_t sCachedWorldCount = static_cast<std::size_t>(-1);
+    const auto& worlds = WorldRegistry::instance().modules();
+    if (sCachedWorldCount != worlds.size()) {
+        sCatalog = kBaseCatalog;
+        for (const auto& wm : worlds) {
+            if (wm) wm->registerCatalogEntries(sCatalog);
+        }
+        sCachedWorldCount = worlds.size();
+    }
+    return sCatalog;
 }
 
 int Scene::findCatalogAssetBySlug(const std::string& slug) {
@@ -1168,7 +1180,27 @@ int Scene::spawnCatalogAsset(int catalogIdx, glm::vec3 worldPos, f32 yawDeg, f32
 
     bool ok = false;
 
-    if (slug == "human_be_neutral") {
+    if (!item.gltfRelPath.empty()) {
+        fs::path resolved;
+        for (const auto& wm : WorldRegistry::instance().modules()) {
+            if (!wm) continue;
+            if (const fs::path p = wm->resolveWorldAsset(item.gltfRelPath); !p.empty() && fs::is_regular_file(p)) {
+                resolved = p;
+                break;
+            }
+        }
+        if (resolved.empty()) {
+            resolved = resolveFirstExisting({item.gltfRelPath});
+        }
+        if (resolved.empty()) {
+            AETHER_WARN("Spawner", "Asset file not found for '%s'", item.label.c_str());
+        } else {
+            GltfImportOptions opt{};
+            opt.authoredMaterialsOnly = item.authoredMaterials;
+            opt.autoPlayAnimations = item.autoPlayAnimations;
+            ok = loadGltfScene(resolved.string(), *this, {0.0f, 0.0f, 0.0f}, 1.0f, opt);
+        }
+    } else if (slug == "human_be_neutral") {
         ok = spawnGltfCands({"assets/codex_kino/human_be_neutral.gltf"});
     } else if (slug == "human_be_night_train") {
         ok = spawnGltfCands({"assets/codex_kino/human_be_night_train.gltf"});
