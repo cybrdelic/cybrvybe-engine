@@ -1,7 +1,9 @@
 #include "physics/active_ragdoll_bridge.hpp"
 #include "core/log.hpp"
+#include "core/street_perf.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <glm/gtc/matrix_transform.hpp>
 
 namespace aether {
@@ -154,21 +156,55 @@ bool ActiveRagdollBridge::stepAndApplyPose(
         cmd.carSteerRadiusM     = optTacticalCmd->carSteerRadiusM;
     }
 
-    cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {
-        PhysicsRayHit h = physics.raycast(scene, origin, dir, maxDist, true);
-        cybr::motion::RayHit out{};
-        out.hit      = h.hit;
-        out.distance = h.distance;
-        out.point    = h.point;
-        out.normal   = h.normal;
-        return out;
+    using namespace street_perf;
+    double rayTime=0,sweepTime=0;
+    int rays=0,sweeps=0;
+    const auto begin=enabled?Clock::now():Clock::time_point{};
+    if (++m_probeGen == 0) {
+        for (auto& e : m_probeMemo) e.gen = 0;
+        m_probeGen = 1;
+    }
+    const u32 curGen = m_probeGen;
+    auto probe = [&](glm::vec3 a, glm::vec3 b, float length, float height) -> cybr::motion::RayHit {
+        auto bits = [](float f) { uint32_t k; std::memcpy(&k, &f, 4); return k; };
+        uint32_t hash = bits(length) ^ bits(height);
+        for (int k = 0; k < 3; ++k) hash = (hash * 16777619u ^ bits(a[k])) * 16777619u ^ bits(b[k]);
+        hash ^= hash >> 16; hash *= 0x85ebca6bu; hash ^= hash >> 13;
+        auto& record = m_probeMemo[hash & 511u];
+        if (record.gen == curGen && record.a == a && record.b == b && record.length == length && record.height == height) {
+            return record.value;
+        }
+        const auto t = enabled ? Clock::now() : Clock::time_point{};
+        PhysicsRayHit h = (height >= 0.0f)
+            ? physics.sweepCamera(scene, a, b, length, height)
+            : physics.raycast(scene, a, b, length, true, nullptr, 0, false, false, true, b.y < -.9999f);
+        if (enabled) {
+            if (height >= 0.0f) { ++sweeps; sweepTime += elapsed(t, Clock::now()); }
+            else { ++rays; rayTime += elapsed(t, Clock::now()); }
+        }
+        record.a = a;
+        record.b = b;
+        record.length = length;
+        record.height = height;
+        record.value = cybr::motion::RayHit{h.hit, h.distance, h.point, h.normal, h.doorIndex >= 0, h.penetration};
+        record.gen = curGen;
+        return record.value;
     };
+    cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {
+        return probe(origin, dir, maxDist, -1.0f);
+    };
+    rayFn.capsule = probe;
 
     if (!m_session.update(dt, cmd, rayFn, m_poseScratch)) {
         AETHER_WARN("ActiveRagdoll", "cybr::motion update failed: %s", m_session.lastError().c_str());
         return false;
     }
 
+    if(enabled){
+        append("poseSim",elapsed(begin,Clock::now()));
+        append("motionRay",rayTime);append("motionSweep",sweepTime);
+        append("poseRayCount",rays);append("poseSweepCount",sweeps);
+    }
     const std::size_t n = std::min(skel.joints.size(), m_poseScratch.joints.size());
     for (std::size_t i = 0; i < n; ++i) {
         skel.joints[i].localTranslation = m_poseScratch.joints[i].localTranslation;
@@ -253,16 +289,33 @@ bool ActiveRagdollBridge::stepHeadless(
         cmd.carSteerRadiusM     = optTacticalCmd->carSteerRadiusM;
     }
 
-    cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& origin, const glm::vec3& dir, float maxDist) -> cybr::motion::RayHit {
-        PhysicsRayHit h = physics.raycast(scene, origin, dir, maxDist, true);
-        cybr::motion::RayHit out{};
-        out.hit      = h.hit;
-        out.distance = h.distance;
-        out.point    = h.point;
-        out.normal   = h.normal;
-        return out;
+    // The collision world is immutable during this one session update.
+    // Identical ground, stride and ledge probes can recur across 50 Hz substeps.
+    struct Probe {glm::vec3 a,b;float length,height;cybr::motion::RayHit value;};
+    struct Memo {
+        Probe entries[512];
+        bool used[512]{};
     };
-
+    Memo memo;
+    auto probe=[&](glm::vec3 a,glm::vec3 b,float length,float height){
+        auto bits=[](float f){uint32_t k;std::memcpy(&k,&f,4);return k;};
+        uint32_t hash=bits(length)^bits(height);
+        for(int k=0;k<3;++k)hash=(hash*16777619u^bits(a[k]))*16777619u^bits(b[k]);
+        hash^=hash>>16;hash*=0x85ebca6bu;hash^=hash>>13;
+        auto index=hash&511u;
+        auto& record=memo.entries[index];
+        if(memo.used[index] && record.a==a && record.b==b && record.length==length && record.height==height)
+            return record.value;
+        const auto h=height>=0 ? physics.sweepCamera(scene,a,b,length,height) :
+            physics.raycast(scene,a,b,length,true,nullptr,0,false,false,true,b.y<-.9999f);
+        memo.used[index]=true;
+        record={a,b,length,height,{h.hit,h.distance,h.point,h.normal,h.doorIndex>=0,h.penetration}};
+        return record.value;
+    };
+    cybr::motion::StaticRaycastFn rayFn = [&](const glm::vec3& a,const glm::vec3& b,float dist){
+        return probe(a,b,dist,-1.f);
+    };
+    rayFn.capsule=probe;
     if (!m_session.update(dt, cmd, rayFn, m_poseScratch)) {
         AETHER_WARN("ActiveRagdoll", "cybr::motion headless update failed: %s", m_session.lastError().c_str());
         return false;

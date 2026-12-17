@@ -16,14 +16,16 @@ void main() {
     vec3 accumScatter = vec3(0.0);
     float accumTrans = 1.0;
 
+    float d0 = volSliceToDepth(0.0);
+    const float sliceRatio = pow(VOL_FAR_DIST / VOL_NEAR_DIST, 1.0 / float(VOL_FROXEL_DIM.z));
     for (uint z = 0u; z < VOL_FROXEL_DIM.z; ++z) {
         vec4 cell = imageLoad(uVolFroxelCurr, ivec3(xy.x, xy.y, z));
         vec3 S = isFiniteVec3(cell.rgb) ? max(vec3(0.0), cell.rgb) : vec3(0.0);
         float sigma = (!isnan(cell.a) && !isinf(cell.a)) ? max(0.0, cell.a) : 0.0;
 
-        float d0 = volSliceToDepth(float(z));
-        float d1 = volSliceToDepth(float(z + 1u));
+        float d1 = d0 * sliceRatio;
         float dt = max(1e-4, d1 - d0);
+        d0 = d1;
 
         float sliceTrans = exp(-sigma * dt);
         // Exact analytical integral of constant scattering S across slice [d0, d1]:

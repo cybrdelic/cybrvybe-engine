@@ -66,9 +66,12 @@ public:
     f32 sunAzimuthDeg = -125.0f;
     f32 sunElevationDeg = 53.0f;
     f32 fogDensity = 0.0f;
+    int inspectedMaterial = -1;
+    void drawLightingControls(Scene& scene, PhysicalCamera& camera, RendererSettings& settings, EngineActions& actions);
 
     // Call whenever a scene is loaded or reset to snapshot its authored baseline
     void onSceneLoaded(const Scene& scene, PhysicsWorld& physics);
+    void rebaseLoadedMaterials(const Scene& previous, Scene& next);
 
     // Spawn batches of refractive crystal / gem / gold physics spheres
     void spawnCrystalBalls(Scene& scene, const PhysicalCamera& camera, int count, bool rainbowMix, EngineActions& actions);

@@ -286,6 +286,9 @@ GpuImage uploadTexture(const VkContext& ctx, const TextureData& td) {
     if (td.format == TextureFormat::BC1) {
         fmt = td.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
         blockBytes = 8u;
+    } else if (td.format == TextureFormat::BC5) {
+        fmt = VK_FORMAT_BC5_UNORM_BLOCK;
+        blockBytes = 16u;
     } else {
         fmt = td.srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
         blockBytes = 16u;
@@ -417,7 +420,9 @@ void uploadTexturesBatched(const VkContext& ctx, const std::vector<TextureData>&
             } else {
                 VkFormat fmt = (td.format == TextureFormat::BC1)
                     ? (td.srgb ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK)
-                    : (td.srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK);
+                    : ((td.format == TextureFormat::BC5)
+                        ? VK_FORMAT_BC5_UNORM_BLOCK
+                        : (td.srgb ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK));
                 u32 blockBytes = (td.format == TextureFormat::BC1) ? 8u : 16u;
                 u32 mipLevels = std::max(1u, td.mipLevels);
                 up.img = createImage2D(ctx, td.width, td.height, fmt,
@@ -584,10 +589,13 @@ u16 floatToHalfBits(f32 f) {
     return static_cast<u16>(sign | (static_cast<u32>(exp) << 10) | (mant >> 13));
 }
 
-GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels) {
-    u32 mipLevels = static_cast<u32>(std::floor(std::log2(static_cast<f32>(std::max(1u, std::max(width, height)))))) + 1u;
-    GpuImage img = createImage2D(ctx, width, height, VK_FORMAT_R16G16B16A16_SFLOAT,
-        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, mipLevels);
+GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels, bool generateMips) {
+    u32 mipLevels = generateMips
+        ? (static_cast<u32>(std::floor(std::log2(static_cast<f32>(std::max(1u, std::max(width, height)))))) + 1u)
+        : 1u;
+    VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+        | (mipLevels > 1u ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
+    GpuImage img = createImage2D(ctx, width, height, VK_FORMAT_R16G16B16A16_SFLOAT, usage, mipLevels);
 
     VkDeviceSize byteSize = static_cast<VkDeviceSize>(width) * height * 8u;
     GpuBuffer staging = createBuffer(ctx, byteSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VMA_MEMORY_USAGE_AUTO, true);

@@ -5,6 +5,8 @@
 #include "gameplay/collision_debugger.hpp"
 #include "gameplay/geometry_solver.hpp"
 #include "gameplay/secondary_motion.hpp"
+#include "gameplay/weapon_audio.hpp"
+#include "gameplay/foot_contact.hpp"
 #include "gameplay/weapon_rig.hpp"
 #include "physics/active_ragdoll_bridge.hpp"
 #include "physics/physics.hpp"
@@ -14,6 +16,10 @@
 #include <string>
 
 namespace aether {
+
+class DestructionSystem;
+class VehicleManager;
+struct StreetLife;
 
 enum class CharacterAnimState : u8 {
     Idle = 0,
@@ -27,12 +33,15 @@ struct CharacterInput {
     f32 moveForward = 0.0f;  // +1 = W, -1 = S
     f32 moveRight   = 0.0f;  // +1 = D, -1 = A
     bool sprint = false;
+    bool cruiseRun = false;         // Auto-Sprint cruise jog (3.15 m/s) before full sprint ramp
     bool strafeLock = false;        // Hold/override: combat strafe-lock (A/D lateral strafe, S backpedal, face camera)
     bool jumpPressed = false;
     bool slidePressed = false;      // Left Ctrl / C / X: athletic tactical sprint-slide
     bool crouchHeld = false;        // Hold Left Ctrl / C: continuous downhill slope power-slide & land-into-slide
     bool wavePressed = false;
     bool toggleFirstPerson = false; // V: toggle 3rd-person over-the-shoulder vs 1st-person view
+    bool swapShoulder = false;      // X: toggle right/left 3rd-person shoulder offset
+    bool toggleOpticZoom = false;   // B: toggle MK18 G33 3x magnifier in 1st-person ADS
     bool shovePressed = false;      // J: physical shove stagger (195N Zero-Root / 340N V7 PhysAnim)
     bool knockdownPressed = false;  // K: 940N knockdown tackle -> 0% ragdoll -> floor-push get-up -> walk-out
     bool toggleRagdoll = false;     // T: toggle cybr::motion Active Ragdoll vs clip playback
@@ -88,6 +97,7 @@ public:
     f32 camYawRad  = -1.5707963f; // direction camera looks in XZ
     f32 camPitchRad = -0.045f;    // eye-level AAA 3rd-person action pitch
     f32 springArmDist = 3.55f;
+    f32 eyeClearance = .115f;
     f32 currArmDist = 3.55f;
 
     f32 capsuleRadius = 0.34f;
@@ -132,6 +142,31 @@ public:
     glm::vec3 chargerDoorWaitWorld() const;
     const CollisionDebugger& collisionDebugger() const { return m_colDebug; }
 
+    // Tactile gunplay HUD telemetry & procedural weapon audio cues
+    f32 reticleSpread01() const { return std::clamp(m_reticleSpread, 0.0f, 1.0f); }
+    f32 adsAlpha() const        { return std::clamp(m_adsAlpha, 0.0f, 1.0f); }
+    f32 hitMarkerAlpha() const  { return (m_hitMarkerTimer > 0.001f) ? std::clamp(m_hitMarkerTimer / 0.14f, 0.0f, 1.0f) : 0.0f; }
+    bool opticMagnified() const { return m_opticZoom3x; }
+    bool opticTelemetryValid() const { return m_opticTelemetryValid; }
+    glm::vec3 opticBoreTargetW() const { return m_opticBoreTargetW; }
+    glm::vec3 opticWindowCenterW() const { return m_opticWindowCenterW; }
+    f32 opticWindowRadiusM() const { return m_opticWindowRadiusM; }
+    f32 shoulderSide() const { return m_shoulderSideSmooth; }
+    void playDryFireAudio()          { m_weaponAudio.playDryFire(); }
+    void playReloadAudio(int stage)  { m_weaponAudio.playReloadCue(stage); }
+    void playDoorHingeAudio(bool op) { m_weaponAudio.playDoorHinge(op); }
+    void playDoorSlideAudio(bool op) { m_weaponAudio.playDoorSlide(op); }
+    void playDoorBreachAudio()       { m_weaponAudio.playDoorBreach(); }
+    void setWeaponAmmoEmpty(bool empty) { m_weaponAmmoEmpty = empty; }
+    void setOpticMagnified(bool mag)    { m_opticZoom3x = mag; }
+    void setWorldSystems(DestructionSystem* d, VehicleManager* v, StreetLife* life=nullptr) { m_destruction = d; m_vehicles = v; m_people = life; }
+    WeaponAudioEngine& weaponAudio()    { return m_weaponAudio; }
+    void teleportTo(Scene& scene, glm::vec3 newPos, f32 newYawRad);
+    void hideWeaponsAndOpticForVehicle(Scene& scene);
+    void syncVehicleDriverAvatar(Scene& scene, const glm::mat4& vehicleWorldM,
+                                 const glm::vec3& seatHipLocal, const glm::vec3& steerPivotLocal,
+                                 f32 steerTiltRad, f32 steerAngleRad, bool hideAvatar, f32 seatedWeight=1.f, bool lowCabin=false);
+
     const char* stateLabel() const;
 
 private:
@@ -148,7 +183,7 @@ private:
     };
 
     void updateCameraRig(Scene& scene, const PhysicsWorld& physics, PhysicalCamera& camera, f32 safeDt);
-    void updateActionProps(Scene& scene, const PhysicsWorld& physics, f32 safeDt);
+    void updateActionProps(Scene& scene, const PhysicsWorld& physics, const PhysicalCamera* camera, f32 safeDt);
     void ensureGeometryMetrics(Scene& scene);
     void cacheHandJointIndices(Scene& scene);
     void solveTwoBoneArmIK(SkeletonData& skel, const glm::mat4& charRootM,
@@ -162,7 +197,9 @@ private:
     void applyClaviclePreReach(SkeletonData& skel, const glm::mat4& charRootM,
                                bool isLeft, const glm::vec3& tgtPalmW, f32 maxWeight = 0.28f);
     void solveTwoBoneLegFloorIK(SkeletonData& skel, const glm::mat4& charRootM,
-                                f32 leftFloorY, f32 rightFloorY, const glm::vec3& charFwdW);
+                                f32 leftFloorY, f32 rightFloorY, const glm::vec3& charFwdW,
+                                const PhysicsWorld* physics = nullptr, const Scene* scene = nullptr,
+                                f32 speedXZ = 0.0f, f32 gaitPhase = 0.0f, f32 dt = 0.0f);
     void applyUniversalSkeletonInertializer(SkeletonData& skel, const glm::mat4& charRootM,
                                             const std::string& curState,
                                             bool isKo, bool isAirborne, f32 safeDt);
@@ -170,6 +207,39 @@ private:
     void updateChargerArticulated(Scene& scene, const glm::mat4& carRootM, f32 doorOpenRad, f32 wheelSpinRad, bool updatePrev);
 
     f32 m_leanPitchRad = 0.0f;
+    // Physically grounded movement feel (turn-banking, accel/braking inertia, landing absorption, stride rhythm)
+    f32 m_prevMoveYawRad = 0.0f;
+    bool m_hasPrevMoveYaw = false;
+    glm::vec2 m_prevMoveVelXZ{0.0f};
+    f32 m_yawRateSmooth = 0.0f;
+    f32 m_accelFwdSmooth = 0.0f;
+    f32 m_bankRollSmooth = 0.0f;
+    f32 m_drivePitchSmooth = 0.0f;
+    f32 m_turnLeadYawSmooth = 0.0f;
+    f32 m_stopBrakeCooldown = 0.0f;
+    f32 m_curbLiftSmooth = 0.0f;
+    f32 m_wallShoulderShift = 0.0f;
+    glm::vec3 m_gaitLead{}, m_viewOffset{};
+    bool m_previousEye=false;
+    float m_blendEye=0;
+    f32 m_streetArmFrac = 1.0f;
+    f32 m_sprintFovSmooth = 0.0f;
+    f32 m_shoulderSideTarget = 1.0f;
+    f32 m_shoulderSideSmooth = 1.0f;
+    bool m_opticZoom3x = false;
+    f32 m_opticZoomSmooth = 0.0f;
+    f32 m_wallPullback = 0.0f;
+    bool m_opticTelemetryValid = false;
+    glm::vec3 m_opticBoreTargetW{0.0f};
+    glm::vec3 m_opticWindowCenterW{0.0f};
+    f32 m_opticWindowRadiusM = 0.020f;
+    f32 m_landCompress = 0.0f;
+    f32 m_landCompressVel = 0.0f;
+    bool m_wasAirborneAnim = false;
+    f32 m_prevAirVelY = 0.0f;
+    FootContact m_footContact{};
+    f32 m_gaitPhase = 0.0f;
+    f32 m_camRollSmooth = 0.0f;
     bool m_firstPose = true;
     glm::vec3 m_camAnchorSmooth{0.0f, 1.08f, 0.0f};
     bool m_camAnchorInit = false;
@@ -209,9 +279,14 @@ private:
     // Auto-measured Character Anthropometry + Firearm & Vehicle Geometry Metrics (ZERO hardcoded lengths/radii!)
     CharacterAnthropometry m_charAnthro{};
     FirearmMetrics m_rifleMetrics{};
+    FirearmMetrics m_shotgunMetrics{};
     FirearmMetrics m_pistolMetrics{};
     VehicleMetrics m_carMetrics{};
     bool m_propMetricsReady = false;
+public:
+    void invalidatePropArt() { m_propMetricsReady=false; m_rifleWasVisible=false; m_flashParked=false; for (auto& fx : m_effects) { fx.lineParked=fx.burstParked=fx.fragmentParked=false; } }
+private:
+    glm::vec3 m_animationPivot{};
     f32  m_coverCornerLeanSmooth = 0.38f;
     f32  m_ropeSimTime = 0.0f;
     f32  m_leftForegripSmooth = 1.0f;
@@ -230,6 +305,7 @@ private:
     bool m_hasHolsterStartRifle = false;
     glm::mat4 m_pistolSmoothM{1.0f};
     bool m_hasPistolSmooth = false;
+    glm::vec3 m_previousChest{};
     glm::mat4 m_holsterStartPistolM{1.0f};
     bool m_hasHolsterStartPistol = false;
     glm::quat m_prevFingerRot[2][5][3]{};
@@ -238,6 +314,8 @@ private:
 
     // Live 3D Weapon / Arm-IK / 30-Bone Finger Curl cached Mixamo joint indices
     i32 m_hipsJoint   = -1;
+    i32 m_spineJoint  = -1;
+    i32 m_spine1Joint = -1;
     i32 m_spine2Joint = -1;
     i32 m_neckJoint   = -1;
     i32 m_headJoint   = -1;
@@ -285,15 +363,69 @@ private:
     // 5 fingers (Thumb, Index, Middle, Ring, Pinky) x 3 phalanges per hand = 30 finger bones!
     i32 m_lFingerJoints[5][3]{};
     i32 m_rFingerJoints[5][3]{};
-    bool m_rifleWasVisible  = false;
-    bool m_pistolWasVisible = false;
+    bool m_rifleWasVisible   = false;
+    bool m_shotgunWasVisible = false;
+    bool m_pistolWasVisible  = false;
     i32 m_prevShotsFired = 0;
+    bool m_shotFiredPending = false;
+    f32  m_shotPitchKickRad = 0.0f;
     f32 m_muzzleFlashTimer = 0.0f;
     f32 m_recoilKickM = 0.0f;
-    f32 m_tracerTimer = 0.0f;
+    f32 m_recoilFlipRad = 0.0f;
+    f32 m_recoilFlipVel = 0.0f;
+    f32 m_recoilPitchDeg = 0.0f;
+    f32 m_recoilPitchVel = 0.0f;
+    f32 m_recoilYawDeg = 0.0f;
+    f32 m_recoilYawVel = 0.0f;
+    f32 m_recoilRollDeg = 0.0f;
+    f32 m_recoilRollVel = 0.0f;
+    f32 m_recoilFovKick = 0.0f;
+    f32 m_pistolSlideKick = 0.0f;
+    f32 m_pistolHammerKick = 0.0f;
+    f32 m_pistolWristRoll = 0.0f;
+    f32 m_pistolWristRollVel = 0.0f;
+    f32 m_rifleBoltKick = 0.0f;
+    f32 m_g33FlipSmooth = 1.0f; // 1.0 = flipped 98 deg STS aside (1x), 0.0 = flipped inline behind EOTech (3x optical mag!)
+    f32 m_sprintViewSmooth = 0.0f;
+    cybr::motion::WeaponType m_prevWeaponType = cybr::motion::WeaponType::None;
+    bool m_weaponAmmoEmpty = false;
+    f32 m_adsAlpha = 0.0f;
+    f32 m_fpEyeHeightSmooth = 1.56f;
+    bool m_fpEyeHeightInit = false;
+    f32 m_viewSwayX = 0.0f;
+    f32 m_viewSwayY = 0.0f;
+    f32 m_reticleSpread = 0.0f;
+    f32 m_hitMarkerTimer = 0.0f;
+    bool m_flashParked = false;
+    u32 m_vfxParkClearVer = ~0u;
+    struct EffectState {
+        bool fresh=true;
+        bool lineParked=false, burstParked=false, fragmentParked=false;
+        float angle=0;
+        f32 m_tracerTimer = 0.0f;
+        f32 m_tracerDur = 0.060f;
+        f32 m_tracerDist = 30.0f;
+        f32 m_impactTimer = 0.0f;
+        f32 m_impactDur = 0.090f;
+        glm::vec3 m_impactPos{0.0f};
+        glm::vec3 m_impactNorm{0.0f, 1.0f, 0.0f};
+        f32 m_impactScale = 1.0f;
+        f32 m_shellTimer = 0.0f;
+        glm::vec3 m_shellPos{0.0f};
+        glm::vec3 m_shellVel{0.0f};
+        glm::vec3 m_shellEuler{0.0f};
+        glm::vec3 m_shellSpin{0.0f};
+        glm::vec3 m_tracerOrigin{0.0f};
+        glm::vec3 m_tracerDir{1.0f, 0.0f, 0.0f};
+    };
+    std::array<EffectState,Scene::effectSlots> m_effects{};
+    size_t m_effectCursor=0;
+    u32 m_shotRng = 0x9E3779B9u;
     f32 m_triggerPullSmooth = 0.0f;
-    glm::vec3 m_tracerOrigin{0.0f};
-    glm::vec3 m_tracerDir{1.0f, 0.0f, 0.0f};
+    WeaponAudioEngine m_weaponAudio{};
+    DestructionSystem* m_destruction = nullptr;
+    VehicleManager* m_vehicles = nullptr;
+    StreetLife* m_people = nullptr;
 
     // Live Moving & Drivable Articulated 1969 Dodge Charger R/T state
     bool m_carActive = false;

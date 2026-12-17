@@ -3,6 +3,7 @@
 #include "core/types.hpp"
 #include "gpu/vk_resources.hpp"
 #include <glm/glm.hpp>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -90,6 +91,7 @@ public:
     bool init(const VkContext& ctx);
     void shutdown(const VkContext& ctx);
 
+    void dynamicFeatureSize(UpscalerMode mode, u32 outW, u32 outH, u32& w, u32& h);
     bool ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 renderW, u32 renderH, u32 outputW, u32 outputH);
     void releaseFeature(const VkContext& ctx);
 
@@ -119,6 +121,10 @@ public:
     UpscalerMode activeMode() const { return m_activeMode; }
 
 private:
+    struct DynamicRange {
+        UpscalerMode mode{};
+        u32 outW{}, outH{}, optW{}, optH{}, minW{}, minH{}, maxW{}, maxH{};
+    } m_range;
     bool m_initialized = false;
     bool m_srAvailable = false;
     bool m_rrAvailable = false;
@@ -131,6 +137,8 @@ private:
     NVSDK_NGX_Handle*    m_fgHandle = nullptr;
 
     UpscalerMode m_activeMode = UpscalerMode::NativeTSR;
+    UpscalerMode m_failedMode = UpscalerMode::NativeTSR;
+    std::chrono::steady_clock::time_point m_retryAfter{};
     u32 m_renderW = 0;
     u32 m_renderH = 0;
     u32 m_outputW = 0;

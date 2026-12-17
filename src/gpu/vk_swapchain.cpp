@@ -1,3 +1,4 @@
+#include "core/engine_config.hpp"
 #include "gpu/vk_swapchain.hpp"
 #include "core/log.hpp"
 
@@ -63,17 +64,33 @@ bool VkSwapchain::init(const VkContext& ctx, u32 width, u32 height, bool preferH
     vkGetPhysicalDeviceSurfacePresentModesKHR(ctx.physicalDevice(), ctx.surface(), &pmCount, modes.data());
 
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    for (auto m : modes) {
-        if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
-            presentMode = m;
-            break;
+    const bool preferImmediate = !ordered && aether::envCStr("CYBRVYBE_AGENT_SESSION") && !aether::envCStr("IV_MATCH_DESKTOP");
+    if (preferImmediate) {
+        for (auto m : modes) {
+            if (m == VK_PRESENT_MODE_IMMEDIATE_KHR) {
+                presentMode = m;
+                break;
+            }
+        }
+    }
+    if (presentMode == VK_PRESENT_MODE_FIFO_KHR && !ordered) {
+        for (auto m : modes) {
+            if (m == VK_PRESENT_MODE_MAILBOX_KHR) {
+                presentMode = m;
+                break;
+            }
         }
     }
 
-    u32 imgCount = caps.minImageCount + 1;
+    u32 imgCount = std::max(3u, caps.minImageCount + 1u);
     if (caps.maxImageCount > 0 && imgCount > caps.maxImageCount) {
         imgCount = caps.maxImageCount;
     }
+    const char* pmLabel = (presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR) ? "IMMEDIATE"
+                        : (presentMode == VK_PRESENT_MODE_MAILBOX_KHR)   ? "MAILBOX"
+                                                                          : "FIFO";
+    AETHER_INFO("Swapchain", "Present Mode: %s (ordered=%d, requestedImages=%u)",
+        pmLabel, ordered ? 1 : 0, imgCount);
 
     VkSwapchainLatencyCreateInfoNV latencyCI{VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV};
     latencyCI.latencyModeEnable = VK_TRUE;
@@ -89,6 +106,9 @@ bool VkSwapchain::init(const VkContext& ctx, u32 width, u32 height, bool preferH
     sci.imageExtent = m_extent;
     sci.imageArrayLayers = 1;
     sci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    canReadBack = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+        aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("CYBRVYBE_CAPTURE_HUD");
+    if(canReadBack) sci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     sci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
     sci.preTransform = caps.currentTransform;
     sci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;

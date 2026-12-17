@@ -27,6 +27,7 @@ f32 turbulentFlameFlicker(f32 t, f32 seed) {
 
 void SceneModifiers::onSceneLoaded(const Scene& scene, PhysicsWorld& physics) {
     m_baseEnv = scene.environment();
+    inspectedMaterial = -1;
     m_baseDynLights = scene.dynamicLights();
     m_baseMaterials.clear();
     m_baseMaterials.reserve(scene.materials().size());
@@ -54,6 +55,53 @@ void SceneModifiers::onSceneLoaded(const Scene& scene, PhysicsWorld& physics) {
     sunElevationDeg = glm::degrees(std::asin(std::clamp(sd.y, -1.0f, 1.0f)));
     sunAzimuthDeg = glm::degrees(std::atan2(sd.z, sd.x));
     fogDensity = m_baseEnv.fogDensity;
+}
+
+void SceneModifiers::rebaseLoadedMaterials(const Scene& previous, Scene& next) {
+    // Keep only sliders explicitly edited since load. Texture handles and all
+    // other fields must come from the incoming pack, even when indices change.
+    auto old = std::move(m_baseMaterials);
+    m_baseMaterials.clear();
+    m_baseEnv = next.environment();
+    m_baseDynLights = next.dynamicLights();
+    int selected = -1;
+    for (auto& m : next.materials()) {
+        m_baseMaterials.push_back(m.gpu);
+        for (size_t i = 0; i < old.size() && i < previous.materials().size(); ++i) {
+            if (previous.materials()[i].name != m.name) continue;
+            if (int(i) == inspectedMaterial) selected = int(m_baseMaterials.size()) - 1;
+            const auto& edit = previous.materials()[i].gpu;
+            const auto keep = [&](auto field) {
+                if (old[i].*field != edit.*field) m.gpu.*field = edit.*field;
+            };
+            keep(&MaterialGPU::roughness); keep(&MaterialGPU::metallic);
+            keep(&MaterialGPU::transmission); keep(&MaterialGPU::ior);
+            keep(&MaterialGPU::flags); keep(&MaterialGPU::subsurfaceColor);
+            keep(&MaterialGPU::normalStrength); keep(&MaterialGPU::clearcoat);
+            keep(&MaterialGPU::clearcoatRoughness); keep(&MaterialGPU::sheen);
+            keep(&MaterialGPU::anisotropy);
+            break;
+        }
+    }
+    inspectedMaterial = selected;
+    auto& env = next.environment();
+    const auto& prev = previous.environment();
+    env.sunDir = prev.sunDir;
+    env.sunColor = prev.sunColor;
+    env.sunIntensity = prev.sunIntensity;
+    env.skyTurbidity = prev.skyTurbidity;
+    env.skyExposure = prev.skyExposure;
+    env.envMapIntensity = prev.envMapIntensity;
+    env.envMapRotationDeg = prev.envMapRotationDeg;
+    env.cloudCover = prev.cloudCover;
+    env.cloudOffset = prev.cloudOffset;
+    env.cloudOpacity = prev.cloudOpacity;
+    env.cloudScale = prev.cloudScale;
+    env.fogDensity = prev.fogDensity;
+    env.fogHeightFalloff = prev.fogHeightFalloff;
+    env.godRayStrength = prev.godRayStrength;
+    env.hgG = prev.hgG;
+    next.markMaterialsDirty();
 }
 
 SceneModifiers::StageRigFrame SceneModifiers::computeStageRig(const Scene& scene, const PhysicalCamera& camera) const {

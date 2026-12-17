@@ -297,6 +297,7 @@ void DlssContext::releaseFeature(const VkContext& ctx) {
         m_featureHandle = nullptr;
     }
     m_activeMode = UpscalerMode::NativeTSR;
+    m_failedMode = UpscalerMode::NativeTSR;
     m_renderW = m_renderH = m_outputW = m_outputH = 0;
 }
 
@@ -312,6 +313,7 @@ void DlssContext::releaseFrameGen(const VkContext& ctx) {
 }
 
 void DlssContext::shutdown(const VkContext& ctx) {
+    m_range = {};
     if (!m_initialized) return;
     releaseFrameGen(ctx);
     releaseFeature(ctx);
@@ -334,6 +336,40 @@ void DlssContext::shutdown(const VkContext& ctx) {
     m_fgAvailable = false;
 }
 
+// Cache the SDK range with the feature's output size. Evaluation still
+// receives the actual input subrect. Missing bounds require exact sizes.
+void DlssContext::dynamicFeatureSize(UpscalerMode mode, u32 outW, u32 outH, u32& w, u32& h) {
+    if (!m_capParams || !m_initialized) return;
+    auto& r = m_range;
+    if (r.mode != mode || r.outW != outW || r.outH != outH) {
+        r = {mode, outW, outH};
+        void* callback = nullptr;
+        auto* p = m_capParams;
+        NVSDK_NGX_Parameter_GetVoidPointer(p, mode == UpscalerMode::DLSS_RR ?
+            NVSDK_NGX_Parameter_DLSSDOptimalSettingsCallback : NVSDK_NGX_Parameter_DLSSOptimalSettingsCallback, &callback);
+        if (!callback) return;
+        constexpr auto quality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
+        NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_Width, outW);
+        NVSDK_NGX_Parameter_SetUI(p, NVSDK_NGX_Parameter_Height, outH);
+        NVSDK_NGX_Parameter_SetI(p, NVSDK_NGX_Parameter_PerfQualityValue, quality);
+        NVSDK_NGX_Parameter_SetI(p, NVSDK_NGX_Parameter_RTXValue, 0);
+        auto query = reinterpret_cast<PFN_NVSDK_NGX_DLSS_GetOptimalSettingsCallback>(callback);
+        if (NVSDK_NGX_FAILED(query(p))) return;
+        NVSDK_NGX_Parameter_GetUI(p, NVSDK_NGX_Parameter_OutWidth, &r.optW);
+        NVSDK_NGX_Parameter_GetUI(p, NVSDK_NGX_Parameter_OutHeight, &r.optH);
+        NVSDK_NGX_Parameter_GetUI(p, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Width, &r.minW);
+        NVSDK_NGX_Parameter_GetUI(p, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Min_Render_Height, &r.minH);
+        NVSDK_NGX_Parameter_GetUI(p, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Width, &r.maxW);
+        NVSDK_NGX_Parameter_GetUI(p, NVSDK_NGX_Parameter_DLSS_Get_Dynamic_Max_Render_Height, &r.maxH);
+        AETHER_INFO("DLSS", "DRS range %ux%u to %ux%u, optimal %ux%u", r.minW,r.minH,r.maxW,r.maxH,r.optW,r.optH);
+    }
+    if (r.minW && r.minH && r.optH && choosePerfQuality(r.optW,outW) == NVSDK_NGX_PerfQuality_Value_MaxQuality &&
+        w >= r.minW && h >= r.minH && w <= r.maxW && h <= r.maxH) {
+        w = r.optW;
+        h = r.optH;
+    }
+}
+
 bool DlssContext::ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 renderW, u32 renderH, u32 outputW, u32 outputH) {
     if (!m_initialized || mode == UpscalerMode::NativeTSR) return false;
     if (mode == UpscalerMode::DLSS_SR && !m_srAvailable) return false;
@@ -344,6 +380,10 @@ bool DlssContext::ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 ren
         m_outputW == outputW && m_outputH == outputH) {
         return true;
     }
+    // Failed creations have no active handle. Retry a different configuration immediately.
+    if (m_failedMode == mode && m_renderW == renderW && m_renderH == renderH &&
+        m_outputW == outputW && m_outputH == outputH &&
+        std::chrono::steady_clock::now() < m_retryAfter) return false;
 
     releaseFeature(ctx);
 
@@ -400,10 +440,16 @@ bool DlssContext::ensureFeature(const VkContext& ctx, UpscalerMode mode, u32 ren
     }
 
     if (NVSDK_NGX_FAILED(createRes) || !m_featureHandle) {
-        AETHER_WARN("DLSS", "Failed to create %s feature (%ux%u -> %ux%u, %s): 0x%08X",
+        AETHER_WARN("DLSS", "Failed to create %s feature (%ux%u -> %ux%u, %s): 0x%08X. Using native denoiser, retry in 5s",
             (mode == UpscalerMode::DLSS_RR) ? "DLSS-RR" : "DLSS-SR",
             renderW, renderH, outputW, outputH, perfQualityName(pq), static_cast<u32>(createRes));
         m_featureHandle = nullptr;
+        m_failedMode = mode;
+        m_renderW = renderW;
+        m_renderH = renderH;
+        m_outputW = outputW;
+        m_outputH = outputH;
+        m_retryAfter = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         return false;
     }
 
@@ -662,6 +708,7 @@ std::vector<std::string> DlssContext::queryRequiredInstanceExtensions() { return
 std::vector<std::string> DlssContext::queryRequiredDeviceExtensions(VkInstance, VkPhysicalDevice) { return {}; }
 bool DlssContext::init(const VkContext&) { return false; }
 void DlssContext::shutdown(const VkContext&) {}
+void DlssContext::dynamicFeatureSize(UpscalerMode, u32, u32, u32&, u32&) {}
 bool DlssContext::ensureFeature(const VkContext&, UpscalerMode, u32, u32, u32, u32) { return false; }
 void DlssContext::releaseFeature(const VkContext&) {}
 bool DlssContext::ensureFrameGen(const VkContext&, u32, u32, u32, u32, VkFormat) { return false; }

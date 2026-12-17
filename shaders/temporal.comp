@@ -102,7 +102,7 @@ void main() {
     float normHitT = clamp(rawDiffHit.w / max(1.0, nd.w * 0.55 + 1.5), 0.08, 1.0);
 
     // Sky miss passthrough (preserve subpixel edge AA modulation when statically accumulating)
-    if (nd.w > 900.0) {
+    if (nd.w > 18000.0) {
         vec3 outSky = curr;
         vec3 outAlb = currAlb;
         vec3 outSp  = vec3(0.0);
@@ -396,9 +396,9 @@ void main() {
     float histBlend = clamp((histLen - 1.0) / 5.0, 0.0, 1.0);
     float variance  = max(mix(spVarDiff, momVar, histBlend), (lMax * 0.010) * (lMax * 0.010));
 
-    // 4. Specular Bilinear Reprojection + Smooth-Surface Virtual Parallax Blend
+    // 4. Specular Bilinear Reprojection + Smooth-Surface Virtual Parallax Blend (static surfaces only!)
     vec2 specBase = prevBase;
-    if (nd.w < 900.0 && rough < 0.18 && specHitT > 0.05 && specHitT < 400.0) {
+    if (!isDynMovingObj && nd.w < 18000.0 && rough < 0.18 && specHitT > 0.05 && specHitT < 400.0) {
         vec3 pos = gpos.xyz;
         vec3 rayDir = normalize(pos - uCam.position.xyz);
         vec3 virtualPos = pos + rayDir * specHitT;

@@ -176,7 +176,7 @@ struct CharacterCapsuleRig {
             caps[CAP_PELVIS] = detail_col::makeInsetCapsule(hips, hSp ? spine : glm::mix(hips, spine2, 0.5f), ch.hipRadius * 0.74f, "Pelvis", 0.05f, 0.15f);
         }
         if (hSp2 && hNeck) {
-            caps[CAP_CHEST] = detail_col::makeInsetCapsule(hSp ? spine : spine2, neck, ch.torsoBackDepth * 0.86f, "Chest", 0.10f, 0.16f);
+            caps[CAP_CHEST] = detail_col::makeInsetCapsule(hSp ? spine : spine2, neck, ch.torsoBackDepth * 0.90f, "Chest", 0.10f, 0.16f);
         }
         if (hHead) {
             const glm::vec3 upH = hNeck ? glm::normalize(head - neck) : glm::vec3(0.0f, 1.0f, 0.0f);
@@ -200,7 +200,7 @@ struct CharacterCapsuleRig {
         if (jp(ch.rHandJoint, rHand) && jp(ch.rMidJoint, rMid))
             caps[CAP_R_HAND] = detail_col::makeInsetCapsule(rHand, rMid, std::max(0.014f, ch.palmHalfThickness * 1.15f), "R_Hand", 0.10f, 0.05f);
 
-        const f32 thR = std::max(0.055f, ch.thighRadius * 0.72f);
+        const f32 thR = std::max(0.058f, ch.thighRadius * 0.78f);
         if (jp(lUpLegJoint, lUp) && jp(lLegJoint, lLeg))
             caps[CAP_L_THIGH] = detail_col::makeInsetCapsule(lUp, lLeg, thR, "L_Thigh", 0.18f, 0.12f);
         if (jp(lLegJoint, lLeg) && jp(lFootJoint, lFoot))
@@ -246,7 +246,7 @@ struct CharacterCapsuleRig {
         caps[CAP_R_FOREARM]   = detail_col::makeInsetCapsule(rFa, rHa, 0.032f, "R_ForeArm",  0.14f, 0.16f);
         caps[CAP_R_HAND]      = detail_col::makeInsetCapsule(rHa, rHa + glm::normalize(rHa - rFa + glm::vec3(0.0f, -1e-4f, 0.0f)) * 0.075f,
                                                              std::max(0.014f, ch.palmHalfThickness * 1.15f), "R_Hand", 0.08f, 0.05f);
-        const f32 thR = std::max(0.055f, ch.thighRadius * 0.72f);
+        const f32 thR = std::max(0.058f, ch.thighRadius * 0.78f);
         caps[CAP_L_THIGH] = detail_col::makeInsetCapsule(p(cybr::motion::BodyId::LThigh), p(cybr::motion::BodyId::LShin), thR, "L_Thigh", 0.18f, 0.12f);
         caps[CAP_L_SHIN]  = detail_col::makeInsetCapsule(p(cybr::motion::BodyId::LShin),  p(cybr::motion::BodyId::LFoot), 0.044f, "L_Shin", 0.12f, 0.12f);
         caps[CAP_L_FOOT]  = detail_col::makeInsetCapsule(p(cybr::motion::BodyId::LFoot),  p(cybr::motion::BodyId::LToes), 0.028f, "L_Foot", 0.10f, 0.05f);
@@ -493,7 +493,7 @@ public:
         if (!fm.valid) return out;
         auto xform = [&](const glm::vec3& p) { return glm::vec3(propM * glm::vec4(p, 1.0f)); };
         const glm::vec3 gc = fm.gripAabb.valid ? fm.gripAabb.center() : glm::vec3(0.02f, -0.07f, 0.0f);
-        const f32 rBody = std::clamp(fm.overallAabb.halfExtents().z * 0.85f, 0.012f, 0.026f);
+        const f32 rBody = std::clamp(fm.overallAabb.halfExtents().z * 0.92f, 0.015f, 0.032f);
 
         // Main receiver/barrel/slide tube
         const f32 xStart = fm.hasStock && fm.stockAabb.valid ? fm.stockAabb.min.x : fm.overallAabb.min.x;
@@ -505,6 +505,20 @@ public:
         bodyC.name = tag;
         bodyC.valid = true;
         out.push_back(bodyC);
+        // Fit segment endpoints to each protruding mesh in its own local bounds.
+        for(const auto& box:fm.contactBounds){
+            auto half=box.halfExtents();
+            int axis=half.x>half.y?0:1;
+            if(half.z>half[axis]) axis=2;
+            float radius=std::max(half[(axis+1)%3],half[(axis+2)%3]);
+            if(radius<.003f || radius>.09f) continue;
+            glm::vec3 span(0);
+            span[axis]=std::max(0.f,half[axis]-radius);
+            Capsule3f part=bodyC;
+            part.a=xform(box.center()-span); part.b=xform(box.center()+span);
+            part.radius=radius;
+            out.push_back(part);
+        }
 
         // Grip/mag vertical protrusion
         if (fm.gripAabb.valid) {

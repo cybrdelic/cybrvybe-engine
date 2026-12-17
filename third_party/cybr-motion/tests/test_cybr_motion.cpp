@@ -1,4 +1,5 @@
 #include "cybr_motion/session.hpp"
+#include "cybr_motion/flip_arc.hpp"
 
 #include <chrono>
 #include <cmath>
@@ -18,6 +19,27 @@ using namespace cybr::motion;
             std::exit(1);                                                                   \
         }                                                                                   \
     } while (0)
+
+static void testFlipArc() {
+    // Independently integrate a constant-gravity flight between two heights.
+    // Double-precision rounding on this metre-scale path is far below 1e-10.
+    constexpr double duration = 1.2, airborne = .72, launch = .216;
+    for (int hz : {20,30,37,60,99,100,144,200}) {
+        for (double rise : {-.6,-.25,0.,.18,.32}) {
+            const double v = (rise + .5 * 9.81 * airborne * airborne) / airborne;
+            for (int i = 0; i <= int(std::ceil(hz * duration)); ++i) {
+                const double t = std::min(duration, double(i) / hz);
+                const double air = std::clamp(t-launch, 0., airborne);
+                const double y = v*air - .5*9.81*air*air;
+                const double phase = t / flip::duration;
+                REQUIRE(std::abs(y - flip::lift(phase,rise)) < 1.e-10, "Flip height or landing drift");
+                if (air > 1.e-8 && air < airborne - 1.e-8)
+                    REQUIRE(std::abs(v - 9.81*air - flip::verticalSpeed(phase,rise)) < 1.e-10, "Flip velocity drift");
+            }
+        }
+    }
+    std::printf("[PASS] testFlipArc (grounded, uphill and downhill)\n");
+}
 
 static void testAbiAndAxes() {
     static_assert(sizeof(RagdollShmPacket) == 852, "IPC packet must be 852 bytes");
@@ -621,6 +643,7 @@ static void testMotionMatchingSuite() {
 }
 
 int main() {
+    testFlipArc();
     testAbiAndAxes();
     testTwoBoneFootLockIK();
     testScaledSkeletonAndRetargeterFixes();

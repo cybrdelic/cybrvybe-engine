@@ -1,0 +1,254 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+
+#include "common.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(push_constant) uniform MarineSkyPC {
+    int stage; // 0 = full 192x192 cloud beam map, 1 = 256x128 indirect sky dome, 2 = 8x4-tiled volumetric clouds, 3 = full-res temporal composite, 4..11 = 1/8th row-sliced cloud beam map
+} pc;
+
+layout(set = 1, binding = 0,  rgba32f) uniform writeonly image2D uRawRadiance;
+layout(set = 1, binding = 3,  rgba32f) uniform readonly  image2D uMotionId;
+layout(set = 1, binding = 11, rgba32f) uniform readonly  image2D uGPosDepth;
+layout(set = 1, binding = 47, r16f)    uniform writeonly image2D uCloudBeamMapOut;
+layout(set = 1, binding = 49, rgba16f) uniform writeonly image2D uMarineSkyIndOut;
+layout(set = 1, binding = 51, rgba16f) uniform writeonly image2D uMarineSkyVisWrite;
+layout(set = 1, binding = 52)          uniform sampler2D         uMarineSkyVisRead;
+layout(set = 1, binding = 53, rgba16f) uniform writeonly image2D uMarineCloudTileOut;
+layout(set = 1, binding = 54)          uniform sampler2D         uMarineCloudTile;
+
+const float VIS_CLOUD_SCALE = 256.0;
+
+ivec2 marineTileOffset(uint frameIdx) {
+    uint f = frameIdx & 31u;
+    // Bit-reversed 8x4 sequence: spreads updates maximally across each 8x4 tile
+    const int kX[8] = int[8](0, 4, 2, 6, 1, 5, 3, 7);
+    const int kY[4] = int[4](0, 2, 1, 3);
+    int yIdx = int(f & 3u);
+    int xIdx = int(((f >> 2u) + uint(yIdx) * 3u) & 7u);
+    return ivec2(kX[xIdx], kY[yIdx]);
+}
+
+vec3 evalClearCameraSky(vec3 rd, vec3 sun) {
+    vec3 sky = coastalSky(rd, sun);
+    float y = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+    float blue = smoothstep(0.04, 0.48, (sky.b - sky.r) / max(y, 1e-6));
+    float zenith = smoothstep(0.05, 0.52, rd.y);
+    float low = min(sky.r, min(sky.g, sky.b));
+    float gain = min((0.92 + 0.24 * zenith) * blue, 0.86 * low / max(y - low, 1e-6));
+    vec3 col = sky + gain * (sky - vec3(y));
+    // Subtle circular-polarizer zenith gradient (rich cobalt overhead -> luminous azure near horizon).
+    col *= mix(1.03, 0.85, zenith * blue);
+    return max(vec3(0.0), col);
+}
+
+shared vec3 sZenithSky;
+void main() {
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+
+    if (pc.stage == 0 || pc.stage >= 4) {
+        ivec2 bpx = (pc.stage >= 4) ? ivec2(px.x, px.y + (pc.stage - 4) * (CLOUD_BEAM_SIZE / 8)) : px;
+        if (bpx.x >= CLOUD_BEAM_SIZE || bpx.y >= CLOUD_BEAM_SIZE) return;
+        float t = 1.0;
+        if (uSettings.envMapParams.z < -1.5 && cloudExtinction() > 0.0 &&
+            uSettings.sunDirIntensity.y > 0.02 && uSettings.sunDirIntensity.w > 0.0) {
+            vec2 xz = cloudBeamAnchor() + vec2(bpx);
+            t = cloudSunRay(vec3(xz.x, 0.0, xz.y), normalize(uSettings.sunDirIntensity.xyz));
+        }
+        imageStore(uCloudBeamMapOut, bpx, vec4(t, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    if (pc.stage == 1) {
+        vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+        if (gl_LocalInvocationIndex == 0u) {
+            sZenithSky = coastalSky(vec3(0.0, 1.0, 0.0), sunDir);
+        }
+        barrier();
+        if (px.x >= MARINE_IND_W || px.y >= MARINE_IND_H) return;
+        float u = (float(px.x) + 0.5) / float(MARINE_IND_W);
+        float phi = (u - 0.5) * TWO_PI;
+        vec3 rd;
+        if (px.y >= MARINE_IND_H - 1) {
+            rd = normalize(vec3(cos(phi), -0.1, sin(phi)));
+        } else {
+            float s = float(px.y) / float(MARINE_IND_H - 2);
+            float elev = s * s * (0.5 * PI);
+            float ce = cos(elev);
+            rd = vec3(cos(phi) * ce, sin(elev), sin(phi) * ce);
+        }
+        vec3 sky = coastalSky(rd, sunDir);
+        float clearBeam = 1.0;
+        if (uSettings.envMapParams.z < -1.5) {
+            float depth = marinePath(uCam.position.xyz, rd);
+            clearBeam = exp(-depth);
+            if (depth > 0.0) {
+                float c = clamp(dot(rd, sunDir), -1.0, 1.0);
+                vec3 sunlight = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w;
+                vec3 diffuse = sZenithSky;
+                vec3 source = diffuse * 1.25 + sunlight * (max(0.0, sunDir.y) * 0.34 + phaseHG(c, 0.65) * 0.24)
+                            * (0.24 + 0.76 * exp(-0.32 * depth));
+                float nearT = exp(-0.026 / max(rd.y, 0.001));
+                sky = mix(sky, source, (1.0 - clearBeam) * nearT);
+            }
+        }
+        // Enrich upper-hemisphere cerulean sky-fill saturation slightly so shaded stucco & balconies get crisp SoCal cool-blue bounce
+        if (rd.y > 0.02) {
+            float ySky = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+            float blueCh = smoothstep(0.02, 0.40, (sky.b - sky.r) / max(ySky, 1e-6));
+            float zW = smoothstep(0.04, 0.55, rd.y);
+            sky = max(vec3(0.0), sky + (sky - vec3(ySky)) * (0.22 * zW * blueCh));
+        }
+        float invLMax = 1.0 / preExposureLMax();
+        vec3 preSky = isFiniteVec3(sky) ? clamp(sky * invLMax, vec3(0.0), vec3(60000.0)) : vec3(0.0);
+        imageStore(uMarineSkyIndOut, px, vec4(preSky, clearBeam));
+        return;
+    }
+
+    if (pc.stage == 2) {
+        // Coherent 8x4-tiled volumetric cloud evaluation (1/32 warps, 100% active sky lanes).
+        // Encodes valid cloud alpha as (trans + 1.0) in [1, 2]; geometry/invalid is 0.0.
+        int tileW = int((uSettings.width + 7u) >> 3u);
+        int tileH = int((uSettings.height + 3u) >> 2u);
+        if (px.x >= tileW || px.y >= tileH) return;
+
+        ivec2 ofs = marineTileOffset(uSettings.frameIndex);
+        ivec2 basePx = ivec2(px.x * 8, px.y * 4);
+        ivec2 targetPx = basePx + ofs;
+        vec4 gpos = vec4(0.0, 0.0, 0.0, 1.0);
+        bool foundSky = false;
+        if (targetPx.x < int(uSettings.width) && targetPx.y < int(uSettings.height)) {
+            gpos = imageLoad(uGPosDepth, targetPx);
+            foundSky = (gpos.w <= 0.0);
+        }
+        if (!foundSky) {
+            const ivec2 probes[2] = ivec2[2](ivec2(4, 2), ivec2(0, 0));
+            for (int k = 0; k < 2 && !foundSky; ++k) {
+                ivec2 sp = basePx + probes[k];
+                if (sp.x < int(uSettings.width) && sp.y < int(uSettings.height)) {
+                    vec4 gp = imageLoad(uGPosDepth, sp);
+                    if (gp.w <= 0.0) {
+                        gpos = gp;
+                        foundSky = true;
+                    }
+                }
+            }
+        }
+        if (!foundSky) {
+            imageStore(uMarineCloudTileOut, px, vec4(0.0));
+            return;
+        }
+        vec4 cl = visibleMarineClouds(normalize(gpos.xyz));
+        vec3 preIn = isFiniteVec3(cl.rgb) ? clamp(cl.rgb * (1.0 / VIS_CLOUD_SCALE), vec3(0.0), vec3(60000.0)) : vec3(0.0);
+        float trans = (isnan(cl.a) || isinf(cl.a)) ? 1.0 : clamp(cl.a, 0.0, 1.0);
+        imageStore(uMarineCloudTileOut, px, vec4(preIn, trans + 1.0));
+        return;
+    }
+
+    // Stage 3: Full-res clear-sky + exact 4-tap disocclusion-safe temporal cloud composite (0 raymarch steps)
+    if (px.x >= int(uSettings.width) || px.y >= int(uSettings.height)) return;
+    vec4 gpos = imageLoad(uGPosDepth, px);
+    if (gpos.w > 0.0) {
+        imageStore(uMarineSkyVisWrite, px, vec4(0.0));
+        return;
+    }
+
+    vec3 skyRd = normalize(gpos.xyz);
+    vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+    if (dot(skyRd, sunDir) >= SUN_COS_RADIUS) {
+        vec3 sunSky = evalSkyAtmosphere(skyRd, true);
+        if (!isFiniteVec3(sunSky)) sunSky = vec3(0.0);
+        imageStore(uMarineSkyVisWrite, px, vec4(0.0));
+        imageStore(uRawRadiance, px, vec4(sunSky, 1000.0));
+        return;
+    }
+
+    vec3 clearSky = evalClearCameraSky(skyRd, sunDir);
+    if (!isFiniteVec3(clearSky)) clearSky = vec3(0.0);
+
+    ivec2 tile = ivec2(px.x >> 3, px.y >> 2);
+    ivec2 ofs = marineTileOffset(uSettings.frameIndex);
+    bool isFreshPx = ((px.x & 7) == ofs.x) && ((px.y & 3) == ofs.y);
+    bool fullFrame = (uSettings.frameIndex == 0u)
+                  || ((uSettings.flags & RF_LIGHTING_CUT) != 0u)
+                  || (uSettings.width != uSettings.prevWidth)
+                  || (uSettings.height != uSettings.prevHeight);
+
+    vec4 cloudEnc = vec4(0.0, 0.0, 0.0, 2.0); // trans = 1.0 (clear)
+    bool haveCloud = false;
+    if (isFreshPx) {
+        vec4 tv = texelFetch(uMarineCloudTile, tile, 0);
+        if (tv.a >= 0.999 && isFiniteVec3(tv.rgb)) {
+            cloudEnc = tv;
+            haveCloud = true;
+        }
+    } else if (!fullFrame) {
+        bool hasJit = ((uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u));
+        vec2 currJit = hasJit ? cameraJitter(uSettings.frameIndex) : vec2(0.5);
+        vec2 prevJit = hasJit ? cameraJitter(uSettings.frameIndex - 1u) : vec2(0.5);
+        vec2 motXY = imageLoad(uMotionId, px).xy;
+        vec2 prevUv = (vec2(px) + currJit) / vec2(uSettings.width, uSettings.height) - motXY;
+        vec2 prevPos = prevUv * vec2(uSettings.prevWidth, uSettings.prevHeight) - prevJit;
+        int pw = int(uSettings.prevWidth);
+        int ph = int(uSettings.prevHeight);
+        if (prevPos.x >= 0.0 && prevPos.y >= 0.0 && prevPos.x <= float(pw - 1) && prevPos.y <= float(ph - 1)) {
+            ivec2 p0 = ivec2(floor(prevPos));
+            ivec2 p1 = min(p0 + ivec2(1), ivec2(pw - 1, ph - 1));
+            vec2 f = clamp(prevPos - vec2(p0), vec2(0.0), vec2(1.0));
+            vec4 c00 = texelFetch(uMarineSkyVisRead, p0, 0);
+            vec4 c10 = texelFetch(uMarineSkyVisRead, ivec2(p1.x, p0.y), 0);
+            vec4 c01 = texelFetch(uMarineSkyVisRead, ivec2(p0.x, p1.y), 0);
+            vec4 c11 = texelFetch(uMarineSkyVisRead, p1, 0);
+            if (min(min(c00.a, c10.a), min(c01.a, c11.a)) >= 0.999) {
+                vec4 interp = mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+                if (isFiniteVec3(interp.rgb)) {
+                    cloudEnc = interp;
+                    haveCloud = true;
+                }
+            }
+        }
+    }
+    if (!haveCloud) {
+        // Disocclusion or first frame: bilinearly blend valid neighboring 8x4 tiles.
+        ivec2 tMax = ivec2(int((uSettings.width + 7u) >> 3u) - 1, int((uSettings.height + 3u) >> 2u) - 1);
+        vec2 tf = (vec2(px) + 0.5) / vec2(8.0, 4.0) - 0.5;
+        ivec2 t0 = clamp(ivec2(floor(tf)), ivec2(0), tMax);
+        ivec2 t1 = min(t0 + ivec2(1), tMax);
+        vec2 ff = clamp(tf - vec2(t0), vec2(0.0), vec2(1.0));
+        vec4 t00 = texelFetch(uMarineCloudTile, t0, 0);
+        vec4 t10 = texelFetch(uMarineCloudTile, ivec2(t1.x, t0.y), 0);
+        vec4 t01 = texelFetch(uMarineCloudTile, ivec2(t0.x, t1.y), 0);
+        vec4 t11 = texelFetch(uMarineCloudTile, t1, 0);
+        float w00 = (t00.a >= 0.999) ? ((1.0 - ff.x) * (1.0 - ff.y)) : 0.0;
+        float w10 = (t10.a >= 0.999) ? (ff.x * (1.0 - ff.y)) : 0.0;
+        float w01 = (t01.a >= 0.999) ? ((1.0 - ff.x) * ff.y) : 0.0;
+        float w11 = (t11.a >= 0.999) ? (ff.x * ff.y) : 0.0;
+        float wSum = w00 + w10 + w01 + w11;
+        if (wSum > 1e-4) {
+            cloudEnc = (t00 * w00 + t10 * w10 + t01 * w01 + t11 * w11) / wSum;
+        } else {
+            vec4 tv = texelFetch(uMarineCloudTile, tile, 0);
+            if (tv.a >= 0.999 && isFiniteVec3(tv.rgb)) cloudEnc = tv;
+        }
+    }
+
+    float trans = clamp(cloudEnc.a - 1.0, 0.0, 1.0);
+    imageStore(uMarineSkyVisWrite, px, vec4(cloudEnc.rgb, trans + 1.0));
+    vec3 cloudRad = cloudEnc.rgb * VIS_CLOUD_SCALE;
+    if (trans < 0.999 && skyRd.y > 0.03) {
+        // High-frequency crisp cumulus silhouette & sunlit silver-lining detail (only active when user enables clouds).
+        float cov = 1.0 - trans;
+        vec2 cp = (skyRd.xz / max(skyRd.y, 0.06)) * 2.2 + vec2(uSettings.time * 0.008, uSettings.clouds.w * 1.7);
+        float wisp = skyNoise2(cp * 4.5) * 0.58 + skyNoise2(cp * 11.5 + vec2(3.7, 8.2)) * 0.28 + skyNoise2(cp * 24.0 + vec2(9.1, 2.4)) * 0.14;
+        float edgeMask = 4.0 * cov * (1.0 - cov);
+        float sharpCov = clamp(cov + (wisp - 0.50) * 0.34 * edgeMask, 0.0, 1.0);
+        float silverRim = edgeMask * (0.35 + 0.65 * pow(max(0.0, dot(skyRd, sunDir)), 4.0));
+        cloudRad *= mix(1.0, (sharpCov / max(cov, 1e-4)) * (1.0 + 0.28 * silverRim), smoothstep(0.04, 0.16, skyRd.y));
+        trans = 1.0 - sharpCov;
+    }
+    vec3 skyCol = clearSky * trans + cloudRad;
+    imageStore(uRawRadiance, px, vec4(isFiniteVec3(skyCol) ? skyCol : clearSky, 1000.0));
+}

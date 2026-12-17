@@ -56,11 +56,18 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
     bool coldCache = (uSettings.frameIndex < 6u);
     uint maxDiffuse = (uSettings.accumFrameCount > 1u)
                     ? 5u
-                    : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces));
-    uint hardMaxSteps = maxDiffuse + (startWasDelta ? 8u : 4u);
+                    : ((SPEC_FAST_PATH == 2u && SPEC_COASTAL_SKY != 0u && useRadCache && isCacheQuery && !coldCache) ? 0u
+                       : ((SPEC_FAST_PATH != 0u && useRadCache && isCacheQuery && !coldCache) ? 1u
+                          : ((useRadCache && isCacheQuery && !startWasDelta && !coldCache) ? 2u : max(2u, uSettings.maxBounces))));
+    uint hardMaxSteps = (SPEC_FAST_PATH != 0u && useRadCache && isCacheQuery && !coldCache)
+                      ? (startWasDelta ? 3u
+                                       : ((SPEC_FAST_PATH == 2u && SPEC_COASTAL_SKY != 0u) ? 0u : 1u))
+                      : (maxDiffuse + (startWasDelta ? 8u : 4u));
     for (uint step = 0u; step <= hardMaxSteps; ++step) {
         float rayTMin = inMedium ? 0.000008 : 0.0012;
-        HitSurface hit = traceRayQueryIndirect(ro, rd, rayTMin, 500.0, 0x01u, diffuseCount >= 1u);
+        bool forceOpaqueSpec = (SPEC_FAST_PATH != 0u) || (diffuseCount >= 1u);
+        float maxSpecT = (SPEC_COASTAL_SKY != 0u && (!startWasDelta || SPEC_FAST_PATH == 2u)) ? 200.0 : 500.0;
+        HitSurface hit = traceRayQueryIndirect(ro, rd, rayTMin, maxSpecT, 0x01u, forceOpaqueSpec);
 
         if (!lockedFirstHit) {
             if (hit.hit) {
@@ -83,11 +90,11 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             accSpecDist += hit.t;
         }
 
-        if (!inMedium && !inSSS && (uSettings.particleEmitterCount > 0u || (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) && (step == 0u || (startWasDelta && step <= 3u))) {
+        if (SPEC_FAST_PATH == 0u && !inMedium && !inSSS && (uSettings.particleEmitterCount > 0u || (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) && (step == 0u || (startWasDelta && step <= 3u))) {
             evalFireVolumesSecondary(ro, rd, hit.hit ? hit.t : 40.0, seed, 10, 8, throughput, outLo);
         }
 
-        if (inSSS && hit.hit) {
+        if (SPEC_FAST_PATH == 0u && inSSS && hit.hit) {
             float tScatter = -log(max(1e-5, 1.0 - rand01(seed))) / max(0.5, sssSigmaT);
             if (tScatter < hit.t) {
                 ro = ro + rd * tScatter;
@@ -123,7 +130,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     vec3 jSunS = sampleSunDiskDir(sssSunDir, rand02(seed));
                     float nDotS = dot(outN, jSunS);
                     if (nDotS > 0.0) {
-                        vec3 cVal = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * 0.45 * nDotS * INV_PI);
+                        vec3 cVal = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * beamFraction(ro) * nDotS * INV_PI);
                         float cW = max(1e-5, luminance(cVal));
                         risWSum += cW;
                         sssNeeDir = jSunS;
@@ -180,9 +187,15 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         }
 
         if (!hit.hit) {
+            bool leakedUnderTerrain = inMedium && (rd.y < -0.04) && (uSettings.weatherFx.z <= 0.01);
             if (inMedium) {
                 // Grazing sub-millimeter water-droplet chord missed back face: exit cleanly into air + tight shadowed specular pinpoint only!
                 inMedium = false;
+                if (leakedUnderTerrain) {
+                    // Downward underwater ray clipped a thin rock/bank seam below the terrain mesh -> never leak lower-hemisphere sky dots!
+                    outLo += throughput * vec3(0.024, 0.028, 0.022);
+                    break;
+                }
                 if (pureSpecularChain && uSettings.dynamicLightCount > 0u) {
                     uint nDLM = min(uSettings.dynamicLightCount, 16u);
                     for (uint mli = 0u; mli < nDLM; ++mli) {
@@ -196,10 +209,10 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     }
                 }
             }
-            vec3 skyRad = evalSkyAtmosphere(rd, false);
+            vec3 skyRad = (SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(rd, false) : evalSkyFrom(ro, rd, false);
             vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
             if (dot(rd, sunDir) >= SUN_COS_RADIUS) {
-                vec3 sunDiskOnly = evalSkyAtmosphere(rd, true) - skyRad;
+                vec3 sunDiskOnly = ((SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(rd, true) : evalSkyFrom(ro, rd, true)) - skyRad;
                 if (lastWasDelta && pureSpecularChain) {
                     // In real-time DLSS-RR, soft-cap 0.53-deg solar disk hits through curved glass so a single
                     // dispersion channel grazing the sun creates a crisp sparkling highlight instead of an RGB firefly.
@@ -233,7 +246,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             mediumSigma = vec3(0.0);
         }
         vec3 V = -rd;
-        SurfaceSample surf = (uSettings.accumFrameCount <= 1u && !startWasDelta)
+        SurfaceSample surf = (SPEC_FAST_PATH != 0u || (uSettings.accumFrameCount <= 1u && !startWasDelta))
             ? resolveSurfaceIndirect(mat, hit, V, diffuseCount)
             : resolveSurface(mat, hit, V);
         if (!startWasDelta || diffuseCount > 0u) {
@@ -285,7 +298,8 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             // Keep fast radCache early-out on primary step==0 mirror/puddle reflections hitting distant walls,
             // while rays refracting/reflecting through 3D water drops & splash crowns (step >= 1 or close hits)
             // evaluate exact per-pixel Direct Sun + Emissive + DynamicLights + 3D Fire-Voxel NEE!
-            bool queryDeltaFirst = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && startWasDelta && !coldCache && step == 0u && hit.t >= max(1.2, qCellSize * 1.35) && !(uSettings.weatherFx.x > 1e-4 && hit.geomN.y > 0.72));
+            bool queryDeltaFirst = (uSettings.accumFrameCount <= 1u) && (diffuseCount == 0u && startWasDelta && !coldCache && step == 0u
+                && (SPEC_FAST_PATH == 2u ? (hit.t >= 0.45) : (hit.t >= max(1.2, qCellSize * 1.35) && !(uSettings.weatherFx.x > 1e-4 && hit.geomN.y > 0.72))));
             bool queryDeep = (uSettings.accumFrameCount > 1u) ? (diffuseCount >= 4u) : (diffuseCount >= 1u);
             if (queryPrimary || screenStabSpec || queryDeltaFirst || queryDeep) {
                 // Key cache cells by geometric normal (hit.geomN) matching subpath_diffuse.glsl writer!
@@ -295,25 +309,26 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 float nJit = (rand01(seed) - 0.5) * 0.14;
                 float jitSpan = min(qCellSize * (queryDeltaFirst ? 0.75 : 0.90), hit.t * 0.45);
                 queryPos += (hit.tangent * tentJit.x + hit.bitangent * tentJit.y) * jitSpan + hit.geomN * (nJit * jitSpan);
+                bool allowAltSpec = (SPEC_COASTAL_SKY != 0u) || (uSettings.envMapParams.z < -1.5);
                 uint queryTag;
-                uint queryIdx = hashRadianceCellLodWithTag(queryPos, queryN, qLod, qCellSize, queryTag);
+                uint queryIdx = lookupRadianceCell2Way(queryPos, queryN, qLod, qCellSize, allowAltSpec, queryTag);
                 if (!screenStabSpec && radCache[queryIdx].keyTag != queryTag && qLod < 5u) {
                     uint pLod = qLod + 1u;
                     float pSize = qCellSize * 2.0;
                     vec3 pPos = hit.pos + (hit.tangent * tentJit.x + hit.bitangent * tentJit.y) * min(pSize * 0.85, hit.t * 0.48);
-                    queryIdx = hashRadianceCellLodWithTag(pPos, queryN, pLod, pSize, queryTag);
+                    queryIdx = lookupRadianceCell2Way(pPos, queryN, pLod, pSize, allowAltSpec, queryTag);
                 }
                 if (radCache[queryIdx].keyTag == queryTag) {
                     vec4 cached = radCache[queryIdx].resolvedRad;
-                    float minWeight = queryDeltaFirst ? 0.08 : ((queryPrimary || screenStabSpec) ? 0.22 : 0.18);
+                    float minWeight = (SPEC_FAST_PATH != 0u) ? 0.045 : (queryDeltaFirst ? 0.08 : ((queryPrimary || screenStabSpec) ? 0.22 : 0.18));
                     if (cached.w > minWeight) {
                         vec3 shIrr = evalRadCacheL1SH(cached.rgb * cacheLMax, radCache[queryIdx].resolvedShDir.xyz, surf.normal, queryN);
                         vec3 tail = surf.albedo * shIrr;
                         if (mat.flags > 0.15) {
                             uint backTag;
-                            uint backIdx = hashRadianceCellLodWithTag(queryPos, -queryN, qLod, qCellSize, backTag);
-                            if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > 0.20) {
-                                tail += surf.albedo * mat.flags * (radCache[backIdx].resolvedRad.rgb * cacheLMax);
+                            uint backIdx = lookupRadianceCell2Way(queryPos, -queryN, qLod, qCellSize, allowAltSpec, backTag);
+                            if (radCache[backIdx].keyTag == backTag && radCache[backIdx].resolvedRad.w > minWeight) {
+                                tail += thinTransmission(surf.albedo,mat.flags) * (radCache[backIdx].resolvedRad.rgb * cacheLMax);
                             }
                         }
                         outLo += throughput * tail;
@@ -329,7 +344,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             }
             // Only static, non-metallic, non-pitch-black surfaces train the world-space diffuse irradiance cache
             float maxAlb = max(surf.albedo.r, max(surf.albedo.g, surf.albedo.b));
-            if (diffuseCount == 0u && !startWasDelta && !isCacheQuery && !recordCacheSample
+            if (SPEC_FAST_PATH != 1u && diffuseCount == 0u && !startWasDelta && !isCacheQuery && !recordCacheSample
                 && !hit.isDynamic && surf.metallic < 0.45 && maxAlb > 0.004) {
                 vec2 wBox = rand02(seed) - vec2(0.5);
                 float wSpan = min(qCellSize * 0.5, hit.t * 0.35);
@@ -356,19 +371,23 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         if (!isPureDelta) {
             vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
             bool hasSun = (uSettings.sunDirIntensity.w > 0.01 && sunDir.y > -0.02);
-            bool hasEmissive = (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5);
+            bool hasEmissive = (SPEC_FAST_PATH == 0u) && (uSettings.emissiveCount > 0u && uSettings.totalEmissivePower > 1e-5);
             // Always evaluate Sun NEE directly (eliminates 50% black/2x-bright coin-flip GI bounce noise)
             bool evalSun = hasSun;
-            bool evalAuthoredCone = !hasSun && authoredHdrConeActive() && mat.transmission < 0.01 && mat.subsurfaceColor.w <= 0.15;
+            bool evalAuthoredCone = (SPEC_FAST_PATH == 0u) && !hasSun && authoredHdrConeActive() && mat.transmission < 0.01 && mat.subsurfaceColor.w <= 0.15;
             bool evalEmissive = hasEmissive && (diffuseCount == 0u || (!hasSun && !evalAuthoredCone));
             float lightScale = 1.0;
 
             if (evalSun) {
                 vec3 jitterSun = sampleSunDiskDir(sunDir, rand02(seed));
-                vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45;
+                float sunBeam = (SPEC_COASTAL_SKY != 0u)
+                    ? sampleCloudBeamMap(offsetPos, jitterSun)
+                    : ((uSettings.envMapParams.z < -1.5 && pureSpecularChain) ? cloudSunRay(offsetPos, jitterSun) : beamFraction(offsetPos));
+                vec3 sunIrradiance = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * sunBeam;
                 float cosSun = dot(surf.normal, jitterSun);
-                if (cosSun > 0.0 && dot(hit.geomN, jitterSun) > 0.0 && traceShadow(offsetPos, jitterSun, 400.0)) {
-                    if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+                float spSunMaxT = (SPEC_COASTAL_SKY != 0u) ? 220.0 : 400.0;
+                if (sunBeam > 0.008 && cosSun > 0.0 && dot(hit.geomN, jitterSun) > 0.0 && ((SPEC_FAST_PATH != 0u) ? traceShadowOpaque(offsetPos, jitterSun, spSunMaxT) : traceShadow(offsetPos, jitterSun, spSunMaxT))) {
+                    if (SPEC_FAST_PATH == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
                         sunIrradiance *= evalPyroRatioTransmittance(offsetPos, jitterSun, 24.0, seed);
                     }
                     float bsdfPdf = 0.0;
@@ -388,9 +407,11 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                             : (suffixThroughput * sunC);
                         suffixRadiance += cAdd;
                     }
-                } else if (mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, 400.0)) {
-                    vec3 irrBack = INV_PI * abs(cosSun) * mat.flags * sunIrradiance * lightScale;
-                    vec3 sunC = surf.albedo * irrBack;
+                } else if (sunBeam > 0.008 && mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && ((SPEC_FAST_PATH != 0u) ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, jitterSun, spSunMaxT) : traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, spSunMaxT))) {
+                    // A front irradiance cell must never contain back illumination.
+                    vec3 lightBack = INV_PI * sunIrradiance * lightScale;
+                    vec3 irrBack = islaLeaf(mat.flags) ? vec3(0.) : lightBack * abs(cosSun) * mat.flags;
+                    vec3 sunC = thinProjected(surf.albedo,mat.flags,cosSun,dot(hit.geomN,jitterSun)) * lightBack;
                     outLo += throughput * sunC;
                     if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * sunC);
                 }
@@ -465,7 +486,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     dIrr *= dynScale;
                     float ng = dot(hit.geomN, dL);
                     float ns = dot(surf.normal, dL);
-                    if (ng > 0.0 && ns > 0.0 && traceShadow(offsetPos, dL, max(0.02, dDist - 0.02))) {
+                    if (ng > 0.0 && ns > 0.0 && ((SPEC_FAST_PATH == 1u) ? traceShadowOpaque(offsetPos, dL, max(0.02, dDist - 0.02)) : traceShadow(offsetPos, dL, max(0.02, dDist - 0.02)))) {
                         float bsdfPdf = 0.0;
                         vec3 f = evalOpaqueBSDF(mat, surf, V, dL, surf.normal, hit.tangent, hit.bitangent, bsdfPdf);
                         vec3 dynC = f * dIrr;
@@ -477,16 +498,16 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                                 ? (vec3((1.0 - surf.metallic) * INV_PI * ns) * min(dIrr, vec3(dlMax)))
                                 : (suffixThroughput * dynC);
                         }
-                    } else if (mat.flags > 0.01 && ng < 0.0 && traceShadow(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02))) {
-                        vec3 irrBack = INV_PI * abs(ns) * mat.flags * dIrr;
-                        vec3 dynC = surf.albedo * irrBack;
+                    } else if (mat.flags > 0.01 && ng < 0.0 && ((SPEC_FAST_PATH == 1u) ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02)) : traceShadow(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02)))) {
+                        vec3 irrBack = islaLeaf(mat.flags) ? vec3(0.) : INV_PI * abs(ns) * mat.flags * dIrr;
+                        vec3 dynC = thinProjected(surf.albedo,mat.flags,ns,ng) * INV_PI * dIrr;
                         outLo += throughput * dynC;
                         if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * dynC);
                     }
                 }
             }
             // Live 3D Navier-Stokes Emissive Fire-Voxel NEE on refracted/reflected hits
-            if (diffuseCount == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+            if (SPEC_FAST_PATH == 0u && diffuseCount == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
                 vec3 fPos, fInt;
                 if (fvSampleEmissivePyroVoxel(hit.pos, seed, fPos, fInt)) {
                     vec3 toF = fPos - offsetPos;
@@ -547,7 +568,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     vec3 fWeight = (dVal + sVal) / gPdf;
                     if (!(dot(fWeight, fWeight) >= 1e-8)) continue;
 
-                    HitSurface h2 = traceRayQueryNoBlend(gRo, gDir, 0.0012, 500.0, 0x01u);
+                    HitSurface h2 = (SPEC_FAST_PATH == 1u)
+                        ? traceRayQueryIndirect(gRo, gDir, 0.0012, 500.0, 0x01u, true)
+                        : traceRayQueryNoBlend(gRo, gDir, 0.0012, 500.0, 0x01u);
                     vec3 atten = inMedium ? exp(-mediumSigma * (h2.hit ? h2.t : 0.2)) : vec3(1.0);
                     vec3 rayD2 = gDir;
                     if (h2.hit) {
@@ -557,12 +580,14 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                             bool didRefr2 = (dot(rNext, rNext) >= 0.001);
                             rayD2 = didRefr2 ? normalize(rNext) : reflect(rayD2, h2.normal);
                             vec3 offW = h2.pos + ((didRefr2 ? -h2.geomN : h2.geomN) * 0.00008);
-                            h2 = traceRayQueryNoBlend(offW, rayD2, 0.00006, 500.0, 0x01u);
+                            h2 = (SPEC_FAST_PATH == 1u)
+                                ? traceRayQueryIndirect(offW, rayD2, 0.00006, 500.0, 0x01u, true)
+                                : traceRayQueryNoBlend(offW, rayD2, 0.00006, 500.0, 0x01u);
                         }
                     }
                     if (!h2.hit) {
-                        vec3 sRad = evalSkyAtmosphere(rayD2, false);
-                        if (prevAuthoredConeNee) sRad *= authoredEnvBsdfMisWeight(rayD2, gPdf);
+                        vec3 sRad = (SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(rayD2, false) : evalSkyAtmosphere(rayD2, false);
+                        if (SPEC_FAST_PATH != 1u && prevAuthoredConeNee) sRad *= authoredEnvBsdfMisWeight(rayD2, gPdf);
                         indirectSum += fWeight * atten * sRad;
                     } else {
                         float m2Flags, m2Trans, m2Sss;
@@ -587,11 +612,12 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                                 vec3 jSun = sampleSunDiskDir(sunDir2, rand02(seed));
                                 float ns2 = dot(sf2.normal, jSun);
                                 if (ns2 > 0.0 && traceShadowOpaque(off2, jSun, 400.0)) {
-                                    vec3 sIrr2 = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45;
-                                    if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) sIrr2 *= evalPyroRatioTransmittance(off2, jSun, 20.0, seed);
+                                    float b2 = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(off2, jSun) : beamFraction(off2);
+                                    vec3 sIrr2 = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * b2;
+                                    if (SPEC_FAST_PATH == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) sIrr2 *= evalPyroRatioTransmittance(off2, jSun, 20.0, seed);
                                     bLo += dAlb2 * ns2 * sIrr2;
                                 }
-                            } else if (authoredHdrConeActive() && m2Trans < 0.01 && m2Sss <= 0.25) {
+                            } else if (SPEC_FAST_PATH == 0u && authoredHdrConeActive() && m2Trans < 0.01 && m2Sss <= 0.25) {
                                 vec3 cL2, cRad2; float cPdf2, cW2;
                                 if (sampleAuthoredDiffuseDiskRIS(seed, 4u, sf2.normal, h2.geomN, cL2, cRad2, cPdf2, cW2) &&
                                     dot(sf2.normal, cL2) > 0.0 && dot(h2.geomN, cL2) > 0.0 && traceShadowOpaque(off2, cL2, 499.0)) {
@@ -636,7 +662,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             }
 
             // Shelter-consistent dual-layer standing-water puddle optics on floor surfaces seen in reflections & through 3D raindrops/splash crowns (R-W5)
-            if (uSettings.weatherFx.x > 1e-4 && uSettings.weatherFx.y > 0.05 && hit.geomN.y > 0.94 && hit.t < 10.0) {
+            if (SPEC_FAST_PATH != 1u && uSettings.weatherFx.x > 1e-4 && uSettings.weatherFx.y > 0.05 && hit.geomN.y > 0.94 && hit.t < 10.0) {
                 float wDepth = 0.0, wFilm = 0.0, pWet2 = 0.0, cRough2 = 0.01, rMask2 = 0.0;
                 vec3 wNorm = hit.geomN;
                 evalStandingWaterField(hit.pos, hit.geomN, 1.0, 0.0, wDepth, wFilm, pWet2, cRough2, wNorm, rMask2);
@@ -652,7 +678,8 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                     HitSurface wrHit = traceRayQueryIndirect(wReflOrig, wRefl, 0.002, 64.0, 0x01u, true);
                     vec3 reflRad = vec3(0.0);
                     if (!wrHit.hit) {
-                        reflRad = evalSkyAtmosphere(wRefl, false) * smoothstep(-0.04, 0.45, wRefl.y);
+                        vec3 wrSky = (SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(wRefl, false) : evalSkyAtmosphere(wRefl, false);
+                        reflRad = wrSky * smoothstep(-0.04, 0.45, wRefl.y);
                     } else {
                         float wrF, wrT, wrS;
                         SurfaceSample wrSurf = resolveSurfaceIndirectById(wrHit.materialId, wrHit, -wRefl, 1u, wrF, wrT, wrS);
@@ -661,9 +688,11 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                         }
                         bool gotWrCache = false;
                         if (useRadCache && wrT < 0.1 && wrSurf.roughness > 0.12) {
+                            float wrSize;
+                            uint wrLod = selectRadianceCacheCascade(wrHit.pos, uCam.position.xyz, wrSize);
                             uint wrTag;
-                            uint wrIdx = hashRadianceCellWithTag(wrHit.pos, wrHit.geomN, uCam.position.xyz, wrTag);
-                            if (radCache[wrIdx].keyTag == wrTag && radCache[wrIdx].resolvedRad.w > 0.05) {
+                            uint wrIdx = lookupRadianceCell2Way(wrHit.pos, wrHit.geomN, wrLod, wrSize, (SPEC_COASTAL_SKY != 0u) || (uSettings.envMapParams.z < -1.5), wrTag);
+                            if (radCache[wrIdx].keyTag == wrTag && radCache[wrIdx].resolvedRad.w > 0.045) {
                                 reflRad += wrSurf.albedo * (radCache[wrIdx].resolvedRad.rgb * cacheLMax) * 0.95;
                                 gotWrCache = true;
                             }
@@ -672,8 +701,9 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                             vec3 sDirW2 = normalize(uSettings.sunDirIntensity.xyz);
                             float nsW2 = dot(wrSurf.normal, sDirW2);
                             if (nsW2 > 0.0 && traceShadowOpaque(wrHit.pos + wrHit.geomN * 0.003, sDirW2, 200.0)) {
+                                float wrBeam = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(wrHit.pos, sDirW2) : beamFraction(wrHit.pos);
                                 reflRad += wrSurf.albedo * (1.0 - wrSurf.metallic) * INV_PI * nsW2
-                                         * (uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * 0.45);
+                                         * (uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * wrBeam);
                             }
                         }
                     }
@@ -743,21 +773,22 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 didRefract = true;
                 // Deterministic energy-conserving Fresnel reflection split for 3D raindrops & double-walled splash crowns:
                 // strictly occlusion-tested against scene TLAS + razor-sharp specular lobes (ZERO wide-angle milky/frosted wash!)
-                if (F > 0.015 && step <= 3u && (uSettings.weatherFx.z > 0.01 || uSettings.dynamicLightCount > 0u)) {
+                if (F > 0.015 && step <= 3u && ((SPEC_FAST_PATH != 1u && uSettings.weatherFx.z > 0.01) || uSettings.dynamicLightCount > 0u)) {
                     vec3 rDir = safeNormalize(refl, hit.geomN);
                     vec3 rOrig = hit.pos + rDir * (hit.isDynamic ? 0.014 : 0.003);
                     vec3 rGlint = (rDir.y > -0.02 && traceShadowOpaque(rOrig, rDir, 160.0))
-                        ? (evalSkyAtmosphere(rDir, false) * smoothstep(-0.02, 0.42, rDir.y))
+                        ? (((SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(rDir, false) : evalSkyAtmosphere(rDir, false)) * smoothstep(-0.02, 0.42, rDir.y))
                         : vec3(0.0);
                     vec3 sDirG = normalize(uSettings.sunDirIntensity.xyz);
                     if (uSettings.sunDirIntensity.w > 20.0 && sDirG.y > 0.0) {
                         float cSG = dot(rDir, sDirG);
                         if (cSG > 0.96 && traceShadowOpaque(rOrig, sDirG, 250.0)) {
-                            vec3 sIrrG = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * 0.45);
+                            float bG = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(rOrig, sDirG) : beamFraction(rOrig);
+                            vec3 sIrrG = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * bG);
                             rGlint += min(sIrrG * D_GGX(cSG, 0.0045) * cSG, vec3(cacheLMax * 8.0));
                         }
                     }
-                    if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+                    if (SPEC_FAST_PATH == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
                         vec3 fPosG, fIntG;
                         if (fvSampleEmissivePyroVoxel(rOrig, seed, fPosG, fIntG)) {
                             vec3 toFG = fPosG - rOrig;
@@ -795,7 +826,8 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 if (uSettings.sunDirIntensity.w > 20.0 && sDirA.y > 0.0) {
                     float cSA = dot(nextDir, sDirA);
                     if (cSA > 0.965 && traceShadowOpaque(airOrig, sDirA, 250.0)) {
-                        vec3 sIrrA = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * 0.45);
+                        float bA = (SPEC_COASTAL_SKY != 0u) ? sampleCloudBeamMap(airOrig, sDirA) : beamFraction(airOrig);
+                        vec3 sIrrA = uSettings.sunColorTurbidity.rgb * (uSettings.sunDirIntensity.w * bA);
                         lensAcc += min(sIrrA * D_GGX(cSA, 0.005) * cSA * 0.75, vec3(cacheLMax * 8.0));
                     }
                 }
@@ -811,7 +843,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                         }
                     }
                 }
-                if ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
+                if (SPEC_FAST_PATH == 0u && (uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u) {
                     vec3 fPA, fIA;
                     if (fvSampleEmissivePyroVoxel(airOrig, seed, fPA, fIA)) {
                         vec3 toFA = fPA - airOrig;
@@ -841,7 +873,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
             throughput *= dispMask;
             dispApplied = true;
         }
-        if (enteredSSS) {
+        if (SPEC_FAST_PATH == 0u && enteredSSS) {
             inSSS = true;
             sssAlbedo = clamp(mat.subsurfaceColor.rgb * 0.92 + surf.albedo * 0.08, vec3(0.05), vec3(0.95));
             sssSigmaT = mix(14.0, 3.6, mat.subsurfaceColor.w);
@@ -875,7 +907,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
 
         if (step == hardMaxSteps && pureSpecularChain && mat.transmission > 0.5) {
             // Soft ambient exit fallback when deep inside a multi-layer glass marble pile / water splash rim (avoids dark grey cutoff)
-            outLo += throughput * evalSkyAtmosphere(rd, false) * 0.55;
+            outLo += throughput * ((SPEC_COASTAL_SKY != 0u) ? sampleMarineSkyInd(rd, false) : evalSkyAtmosphere(rd, false)) * 0.55;
             break;
         }
         if (!pureSpecularChain && step >= 2u) {
@@ -886,7 +918,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
         }
     }
 
-    if (recordCacheSample && isFiniteVec3(suffixRadiance)) {
+    if (SPEC_FAST_PATH != 1u && recordCacheSample && isFiniteVec3(suffixRadiance)) {
         // Store pre-exposed diffuse irradiance E/(pi*Lmax) + L1 SH moment using canonical RAD_CACHE_QUANT / RAD_CACHE_SH_QUANT
         vec3 cachePre = clamp(max(vec3(0.0), suffixRadiance) / cacheLMax, vec3(0.0), vec3(RAD_CACHE_MAX));
         uvec3 qRad = uvec3(cachePre * RAD_CACHE_QUANT + 0.5);

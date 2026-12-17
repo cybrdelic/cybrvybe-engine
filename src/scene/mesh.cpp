@@ -25,16 +25,18 @@ static glm::vec4 orthoTangent(glm::vec3 n, glm::vec3 rawT, f32 sign = 1.0f) {
 }
 
 void computeBounds(MeshData& mesh) {
-    if (mesh.vertices.empty()) {
+    const std::size_t n = mesh.positionCount();
+    if (n == 0) {
         mesh.aabbMin = glm::vec3(0.0f);
         mesh.aabbMax = glm::vec3(0.0f);
         return;
     }
     glm::vec3 bmin(1e30f);
     glm::vec3 bmax(-1e30f);
-    for (const auto& v : mesh.vertices) {
-        bmin = glm::min(bmin, v.position);
-        bmax = glm::max(bmax, v.position);
+    for (std::size_t i = 0; i < n; ++i) {
+        const glm::vec3& p = mesh.positionAt(i);
+        bmin = glm::min(bmin, p);
+        bmax = glm::max(bmax, p);
     }
     mesh.aabbMin = bmin;
     mesh.aabbMax = bmax;

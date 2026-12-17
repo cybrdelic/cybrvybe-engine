@@ -13,6 +13,15 @@ class StudioUI {
 public:
     bool visible = true;
     bool debugMode = false;
+    int tool = 0;
+    bool inspectorOpen = false;
+    bool rightDock = false;
+    bool fullPlayGuide = false;
+    bool revealPreset = true;
+    float previousViewHeight = 0;
+    bool showPlayHints = true;
+    char viewSearch[96]{};
+    char assetSearch[96]{};
     int activeCameraPreset = 0;
     ShowcaseSceneId lastPresetScene = ShowcaseSceneId::Courtyard;
 

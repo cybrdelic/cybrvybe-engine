@@ -1,0 +1,223 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+layout(local_size_x=128) in;
+struct VertexGPU {
+    vec3 position; float u;
+    vec3 normal; float v;
+    vec4 tangent;
+    vec4 color;
+};
+layout(buffer_reference,scalar) buffer DeformOutput { VertexGPU v[]; };
+layout(push_constant,scalar) uniform Inputs {
+    DeformOutput dst;
+    uint64_t fixedAddr;
+    uint64_t frameAddr;
+    uint count;
+    uint kind;
+} pc;
+
+#include "character_deform.glsl"
+
+layout(buffer_reference,scalar) readonly buffer RestBlade { VertexGPU v[]; };
+layout(buffer_reference,scalar) readonly buffer BladeAngles { vec4 angle[]; };
+shared vec3 segments[128];
+
+// Sixteen cross sections per blade. Compute all rotations together, then
+// accumulate each centerline in the CPU equation's original order.
+void deformPalm(uint i) {
+    uint blade=i/16u, row=i%16u+1u;
+    uint lane=gl_LocalInvocationIndex;
+    uint base=blade*85u;
+    uint mid=base+5u*row+2u;
+    RestBlade rest=RestBlade(pc.fixedAddr);
+    bool valid=base<pc.count;
+    vec4 p=valid ? BladeAngles(pc.frameAddr).angle[blade] : vec4(0.);
+    float s=(float(row)-.5)/16.;
+    vec4 q=normalize(vec4(p.xyz*(.5*(p.w*s*(2.-s))),1.));
+    vec3 x=q.xyz;
+    mat3 r=mat3(1.-2.*(x.y*x.y+x.z*x.z),2.*(x.x*x.y+q.w*x.z),2.*(x.x*x.z-q.w*x.y),
+                2.*(x.x*x.y-q.w*x.z),1.-2.*(x.x*x.x+x.z*x.z),2.*(x.y*x.z+q.w*x.x),
+                2.*(x.x*x.z+q.w*x.y),2.*(x.y*x.z-q.w*x.x),1.-2.*(x.x*x.x+x.y*x.y));
+    if(valid) segments[lane]=r*(rest.v[mid].position-rest.v[mid-5u].position);
+    barrier();
+    if(!valid) return;
+    vec3 center=rest.v[base+2u].position;
+    for(uint k=lane+1u-row;k<=lane;k++) center+=segments[k];
+    for(uint v=mid-2u;v<=mid+2u;v++) {
+        vec3 pos=rest.v[v].position;
+        pc.dst.v[v].position=p.w==0. ? pos : center+r*(pos-rest.v[mid].position);
+        pc.dst.v[v].normal=r*rest.v[v].normal;
+        pc.dst.v[v].tangent=vec4(r*rest.v[v].tangent.xyz,rest.v[v].tangent.w);
+    }
+}
+
+layout(buffer_reference,scalar) readonly buffer TideFrame {
+    mat4 world,inv;
+    vec4 clockData;
+    vec4 ring[10];
+};
+void oceanVertex(uint i) {
+    VertexGPU v=RestBlade(pc.fixedAddr).v[i];
+    TideFrame f=TideFrame(pc.frameAddr);
+    vec3 p=(f.world*vec4(v.position,1)).xyz;
+    float time=f.clockData.x;
+    float a=.26*p.z+.09*p.x+1.64*time,b=.51*p.z-.14*p.x+2.28*time;
+    float h=.12+.13*f.clockData.y;
+    float height=h*(sin(a)+.34*sin(b))+.085*sin(.042*time);
+    vec2 slope=h*vec2(.09*cos(a)-.0476*cos(b),.26*cos(a)+.1734*cos(b));
+    if(f.clockData.z>=0. && time-f.clockData.z<2.) for(int j=0;j<10;j++){
+        vec4 r=f.ring[j];float age=time-r.z;
+        vec2 d=p.xz-r.xy;
+        if(age>=2. || dot(d,d)>64.)continue;
+        float radius=length(d),x=radius-3.*age;
+        float dh=r.w*exp(-2.*x*x)*(1.-age*.5);
+        height+=dh;
+        slope+=d*(-4.*x*dh/max(.01,radius));
+    }
+    v.position+=mat3(f.inv)*vec3(0,height,0);
+    vec3 n=transpose(mat3(f.inv))*v.normal;
+    n.xz-=n.y*slope;
+    if(dot(n,n)>1e-10)v.normal=normalize(transpose(mat3(f.world))*n);
+    pc.dst.v[i]=v;
+}
+
+struct PanelPoint { VertexGPU vertex; uint cell; };
+layout(buffer_reference,scalar) readonly buffer PanelRest { PanelPoint points[]; };
+layout(buffer_reference,scalar) readonly buffer PanelPose { vec4 scalePitch; vec4 rows[]; };
+float panelHash31(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+float panelNoise3D(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    vec3 u = f * f * (3.0 - 2.0 * f);
+    float n000 = panelHash31(i + vec3(0.0, 0.0, 0.0));
+    float n100 = panelHash31(i + vec3(1.0, 0.0, 0.0));
+    float n010 = panelHash31(i + vec3(0.0, 1.0, 0.0));
+    float n110 = panelHash31(i + vec3(1.0, 1.0, 0.0));
+    float n001 = panelHash31(i + vec3(0.0, 0.0, 1.0));
+    float n101 = panelHash31(i + vec3(1.0, 0.0, 1.0));
+    float n011 = panelHash31(i + vec3(0.0, 1.0, 1.0));
+    float n111 = panelHash31(i + vec3(1.0, 1.0, 1.0));
+    return mix(mix(mix(n000, n100, u.x), mix(n010, n110, u.x), u.y),
+               mix(mix(n001, n101, u.x), mix(n011, n111, u.x), u.y), u.z);
+}
+
+void deformPanel(uint i){
+    PanelPoint b=PanelRest(pc.fixedAddr).points[i];
+    PanelPose p=PanelPose(pc.frameAddr);
+    uint k=b.cell*9u;
+    vec3 scale=p.scalePitch.xyz;
+    float pitch=p.scalePitch.w;
+    vec3 uv=(b.vertex.position*scale-p.rows[k].xyz)/pitch;
+    vec3 A=p.rows[k+1].xyz,B=p.rows[k+2].xyz-A,C=p.rows[k+3].xyz-A,D=p.rows[k+5].xyz-A;
+    vec3 E=p.rows[k+4].xyz-p.rows[k+3].xyz-B;
+    vec3 L=p.rows[k+6].xyz-p.rows[k+5].xyz-B;
+    vec3 G=p.rows[k+7].xyz-p.rows[k+5].xyz-C;
+    vec3 H=p.rows[k+8].xyz-p.rows[k+7].xyz-(p.rows[k+6].xyz-p.rows[k+5].xyz)-E;
+    vec3 vw=G+H*uv.x;
+    vec3 du=B+E*uv.y+(L+H*uv.y)*uv.z;
+    vec3 dv=C+E*uv.x+vw*uv.z;
+    vec3 dw=D+L*uv.x+vw*uv.y;
+    VertexGPU v=b.vertex;
+    vec3 disp=A+C*uv.y+(D+G*uv.y)*uv.z+du*uv.x;
+    v.position+=disp;
+    vec3 ds=scale/pitch;
+    mat3 F=mat3(1.)+mat3(du*ds.x,dv*ds.y,dw*ds.z);
+    for(int j=0;j<8 && determinant(F)<.05;++j) F=.5*(F+mat3(1.));
+    vec3 n=transpose(inverse(F))*v.normal;
+    // Physical sheet-metal crease micro-buckling + organic scraped primer/bare steel scuffing (3D value noise, zero zebra stripes!)
+    float strain=clamp(length(disp)*11.0 + abs(determinant(F)-1.0)*2.8, 0.0, 1.0);
+    if(strain>0.06){
+        vec3 pScuff = b.vertex.position * 14.0;
+        float nBroad = panelNoise3D(pScuff);
+        float nFine  = panelNoise3D(pScuff * 3.1 + vec3(5.3, 1.7, 8.9));
+        float scuffMask = 0.62 * nBroad + 0.38 * nFine;
+        float scrape = smoothstep(0.18, 0.72, strain * (0.55 + 0.85 * scuffMask));
+        vec3 buckle = vec3(panelNoise3D(pScuff * 2.3 + vec3(1.1, 0.0, 0.0)),
+                           panelNoise3D(pScuff * 2.3 + vec3(0.0, 2.7, 0.0)),
+                           panelNoise3D(pScuff * 2.3 + vec3(0.0, 0.0, 4.3))) - 0.5;
+        n += buckle * (0.22 * scrape);
+        // Darken & desaturate yielded metal toward scuffed grey-silver bare steel/primer with organic chipped edges!
+        v.color.rgb = mix(v.color.rgb, vec3(0.38, 0.39, 0.42) * (0.65 + 0.55 * nFine), scrape * 0.76);
+    }
+    if(dot(n,n)>1.e-14)v.normal=normalize(n);
+    vec3 t=F*v.tangent.xyz;
+    t-=v.normal*dot(v.normal,t);
+    if(dot(t,t)>1.e-14)v.tangent.xyz=normalize(t);
+    pc.dst.v[i]=v;
+}
+
+// Kind 6: GPU ductile plastic rebar, wire-lath & copper pipe bending (up to 8 permanent bend impulses/cage)
+struct RodBendNode {
+    vec4 anchorRadius;  // xyz = local bend center, w = influence radius (m)
+    vec4 dispPlastic;   // xyz = permanent plastic displacement (m), w = yield intensity (0..1)
+};
+layout(buffer_reference,scalar) readonly buffer RodCageFrame {
+    uvec4 header;       // x = active bend node count (0..8)
+    RodBendNode nodes[8];
+};
+void deformRodCage(uint i) {
+    VertexGPU v = RestBlade(pc.fixedAddr).v[i];
+    RodCageFrame f = RodCageFrame(pc.frameAddr);
+    uint n = min(f.header.x, 8u);
+    vec3 p = v.position;
+    vec3 totalDisp = vec3(0.0);
+    mat3 jac = mat3(1.0);
+    float maxYield = 0.0;
+
+    // Smoothly pin rod ends at y = +-0.5 inside the surrounding wall/concrete rim (prevents ends detaching into mid-air!)
+    float endPin = clamp(1.0 - 4.0 * p.y * p.y, 0.0, 1.0);
+    float dEndPinDy = (abs(p.y) < 0.5) ? (-8.0 * p.y) : 0.0;
+
+    for (uint k = 0u; k < n; ++k) {
+        vec3 anchor = f.nodes[k].anchorRadius.xyz;
+        float rad = max(0.04, f.nodes[k].anchorRadius.w);
+        vec3 disp = f.nodes[k].dispPlastic.xyz;
+        float yieldAmt = clamp(f.nodes[k].dispPlastic.w, 0.0, 1.0);
+        vec3 d = p - anchor;
+        float invR2 = 1.0 / (rad * rad);
+        float u = dot(d, d) * invR2;
+        if (u < 4.5 && endPin > 0.0) {
+            float g = exp(-u);
+            float w = g * endPin;
+            totalDisp += disp * w;
+            vec3 dg = d * (-2.0 * invR2 * g);
+            vec3 dw = dg * endPin + vec3(0.0, g * dEndPinDy, 0.0);
+            jac += mat3(disp * dw.x, disp * dw.y, disp * dw.z);
+            maxYield = max(maxYield, w * yieldAmt);
+        }
+    }
+
+    v.position = p + totalDisp;
+    for (int iter = 0; iter < 6 && determinant(jac) < 0.08; ++iter) {
+        jac = 0.5 * (jac + mat3(1.0));
+    }
+    vec3 bentN = transpose(inverse(jac)) * v.normal;
+    if (dot(bentN, bentN) > 1e-12) v.normal = normalize(bentN);
+    vec3 bentT = jac * v.tangent.xyz;
+    bentT -= v.normal * dot(v.normal, bentT);
+    if (dot(bentT, bentT) > 1e-12) v.tangent.xyz = normalize(bentT);
+    if (maxYield > 0.05) {
+        v.color.rgb = mix(v.color.rgb, vec3(0.74, 0.76, 0.80), clamp(maxYield * 0.55, 0.0, 0.65));
+    }
+    pc.dst.v[i] = v;
+}
+
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    if(pc.kind==1u) deformPalm(i);
+    else if(i<pc.count) {
+        if(pc.kind==6u) deformRodCage(i);
+        else if(pc.kind==5u) deformPanel(i);
+        else if(pc.kind==4u) oceanVertex(i);
+        else if(pc.kind==2u) deformHair(i);
+        else deformSkin(i);
+    }
+}

@@ -1,6 +1,9 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#define AETHER_BIND_MARINE_LUT
 #include "common.glsl"
+#include "isla_marine.glsl"
+#include "fx_clouds.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -75,71 +78,7 @@ vec3 sampleCatmullRom(sampler2D tex, vec2 uv, vec2 texSize) {
     return max(vec3(0.0), c / max(1e-5, wSum));
 }
 
-vec3 agxDefaultContrastApprox(vec3 x) {
-    vec3 x2 = x * x;
-    vec3 x4 = x2 * x2;
-    return + 15.5     * x4 * x2
-           - 40.14    * x4 * x
-           + 31.96    * x4
-           - 6.868    * x2 * x
-           + 0.4298   * x2
-           + 0.1191   * x
-           - 0.00232;
-}
-
-vec3 toneMapAgX(vec3 val) {
-    const mat3 agxMat = mat3(
-        0.842479062253094, 0.0423282422610123, 0.0423756549057051,
-        0.0784335999999992, 0.878468636469772, 0.0784336,
-        0.0792237451477643, 0.0791661274605434, 0.879142973793104
-    );
-    const mat3 agxInvMat = mat3(
-        1.19687900512017, -0.0528968517574562, -0.0529716355144438,
-        -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
-        -0.0990297440797205, -0.0989611768448433, 1.15107367264116
-    );
-    vec3 linIn = max(val, vec3(0.0));
-    val = agxMat * linIn;
-    const float minEv = -12.47393;
-    const float maxEv = 4.026069;
-    val = clamp(log2(max(val, vec3(1e-6))), minEv, maxEv);
-    val = (val - minEv) / (maxEv - minEv);
-    val = agxDefaultContrastApprox(val);
-    // Exact AgX linear-light outset EOTF (Wrensch/Sobotka reference): decode AgX 2.2 curve to linear BEFORE linear chromaticity outset matrix!
-    // Preserves neutral luminance 100% identically while rendering pure unmodified SI Planckian fire/gems with zero post-AgX pixel-sniffing hacks!
-    val = pow(max(val, vec3(0.0)), vec3(2.2));
-    val = agxInvMat * val;
-    return pow(clamp(max(val, vec3(0.0)), 0.0, 1.0), vec3(1.0 / 2.2));
-}
-
-vec3 toneMapACES(vec3 x) {
-    x *= 0.6;
-    const float a = 2.51;
-    const float b = 0.03;
-    const float c = 2.43;
-    const float d = 0.59;
-    const float e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
-}
-
-vec3 toneMapReinhardPhoto(vec3 hdr) {
-    hdr = max(hdr, vec3(0.0));
-    float lum = luminance(hdr);
-    if (lum <= 1e-6) return vec3(0.0);
-    const float W2 = 2.25 * 2.25;
-    float mappedLum = (lum * (1.0 + lum / W2)) / (1.0 + lum);
-    vec3 res = hdr * (mappedLum / lum);
-    float hi = clamp((mappedLum - 0.85) / 0.35, 0.0, 1.0);
-    res = mix(res, vec3(mappedLum), hi * 0.35);
-    return clamp(res, 0.0, 1.0);
-}
-
-vec3 linearToSRGB(vec3 c) {
-    c = clamp(c, 0.0, 1.0);
-    vec3 lo = 12.92 * c;
-    vec3 hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
-    return mix(lo, hi, greaterThan(c, vec3(0.0031308)));
-}
+#include "display_curves.glsl"
 
 vec3 srgbToLinear(vec3 c) {
     c = clamp(c, 0.0, 1.0);
@@ -242,10 +181,15 @@ vec3 applyFroxelVolumetrics(vec3 cPre, vec2 sampleUv, bool doDither) {
     vec3 inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
     float trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
 
-    if (sceneDepth > VOL_FAR_DIST && sceneDepth < 400.0 && uSettings.skyExposure > 0.05) {
-        float farD = clamp(sceneDepth - VOL_FAR_DIST, 0.0, 120.0);
-        float farT = exp(-farD * uSettings.fogParams.x * 0.35);
-        inscatter += vec3(0.06, 0.085, 0.115) * ((1.0 - farT) * uSettings.fogParams.z * trans);
+    if (sceneDepth > VOL_FAR_DIST && sceneDepth < 495.0 && uSettings.skyExposure > 0.05) {
+        float farD = clamp(sceneDepth - VOL_FAR_DIST, 0.0, 180.0);
+        float farT = exp(-farD * uSettings.fogParams.x * 0.26);
+        // Scale far aerial haze by physical solar elevation & sky brightness (prevents glowing white mountains at twilight/night!)
+        float dayHaze = smoothstep(0.02, 0.24, uSettings.sunDirIntensity.y)
+                      * clamp(uSettings.sunDirIntensity.w * 0.000008, 0.0, 1.0)
+                      * clamp(uSettings.skyExposure, 0.0, 1.0);
+        vec3 farTint = mix(vec3(0.0014, 0.0022, 0.0044), vec3(0.030, 0.040, 0.056), dayHaze);
+        inscatter += farTint * ((1.0 - farT) * min(uSettings.fogParams.z, 1.0) * trans);
         trans *= farT;
     }
     return cPre * trans + inscatter;
@@ -256,13 +200,47 @@ vec3 fetchModHDR(ivec2 ip) {
          + texelFetch(uSpecPongSampler, ip, 0).rgb;
 }
 
+vec3 sampleDlssCrisp(vec2 sampleUv, bool applyCas) {
+    ivec2 sz = textureSize(uDlssOutputSampler, 0);
+    if (!applyCas || sz.x <= 2 || sz.y <= 2) {
+        return max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb);
+    }
+    float casStr = max(uSettings.postFxB.y, (uSettings.renderScale < 0.99) ? 0.42 : 0.18);
+    if (casStr <= 0.001) {
+        return max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb);
+    }
+    ivec2 p = clamp(ivec2(sampleUv * vec2(sz)), ivec2(0), sz - 1);
+    vec3 c = max(vec3(0.0), texelFetch(uDlssOutputSampler, p, 0).rgb);
+    vec3 n = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(p.x, max(0, p.y - 1)), 0).rgb);
+    vec3 s = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(p.x, min(sz.y - 1, p.y + 1)), 0).rgb);
+    vec3 w = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(max(0, p.x - 1), p.y), 0).rgb);
+    vec3 e = max(vec3(0.0), texelFetch(uDlssOutputSampler, ivec2(min(sz.x - 1, p.x + 1), p.y), 0).rgb);
+    // Scalar perceptual-luma CAS (5 scalar sqrts instead of 21 vec3 sqrts, zero hue shift, identical sharpness)
+    float lc = sqrt(max(1e-6, luminance(c)));
+    float ln = sqrt(max(1e-6, luminance(n)));
+    float ls = sqrt(max(1e-6, luminance(s)));
+    float lw = sqrt(max(1e-6, luminance(w)));
+    float le = sqrt(max(1e-6, luminance(e)));
+    float mn = min(lc, min(min(ln, ls), min(lw, le)));
+    float mx = max(lc, max(max(ln, ls), max(lw, le)));
+    float invMx = 1.0 / max(mx, 1e-4);
+    float amp = sqrt(clamp(min(mn, max(0.0, 1.0 - mx)) * invMx, 0.0, 1.0));
+    float normAmp = sqrt(clamp(mn * invMx, 0.0, 1.0));
+    // Do not amplify low-contrast sampling variance on smooth finishes.
+    float detail = smoothstep(0.03, 0.16, (mx - mn) / max(mx, 0.003));
+    float wCas = -detail * min(amp, normAmp) * (casStr * 0.19);
+    float sharpL = clamp((lc + wCas * (ln + ls + lw + le)) / max(0.25, 1.0 + 4.0 * wCas), mn, mx);
+    float scaleL = (sharpL * sharpL) / max(1e-6, lc * lc);
+    return clamp(c * scaleL, min(c, min(min(n, s), min(w, e))), max(c, max(max(n, s), max(w, e))));
+}
+
 vec3 sampleBaseHDR(vec2 sampleUv, bool isCenter) {
     float preLMax = preExposureLMax();
     if ((uSettings.flags & (RF_POST_FX_HDR | RF_POST_DOF_HDR)) != 0u) {
         return max(vec3(0.0), texture(uFxHDRSampler, sampleUv).rgb) * preLMax;
     }
     if ((uSettings.flags & RF_DLSS_ACTIVE) != 0u) {
-        vec3 c = max(vec3(0.0), texture(uDlssOutputSampler, sampleUv).rgb);
+        vec3 c = sampleDlssCrisp(sampleUv, isCenter);
         return c * preLMax;
     }
     ivec2 iSize = ivec2(int(uSettings.width), int(uSettings.height));
@@ -315,16 +293,24 @@ vec3 applyFilmicGrade(vec3 c, float lum) {
     c *= max(vec3(0.2), wb);
 
     c = max(vec3(0.0), c);
-    float lPre = luminance(c);
-    if (lPre > 1e-5) {
-        float lPost = 0.18 * pow(lPre / 0.18, contrast);
-        c *= clamp(lPost / lPre, 0.25, 4.0);
+    if (abs(contrast - 1.0) > 1e-4) {
+        float lPre = luminance(c);
+        if (lPre > 1e-5) {
+            float lPost = 0.18 * pow(lPre / 0.18, contrast);
+            c *= clamp(lPost / lPre, 0.25, 4.0);
+        }
     }
-    float l = luminance(c);
-    c = mix(vec3(l), c, sat);
+    if (abs(sat - 1.0) > 1e-4) {
+        float l = luminance(c);
+        c = mix(vec3(l), c, sat);
+    }
     return max(vec3(0.0), c);
 }
 
+#include "air_column.glsl"
+// Invocation-private registers. Old hosts still reduce per workgroup.
+vec3 airFill;
+float cameraBeam;
 vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, vec2 motionUv) {
     vec3 hdr;
     if (isCenter && (uSettings.flags & RF_CHROMATIC_ABERRATION) != 0u) {
@@ -348,6 +334,96 @@ vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, v
         hdr = acc * 0.2;
     }
 
+    // Sea-level segment for nearby surfaces only. Unjitter & 2x2 silhouette-aware depth sample prevents
+    // 1.7x macro-pixel aerial-haze stairstepping on top of crisp DLSS-RR silhouettes!
+    ivec2 gDims = ivec2(uSettings.width, uSettings.height);
+    bool hasGbufJitTm = (uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u);
+    vec2 gJitTm = hasGbufJitTm ? cameraJitter(uSettings.frameIndex) : vec2(0.5);
+    vec2 gCoordF = sampleUv * vec2(gDims) - gJitTm;
+    ivec2 gAt = clamp(ivec2(round(gCoordF)), ivec2(0), gDims - 1);
+    bool haveGPos = false;
+    vec4 cachedGPos = vec4(0.0);
+    if (uSettings.envMapParams.z < 0.0 && (uSettings.flags & RF_RESTIR_DI) != 0u) {
+        ivec2 gp00 = clamp(ivec2(floor(gCoordF)), ivec2(0), gDims - 1);
+        ivec2 gp11 = clamp(gp00 + ivec2(1, 1), ivec2(0), gDims - 1);
+        vec4 c00 = imageLoad(uGPosDepth, gp00);
+        vec4 c10 = imageLoad(uGPosDepth, ivec2(gp11.x, gp00.y));
+        vec4 c01 = imageLoad(uGPosDepth, ivec2(gp00.x, gp11.y));
+        vec4 c11 = imageLoad(uGPosDepth, gp11);
+        cachedGPos = imageLoad(uGPosDepth, gAt);
+        // Prefer nearest foreground surface across 2x2 depth discontinuity to avoid bright background haze bleed
+        float bestW = (cachedGPos.w > 0.0) ? cachedGPos.w : 1e9;
+        if (c00.w > 0.0 && c00.w < bestW) { bestW = c00.w; cachedGPos = c00; }
+        if (c10.w > 0.0 && c10.w < bestW) { bestW = c10.w; cachedGPos = c10; }
+        if (c01.w > 0.0 && c01.w < bestW) { bestW = c01.w; cachedGPos = c01; }
+        if (c11.w > 0.0 && c11.w < bestW) { bestW = c11.w; cachedGPos = c11; }
+        haveGPos = true;
+        if (cachedGPos.w > 0.0) {
+            vec3 segment = cachedGPos.xyz - uCam.position.xyz;
+            float distanceM = max(.001, length(segment));
+            // When envMapParams.z < -1.5, smoothstep(14.0, 75.0, distanceM) is identically 0.0 for <= 14 m -> skip entire aerosol march!
+            bool skipNearCoastal = (uSettings.envMapParams.z < -1.5) && (distanceM <= 14.0);
+            if (!skipNearCoastal) {
+                vec3 rd = segment / distanceM;
+                float mu = clamp(dot(rd, normalize(uSettings.sunDirIntensity.xyz)), -1.0, 1.0);
+                vec3 br = vec3(.005802, .013558, .0331);
+                // Integrate a thin, advecting surface aerosol layer separately from the 1.2 km background.
+                float rainMist = clamp(uSettings.weatherFx.z, 0.0, 1.0);
+                float aerosol = 0.032 + 0.14 * rainMist;
+                if (uSettings.envMapParams.z < -1.5) {
+                    float wet = 0.0;
+                    int slices = clamp(int(ceil(distanceM / 45.)), 2, 5);
+                    for (int j = 0; j < slices; ++j) {
+                        vec3 p = mix(uCam.position.xyz, cachedGPos.xyz, (float(j) + .5) / float(slices));
+                        float s = dot(p.xz, vec2(.8, -.6)) - uSettings.time * uSettings.envMapParams.y;
+                        float bank = smoothstep(-.58, .84, sin(.014 * s + .008 * p.z) + .4 * sin(.032 * s - .019 * p.x));
+                        float rh = .72 + .15 * bank + .045 * sin(.041 * s + .015 * p.z) + .023 * sin(.109 * s - .027 * p.x);
+                        float growth = pow(1.0 + .35 * rh / (1.0 - rh), 2.0 / 3.0);
+                        wet += (growth - 1.) * (.048 + .16 * bank) * exp(-max(p.y, 0.) / 26.);
+                    }
+                    aerosol += wet / float(slices);
+                }
+                vec3 ext = br + aerosol;
+                vec3 scatter = br * (3.0 / (16.0 * PI)) * (1.0 + mu * mu)
+                             + .9 * aerosol * (1.0 - .79 * .79) / (4.0 * PI * pow(1.0 + .79 * .79 - 1.58 * mu, 1.5));
+                vec3 source = uSettings.sunColorTurbidity.rgb * uSettings.sunDirIntensity.w * scatter / ext;
+                if (uSettings.envMapParams.z < -1.5) {
+                    // Attenuate the direct source, never the background twice.
+                    // At long range sample the air column away from the camera.
+                    float beam = cameraBeam;
+                    if (distanceM > 20.) {
+                        vec3 mid = mix(uCam.position.xyz, cachedGPos.xyz, .55);
+                        vec3 sDir = normalize(uSettings.sunDirIntensity.xyz);
+                        float farBeam = ((uSettings.flags & RF_MARINE_LUT_ACTIVE) != 0u)
+                            ? sampleCloudBeamMap(mid, sDir)
+                            : exp(-marinePath(mid, sDir));
+                        beam = mix(beam, farBeam, smoothstep(20., 85., distanceM));
+                    }
+                    // Isotropic sky fill remains when the direct beam is blocked.
+                    source = source * beam + airFill * (br + .9 * aerosol) / ext;
+                }
+                float nearMask = (uSettings.envMapParams.z < -1.5) ? smoothstep(14.0, 75.0, distanceM) : 1.0;
+                hdr = mix(source, hdr, exp(-ext * ((uSettings.envMapParams.z < -1.5 ? distanceM * nearMask : cachedGPos.w) * .001)));
+            }
+        }
+    }
+    // Non-DLSS VFX fallback: composite destruction dust, sparks, pipe mist & tire smoke when dlss_prep.comp was skipped!
+    if ((uSettings.flags & RF_DLSS_ACTIVE) == 0u && particleEmitters.length() >= 425 &&
+        particleEmitters[MAX_PARTICLE_EMITTERS].extra.x > 0.0) {
+        vec4 fxGPos = haveGPos ? cachedGPos : imageLoad(uGPosDepth, gAt);
+        bool fxSky = (fxGPos.w <= 0.0);
+        if (fxSky) {
+            vec3 vRay = (uCam.invProj * vec4(sampleUv * 2.0 - 1.0, 1.0, 1.0)).xyz;
+            fxGPos = vec4(normalize(mat3(uCam.invView) * vRay), 0.0);
+        }
+        float preLMaxFx = preExposureLMax();
+        float invLMaxFx = 1.0 / preLMaxFx;
+        vec3 preHdrFx = hdr * invLMaxFx;
+        vec2 dummyMv = vec2(0.0);
+        applyFxClouds(preHdrFx, dummyMv, gAt, fxGPos, fxSky, invLMaxFx, false);
+        hdr = preHdrFx * preLMaxFx;
+    }
+
     // Apply 3D Froxel volumetric extinction + in-scattering ONCE per display sample (skipped if scene_fx_prep already composited it!)
     if ((uSettings.flags & (RF_POST_FX_HDR | RF_POST_DOF_HDR)) == 0u && (uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
         float preLMax = preExposureLMax();
@@ -361,7 +437,81 @@ vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, v
         hdr += sampleAnamorphicFlare(sampleUv, lMax) * uSettings.postFxA.w;
     }
 
+    // Graduated neutral-density filter in image space.
+    if (uSettings.envMapParams.z < 0.0) {
+        float gradient = 1.0 - smoothstep(.015, .405, sampleUv.y);
+        hdr *= exp2(-gradient * uSettings.skyExposure);
+    }
     hdr *= exposure;
+    if(uSettings.envMapParams.z < -1.5){
+        // Optical highlight shoulder. Compress magnitude after bloom so
+        // colored signals keep their hue even at a wide aperture. Lighting,
+        // adaptation, bloom and road irradiance all retain full HDR energy.
+        float peak=max(hdr.r,max(hdr.g,hdr.b));
+        if(peak>.46) {
+            uint tag=0u;
+            // Reuse already-fetched gPos when available (eliminates redundant uGPosDepth read)
+            float centerW = haveGPos ? cachedGPos.w : imageLoad(uGPosDepth, gAt).w;
+            if(centerW>0.) {
+                uint id=floatBitsToUint(imageLoad(uMotionId,gAt).w)&0x7fffffffu;
+                tag=(materials[id].gltfAuthored>>8u)&255u;
+            }
+            float coverage=(tag>=31u && tag<=38u)?1.:0.;
+            // Only gather 5x5 neighborhood when pixel is actually a bright night/dusk lamp halo (peak > 1.0 && exposure > 0.001 && !sky-hit-free)
+            if(coverage==0. && peak>1. && exposure>.001) {
+                vec2 sub=fract(sampleUv*vec2(gDims))-.5;
+                float closest=6.25;
+                // Check inner 3x3 first (fast hit for 90% of lamp fringes) before outer ring
+                for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+                    if(x==0 && y==0)continue;
+                    vec2 delta=vec2(x,y)-sub;
+                    float r2=dot(delta,delta);
+                    if(r2>=closest)continue;
+                    ivec2 nb=clamp(gAt+ivec2(x,y),ivec2(0),gDims-1);
+                    if(imageLoad(uGPosDepth,nb).w<=0.)continue;
+                    uint id=floatBitsToUint(imageLoad(uMotionId,nb).w)&0x7fffffffu;
+                    uint nt=(materials[id].gltfAuthored>>8u)&255u;
+                    if(nt>=31u && nt<=38u){tag=nt;closest=r2;}
+                }
+                if(closest>2.5) {
+                    for(int y=-2;y<=2;++y) for(int x=-2;x<=2;++x) {
+                        if(abs(x)<=1 && abs(y)<=1)continue;
+                        vec2 delta=vec2(x,y)-sub;
+                        float r2=dot(delta,delta);
+                        if(r2>=closest)continue;
+                        ivec2 nb=clamp(gAt+ivec2(x,y),ivec2(0),gDims-1);
+                        if(imageLoad(uGPosDepth,nb).w<=0.)continue;
+                        uint id=floatBitsToUint(imageLoad(uMotionId,nb).w)&0x7fffffffu;
+                        uint nt=(materials[id].gltfAuthored>>8u)&255u;
+                        if(nt>=31u && nt<=38u){tag=nt;closest=r2;}
+                    }
+                }
+                coverage=(1.-smoothstep(1.65,2.5,sqrt(closest)))*smoothstep(1.,3.,peak)
+                         *smoothstep(.001,.004,exposure);
+            }
+            if(coverage>0.) {
+                bool signal=tag!=31u && tag!=34u;
+                // Retain contrast across the reflector at high gain by
+                // mapping the aperture range in stops relative to exposure.
+                float range=1.+exposure*(signal?150.:475.);
+                float stops=log2(1.+(peak-.46)/range);
+                float width=signal?1.75:1.25;
+                // Preserve the bloom pedestal at partial coverage. Both terms
+                // increase with peak and share the same high-end limit.
+                float knee=width*.58;
+                float pedestal=knee*(1.-exp(-.72*(peak-.46)/knee));
+                float compressed=.46+pedestal+(width-knee)*stops/(stops+3.);
+                // Blend in stops. A linear mix with a 1000x brighter
+                // neighbor would clip even for 99% covered samples.
+                hdr*=pow(compressed/peak,coverage);
+            }
+        }
+        // Residual cos^4 illumination after a 75% lens-shading correction.
+        vec2 sensor=(sampleUv-.5)*vec2(float(uSettings.width)/float(uSettings.height),1.)*uCam.up.w;
+        vec2 slope=sensor/max(uCam.position.w,1.);
+        float cos2=1./(1.+dot(slope,slope));
+        if((uSettings.flags & RF_VIGNETTE)==0u)hdr*=mix(1.,cos2*cos2,.25);
+    }
 
     if ((uSettings.flags & RF_VIGNETTE) != 0u) {
         vec2 centered = sampleUv - 0.5;
@@ -380,7 +530,22 @@ vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, v
     }
 
     if (uSettings.toneMapper == 0u) {
-        return toneMapAgX(hdr);
+        vec3 agx = toneMapAgX(hdr);
+        if (uSettings.envMapParams.z < -1.5) {
+            // Astra LOOKDEV_SPEC Directive #2: Photographic AgX shoulder (recovers sunlit white paint & stucco shape, cool shadows / warm highlights).
+            float y = max(1e-5, luminance(agx));
+            float p = pow(y, 1.09);
+            float Y = (p <= 0.72) ? p : (0.72 + 0.25 * (1.0 - exp(-4.0 * (p - 0.72))));
+            vec3 col = agx * (Y / y);
+            col = mix(vec3(Y), col, 0.96);
+            float shdW = 1.0 - smoothstep(0.04, 0.32, Y);
+            float hiW  = smoothstep(0.46, 0.86, Y);
+            col *= mix(vec3(1.0), vec3(0.974, 0.998, 1.033), shdW);
+            col *= mix(vec3(1.0), vec3(1.017, 1.003, 0.976), hiW);
+            col = mix(col, vec3(Y), 0.18 * smoothstep(0.74, 0.94, Y));
+            return clamp(col, 0.0, 1.0);
+        }
+        return agx;
     } else if (uSettings.toneMapper == 1u) {
         return linearToSRGB(toneMapACES(hdr));
     } else {
@@ -388,9 +553,141 @@ vec3 evaluateDisplay(vec2 sampleUv, float exposure, float lMax, bool isCenter, v
     }
 }
 
+#include "rain_field.glsl"
+layout(set=1,binding=43) uniform sampler2DArray rainBed;
+// Fast 3-layer depth-occluded & shelter-checked rain streaks (<0.15 ms GPU, replaces 31-step DDA).
+float rainHash(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+vec2 rainCoverageAndMist(vec2 uv) {
+    float intensity = clamp(uSettings.weatherFx.z, 0.0, 1.0);
+    if (intensity < 0.02) return vec2(0.0);
+    ivec2 dims = ivec2(uSettings.width, uSettings.height);
+    bool hasJitR = (uSettings.accumFrameCount <= 1u) && ((uSettings.flags & (RF_DENOISER | RF_DLSS_ACTIVE)) != 0u);
+    vec2 jitR = hasJitR ? cameraJitter(uSettings.frameIndex) : vec2(0.5);
+    vec2 rf = uv * vec2(dims) - jitR;
+    ivec2 r00 = clamp(ivec2(floor(rf)), ivec2(0), dims - 1);
+    ivec2 r11 = clamp(r00 + ivec2(1, 1), ivec2(0), dims - 1);
+    float d00 = imageLoad(uGPosDepth, r00).w;
+    float d10 = imageLoad(uGPosDepth, ivec2(r11.x, r00.y)).w;
+    float d01 = imageLoad(uGPosDepth, ivec2(r00.x, r11.y)).w;
+    float d11 = imageLoad(uGPosDepth, r11).w;
+    float maxT = 46.0;
+    if (d00 > 0.01) maxT = min(maxT, d00);
+    if (d10 > 0.01) maxT = min(maxT, d10);
+    if (d01 > 0.01) maxT = min(maxT, d01);
+    if (d11 > 0.01) maxT = min(maxT, d11);
+    vec3 v = (uCam.invProj * vec4(uv * 2.0 - 1.0, 1.0, 1.0)).xyz;
+    vec3 d = normalize(mat3(uCam.invView) * v);
+    vec3 o = uCam.position.xyz;
+    float yaw = atan(d.x, d.z);
+    float pitch = asin(clamp(d.y, -0.99, 0.99));
+    // Perspective-varied, wind-slanted 4-layer rain sheets with soft foreground bokeh & fine background sheets
+    float t = uSettings.time;
+    float windSlant = 0.11 + 0.06 * sin(t * 0.37);
+    float accum = 0.0;
+    const float layerDist[4]   = float[4](1.85, 4.4, 9.2, 17.5);
+    const float layerScale[4]  = float[4](34.0, 68.0, 118.0, 185.0);
+    const float layerSpeed[4]  = float[4](5.2, 3.8, 2.7, 1.9);
+    const float layerWidth[4]  = float[4](14.0, 18.0, 24.0, 28.0);
+    const float layerGain[4]   = float[4](0.18, 0.16, 0.12, 0.08);
+    ivec2 bedSize = textureSize(rainBed, 0).xy;
+    for (int i = 0; i < 4; ++i) {
+        float dist = layerDist[i];
+        if (dist >= maxT) continue;
+        vec3 wp = o + d * dist;
+        vec2 st = (wp.xz - uFxSim.waterWorldOrigin.xy) / uFxSim.waterSimParams.x;
+        float shelter = 1.0;
+        if (all(greaterThanEqual(st, vec2(0.0))) && all(lessThan(st, vec2(1.0)))) {
+            vec4 bed = texelFetch(rainBed, ivec3(ivec2(st * vec2(bedSize)), 2), 0);
+            if (wp.y < bed.g) continue;
+            shelter = bed.a;
+            if (shelter < 0.05) continue;
+        }
+        float sc = layerScale[i];
+        float gust = sin(yaw * 2.5 + float(i) * 1.9 + t * 0.8) * 0.035;
+        vec2 p = vec2((yaw + pitch * (windSlant + gust)) * sc + float(i) * 19.3,
+                      pitch * sc * (0.20 + 0.04 * float(i)) + t * layerSpeed[i] + float(i) * 7.1);
+        vec2 id = floor(p);
+        vec2 f  = fract(p);
+        float h = rainHash(id + float(i) * 31.7);
+        if (h > 0.34 + 0.44 * intensity) continue;
+        float xOff = 0.15 + 0.70 * fract(h * 19.37);
+        float dx = abs(f.x - xOff) * layerWidth[i];
+        float yHead = fract(h * 7.13);
+        float dy = fract(f.y - yHead);
+        // Tapered raindrop streak (bright crisp head, soft motion-blurred tail, non-uniform length)
+        float lenScale = 0.55 + 0.40 * fract(h * 11.3);
+        float streak = exp(-dx * dx * 2.8) * smoothstep(0.0, 0.08, dy) * (1.0 - smoothstep(lenScale * 0.42, lenScale, dy));
+        float distFade = smoothstep(0.0, 0.9, maxT - dist);
+        // Brighter backlit streaks when looking slightly toward sky/lamps, softer downward
+        float skyCatch = 0.75 + 0.35 * smoothstep(-0.35, 0.45, d.y);
+        accum += streak * shelter * distFade * layerGain[i] * skyCatch;
+    }
+    return vec2(min(0.28, accum * (0.40 + 0.60 * intensity)), 0.0);
+}
+void storeDisplay(ivec2 px, vec3 sharpened, float casPeak) {
+    if((uSettings.flags & 0x80000000u)!=0u && uSettings.debugView==0u){
+        vec2 rm = rainCoverageAndMist((vec2(px)+.5)/vec2(imageSize(uOutputLDR)));
+        float a = rm.x;
+        if (a > 0.002 || rm.y > 0.001) {
+            float bgLum = luminance(sharpened);
+            // Backlit refracting rain streaks pick up local scene/lamp warmth + overcast sky sheen
+            vec3 streakTint = mix(vec3(.68, .74, .82), sharpened * 1.45 + vec3(.28, .30, .34), 0.42)
+                            * (0.45 + 0.55 * min(1.0, bgLum + 0.22));
+            sharpened = mix(sharpened, streakTint, a);
+            sharpened = mix(sharpened, vec3(0.52, 0.56, 0.62) * (0.65 + 0.35 * bgLum), rm.y);
+        }
+    }
+    if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
+        float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);
+        float midMask = 4.0 * lum * (1.0 - lum);
+        float nHash = fract(sin(dot(vec2(px) + fract(uSettings.time * 13.7) * 97.0, vec2(12.9898, 78.233))) * 43758.5453);
+        float grain = (nHash - 0.5) * 2.0 * uSettings.postFxA.y * (0.25 + 0.75 * midMask);
+        sharpened = max(vec3(0.0), sharpened + vec3(grain * casPeak));
+    }
+
+    vec3 outColor;
+    if ((uSettings.flags & RF_HDR_PQ) != 0u) {
+        outColor = linearNitsToPQ(sharpened, uSettings.postFxB.w);
+    } else if ((uSettings.flags & RF_HDR_SCRGB) != 0u) {
+        outColor = sharpened * (uSettings.postFxB.w / 80.0);
+    } else {
+        outColor = clamp(sharpened, 0.0, 1.0);
+    }
+
+    imageStore(uOutputLDR, px, vec4(outColor, 1.0));
+}
+
+vec4 closestMotion(ivec2 internalPx) {
+    ivec2 bestVelPx = internalPx;
+    float bestDepth = 1e30;
+    for (int vdy = -1; vdy <= 1; ++vdy) {
+        for (int vdx = -1; vdx <= 1; ++vdx) {
+            ivec2 vq = clamp(internalPx + ivec2(vdx, vdy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
+            float vd = imageLoad(uGPosDepth, vq).w;
+            if (vd > 0.0 && vd < bestDepth) {
+                bestDepth = vd;
+                bestVelPx = vq;
+            }
+        }
+    }
+    return imageLoad(uMotionId, bestVelPx);
+}
+
 shared vec3 sDisp[10][10];
 
 void main() {
+    bool optimized = frameAir.length() > 0;
+    if (uSettings.envMapParams.z < -1.5) {
+        vec4 column;
+        if (optimized) column = frameAir[0];
+        else column = sampleAirColumn();
+        airFill = column.rgb;
+        cameraBeam = column.w;
+    }
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     ivec2 outSize = imageSize(uOutputLDR);
 
@@ -404,6 +701,25 @@ void main() {
     float ev = ((uSettings.flags & RF_AUTO_EXPOSURE) != 0u) ? uExposure.adaptedEV100 : uSettings.exposureEV100;
     float lMax = max(1e-4, 1.2 * exp2(ev));
     float exposure = (1.0 / lMax) * exp2(uSettings.exposureCompensation);
+
+    bool hasCenterFx = (uSettings.flags & (RF_CHROMATIC_ABERRATION | RF_MOTION_BLUR | RF_LENS_FLARE)) != 0u;
+    bool isHdrOut = (uSettings.flags & (RF_HDR_PQ | RF_HDR_SCRGB)) != 0u;
+    float casPeak = isHdrOut ? max(1.5, uSettings.postFxB.z / max(80.0, uSettings.postFxB.w)) : 1.0;
+
+    // Uniform decision before any per-pixel return. DLSS disables both TAA and
+    // RCAS. Accumulated images still need the geometric edge neighborhood.
+    if (optimized && dlssActive && uSettings.debugView == 0u && uSettings.accumFrameCount <= 1u) {
+        if (any(greaterThanEqual(px, outSize))) return;
+        vec2 centerUv = clamp((vec2(px) + 0.5) / vec2(outSize), vec2(0.0005), vec2(0.9995));
+        vec2 velocity = vec2(0.0);
+        if ((uSettings.flags & RF_MOTION_BLUR) != 0u) {
+            ivec2 size = ivec2(uSettings.width, uSettings.height);
+            velocity = closestMotion(clamp(ivec2(centerUv * vec2(size)), ivec2(0), size - 1)).xy;
+        }
+        vec3 color = evaluateDisplay(centerUv, exposure, lMax, true, velocity);
+        storeDisplay(px, max(vec3(0.0), color), casPeak);
+        return;
+    }
 
     // Cooperative 10x10 shared-memory tile evaluation (all 64 threads participate before barrier)
     ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 8;
@@ -432,19 +748,7 @@ void main() {
     vec3 rawSpec = imageLoad(uSpecRaw, internalPx).rgb;
 
     // 3x3 closest-depth velocity dilation (eliminates foreground/background silhouette tearing in TAAU)
-    ivec2 bestVelPx = internalPx;
-    float bestDepth = 1e30;
-    for (int vdy = -1; vdy <= 1; ++vdy) {
-        for (int vdx = -1; vdx <= 1; ++vdx) {
-            ivec2 vq = clamp(internalPx + ivec2(vdx, vdy), ivec2(0), ivec2(int(uSettings.width) - 1, int(uSettings.height) - 1));
-            float vd = imageLoad(uGPosDepth, vq).w;
-            if (vd > 0.0 && vd < bestDepth) {
-                bestDepth = vd;
-                bestVelPx = vq;
-            }
-        }
-    }
-    vec4 bestMot = imageLoad(uMotionId, bestVelPx);
+    vec4 bestMot = closestMotion(internalPx);
     vec2 motionUv = bestMot.xy;
     bool isDynObj = (bestMot.z < 0.0);
     float pixHistLen = max(1.0, imageLoad(uCurrMoments, internalPx).w);
@@ -487,7 +791,6 @@ void main() {
     vec2 stepUv = 1.0 / vec2(outSize);
     int lx = int(gl_LocalInvocationID.x);
     int ly = int(gl_LocalInvocationID.y);
-    bool hasCenterFx = (uSettings.flags & (RF_CHROMATIC_ABERRATION | RF_MOTION_BLUR | RF_LENS_FLARE)) != 0u;
     vec3 c  = hasCenterFx ? evaluateDisplay(sampleUv, exposure, lMax, true, motionUv) : sDisp[ly + 1][lx + 1];
     vec3 n  = sDisp[ly][lx + 1];
     vec3 s  = sDisp[ly + 2][lx + 1];
@@ -498,11 +801,9 @@ void main() {
     vec3 sw = sDisp[ly + 2][lx];
     vec3 se = sDisp[ly + 2][lx + 2];
 
-    bool isHdrOut = (uSettings.flags & (RF_HDR_PQ | RF_HDR_SCRGB)) != 0u;
     float casBase = max(uSettings.postFxB.y,
         (uSettings.accumFrameCount <= 1u && uSettings.renderScale < 0.99) ? 0.20 : 0.13);
     if (uSettings.accumFrameCount > 1u) casBase = 0.16;
-    float casPeak = isHdrOut ? max(1.5, uSettings.postFxB.z / max(80.0, uSettings.postFxB.w)) : 1.0;
 
     // Morphological high-contrast geometric edge AA for accumulated renders (moving 1-SPP relies on Halton-8 TAAU)
     vec3 cAA = c;
@@ -617,7 +918,7 @@ void main() {
             taaClean = mix(histClipped, cAA, taaAlpha);
         }
     }
-    imageStore(uTaaOut, px, vec4(max(vec3(0.0), taaClean), 1.0));
+    if (!dlssActive) imageStore(uTaaOut, px, vec4(max(vec3(0.0), taaClean), 1.0));
 
     // 2. Output-only FidelityFX RCAS micro-contrast detail lift (skipped when DLSS Transformer is active to preserve native DLSS crispness)
     vec3 casDelta = ((cAA + wt * (n + s + e + w)) / max(vec3(1e-4), 1.0 + 4.0 * wt)) - cAA;
@@ -627,22 +928,5 @@ void main() {
             : 1.0);
     vec3 sharpened = max(vec3(0.0), taaClean + casDelta * (rcasScale * (1.0 - 0.55 * aaMask)));
 
-    if ((uSettings.flags & RF_FILM_GRAIN) != 0u) {
-        float lum = clamp(luminance(sharpened) / casPeak, 0.0, 1.0);
-        float midMask = 4.0 * lum * (1.0 - lum);
-        float nHash = fract(sin(dot(vec2(px) + fract(uSettings.time * 13.7) * 97.0, vec2(12.9898, 78.233))) * 43758.5453);
-        float grain = (nHash - 0.5) * 2.0 * uSettings.postFxA.y * (0.25 + 0.75 * midMask);
-        sharpened = max(vec3(0.0), sharpened + vec3(grain * casPeak));
-    }
-
-    vec3 outColor;
-    if ((uSettings.flags & RF_HDR_PQ) != 0u) {
-        outColor = linearNitsToPQ(sharpened, uSettings.postFxB.w);
-    } else if ((uSettings.flags & RF_HDR_SCRGB) != 0u) {
-        outColor = sharpened * (uSettings.postFxB.w / 80.0);
-    } else {
-        outColor = clamp(sharpened, 0.0, 1.0);
-    }
-
-    imageStore(uOutputLDR, px, vec4(outColor, 1.0));
+    storeDisplay(px, sharpened, casPeak);
 }

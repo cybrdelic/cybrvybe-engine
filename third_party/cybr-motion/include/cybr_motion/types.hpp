@@ -206,10 +206,16 @@ struct RayHit {
     float     distance = 0.0f;
     glm::vec3 point{0.0f};
     glm::vec3 normal{0.0f, 1.0f, 0.0f};
+    bool door = false;
+    float penetration=0;
 };
 
-// Host engine supplies a single static-world raycast callback (decoupled from any physics engine!)
-using StaticRaycastFn = std::function<RayHit(const glm::vec3& origin, const glm::vec3& dir, float maxDist)>;
+using RayQuery = std::function<RayHit(const glm::vec3&,const glm::vec3&,float)>;
+struct StaticRaycastFn : RayQuery {
+    using RayQuery::RayQuery;
+    using RayQuery::operator=;
+    std::function<RayHit(glm::vec3,glm::vec3,float,float)> capsule;
+};
 
 enum class CoverMode : uint8_t {
     None          = 0,
@@ -249,6 +255,8 @@ enum class TacticalAction : uint8_t {
     ZiplineRide      = 26,// Overhead Zipline Trolley Ride (2-hand bar grip -> sloped glide -> roll-out!)
     DiveShoot        = 27,// Max Payne / John Woo airborne sideways Dive-Shoot + recovery shoulder roll
     MeleeBoxingCombo = 28,// Explosive 3-hit Jab -> Cross -> Hook boxing combination
+    RestSeat = 30,
+    CarryObject = 31,
     MeleeSpinKick    = 29,// Full 360-deg Spinning Tornado / Roundhouse Kick
 };
 

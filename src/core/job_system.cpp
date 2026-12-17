@@ -49,7 +49,7 @@ void JobSystem::parallelFor(std::size_t begin, std::size_t end, const std::funct
     }
 
     std::size_t chunks = (total + grainSize - 1) / grainSize;
-    std::atomic<std::size_t> remaining{chunks};
+    std::size_t remaining = chunks;
     std::mutex doneMutex;
     std::condition_variable doneCv;
 
@@ -62,17 +62,17 @@ void JobSystem::parallelFor(std::size_t begin, std::size_t end, const std::funct
                 for (std::size_t i = cBegin; i < cEnd; ++i) {
                     fn(i);
                 }
-                if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    std::lock_guard lk(doneMutex);
-                    doneCv.notify_one();
-                }
+                // Publish completion under the same mutex as the wait. The
+                // caller must not destroy the condition variable before notify.
+                std::lock_guard lk(doneMutex);
+                if (--remaining == 0) doneCv.notify_one();
             }});
         }
     }
     m_cv.notify_all();
 
     std::unique_lock lock(doneMutex);
-    doneCv.wait(lock, [&remaining]() { return remaining.load(std::memory_order_acquire) == 0; });
+    doneCv.wait(lock, [&remaining]() { return remaining == 0; });
 }
 
 } // namespace aether

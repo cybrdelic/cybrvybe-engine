@@ -67,6 +67,7 @@ public:
               const std::filesystem::path& assetsDir, std::string& errOut);
     void shutdown();
     bool isReady() const { return m_ready; }
+    bool isRagdoll() const { return m_state == State::Ragdoll; }
 
     void reset(const glm::vec3& spawnPosYUp, float spawnYawRad, double initSpeed = 0.0);
     void syncFromExternalState(const mjtNum* extQpos46, const mjtNum* extQvel45, double floorZ);
@@ -109,6 +110,7 @@ private:
 
     struct WorldHit {
         bool   hit    = false;
+        bool door = false;
         double dist   = -1.0;
         double pt[3]  = {0.0, 0.0, 0.0};
         double nrm[3] = {0.0, 0.0, 1.0};
@@ -269,6 +271,7 @@ private:
     // Controller state
     State  m_state = State::Loco;
     double m_simTime = 0.0;
+    double m_safeFoot[3]{};
     double m_rootPos[3] = {0.0, 0.0, 0.0};
     double m_rootVel[3] = {0.0, 0.0, 0.0};
     double m_rootYaw    = 0.0;

@@ -473,6 +473,9 @@ void evalFireVolumesSecondary(vec3 ro, vec3 rd, float maxT, inout uint seed, int
                               inout vec3 throughput, inout vec3 outLo) {
     uint emCount = min(uSettings.particleEmitterCount, MAX_PARTICLE_EMITTERS);
 
+    // Contact-only lists are still needed by water and the fluid solver.
+    if ((uSettings.flags & RF_NO_SECONDARY_VOLUME) != 0u) return;
+
     // 1. Standing 4-Chamber Hearth Braziers (Grid 0)
     for (uint ei = 0u; ei < emCount && ei < 24u; ++ei) {
         ParticleEmitterGPU em = particleEmitters[ei];

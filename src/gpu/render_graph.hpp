@@ -23,14 +23,18 @@ struct PassResourceAccess {
 
 class RenderGraph {
 public:
-    void beginFrame(const VkContext& ctx, VkCommandBuffer cmd);
+    static constexpr u32 kQueriesPerSlot = 64u;
+
+    void beginFrame(const VkContext& ctx, VkCommandBuffer cmd, u32 queryBase = 0u, bool perPassTimestamps = true);
 
     void addPass(const std::string& name,
                  const std::vector<PassResourceAccess>& accesses,
                  std::function<void(VkCommandBuffer)> recordFn);
 
     void execute(const VkContext& ctx, VkCommandBuffer cmd);
+    void executeRange(const VkContext& ctx, VkCommandBuffer cmd, std::size_t firstPass, std::size_t endPass, bool isFinalRange = true);
     void resolveTimings(const VkContext& ctx);
+    std::size_t passCount() const { return m_passes.size(); }
 
     const std::vector<PassTiming>& timings() const { return m_lastTimings; }
 
@@ -45,7 +49,9 @@ private:
 
     std::vector<RecordedPass> m_passes;
     std::vector<PassTiming> m_lastTimings;
+    u32 m_queryBase = 0;
     u32 m_queryCursor = 0;
+    bool m_perPassTimestamps = true;
 };
 
 } // namespace aether

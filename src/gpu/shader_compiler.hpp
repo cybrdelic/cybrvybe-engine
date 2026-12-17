@@ -15,6 +15,9 @@ public:
 
     void setShaderDir(const std::filesystem::path& dir) { m_shaderDir = dir; }
     const std::filesystem::path& shaderDir() const { return m_shaderDir; }
+    void addWorldShaderDir(const std::filesystem::path& dir);
+    const std::vector<std::filesystem::path>& worldShaderDirs() const { return m_worldShaderDirs; }
+    std::filesystem::path resolveShaderPath(const std::string& filename) const;
 
     u64 computeShaderHash(const std::string& filename, VkShaderStageFlagBits stage, bool enableNvSer = false) const;
     bool compileToSpirv(const std::string& filename, VkShaderStageFlagBits stage, std::vector<u32>& outSpirv, std::string& outError, bool enableNvSer = false) const;
@@ -31,6 +34,7 @@ public:
 
 private:
     std::filesystem::path m_shaderDir;
+    std::vector<std::filesystem::path> m_worldShaderDirs;
 };
 
 } // namespace aether

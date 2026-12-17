@@ -3,12 +3,11 @@
 #include "core/types.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <limits>
 #include <memory>
 #include <string>
-#include <typeindex>
-#include <unordered_map>
 #include <vector>
 
 namespace aether {
@@ -32,6 +31,9 @@ struct Transform {
 struct PrevTransform {
     glm::mat4 matrix{1.0f};
 };
+
+struct VisualEffect {};
+struct DynamicTransform {};
 
 struct MeshRenderer {
     u32 meshId = 0;
@@ -101,6 +103,7 @@ struct SkinnedMesh {
     bool playing = true;
     bool loop = true;
     bool dirty = true;
+    std::int8_t secondaryClothTarget = -1; // cached lazily: -1=unknown, 0=no, 1=yes
     glm::mat4 invMeshWorldBind{1.0f};
     std::vector<u32> jointNodeMap;          // optional skin-joint -> SkeletonData node index (glTF 2.0 unified node graph)
     std::vector<glm::mat4> inverseBindMats; // optional per-skin inverse bind matrices matching jointNodeMap
@@ -170,6 +173,7 @@ public:
             densePtr[i] = e;
             dataPtr[i] = gen(i, e);
         }
+        ++m_structureVersion;
     }
 
     void insert(Entity e, T value) {
@@ -183,6 +187,7 @@ public:
         m_sparse[e] = static_cast<u32>(m_dense.size());
         m_dense.push_back(e);
         m_data.push_back(std::move(value));
+        ++m_structureVersion;
     }
 
     bool has(Entity e) const override {
@@ -212,15 +217,24 @@ public:
         m_dense.pop_back();
         m_data.pop_back();
         m_sparse[e] = INVALID_ENTITY;
+        ++m_structureVersion;
     }
 
     const std::vector<Entity>& entities() const { return m_dense; }
     std::vector<T>& data() { return m_data; }
+    const std::vector<T>& data() const { return m_data; }
+    u64 structureVersion() const { return m_structureVersion; }
+
+    static u64 nextInitialPoolVersion() {
+        static std::atomic<u64> s_seq{1};
+        return s_seq.fetch_add(1ull << 32u, std::memory_order_relaxed);
+    }
 
 private:
     std::vector<u32> m_sparse;
     std::vector<Entity> m_dense;
     std::vector<T> m_data;
+    u64 m_structureVersion = nextInitialPoolVersion();
 };
 
 class Registry {
@@ -314,9 +328,8 @@ public:
     }
 
     void destroy(Entity e) {
-        for (auto& [k, p] : m_pools) {
-            (void)k;
-            p->remove(e);
+        for (auto& p : m_pools) {
+            if (p) p->remove(e);
         }
         auto it = std::find(m_alive.begin(), m_alive.end(), e);
         if (it != m_alive.end()) {
@@ -325,42 +338,55 @@ public:
         }
     }
 
+    // Resolve the component type once for a traversal. A borrowed pool is
+    // valid until Registry::clear or destruction, never cache it across frames.
+    template<class T> const SparsePool<T>* components() const { return findPool<T>(); }
+    template<class T> SparsePool<T>* components() { return findPool<T>(); }
+
     const std::vector<Entity>& entities() const { return m_alive; }
     std::size_t entityCount() const { return m_alive.size(); }
 
 private:
+    static std::size_t nextTypeId() {
+        static std::atomic<std::size_t> s_counter{0};
+        return s_counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    template <typename T>
+    static std::size_t typeId() {
+        static const std::size_t s_id = nextTypeId();
+        return s_id;
+    }
+
     template <typename T>
     SparsePool<T>& pool() {
-        std::type_index key(typeid(T));
-        auto it = m_pools.find(key);
-        if (it == m_pools.end()) {
-            auto ptr = std::make_unique<SparsePool<T>>();
-            auto* raw = ptr.get();
-            m_pools.emplace(key, std::move(ptr));
-            return *raw;
+        const std::size_t id = typeId<T>();
+        if (id >= m_pools.size()) {
+            m_pools.resize(id + 1);
         }
-        return *static_cast<SparsePool<T>*>(it->second.get());
+        if (!m_pools[id]) {
+            m_pools[id] = std::make_unique<SparsePool<T>>();
+        }
+        return *static_cast<SparsePool<T>*>(m_pools[id].get());
     }
 
     template <typename T>
     const SparsePool<T>* findPool() const {
-        std::type_index key(typeid(T));
-        auto it = m_pools.find(key);
-        if (it == m_pools.end()) return nullptr;
-        return static_cast<const SparsePool<T>*>(it->second.get());
+        const std::size_t id = typeId<T>();
+        if (id >= m_pools.size() || !m_pools[id]) return nullptr;
+        return static_cast<const SparsePool<T>*>(m_pools[id].get());
     }
 
     template <typename T>
     SparsePool<T>* findPool() {
-        std::type_index key(typeid(T));
-        auto it = m_pools.find(key);
-        if (it == m_pools.end()) return nullptr;
-        return static_cast<SparsePool<T>*>(it->second.get());
+        const std::size_t id = typeId<T>();
+        if (id >= m_pools.size() || !m_pools[id]) return nullptr;
+        return static_cast<SparsePool<T>*>(m_pools[id].get());
     }
 
     Entity m_nextId = 0;
     std::vector<Entity> m_alive;
-    std::unordered_map<std::type_index, std::unique_ptr<ISparsePool>> m_pools;
+    std::vector<std::unique_ptr<ISparsePool>> m_pools;
 };
 
 } // namespace aether

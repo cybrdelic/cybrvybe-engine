@@ -54,10 +54,18 @@ struct SkeletonData {
     std::string name;
     std::vector<Joint> joints;
     std::vector<AnimationClip> clips;
+    // Local additive torso animation, applied once per fresh clip evaluation.
+    glm::vec2 startleRadians{0.f};
     bool externalPoseMode = false; // When true, joints[].local* are driven by Active Ragdoll physics
+    std::vector<u32> topoOrder;    // Cached topological joint order (parents before children)
 
-    // Recompute hierarchical worldMatrix & skinMatrix directly from current Joint::local* TRS
-    void updateWorldFromLocalPose(const glm::mat4& invMeshWorld = glm::mat4(1.0f));
+    void ensureTopoOrder();
+
+    // Recompute hierarchical worldMatrix & (optionally) skinMatrix directly from current Joint::local* TRS
+    void updateWorldFromLocalPose(const glm::mat4& invMeshWorld = glm::mat4(1.0f), bool computeSkinMatrices = true);
+
+    // Recompute worldMatrix only for the subtree rooted at rootJoint (fast path for limb IK)
+    void updateSubtreeWorld(i32 rootJoint, const glm::mat4& invMeshWorld = glm::mat4(1.0f), bool computeSkinMatrices = false);
 
     // Evaluate clip at timeSec and compute skinMatrix = invMeshWorld * jointWorld * inverseBindMatrix
     void evaluate(u32 clipIdx, f32 timeSec, bool loop = true, const glm::mat4& invMeshWorld = glm::mat4(1.0f));
@@ -78,6 +86,10 @@ void applyLinearBlendSkinning(
     const std::vector<glm::uvec4>& joints,
     const std::vector<glm::vec4>& weights,
     MeshData& outMesh,
-    const std::vector<glm::mat4>* skinPalette = nullptr);
+    const std::vector<glm::mat4>* skinPalette = nullptr,
+    bool queueGpu = false, const glm::vec4* cloth = nullptr,
+    const glm::vec4* clothRing12 = nullptr);
+
+void refreshCharacterBounds(const MeshData& mesh);
 
 } // namespace aether

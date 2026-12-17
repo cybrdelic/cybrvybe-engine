@@ -17,6 +17,7 @@ public:
     bool recreate(const VkContext& ctx, u32 width, u32 height, bool preferHdr = true);
     void shutdown(const VkContext& ctx);
 
+    bool ordered=false, canReadBack=false;
     VkSwapchainKHR handle() const { return m_swapchain; }
     VkFormat format() const { return m_format; }
     VkColorSpaceKHR colorSpace() const { return m_colorSpace; }

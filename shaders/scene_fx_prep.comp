@@ -122,7 +122,7 @@ void main() {
     if (tid == 0u) sTileCount = 0u;
     barrier();
 
-    if (uSettings.particleEmitterCount > 0u) {
+    if (uSettings.particleEmitterCount > 0u && (uSettings.flags & RF_NO_SPARKS) == 0u) {
         vec2 tileMin = vec2(gl_WorkGroupID.xy * 16u);
         vec2 tileMax = tileMin + vec2(16.0);
         for (uint i = tid; i < FIRE_SPARK_COUNT; i += 256u) {
@@ -322,28 +322,45 @@ void main() {
 
     // Apply 3D Froxel Volumetric Atmospheric Air (god-rays & spotlight cones)
     // Deterministic -0.5 slice front-bias keeps trilinear lookup C1-smooth (zero post-DLSS IGN checkerboard stipple!),
-    // and sub-pixel silhouette blending mixes FG/BG air columns smoothly across DLSS-RR anti-aliased edges.
+    // and sub-pixel silhouette blending evaluates far aerial haze per-layer BEFORE blending so 15m foreground edges against 500m sky NEVER invent phantom mid-depth fog halos!
     if ((uSettings.flags & RF_RESTIR_DI) != 0u && (uSettings.flags & RF_VOLUMETRIC) != 0u && uSettings.fogParams.x > 0.004) {
-        vec4 vol;
-        float evalDepth = effectiveDepth;
+        float dayHaze = smoothstep(0.02, 0.24, uSettings.sunDirIntensity.y)
+                      * clamp(uSettings.sunDirIntensity.w * 0.000008, 0.0, 1.0)
+                      * clamp(uSettings.skyExposure, 0.0, 1.0);
+        vec3 farTint = mix(vec3(0.0014, 0.0022, 0.0044), vec3(0.030, 0.040, 0.056), dayHaze);
+        float farGain = min(uSettings.fogParams.z, 1.0);
+
+        vec3 inscatter;
+        float trans;
         if (!pyroDepthOverridden && fogFgBlend > 0.005 && fogFgBlend < 0.995 && abs(bgFogDepth - fgFogDepth) > 0.05) {
             vec4 volFg = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(fgFogDepth, -0.5)));
             vec4 volBg = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(bgFogDepth, -0.5)));
-            vol = mix(volBg, volFg, fogFgBlend);
-            evalDepth = mix(bgFogDepth, fgFogDepth, fogFgBlend);
+            vec3 inFg = isFiniteVec3(volFg.rgb) ? max(vec3(0.0), volFg.rgb) : vec3(0.0);
+            float trFg = (!isnan(volFg.a) && !isinf(volFg.a)) ? clamp(volFg.a, 0.0, 1.0) : 1.0;
+            if (fgFogDepth > VOL_FAR_DIST && fgFogDepth < 495.0 && uSettings.skyExposure > 0.05) {
+                float farT = exp(-clamp(fgFogDepth - VOL_FAR_DIST, 0.0, 180.0) * uSettings.fogParams.x * 0.26);
+                inFg += farTint * ((1.0 - farT) * farGain * trFg);
+                trFg *= farT;
+            }
+            vec3 inBg = isFiniteVec3(volBg.rgb) ? max(vec3(0.0), volBg.rgb) : vec3(0.0);
+            float trBg = (!isnan(volBg.a) && !isinf(volBg.a)) ? clamp(volBg.a, 0.0, 1.0) : 1.0;
+            if (bgFogDepth > VOL_FAR_DIST && bgFogDepth < 495.0 && uSettings.skyExposure > 0.05) {
+                float farT = exp(-clamp(bgFogDepth - VOL_FAR_DIST, 0.0, 180.0) * uSettings.fogParams.x * 0.26);
+                inBg += farTint * ((1.0 - farT) * farGain * trBg);
+                trBg *= farT;
+            }
+            inscatter = mix(inBg, inFg, fogFgBlend);
+            trans = mix(trBg, trFg, fogFgBlend);
         } else {
             float dUse = pyroDepthOverridden ? effectiveDepth : ((fogFgBlend >= 0.5) ? fgFogDepth : bgFogDepth);
-            vol = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(dUse, -0.5)));
-            evalDepth = dUse;
-        }
-        vec3 inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
-        float trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
-
-        if (evalDepth > VOL_FAR_DIST && evalDepth < 400.0 && uSettings.skyExposure > 0.05) {
-            float farD = clamp(evalDepth - VOL_FAR_DIST, 0.0, 120.0);
-            float farT = exp(-farD * uSettings.fogParams.x * 0.35);
-            inscatter += vec3(0.06, 0.085, 0.115) * ((1.0 - farT) * uSettings.fogParams.z * trans);
-            trans *= farT;
+            vec4 vol = texture(uVolFroxelAccumSampler, vec3(uv, volDepthToTexW(dUse, -0.5)));
+            inscatter = isFiniteVec3(vol.rgb) ? max(vec3(0.0), vol.rgb) : vec3(0.0);
+            trans = (!isnan(vol.a) && !isinf(vol.a)) ? clamp(vol.a, 0.0, 1.0) : 1.0;
+            if (dUse > VOL_FAR_DIST && dUse < 495.0 && uSettings.skyExposure > 0.05) {
+                float farT = exp(-clamp(dUse - VOL_FAR_DIST, 0.0, 180.0) * uSettings.fogParams.x * 0.26);
+                inscatter += farTint * ((1.0 - farT) * farGain * trans);
+                trans *= farT;
+            }
         }
         cPre = cPre * trans + inscatter;
     }

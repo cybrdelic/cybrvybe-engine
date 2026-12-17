@@ -2542,8 +2542,7 @@ void Scene::buildMotionSandbox() {
             m_registry.emplace<Transform>(e, tf);
             m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
             m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, true, castSh});
-            RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
-            m_registry.emplace<RigidBody>(e, rb);
+            m_registry.emplace<VisualEffect>(e,VisualEffect{});
             grp.entries.push_back({e, tf.matrix()});
         };
         addPropBoxVis(m_actionZiplineProp, "ZipPulleyHousing", metalTrimMat,  {0.0f, 0.085f,  0.0f},  {0.16f, 0.09f, 0.08f});
@@ -2685,6 +2684,41 @@ void Scene::buildMotionSandbox() {
     m_env.cameraPresets.push_back({"Stair Tower & Stepping Blocks", { 12.0f, 4.2f, -1.5f},  {16.5f, 1.1f,-11.5f}, 32.0f, 4.0f});
 }
 
+// Limit only newly appended street props. Keep the authored pack untouched for close-ups.
+static void streetPropMip(TextureData& t) {
+    if (t.format!=TextureFormat::RGBA8 || t.mipLevels!=1 ||
+        t.pixels.size()!=size_t(t.width)*t.height*4) return;
+    u32 step=1;
+    while (std::max(t.width,t.height)>1024u*step) step*=2;
+    if(step==1 || t.width%step || t.height%step) return;
+    const u32 w=t.width/step,h=t.height/step,count=step*step;
+    std::vector<u8> reduced(size_t(w)*h*4);
+    for(u32 y=0;y<h;y++) for(u32 x=0;x<w;x++){
+        u32 channels[4]={};
+        for(u32 i=0;i<step;i++){
+            const auto* row=t.pixels.data()+4*(size_t(y*step+i)*t.width+x*step);
+            for(u32 j=0;j<step;j++,row+=4) for(int k=0;k<4;k++) channels[k]+=row[k];
+        }
+        for(int k=0;k<4;k++) reduced[4*(size_t(y)*w+x)+k]=u8((channels[k]+count/2)/count);
+    }
+    t.width=w; t.height=h; t.pixels.swap(reduced);
+}
+
+bool Scene::selectStreetArt(int art) {
+    if (art<0 || art>2 || art==m_streetArt) return false;
+    if (art && m_alternateArt[art][0].entries.empty()) art=0;
+    if (art==m_streetArt) return false;
+    DynamicPropGroup* active[]={&m_actionRifleProp,&m_actionRifleMagProp,&m_actionRifleBoltProp,&m_actionRifleG33Prop};
+    for(int i=0;i<4;++i) {
+        auto& group=*active[i];
+        if (!group.entries.empty()) setDynamicPropTransform(group,group.rootMatrix,false,false);
+        std::swap(group,m_alternateArt[m_streetArt][i]);
+        std::swap(group,m_alternateArt[art][i]);
+    }
+    m_streetArt=art;
+    return true;
+}
+
 void Scene::ensureActionWeaponProps() {
     if (!m_actionRifleProp.entries.empty()) return;
     namespace fs = std::filesystem;
@@ -2700,6 +2734,26 @@ void Scene::ensureActionWeaponProps() {
         }
         return {};
     };
+    auto makePathTracedOpticMat = [&](const char* name, u32 tag) -> u32 {
+        MaterialEntry m{};
+        m.name = name;
+        m.gpu.baseColor = glm::vec4(0.92f, 0.98f, 0.96f, 1.0f);
+        m.gpu.emissive = glm::vec4(0.0f);
+        m.gpu.subsurfaceColor = glm::vec4(0.0f);
+        m.gpu.roughness = 0.018f;
+        m.gpu.metallic = 0.0f;
+        m.gpu.ior = 1.52f;
+        m.gpu.transmission = 0.0f; // Handled natively in gbuffer_body.glsl primary ray traversal (staticAlpha=0()!)
+        m.gpu.proceduralType = 0u;
+        m.gpu.gltfAlphaMode = 1u;
+        m.gpu.gltfAlphaFactor = 1.0f;
+        m.gpu.gltfAuthored = 1u | ((tag & 0xFFu) << 8u);
+        return addMaterial(std::move(m));
+    };
+    const u32 ptCollimatorGlassMat = makePathTracedOpticMat("PT_OpticCollimatorGlass", 24u);
+    const u32 ptMagnifierGlassMat  = makePathTracedOpticMat("PT_OpticMagnifierGlass",  25u);
+    const u32 ptPassGlassMat       = makePathTracedOpticMat("PT_OpticARPassGlass",     26u);
+
     auto captureDynamicGltfProp = [&](const fs::path& glbPath, DynamicPropGroup& dst, const glm::mat4& initRoot, bool initVisible) {
         if (glbPath.empty()) return;
         const std::size_t beforeCount = m_registry.view<MeshRenderer>().size();
@@ -2707,7 +2761,10 @@ void Scene::ensureActionWeaponProps() {
         GltfImportOptions opt{};
         opt.authoredMaterialsOnly = true;
         opt.yawRad = 0.0f;
+        const auto firstTexture=textures().size();
         if (!loadGltfScene(glbPath.string(), *this, glm::vec3(0.0f), 1.0f, opt)) return;
+        if (worldProfile().hasStreetNpcsAndTraffic)
+            for (size_t i=firstTexture;i<textures().size();++i) streetPropMip(mutableTextures()[i]);
         const auto& view = m_registry.view<MeshRenderer>();
         dst.entries.clear();
         dst.entries.reserve(view.size() - beforeCount);
@@ -2716,7 +2773,47 @@ void Scene::ensureActionWeaponProps() {
             if (m_registry.has<AnimatedNode>(e)) m_registry.remove<AnimatedNode>(e);
             if (m_registry.has<SkinnedMesh>(e))  m_registry.remove<SkinnedMesh>(e);
             glm::mat4 loc = m_registry.has<Transform>(e) ? m_registry.get<Transform>(e).matrix() : glm::mat4(1.0f);
-            dst.entries.push_back({e, loc});
+            bool hideFakeQuad = false;
+            if (m_registry.has<MeshRenderer>(e)) {
+                auto& mr = m_registry.get<MeshRenderer>(e);
+                const std::string meshName = (mr.meshId < m_meshes.size()) ? m_meshes[mr.meshId].name : std::string{};
+                const std::string matName  = (mr.materialId < m_materials.size()) ? m_materials[mr.materialId].name : std::string{};
+                if (matName.find("HoloCrimsonReticle") != std::string::npos ||
+                    matName.find("Ruby glass decal") != std::string::npos ||
+                    meshName.find("reticle_quad") != std::string::npos) {
+                    // Hide flat 2D masked/BLEND reticle quad (prevents Slate's BLEND decal from disabling fastNoBlendRt/wetSky!)
+                    mr.visible = false;
+                    mr.primaryVisible = false;
+                    mr.secondaryVisible = false;
+                    mr.castShadows = false;
+                    hideFakeQuad = true;
+                } else if (matName.find("Smoked optical acrylic") != std::string::npos) {
+                    // Convert Slate's BLEND optic lens to Tag 24 collimator pass-through glass (crisp ADS sight picture + 100 FPS fast path!)
+                    mr.materialId = ptCollimatorGlassMat;
+                    mr.castShadows = false;
+                    mr.secondaryVisible = false;
+                } else if (matName.find("ARCoatedOpticGlass") != std::string::npos) {
+                    if (meshName.find("holo_rear_glass") != std::string::npos ||
+                        meshName.find("optic_front_glass") != std::string::npos) {
+                        mr.materialId = ptCollimatorGlassMat;
+                        mr.castShadows = false;
+                        mr.secondaryVisible = false;
+                    } else if (meshName.find("mag_rear_glass") != std::string::npos) {
+                        mr.materialId = ptMagnifierGlassMat;
+                        mr.castShadows = false;
+                        mr.secondaryVisible = false;
+                    } else if (meshName.find("holo_front_glass") != std::string::npos ||
+                               meshName.find("mag_front_glass") != std::string::npos ||
+                               meshName.find("optic_rear_glass") != std::string::npos) {
+                        mr.materialId = ptPassGlassMat;
+                        mr.castShadows = false;
+                        mr.secondaryVisible = false;
+                    }
+                }
+            }
+            if (!hideFakeQuad) {
+                dst.entries.push_back({e, loc});
+            }
             if (!m_registry.has<RigidBody>(e)) {
                 RigidBody rb{};
                 rb.isStatic = true;
@@ -2730,66 +2827,244 @@ void Scene::ensureActionWeaponProps() {
         setDynamicPropTransform(dst, initRoot, initVisible, false);
     };
 
+    const std::size_t firstWeaponMat = m_materials.size();
     const glm::mat4 hideM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -12.0f, 0.0f));
     captureDynamicGltfProp(
         resolveActionFirearm("cybr_mk18_game_lod0.glb", "cybr_mk18_carbine/cybr_mk18_game_lod0.glb"),
         m_actionRifleProp, hideM, false);
+    if (worldProfile().useAlternateFirearms) {
+        const auto slate=fs::path(AETHER_SHADER_DIR).parent_path()/"assets/firearms/Slate-Graphite.glb";
+        if (fs::exists(slate)) captureDynamicGltfProp(slate,m_alternateArt[1][0],hideM,false);
+        const auto vesper=slate.parent_path()/"Vesper.glb";
+        if (fs::exists(vesper)) captureDynamicGltfProp(vesper,m_alternateArt[2][0],hideM,false);
+    }
     std::vector<DynamicPropGroup::Entry> mainEntries;
     m_actionRifleMagProp.entries.clear();
-    for (const auto& entry : m_actionRifleProp.entries) {
-        bool isMag = false;
+    m_actionRifleBoltProp.entries.clear();
+    m_actionRifleG33Prop.entries.clear();
+    // Fold front BUIS flat on rail while keeping G33 magnifier & bolt carrier group live-animated!
+    const glm::mat4 buisFoldM = glm::translate(glm::mat4(1.0f), glm::vec3(0.410f, 0.030f, 0.0f))
+                              * glm::rotate(glm::mat4(1.0f), glm::radians(-88.0f), glm::vec3(0.0f, 0.0f, 1.0f))
+                              * glm::translate(glm::mat4(1.0f), -glm::vec3(0.410f, 0.030f, 0.0f));
+    for (auto entry : m_actionRifleProp.entries) {
+        std::string mn;
         if (m_registry.has<MeshRenderer>(entry.entity)) {
             u32 mid = m_registry.get<MeshRenderer>(entry.entity).meshId;
-            if (mid < m_meshes.size() && !m_meshes[mid].vertices.empty()) {
-                glm::vec3 bmin( 1e9f), bmax(-1e9f);
-                for (const auto& v : m_meshes[mid].vertices) {
-                    glm::vec3 p = glm::vec3(entry.localMatrix * glm::vec4(v.position, 1.0f));
-                    bmin = glm::min(bmin, p);
-                    bmax = glm::max(bmax, p);
-                }
-                glm::vec3 ctr = 0.5f * (bmin + bmax);
-                if (ctr.x >= 0.095f && ctr.x <= 0.215f && ctr.y <= -0.048f) isMag = true;
-            }
+            if (mid < m_meshes.size()) mn = m_meshes[mid].name;
         }
-        if (isMag) m_actionRifleMagProp.entries.push_back(entry);
-        else       mainEntries.push_back(entry);
+        if (mn.find("pmag_") != std::string::npos || mn.find("round_") != std::string::npos) {
+            m_actionRifleMagProp.entries.push_back(entry);
+        } else if (mn.find("bolt_carrier_group") != std::string::npos) {
+            m_actionRifleBoltProp.entries.push_back(entry);
+        } else if (mn.find("mag_flip_arm") != std::string::npos ||
+                   mn.find("mag_body") != std::string::npos ||
+                   mn.find("diopter_ring") != std::string::npos ||
+                   mn.find("turret_elev") != std::string::npos ||
+                   mn.find("turret_wind") != std::string::npos ||
+                   mn.find("mag_front_glass") != std::string::npos ||
+                   mn.find("mag_rear_glass") != std::string::npos) {
+            m_actionRifleG33Prop.entries.push_back(entry);
+        } else {
+            if (mn.find("buis_front") != std::string::npos) {
+                entry.localMatrix = buisFoldM * entry.localMatrix;
+            }
+            mainEntries.push_back(entry);
+        }
     }
     m_actionRifleProp.entries = std::move(mainEntries);
-    setDynamicPropTransform(m_actionRifleProp,    hideM, false, false);
-    setDynamicPropTransform(m_actionRifleMagProp, hideM, false, false);
+    setDynamicPropTransform(m_actionRifleProp,     hideM, false, false);
+    setDynamicPropTransform(m_actionRifleMagProp,  hideM, false, false);
+    setDynamicPropTransform(m_actionRifleBoltProp, hideM, false, false);
+    setDynamicPropTransform(m_actionRifleG33Prop,  hideM, false, false);
+
+    captureDynamicGltfProp(
+        resolveActionFirearm("cybr_m4_game_lod0.glb", "cybr_m4_shotgun/cybr_m4_game_lod0.glb"),
+        m_actionShotgunProp, hideM, false);
+    // Keep animation channels on render entries. Bind matrices remain immutable
+    // for measurement and both views evaluate the same clip.
+    auto hasToken=[](std::string_view text,std::string_view key){
+        auto word=[](char ch){return (ch>='a' && ch<='z') || (ch>='A' && ch<='Z');};
+        for(size_t p=text.find(key);p!=std::string_view::npos;p=text.find(key,p+1)){
+            if((!p || !word(text[p-1])) && (p+key.size()==text.size() || !word(text[p+key.size()]))) return true;
+        }
+        return false;
+    };
+    for(auto& e:m_actionShotgunProp.entries){
+        if(!m_registry.has<MeshRenderer>(e.entity)) continue;
+        auto id=m_registry.get<MeshRenderer>(e.entity).meshId;
+        if(id>=m_meshes.size()) continue;
+        const auto& name=m_meshes[id].name;
+        if(hasToken(name,"bolt_carrier") || hasToken(name,"charging_handle") || hasToken(name,"bolt_body"))
+            e.animationOffset={-.038f,0,0};
+    }
 
     captureDynamicGltfProp(
         resolveActionFirearm("cybr_2011_game_lod0.glb", "cybr_2011_pistol/cybr_2011_game_lod0.glb"),
         m_actionPistolProp, hideM, false);
+    // Split CYBR-2011 moving mechanical sub-assemblies (reciprocating slide+SRO, detachable magazine, flat trigger, hammer!)
+    {
+        std::vector<DynamicPropGroup::Entry> pistolFrame;
+        m_actionPistolSlideProp.entries.clear();
+        m_actionPistolMagProp.entries.clear();
+        m_actionPistolTriggerProp.entries.clear();
+        m_actionPistolHammerProp.entries.clear();
+        for (auto entry : m_actionPistolProp.entries) {
+            std::string mn;
+            if (m_registry.has<MeshRenderer>(entry.entity)) {
+                u32 mid = m_registry.get<MeshRenderer>(entry.entity).meshId;
+                if (mid < m_meshes.size()) mn = m_meshes[mid].name;
+            }
+            if ((hasToken(mn,"slide") && !hasToken(mn,"slide_stop") && !hasToken(mn,"slide_release")) ||
+                mn.find("front_sight") != std::string::npos ||
+                mn.find("optic_plate") != std::string::npos ||
+                mn.find("extractor") != std::string::npos ||
+                mn.find("optic_housing") != std::string::npos ||
+                mn.find("optic_turret") != std::string::npos ||
+                mn.find("sro_hood") != std::string::npos ||
+                mn.find("optic_front_glass") != std::string::npos) {
+                m_actionPistolSlideProp.entries.push_back(entry);
+            } else if (mn.find("mag_tube") != std::string::npos ||
+                       mn.find("mag_basepad") != std::string::npos ||
+                       mn.find("mag_round_") != std::string::npos) {
+                m_actionPistolMagProp.entries.push_back(entry);
+            } else if (mn.find("flat_trigger") != std::string::npos) {
+                m_actionPistolTriggerProp.entries.push_back(entry);
+            } else if (hasToken(mn,"skeleton_hammer")) {
+                m_actionPistolHammerProp.entries.push_back(entry);
+            } else {
+                pistolFrame.push_back(entry);
+            }
+        }
+        m_actionPistolProp.entries = std::move(pistolFrame);
+        setDynamicPropTransform(m_actionPistolProp,        hideM, false, false);
+        setDynamicPropTransform(m_actionPistolSlideProp,   hideM, false, false);
+        setDynamicPropTransform(m_actionPistolMagProp,     hideM, false, false);
+        setDynamicPropTransform(m_actionPistolTriggerProp, hideM, false, false);
+        setDynamicPropTransform(m_actionPistolHammerProp,  hideM, false, false);
+    }
 
-    u32 muzzleCoreMat = addMaterial(materials::makeEmissive("MuzzleFlashCore", {1.00f, 0.86f, 0.42f}, 95000.0f));
-    u32 muzzleWingMat = addMaterial(materials::makeEmissive("MuzzleFlashWing", {1.00f, 0.48f, 0.08f}, 62000.0f));
-    auto addPropBox = [&](DynamicPropGroup& grp, const char* nm, u32 matId, glm::vec3 pos, glm::vec3 rotDeg, glm::vec3 size) {
-        u32 mid = addMesh(procedural::createBox(size * 0.5f));
-        m_meshes[mid].name = nm;
-        Entity e = m_registry.create();
-        Transform tf{};
-        tf.position = pos;
-        tf.rotation = glm::quat(glm::radians(rotDeg));
-        m_registry.emplace<Transform>(e, tf);
-        m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
-        m_registry.emplace<MeshRenderer>(e, MeshRenderer{mid, matId, false, false});
-        RigidBody rb{}; rb.isStatic = true; rb.isKinematic = true; rb.invMass = 0.0f; rb.invInertia = glm::vec3(0.0f);
-        m_registry.emplace<RigidBody>(e, rb);
-        grp.entries.push_back({e, tf.matrix()});
-    };
-    addPropBox(m_muzzleFlashProp, "MuzzleCore",  muzzleCoreMat, {0.045f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.095f, 0.028f, 0.028f});
-    addPropBox(m_muzzleFlashProp, "MuzzleFinA",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, { 45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
-    addPropBox(m_muzzleFlashProp, "MuzzleFinB",  muzzleWingMat, {0.038f, 0.0f, 0.0f}, {-45.0f, 0.0f, 0.0f}, {0.075f, 0.145f, 0.010f});
-    addPropBox(m_muzzleFlashProp, "MuzzleSpike", muzzleWingMat, {0.105f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.165f, 0.016f, 0.016f});
-    setDynamicPropTransform(m_muzzleFlashProp, hideM, false, false);
-    addPropBox(m_tracerBoltProp, "TracerBolt", muzzleCoreMat, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.65f, 0.018f, 0.018f});
-    setDynamicPropTransform(m_tracerBoltProp, hideM, false, false);
+    // Keep tritium fiber front sights glowing vividly under Sunny-16 California daylight exposure!
+    for (std::size_t mi = firstWeaponMat; mi < m_materials.size(); ++mi) {
+        auto& m = m_materials[mi];
+        if (m.name.find("TritiumGreenFiber") != std::string::npos) {
+            m.gpu.gltfAuthored   |= 2u;
+            m.gpu.baseColor       = glm::vec4(0.10f, 1.00f, 0.18f, 1.0f);
+            m.gpu.emissive        = glm::vec4(0.08f, 1.00f, 0.16f, 36000.0f);
+        }
+    }
+
+    // Kinematic firearm VFX props (excluded from static emissive CDF in rebuildEmissiveLights -> 0 ReSTIR_DI_Init cost!)
+    {
+        auto makeOpaqueVfx = [&](MaterialEntry m) -> u32 {
+            m.gpu.gltfAlphaMode = 1u; // Strictly opaque (never trips legacy baseColor.a > 0 alpha-cutout flag!)
+            return addMaterial(std::move(m));
+        };
+        u32 muzzleCoreMat = makeOpaqueVfx(materials::makeEmissive("MuzzleFlashCore", {1.00f, 0.95f, 0.76f}, 260000.0f));
+        u32 muzzleWingMat = makeOpaqueVfx(materials::makeEmissive("MuzzleFlashWing", {1.00f, 0.46f, 0.09f}, 185000.0f));
+        u32 tracerMat     = makeOpaqueVfx(materials::makeEmissive("BallisticTracer", {1.00f, 0.82f, 0.34f}, 220000.0f));
+        u32 impactSparkMat= makeOpaqueVfx(materials::makeEmissive("ImpactSpark",     {1.00f, 0.62f, 0.16f}, 210000.0f));
+        u32 brassCaseMat  = makeOpaqueVfx(materials::makeMetal("EjectedBrassCase",   {0.88f, 0.69f, 0.28f}, 0.42f));
+        auto addProfileEffect = [&](DynamicPropGroup& grp, const char* nm, u32 matId, glm::vec3 pos, glm::vec3 rotDeg, glm::vec3 size) {
+            // Loft the silhouette along the travel axis. The incandescent
+            // profile has an asymmetric taper and a fluted, cooling edge.
+            MeshData shape{};
+            const bool vertical=size.y>size.x;
+            const bool brass=matId==brassCaseMat;
+            const bool flare=matId==muzzleWingMat;
+            constexpr int sides=20;
+            constexpr glm::vec2 glow[]={{0,.015f},{.12f,.48f},{.24f,.94f},{.42f,1.f},{.67f,.63f},{.88f,.19f},{1,.008f}};
+            constexpr glm::vec2 curl[]={{0,.01f},{0,.94f},{.04f,1},{.1f,.86f},{.15f,.98f},{.87f,.91f},{1,.87f},{1,.75f},{.65f,.74f},{.64f,.01f}};
+            const auto* profile=brass?curl:glow;
+            const int rings=brass?10:7;
+            auto sample=[&](int i,int j){
+                float u=profile[i].x,angle=6.2831853f*j/sides;
+                float r=.5f*profile[i].y*(flare?1+.24f*std::sin(5*angle+u*3):1);
+                glm::vec3 p(u-.5f,r*std::cos(angle),r*std::sin(angle));
+                if(vertical) p=glm::vec3(-p.y,p.x,p.z);
+                return p*size;
+            };
+            for(int i=0;i<rings;i++) for(int j=0;j<sides;j++){
+                VertexGPU vertex{};
+                vertex.position=sample(i,j);
+                vertex.normal=glm::normalize(glm::cross(sample(i,j+1)-sample(i,j-1),
+                    sample(std::min(i+1,rings-1),j)-sample(std::max(i-1,0),j)));
+                vertex.color=glm::vec4(1);
+                shape.vertices.push_back(vertex);
+                if(i){
+                    const u32 a=(i-1)*sides+j,b=(i-1)*sides+(j+1)%sides;
+                    shape.indices.insert(shape.indices.end(),{a,b,a+sides,b,b+sides,a+sides});
+                }
+            }
+            computeBounds(shape);
+            computeTangents(shape);
+            u32 mid=addMesh(std::move(shape));
+            m_meshes[mid].name = nm;
+            Entity e = m_registry.create();
+            Transform tf{};
+            tf.position = pos;
+            tf.rotation = glm::quat(glm::radians(rotDeg));
+            m_registry.emplace<Transform>(e, tf);
+            m_registry.emplace<PrevTransform>(e, PrevTransform{tf.matrix()});
+            MeshRenderer vfxMr{mid, matId, false, false};
+            vfxMr.castShadows = false;
+            vfxMr.secondaryVisible = false;
+            m_registry.emplace<MeshRenderer>(e, vfxMr);
+            m_registry.emplace<VisualEffect>(e,VisualEffect{});
+            grp.entries.push_back({e, tf.matrix()});
+        };
+        // Sleek 6-lobe compensator star flash (incandescent white-gold core + 4 razor fins + forward plasma plume)
+        addProfileEffect(m_muzzleFlashProp, "MuzzleCore",   muzzleCoreMat, {0.036f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.072f, 0.022f, 0.022f});
+        addProfileEffect(m_muzzleFlashProp, "MuzzleFinA",   muzzleWingMat, {0.034f, 0.0f, 0.0f}, { 45.0f, 0.0f, 0.0f}, {0.058f, 0.138f, 0.006f});
+        addProfileEffect(m_muzzleFlashProp, "MuzzleFinB",   muzzleWingMat, {0.034f, 0.0f, 0.0f}, {-45.0f, 0.0f, 0.0f}, {0.058f, 0.138f, 0.006f});
+        addProfileEffect(m_muzzleFlashProp, "MuzzleFinC",   muzzleWingMat, {0.028f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.044f, 0.112f, 0.006f});
+        addProfileEffect(m_muzzleFlashProp, "MuzzleFinD",   muzzleWingMat, {0.028f, 0.0f, 0.0f}, { 90.0f, 0.0f, 0.0f}, {0.044f, 0.112f, 0.006f});
+        addProfileEffect(m_muzzleFlashProp, "MuzzlePlume",  muzzleWingMat, {0.105f, 0.0f, 0.0f}, {  0.0f, 0.0f, 0.0f}, {0.155f, 0.011f, 0.011f});
+        const glm::mat4 vfxParkM = hideM * glm::scale(glm::mat4(1.0f), glm::vec3(0.001f));
+        const bool keepVfxResident = worldProfile().keepVfxResident;
+        setDynamicPropTransform(m_muzzleFlashProp, vfxParkM, keepVfxResident, false);
+
+        // Razor-thin supersonic ballistic tracer streak
+        addProfileEffect(m_tracerBoltProp, "TracerBolt", tracerMat, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.05f, 0.011f, 0.011f});
+        setDynamicPropTransform(m_tracerBoltProp, vfxParkM, keepVfxResident, false);
+
+        // Radial incandescent bullet impact spark burst (aligned to surface normal +Y)
+        addProfileEffect(m_bulletImpactProp, "ImpactCore",   muzzleCoreMat,  { 0.000f, 0.016f,  0.000f}, {  0.0f,   0.0f,  0.0f}, {0.036f, 0.036f, 0.036f});
+        addProfileEffect(m_bulletImpactProp, "ImpactSpk0",   impactSparkMat, { 0.055f, 0.068f,  0.018f}, { 12.0f,  18.0f, -42.0f}, {0.007f, 0.095f, 0.007f});
+        addProfileEffect(m_bulletImpactProp, "ImpactSpk1",   impactSparkMat, {-0.052f, 0.064f,  0.028f}, { 18.0f, -24.0f,  44.0f}, {0.007f, 0.090f, 0.007f});
+        addProfileEffect(m_bulletImpactProp, "ImpactSpk2",   impactSparkMat, { 0.018f, 0.072f, -0.056f}, {-46.0f,  15.0f, -12.0f}, {0.007f, 0.092f, 0.007f});
+        addProfileEffect(m_bulletImpactProp, "ImpactSpk3",   impactSparkMat, {-0.024f, 0.058f, -0.048f}, {-42.0f, -22.0f,  16.0f}, {0.007f, 0.082f, 0.007f});
+        addProfileEffect(m_bulletImpactProp, "ImpactSpk4",   impactSparkMat, { 0.038f, 0.046f,  0.052f}, { 48.0f,  32.0f, -28.0f}, {0.006f, 0.078f, 0.006f});
+        setDynamicPropTransform(m_bulletImpactProp, vfxParkM, keepVfxResident, false);
+
+        // Spinning ejected brass shell casing
+        addProfileEffect(m_shellCasingProp, "ShellCasing", brassCaseMat, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.026f, 0.009f, 0.009f});
+        setDynamicPropTransform(m_shellCasingProp, vfxParkM, keepVfxResident, false);
+        auto instance=[&](const DynamicPropGroup& source,DynamicPropGroup& dst){
+            dst={};
+            for(auto entry:source.entries){
+                const auto renderer=m_registry.get<MeshRenderer>(entry.entity);
+                const Entity e=m_registry.create();
+                m_registry.emplace<Transform>(e,Transform{});
+                m_registry.emplace<PrevTransform>(e,PrevTransform{});
+                m_registry.emplace<MeshRenderer>(e,renderer);
+                m_registry.emplace<VisualEffect>(e,VisualEffect{});
+                dst.entries.push_back({e,entry.localMatrix});
+            }
+            setDynamicPropTransform(dst,vfxParkM,keepVfxResident,false);
+        };
+        for(size_t i=1;i<effectSlots;++i){
+            instance(m_tracerBoltProp,effects[i].line);
+            instance(m_bulletImpactProp,effects[i].burst);
+            instance(m_shellCasingProp,effects[i].fragment);
+        }
+    }
 
     if (m_muzzleLightIdx < 0) {
         m_muzzleLightIdx = static_cast<i32>(m_dynamicLights.size());
         addPointLight({0.0f, -15.0f, 0.0f}, {1.00f, 0.72f, 0.28f}, 0.0f, 0.08f, 16.0f);
     }
+    // Purge pre-kinematic weapon reticle/sight emissives baked during loadGltfScene before RigidBody attachment.
+    rebuildEmissiveLights();
     bumpTopologyVersion();
 }
 

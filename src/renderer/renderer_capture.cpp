@@ -25,6 +25,8 @@
 
 namespace aether {
 
+#include "agent_view.inl"
+
 bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                                    u32 totalSamples, const std::string& outPngPath) {
     if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
@@ -47,44 +49,40 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
     m_dlssFGActiveThisFrame = false;
     m_dlssFGHasValidInterp = false;
 
+    waitAllInFlight();
     for (u32 pass = 0; pass < passes; ++pass) {
         m_accumFrameCount = pass + 1;
+        const u32 slot = m_frameIndex & 1u;
+        VkCommandBuffer cmd = m_cmds[slot];
 
-        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
-        AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkResetCommandBuffer(cmd, 0));
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi));
+        AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
 
         std::vector<InstanceGPU> instances;
-        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, m_cmd, scene, instances);
-        if (instances.size() > m_instanceCap) {
-            m_instanceCap = static_cast<u32>(instances.size() * 2);
-            destroyBuffer(m_ctx, m_instanceSSBO);
-            m_instanceSSBO = createBuffer(m_ctx, m_instanceCap * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        }
-        if (!instances.empty()) {
-            std::memcpy(m_instanceSSBO.mapped, instances.data(), instances.size() * sizeof(InstanceGPU));
-            vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO.allocation, 0, instances.size() * sizeof(InstanceGPU));
-        }
+        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, nullptr, slot, false);
+        uploadInstancesSync(slot, instances);
 
-        updateSceneBuffers(scene, camera, passSettings, 1.8f, 0.016f);
+        updateSceneBuffers(scene, camera, passSettings, 1.8f, 0.016f, slot);
         updateSet0Bindings();
-        recordComputeGraph(m_cmd, camera, passSettings);
-        AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+        recordComputeGraph(cmd, camera, passSettings, false, slot);
+        AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &m_cmd;
-        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
-        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+        si.pCommandBuffers = &cmd;
+        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFences[slot], VK_TRUE, UINT64_MAX));
 
-        m_renderGraph.resolveTimings(m_ctx);
+        m_renderGraphs[slot].resolveTimings(m_ctx);
+        m_lastCompletedSlot = slot;
         ++m_frameIndex;
     }
 
-    for (const auto& pt : m_renderGraph.timings()) {
+    for (const auto& pt : m_renderGraphs[m_lastCompletedSlot].timings()) {
         AETHER_INFO("Profile", "  %-16s : %.3f ms", pt.name.c_str(), pt.gpuMs);
     }
     return captureOutputPNG(outPngPath);
@@ -124,39 +122,34 @@ bool Renderer::runRealtimeBenchmark(Scene& scene, PhysicalCamera& camera, const 
         prepareDlssFeature(settings);
         stepFrameWeatherSim(scene, camera, settings, 1.8f + static_cast<f32>(f) * 0.016f, 0.016f);
 
-        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
-        AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+        const u32 slot = m_frameIndex & 1u;
+        VkCommandBuffer cmd = m_cmds[slot];
+        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkResetCommandBuffer(cmd, 0));
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi));
+        AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
 
         std::vector<InstanceGPU> instances;
-        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, m_cmd, scene, instances);
-        if (instances.size() > m_instanceCap) {
-            m_instanceCap = static_cast<u32>(instances.size() * 2);
-            destroyBuffer(m_ctx, m_instanceSSBO);
-            m_instanceSSBO = createBuffer(m_ctx, m_instanceCap * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        }
-        if (!instances.empty()) {
-            std::memcpy(m_instanceSSBO.mapped, instances.data(), instances.size() * sizeof(InstanceGPU));
-            vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO.allocation, 0, instances.size() * sizeof(InstanceGPU));
-        }
+        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, nullptr, slot, false);
+        uploadInstancesSync(slot, instances);
 
-        updateSceneBuffers(scene, camera, settings, 1.8f + static_cast<f32>(f) * 0.016f, 0.016f);
+        updateSceneBuffers(scene, camera, settings, 1.8f + static_cast<f32>(f) * 0.016f, 0.016f, slot);
         updateSet0Bindings();
-        recordComputeGraph(m_cmd, camera, settings);
-        AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+        recordComputeGraph(cmd, camera, settings, false, slot);
+        AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &m_cmd;
-        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
-        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+        si.pCommandBuffers = &cmd;
+        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFences[slot], VK_TRUE, UINT64_MAX));
 
-        m_renderGraph.resolveTimings(m_ctx);
+        m_renderGraphs[slot].resolveTimings(m_ctx);
+        m_lastCompletedSlot = slot;
         if (f >= 8) {
-            const auto& timings = m_renderGraph.timings();
+            const auto& timings = m_renderGraphs[slot].timings();
             if (sumPassMs.empty()) {
                 sumPassMs.resize(timings.size(), 0.0);
                 passNames.reserve(timings.size());
@@ -229,53 +222,48 @@ bool Renderer::runVerifyGate(Scene& scene, PhysicalCamera& camera, const Rendere
         m_accumFrameCount = 1;
         prepareDlssFeature(settings);
         stepFrameWeatherSim(scene, camera, settings, 1.8f + static_cast<f32>(simFrame) * 0.016f, 0.016f);
-        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
-        AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+        const u32 slot = m_frameIndex & 1u;
+        VkCommandBuffer cmd = m_cmds[slot];
+        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkResetCommandBuffer(cmd, 0));
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi));
+        AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
 
         std::vector<InstanceGPU> instances;
-        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, m_cmd, scene, instances);
-        if (instances.size() > m_instanceCap) {
-            m_instanceCap = static_cast<u32>(instances.size() * 2);
-            destroyBuffer(m_ctx, m_instanceSSBO);
-            m_instanceSSBO = createBuffer(m_ctx, m_instanceCap * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        }
-        if (!instances.empty()) {
-            std::memcpy(m_instanceSSBO.mapped, instances.data(), instances.size() * sizeof(InstanceGPU));
-            vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO.allocation, 0, instances.size() * sizeof(InstanceGPU));
-        }
+        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, nullptr, slot, false);
+        uploadInstancesSync(slot, instances);
 
-        updateSceneBuffers(scene, camera, settings, 1.8f + static_cast<f32>(simFrame) * 0.016f, 0.016f);
+        updateSceneBuffers(scene, camera, settings, 1.8f + static_cast<f32>(simFrame) * 0.016f, 0.016f, slot);
         updateSet0Bindings();
-        recordComputeGraph(m_cmd, camera, settings);
+        recordComputeGraph(cmd, camera, settings, false, slot);
 
         if (captureDst) {
             VkImageLayout prev = m_outputLDR.currentLayout;
-            transitionImageLayout(m_cmd, m_outputLDR.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+            transitionImageLayout(cmd, m_outputLDR.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
             VkBufferImageCopy copy{};
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             copy.imageExtent = {outW, outH, 1};
-            vkCmdCopyImageToBuffer(m_cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
-            transitionImageLayout(m_cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
+            vkCmdCopyImageToBuffer(cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
+            transitionImageLayout(cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
                 VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
         }
 
-        AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+        AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &m_cmd;
-        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
-        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+        si.pCommandBuffers = &cmd;
+        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFences[slot], VK_TRUE, UINT64_MAX));
 
-        m_renderGraph.resolveTimings(m_ctx);
+        m_renderGraphs[slot].resolveTimings(m_ctx);
+        m_lastCompletedSlot = slot;
         f64 frameGpuMs = 0.0;
-        for (const auto& pt : m_renderGraph.timings()) frameGpuMs += static_cast<f64>(pt.gpuMs);
+        for (const auto& pt : m_renderGraphs[slot].timings()) frameGpuMs += static_cast<f64>(pt.gpuMs);
 
         if (captureDst) {
             vmaInvalidateAllocation(m_ctx.allocator(), readbackAlloc, 0, byteSize);
@@ -932,37 +920,31 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
         simClock += stepDt;
         prepareDlssFeature(runSettings);
         stepFrameWeatherSim(scene, camera, runSettings, simClock, stepDt);
-        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
-        AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+        const u32 slot = m_frameIndex & 1u;
+        VkCommandBuffer cmd = m_cmds[slot];
+        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkResetCommandBuffer(cmd, 0));
 
         VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi));
+        AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
 
         std::vector<InstanceGPU> instances;
-        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, m_cmd, scene, instances);
-        if (instances.size() > m_instanceCap) {
-            m_instanceCap = static_cast<u32>(instances.size() * 2);
-            destroyBuffer(m_ctx, m_instanceSSBO);
-            m_instanceSSBO = createBuffer(m_ctx, m_instanceCap * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
-        }
-        if (!instances.empty()) {
-            std::memcpy(m_instanceSSBO.mapped, instances.data(), instances.size() * sizeof(InstanceGPU));
-            vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO.allocation, 0, instances.size() * sizeof(InstanceGPU));
-        }
+        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, nullptr, slot, false);
+        uploadInstancesSync(slot, instances);
 
-        updateSceneBuffers(scene, camera, runSettings, simClock, stepDt);
+        updateSceneBuffers(scene, camera, runSettings, simClock, stepDt, slot);
         updateSet0Bindings();
-        recordComputeGraph(m_cmd, camera, runSettings, simOnly);
+        recordComputeGraph(cmd, camera, runSettings, simOnly, slot);
 
-        // Fuse readback copy directly into m_cmd into zero-copy ring slots (worker thread handles FP16->RGBA8 LUT & NVENC pipe!)
+        // Fuse readback copy directly into cmd into zero-copy ring slots (worker thread handles FP16->RGBA8 LUT & NVENC pipe!)
         const bool copyInterp = capture && m_dlssFGActiveThisFrame && m_dlssFGHasValidInterp;
         u32 interpSlot = 0;
         u32 ldrSlot = 0;
         if (capture) {
             auto recordImgCopy = [&](GpuImage& img, VkDeviceSize dstOffset) {
                 VkImageLayout prev = img.currentLayout;
-                transitionImageLayout(m_cmd, img.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                transitionImageLayout(cmd, img.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
 
@@ -970,9 +952,9 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                 copy.bufferOffset = dstOffset;
                 copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
                 copy.imageExtent = {img.width, img.height, 1};
-                vkCmdCopyImageToBuffer(m_cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
+                vkCmdCopyImageToBuffer(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
 
-                transitionImageLayout(m_cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
+                transitionImageLayout(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
                     VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
             };
@@ -983,16 +965,17 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
             ldrSlot = frameWriter.acquireSlot();
             recordImgCopy(m_outputLDR, static_cast<VkDeviceSize>(ldrSlot) * byteSize);
         }
-        AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+        AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
 
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         si.commandBufferCount = 1;
-        si.pCommandBuffers = &m_cmd;
-        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
-        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+        si.pCommandBuffers = &cmd;
+        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFences[slot], VK_TRUE, UINT64_MAX));
 
-        m_renderGraph.resolveTimings(m_ctx);
-        const auto& timings = m_renderGraph.timings();
+        m_renderGraphs[slot].resolveTimings(m_ctx);
+        m_lastCompletedSlot = slot;
+        const auto& timings = m_renderGraphs[slot].timings();
         f64 frameGpuMs = 0.0;
         if (capture) {
             if (sumPassMs.empty()) {
@@ -2108,20 +2091,22 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
 
                 for (u32 p = 0; p < passes; ++p) {
                     m_accumFrameCount = p + 1;
-                    AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFence));
-                    AETHER_CHECK_VK(vkResetCommandBuffer(m_cmd, 0));
+                    const u32 slot = m_frameIndex & 1u;
+                    VkCommandBuffer cmd = m_cmds[slot];
+                    AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFences[slot]));
+                    AETHER_CHECK_VK(vkResetCommandBuffer(cmd, 0));
                     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-                    AETHER_CHECK_VK(vkBeginCommandBuffer(m_cmd, &bi));
-                    updateSceneBuffers(scene, camera, refSet, 1.8f, 0.016f);
+                    AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
+                    updateSceneBuffers(scene, camera, refSet, 1.8f, 0.016f, slot);
                     updateSet0Bindings();
-                    recordComputeGraph(m_cmd, camera, refSet);
-                    AETHER_CHECK_VK(vkEndCommandBuffer(m_cmd));
+                    recordComputeGraph(cmd, camera, refSet, false, slot);
+                    AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
                     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
                     si.commandBufferCount = 1;
-                    si.pCommandBuffers = &m_cmd;
-                    AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFence));
-                    AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFence, VK_TRUE, UINT64_MAX));
+                    si.pCommandBuffers = &cmd;
+                    AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFences[slot]));
+                    AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFences[slot], VK_TRUE, UINT64_MAX));
                     ++m_frameIndex;
                 }
                 dumpImage(m_outputLDR, refFile);

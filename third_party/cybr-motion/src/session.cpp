@@ -175,16 +175,17 @@ bool MotionSession::update(
     const StaticRaycastFn& raycast,
     RetargetedPose& outPose)
 {
-    TerrainSample terrain = (m_activeBackend == BackendMode::NativeCpp)
-        ? m_native.queryWorldTerrain(raycast)
-        : m_client.queryWorldTerrain(raycast);
     if (m_activeBackend == BackendMode::NativeCpp) {
-        BodyPoseSnapshot interp{};
         const StaticRaycastFn* rayPtr = raycast ? &raycast : nullptr;
+        TerrainSample terrain = m_native.needsTerrainQuery(dt, cmd, rayPtr != nullptr)
+            ? m_native.queryWorldTerrain(raycast)
+            : m_native.defaultTerrainSample();
+        BodyPoseSnapshot interp{};
         if (!m_native.step(dt, cmd, terrain, interp, rayPtr)) return false;
         if (!m_retargeter.isBound()) return true;
         return m_retargeter.retarget(interp, telemetry(), cmd, m_retargetCfg, outPose, dt);
     }
+    TerrainSample terrain = m_client.queryWorldTerrain(raycast);
     return updateWithTerrain(dt, cmd, terrain, outPose);
 }
 

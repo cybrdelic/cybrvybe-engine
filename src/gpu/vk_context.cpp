@@ -339,6 +339,7 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
     // Query supported Vulkan 1.1 / 1.2 / NGX extension features so NGX-requested extensions have matching feature structs enabled
     VkPhysicalDeviceVulkan11Features availVk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     VkPhysicalDeviceVulkan12Features availVk12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features availVk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     VkPhysicalDeviceFeatures2 availFeat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
 #ifdef VK_NV_OPTICAL_FLOW_EXTENSION_NAME
     const bool enableOpticalFlowExt = hasEnabledDevExt(VK_NV_OPTICAL_FLOW_EXTENSION_NAME);
@@ -349,6 +350,7 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
         void** tail = &availFeat2.pNext;
         *tail = &availVk11; tail = &availVk11.pNext;
         *tail = &availVk12; tail = &availVk12.pNext;
+        *tail = &availVk13; tail = &availVk13.pNext;
 #ifdef VK_NV_OPTICAL_FLOW_EXTENSION_NAME
         if (enableOpticalFlowExt) { *tail = &availOptFlow; tail = &availOptFlow.pNext; }
 #endif
@@ -378,6 +380,7 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
     asFeat.pNext = &rayQueryFeat;
 
     VkPhysicalDeviceVulkan13Features vk13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    vk13.pipelineCreationCacheControl = availVk13.pipelineCreationCacheControl;
     vk13.dynamicRendering = VK_TRUE;
     vk13.synchronization2 = VK_TRUE;
     vk13.pNext = &asFeat;
@@ -409,6 +412,7 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
     feat2.features.shaderInt64 = VK_TRUE;
     feat2.features.samplerAnisotropy = VK_TRUE;
     feat2.features.textureCompressionBC = m_supportsBC ? VK_TRUE : VK_FALSE;
+    feat2.features.shaderStorageImageExtendedFormats = availFeat2.features.shaderStorageImageExtendedFormats;
     feat2.pNext = &vk11;
 
     f32 queuePriority = 1.0f;
@@ -473,7 +477,7 @@ bool VkContext::init(GLFWwindow* window, bool headless, bool enableDlss) {
 
     VkQueryPoolCreateInfo qpci{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
     qpci.queryType = VK_QUERY_TYPE_TIMESTAMP;
-    qpci.queryCount = 64;
+    qpci.queryCount = 128;
     AETHER_CHECK_VK(vkCreateQueryPool(m_device, &qpci, nullptr, &m_timestampPool));
 
     AETHER_INFO("Vulkan", "Initialized device: %s (minScratchAlign=%u, VK_KHR_ray_query active)",

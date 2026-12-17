@@ -916,6 +916,10 @@ struct NativeMotionBackend::Impl {
     float            lastFloorY = 0.0f;
     BodyPoseSnapshot prevPose{};
     BodyPoseSnapshot currPose{};
+    BodyPoseSnapshot interpPose{};
+    bool             pendingJumpPressed  = false;
+    bool             pendingSlidePressed = false;
+    bool             pendingWeaponFire   = false;
     Telemetry        telemetry{};
 
     // Queued impulse state
@@ -1818,8 +1822,12 @@ struct NativeMotionBackend::Impl {
         lastUsedV7 = v7.isReady();
         snapshotPose(posYUp.y, posYUp.y, posYUp.y);
         prevPose = currPose;
+        interpPose = currPose;
         lastFloorY = posYUp.y;
         accumDt = 0.0f;
+        pendingJumpPressed = false;
+        pendingSlidePressed = false;
+        pendingWeaponFire = false;
         pendingPushTimer = 0.0f;
         pendingKoHit = false;
 
@@ -2768,7 +2776,7 @@ struct NativeMotionBackend::Impl {
             bool footPlantedV4 = ((lFPre + rFPre) > 220.0) || (minFtV4 < 0.038);
             bool canDuck  = (v3SkillMode == 0 && v3SkillCd == 0 && rzRelV4 > 0.64 && hdRelV4 > 1.12 && upCur[2] > 0.78);
             bool canJump  = (v3SkillMode == 0 && v3SkillCd == 0 && rzRelV4 > 0.72 && hdRelV4 > 1.24 && upCur[2] > 0.80);
-            if (canDuck && slideBufferT > 0 && (footPlantedV4 || slideBufferT == 1) && vLocX > 2.00) {
+            if (canDuck && slideBufferT > 0 && vLocX > 2.20) {
                 slideBufferT = 0;
                 v3SkillMode  = 2;
                 v3SkillStep  = 0;
@@ -3033,7 +3041,7 @@ struct NativeMotionBackend::Impl {
             bool footPlantedV3 = ((lFPre + rFPre) > 220.0) || (minFtV3 < 0.085);
             bool canSlide  = (v3SkillMode == 0 && v3SkillCd == 0 && rzRelV3 > 0.64 && hdRelV3 > 1.12 && upCur[2] > 0.78);
             bool canJump   = (v3SkillMode == 0 && v3SkillCd == 0 && rzRelV3 > 0.72 && hdRelV3 > 1.24 && upCur[2] > 0.80);
-            if (canSlide && slideBufferT > 0 && (footPlantedV3 || slideBufferT == 1) && vLocX > 2.00) {
+            if (canSlide && slideBufferT > 0 && vLocX > 2.20) {
                 slideBufferT = 0;
                 v3SkillMode  = 2;
                 v3SkillStep  = 0;
@@ -4983,8 +4991,25 @@ struct NativeMotionBackend::Impl {
             glm::vec3 orig(xz.x, pPelvis.y + 0.30f, xz.z);
             RayHit h = raycast(orig, glm::vec3(0.0f, -1.0f, 0.0f), 4.5f);
             if (h.hit) {
+                // Under-map void guard: if a sudden drop below street/floor slabs (>0.85m drop into <-0.72m void)
+                // occurs, probe down from above to verify whether we slipped underneath a valid walkable floor slab!
+                if (h.point.y < -0.72f && lastFloorY > -0.68f && (lastFloorY - h.point.y) > 0.45f) {
+                    RayHit rescue = raycast(glm::vec3(xz.x, lastFloorY + 1.25f, xz.z), glm::vec3(0.0f, -1.0f, 0.0f), 2.4f);
+                    if (rescue.hit && rescue.normal.y > 0.50f && rescue.point.y >= -0.68f) {
+                        if (outNorm) *outNorm = rescue.normal;
+                        return rescue.point.y;
+                    }
+                    if (outNorm) *outNorm = glm::vec3(0.0f, 1.0f, 0.0f);
+                    return lastFloorY;
+                }
                 if (outNorm) *outNorm = h.normal;
                 return h.point.y;
+            }
+            // Missed downward entirely (void / slipped underneath thin floor): probe from above lastFloorY to recover!
+            RayHit rescue = raycast(glm::vec3(xz.x, std::max(pPelvis.y, lastFloorY) + 1.80f, xz.z), glm::vec3(0.0f, -1.0f, 0.0f), 3.2f);
+            if (rescue.hit && rescue.normal.y > 0.50f) {
+                if (outNorm) *outNorm = rescue.normal;
+                return rescue.point.y;
             }
             if (outNorm) *outNorm = glm::vec3(0.0f, 1.0f, 0.0f);
             return lastFloorY;
@@ -5076,19 +5101,31 @@ bool NativeMotionBackend::step(
     const StaticRaycastFn* raycast)
 {
     if (!m_impl->running) return false;
-    const float safeDt = std::clamp(dt, 1e-4f, 0.06f);
+    const float safeDt = std::clamp(dt, 0.f, 0.1f);
     m_impl->accumDt += safeDt;
 
+    // Latch one-shot edge triggers so >50 FPS render frames with 0 physics substeps never drop Jump, Slide, or quick Trigger clicks!
+    if (cmd.jumpPressed)  m_impl->pendingJumpPressed  = true;
+    if (cmd.slidePressed) m_impl->pendingSlidePressed = true;
+    if (cmd.weapon.fire)  m_impl->pendingWeaponFire   = true;
+
     MotionCommand stepCmd = cmd;
+    stepCmd.jumpPressed  = m_impl->pendingJumpPressed;
+    stepCmd.slidePressed = m_impl->pendingSlidePressed;
+    stepCmd.weapon.fire  = m_impl->pendingWeaponFire;
     int subSteps = 0;
-    while (m_impl->accumDt >= 0.02f && subSteps < 3) {
+    while (m_impl->accumDt >= 0.02f && subSteps < 5) {
         if (!m_impl->stepOnce(stepCmd, terrain, raycast)) return false;
         stepCmd.jumpPressed = false;
         stepCmd.slidePressed = false;
+        stepCmd.weapon.fire = cmd.weapon.fire;
+        m_impl->pendingJumpPressed = false;
+        m_impl->pendingSlidePressed = false;
+        m_impl->pendingWeaponFire = false;
         m_impl->accumDt -= 0.02f;
         ++subSteps;
     }
-    if (m_impl->accumDt > 0.04f) m_impl->accumDt = 0.0f;
+    // Carry fractional time across frames.
 
     const float a = std::clamp(m_impl->accumDt / 0.02f, 0.0f, 1.0f);
     for (int i = 0; i < kNumBodies; ++i) {
@@ -5098,16 +5135,42 @@ bool NativeMotionBackend::step(
         if (glm::dot(q0, q1) < 0.0f) q1 = -q1;
         outInterpolatedPose.rot[i] = glm::normalize(glm::slerp(q0, q1, a));
     }
-    outInterpolatedPose.floorY       = glm::mix(m_impl->prevPose.floorY,       m_impl->currPose.floorY,       a);
-    outInterpolatedPose.leftGroundY  = glm::mix(m_impl->prevPose.leftGroundY,  m_impl->currPose.leftGroundY,  a);
-    outInterpolatedPose.rightGroundY = glm::mix(m_impl->prevPose.rightGroundY, m_impl->currPose.rightGroundY, a);
-    outInterpolatedPose.valid        = m_impl->currPose.valid;
+    auto mixNorm = [](const glm::vec3& n0, const glm::vec3& n1, float t) {
+        glm::vec3 n = glm::mix(n0, n1, t);
+        float len = glm::length(n);
+        return (len > 1e-4f) ? (n / len) : glm::vec3(0.0f, 1.0f, 0.0f);
+    };
+    outInterpolatedPose.floorY            = glm::mix(m_impl->prevPose.floorY,       m_impl->currPose.floorY,       a);
+    outInterpolatedPose.leftGroundY       = glm::mix(m_impl->prevPose.leftGroundY,  m_impl->currPose.leftGroundY,  a);
+    outInterpolatedPose.rightGroundY      = glm::mix(m_impl->prevPose.rightGroundY, m_impl->currPose.rightGroundY, a);
+    outInterpolatedPose.leftGroundNormal  = mixNorm(m_impl->prevPose.leftGroundNormal,  m_impl->currPose.leftGroundNormal,  a);
+    outInterpolatedPose.rightGroundNormal = mixNorm(m_impl->prevPose.rightGroundNormal, m_impl->currPose.rightGroundNormal, a);
+    outInterpolatedPose.valid             = m_impl->currPose.valid;
+    m_impl->interpPose                    = outInterpolatedPose;
     return outInterpolatedPose.valid;
 }
 
-const BodyPoseSnapshot& NativeMotionBackend::latestPose() const { return m_impl->currPose; }
+const BodyPoseSnapshot& NativeMotionBackend::latestPose() const {
+    return m_impl->interpPose.valid ? m_impl->interpPose : m_impl->currPose;
+}
 const Telemetry& NativeMotionBackend::telemetry() const { return m_impl->telemetry; }
 TerrainSample NativeMotionBackend::queryWorldTerrain(const StaticRaycastFn& raycast) const { return m_impl->queryWorldTerrain(raycast); }
+bool NativeMotionBackend::needsTerrainQuery(float dt, const MotionCommand& cmd, bool hasLiveRaycast) const {
+    if (!m_impl->running) return false;
+    const float safeDt = std::clamp(dt, 0.f, 0.1f);
+    if (m_impl->accumDt + safeDt < 0.02f) return false;
+    if (!cmd.useZeroRootPolicy && m_impl->v7.isReady() && hasLiveRaycast && m_impl->lastUsedV7 && !m_impl->v7.isRagdoll()) {
+        return false;
+    }
+    return true;
+}
+TerrainSample NativeMotionBackend::defaultTerrainSample() const {
+    TerrainSample ts{};
+    ts.groundY = ts.leftFootY = ts.rightFootY = ts.aheadNearY = ts.aheadFarY = ts.backY = m_impl->lastFloorY;
+    ts.floorNormal = glm::vec3(0.0f, 1.0f, 0.0f);
+    ts.wallCount = 0;
+    return ts;
+}
 double NativeMotionBackend::lastStepMs() const { return m_impl->lastStepMsVal; }
 double NativeMotionBackend::lastExtFzN() const { return m_impl->lastExtFz; }
 int NativeMotionBackend::mujocoVersion() const { return m_impl->mj ? m_impl->mj->ver : 0; }

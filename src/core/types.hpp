@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstddef>
 #include <glm/glm.hpp>
@@ -56,6 +58,69 @@ struct alignas(16) VertexGPU {
     glm::vec4 color{1.0f}; // glTF COLOR_0, already linear.
 };
 static_assert(sizeof(VertexGPU) == 64 && offsetof(VertexGPU, color) == 48, "VertexGPU layout mismatch");
+
+// 32 bytes — compact static GPU vertex buffer (exact FP32 position & UV, 16-bit octahedral normal/tangent, RGBA8 linear color)
+struct alignas(16) PackedVertexGPU {
+    glm::vec3 position{0.0f};
+    f32 u = 0.0f;
+    f32 v = 0.0f;
+    u32 normOct = 0u;
+    u32 tanOct = 0u;
+    u32 colorRgba8 = 0xFFFFFFFFu;
+};
+static_assert(sizeof(PackedVertexGPU) == 32 && offsetof(PackedVertexGPU, position) == 0, "PackedVertexGPU layout mismatch");
+
+inline u32 packOctNormalU32(glm::vec3 n) {
+    const f32 l2 = glm::dot(n, n);
+    if (!(l2 > 1e-12f)) return 0u;
+    n /= std::sqrt(l2);
+    const f32 l1 = std::abs(n.x) + std::abs(n.y) + std::abs(n.z);
+    if (!(l1 > 1e-8f)) return 0u;
+    glm::vec3 o = n / l1;
+    if (o.z < 0.0f) {
+        const f32 ox = (1.0f - std::abs(o.y)) * (o.x >= 0.0f ? 1.0f : -1.0f);
+        const f32 oy = (1.0f - std::abs(o.x)) * (o.y >= 0.0f ? 1.0f : -1.0f);
+        o.x = ox;
+        o.y = oy;
+    }
+    const u32 qx = 1u + static_cast<u32>(std::clamp(std::lround((o.x * 0.5f + 0.5f) * 65534.0f), 0l, 65534l));
+    const u32 qy = static_cast<u32>(std::clamp(std::lround((o.y * 0.5f + 0.5f) * 65535.0f), 0l, 65535l));
+    return qx | (qy << 16u);
+}
+
+inline u32 packOctTangentU32(glm::vec4 t) {
+    glm::vec3 tv(t.x, t.y, t.z);
+    const f32 l2 = glm::dot(tv, tv);
+    if (!(l2 > 1e-12f)) return 0u;
+    tv /= std::sqrt(l2);
+    const f32 l1 = std::abs(tv.x) + std::abs(tv.y) + std::abs(tv.z);
+    if (!(l1 > 1e-8f)) return 0u;
+    glm::vec3 o = tv / l1;
+    if (o.z < 0.0f) {
+        const f32 ox = (1.0f - std::abs(o.y)) * (o.x >= 0.0f ? 1.0f : -1.0f);
+        const f32 oy = (1.0f - std::abs(o.x)) * (o.y >= 0.0f ? 1.0f : -1.0f);
+        o.x = ox;
+        o.y = oy;
+    }
+    const u32 qx = static_cast<u32>(std::clamp(std::lround((o.x * 0.5f + 0.5f) * 32766.0f), 0l, 32766l));
+    const u32 qy = static_cast<u32>(std::clamp(std::lround((o.y * 0.5f + 0.5f) * 32767.0f), 0l, 32767l));
+    const u32 negSign = (t.w < -0.5f) ? 1u : 0u;
+    return qx | 0x8000u | (qy << 16u) | (negSign << 31u);
+}
+
+inline PackedVertexGPU packVertexGPU(const VertexGPU& v) {
+    PackedVertexGPU p{};
+    p.position = v.position;
+    p.u = v.u;
+    p.v = v.v;
+    p.normOct = packOctNormalU32(v.normal);
+    p.tanOct = packOctTangentU32(v.tangent);
+    const auto toU8 = [](f32 c) -> u32 {
+        return static_cast<u32>(std::clamp(std::lround(std::clamp(c, 0.0f, 1.0f) * 255.0f), 0l, 255l));
+    };
+    p.colorRgba8 = toU8(v.color.r) | (toU8(v.color.g) << 8u) | (toU8(v.color.b) << 16u) | (toU8(v.color.a) << 24u);
+    return p;
+}
 
 // 144 bytes
 struct alignas(16) MaterialGPU {
@@ -169,7 +234,7 @@ struct alignas(16) ExposureStateGPU {
 };
 static_assert(sizeof(ExposureStateGPU) == 16, "ExposureStateGPU must be 16 bytes");
 
-// 400 bytes
+// 464 bytes
 struct alignas(16) CameraUBO {
     glm::mat4 view{1.0f};
     glm::mat4 proj{1.0f};
@@ -182,10 +247,16 @@ struct alignas(16) CameraUBO {
     glm::vec4 right{1.0f, 0.0f, 0.0f, 0.0f};        // xyz = right, w = focusDistance
     glm::vec4 up{0.0f, 1.0f, 0.0f, 0.0f};           // xyz = up, w = sensorHeightMm
     glm::vec4 prevPosition{0.0f, 2.0f, 6.0f, 0.0f}; // xyz = prev frame camera world pos
-};
-static_assert(sizeof(CameraUBO) == 400, "CameraUBO must be 400 bytes");
 
-// 176 bytes
+    // True path-traced optical sight frame (0 = inactive, 1 = EOTech EXPS3, 2 = M4 Ghost Ring, 3 = 2011 Trijicon SRO)
+    glm::vec4 opticOriginType{0.0f, 0.0f, 0.0f, 0.0f}; // xyz = optic lens world center, w = opticType
+    glm::vec4 opticFwdMag{0.0f, 0.0f, -1.0f, 1.0f};    // xyz = world optical bore forward, w = magnification (1.0..3.0)
+    glm::vec4 opticRightRad{1.0f, 0.0f, 0.0f, 0.02f};  // xyz = world optical right, w = physical aperture radius (m)
+    glm::vec4 opticUpGlow{0.0f, 1.0f, 0.0f, 1.0f};     // xyz = world optical up, w = reticle HDR intensity multiplier
+};
+static_assert(sizeof(CameraUBO) == 464, "CameraUBO must be 464 bytes");
+
+// Keep this layout in lockstep with shaders/common.glsl.
 struct alignas(16) RenderSettingsUBO {
     glm::vec4 sunDirIntensity{0.55f, 0.48f, 0.68f, 85000.0f};
     glm::vec4 sunColorTurbidity{1.0f, 0.94f, 0.85f, 2.4f};
@@ -226,8 +297,9 @@ struct alignas(16) RenderSettingsUBO {
     u32 prevWidth = 1280;
     u32 prevHeight = 720;
     u32 particleEmitterCount = 0;
+    glm::vec4 clouds{-1.f, 1.f, 0.f, 0.f}; // cover, scale, scatter, offset
 };
-static_assert(sizeof(RenderSettingsUBO) == 224, "RenderSettingsUBO must be 224 bytes");
+static_assert(sizeof(RenderSettingsUBO) == 240, "RenderSettingsUBO must be 240 bytes");
 
 struct alignas(16) ParticleGPU {
     glm::vec4 posLife{0.0f};     // xyz = worldPos, w = age (<=0 inactive)
@@ -309,7 +381,11 @@ enum RenderFlags : u32 {
     RF_POST_FX_HDR          = 1u << 23,
     RF_POST_DOF_HDR         = 1u << 24,
     RF_PYRO_VOL_ACTIVE      = 1u << 25,
-    RF_DYNAMIC_LIGHTING     = 1u << 26
+    RF_DYNAMIC_LIGHTING     = 1u << 26,
+    RF_NO_SPARKS            = 1u << 27,
+    RF_SPARSE_GI            = 1u << 28,
+    RF_NO_SECONDARY_VOLUME  = 1u << 29,
+    RF_MARINE_LUT_ACTIVE    = 1u << 30
 };
 
 } // namespace aether

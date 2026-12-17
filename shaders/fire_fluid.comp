@@ -204,11 +204,15 @@ bool traceSolidProbe(vec3 ro, vec3 rd, float tMax, bool skipFoliage, out float o
         outFrontFace = rayQueryGetIntersectionFrontFaceEXT(rq, true);
         if (!outFrontFace) {
             uint primIdx = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
-            VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+            bool isPacked = (instances[instIdx].flags & 8u) != 0u;
+            uint64_t vAddr = instances[instIdx].vertexAddress;
             IndexBuffer  ib = IndexBuffer(instances[instIdx].indexAddress);
-            vec3 p0 = vb.v[ib.i[primIdx * 3u + 0u]].position;
-            vec3 p1 = vb.v[ib.i[primIdx * 3u + 1u]].position;
-            vec3 p2 = vb.v[ib.i[primIdx * 3u + 2u]].position;
+            uint i0 = ib.i[primIdx * 3u + 0u];
+            uint i1 = ib.i[primIdx * 3u + 1u];
+            uint i2 = ib.i[primIdx * 3u + 2u];
+            vec3 p0 = isPacked ? PackedVertexBuffer(vAddr).v[i0].position : VertexBuffer(vAddr).v[i0].position;
+            vec3 p1 = isPacked ? PackedVertexBuffer(vAddr).v[i1].position : VertexBuffer(vAddr).v[i1].position;
+            vec3 p2 = isPacked ? PackedVertexBuffer(vAddr).v[i2].position : VertexBuffer(vAddr).v[i2].position;
             mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
             vec3 nW = cross(mat3(o2w) * (p1 - p0), mat3(o2w) * (p2 - p0));
             float nLen = length(nW);

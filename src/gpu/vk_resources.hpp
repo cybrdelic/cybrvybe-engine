@@ -43,7 +43,7 @@ GpuImage uploadTextureRGBA8(const VkContext& ctx, u32 width, u32 height, const u
 GpuImage uploadTexture(const VkContext& ctx, const TextureData& td);
 void uploadTexturesBatched(const VkContext& ctx, const std::vector<TextureData>& srcTextures,
                            std::size_t startIndex, std::vector<GpuImage>& outImages);
-GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels);
+GpuImage uploadTextureRGBA16F(const VkContext& ctx, u32 width, u32 height, const u16* halfPixels, bool generateMips = true);
 u16 floatToHalfBits(f32 f);
 
 void convertRgba16fToRgba8(const u16* srcHalf, u8* dstU8, u32 pixelCount);

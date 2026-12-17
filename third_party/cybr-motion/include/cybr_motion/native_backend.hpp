@@ -43,6 +43,8 @@ public:
     const BodyPoseSnapshot& latestPose() const;
     const Telemetry& telemetry() const;
     TerrainSample queryWorldTerrain(const StaticRaycastFn& raycast) const;
+    bool needsTerrainQuery(float dt, const MotionCommand& cmd, bool hasLiveRaycast) const;
+    TerrainSample defaultTerrainSample() const;
 
     // Performance & physics verification telemetry
     double lastStepMs() const;

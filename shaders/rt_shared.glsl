@@ -2,9 +2,19 @@
 #ifndef AETHER_RT_SHARED_GLSL
 #define AETHER_RT_SHARED_GLSL
 
+#ifndef AETHER_MAY_PROCEDURAL
+#define AETHER_MAY_PROCEDURAL AETHER_NOT_FAST_PATH
+#endif
+#ifndef AETHER_NOT_FAST_PATH
+#define AETHER_NOT_FAST_PATH true
+#endif
+
 layout(set = 0, binding = 5) uniform accelerationStructureEXT uTLAS;
 
 struct HitSurface {
+#ifdef PRIMARY_CAR_COORDS
+    vec3 partPos;
+#endif
     bool hit;
     float t;
     vec3 pos;
@@ -17,6 +27,7 @@ struct HitSurface {
     vec4 color;
     bool frontFace;
     bool isDynamic;
+    bool isWind;
     uint materialId;
     uint entityId;
 };
@@ -39,19 +50,31 @@ bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bo
     if (alphaMode == 1u) return true;
     if (alphaMode > 1u) {
         if (alphaMode == 3u && skipBlend) return false;
-        VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+        bool isPacked = (instances[instIdx].flags & 8u) != 0u;
+        uint64_t vAddr = instances[instIdx].vertexAddress;
         IndexBuffer ib = IndexBuffer(instances[instIdx].indexAddress);
         uint i0 = ib.i[primIdx * 3u + 0u];
         uint i1 = ib.i[primIdx * 3u + 1u];
         uint i2 = ib.i[primIdx * 3u + 2u];
         vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
-        float alpha = materials[matId].gltfAlphaFactor
-            * dot(vec3(vb.v[i0].color.a, vb.v[i1].color.a, vb.v[i2].color.a), b);
+        float a0, a1, a2;
+        vec2 uv0, uv1, uv2;
+        if (isPacked) {
+            PackedVertexBuffer pvb = PackedVertexBuffer(vAddr);
+            PackedVertexGPU p0 = pvb.v[i0], p1 = pvb.v[i1], p2 = pvb.v[i2];
+            a0 = float(p0.colorRgba8 >> 24u) * (1.0 / 255.0);
+            a1 = float(p1.colorRgba8 >> 24u) * (1.0 / 255.0);
+            a2 = float(p2.colorRgba8 >> 24u) * (1.0 / 255.0);
+            uv0 = vec2(p0.u, p0.v); uv1 = vec2(p1.u, p1.v); uv2 = vec2(p2.u, p2.v);
+        } else {
+            VertexBuffer vb = VertexBuffer(vAddr);
+            a0 = vb.v[i0].color.a; a1 = vb.v[i1].color.a; a2 = vb.v[i2].color.a;
+            uv0 = vec2(vb.v[i0].u, vb.v[i0].v); uv1 = vec2(vb.v[i1].u, vb.v[i1].v); uv2 = vec2(vb.v[i2].u, vb.v[i2].v);
+        }
+        float alpha = materials[matId].gltfAlphaFactor * dot(vec3(a0, a1, a2), b);
         int aTex = materials[matId].albedoTex;
         if (aTex >= 0) {
-            vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
-                    + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
-                    + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+            vec2 uv = uv0 * b.x + uv1 * b.y + uv2 * b.z;
             alpha *= textureLod(uTextures[nonuniformEXT(aTex)], uv, alphaLod).a;
         }
         if (alphaMode == 2u) return alpha >= materials[matId].gltfAlphaCutoff;
@@ -65,15 +88,25 @@ bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bo
         float texA = 1.0;
         int aTex = materials[matId].albedoTex;
         if (aTex >= 0) {
-            VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+            bool isPacked = (instances[instIdx].flags & 8u) != 0u;
+            uint64_t vAddr = instances[instIdx].vertexAddress;
             IndexBuffer ib = IndexBuffer(instances[instIdx].indexAddress);
             uint i0 = ib.i[primIdx * 3u + 0u];
             uint i1 = ib.i[primIdx * 3u + 1u];
             uint i2 = ib.i[primIdx * 3u + 2u];
             vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
-            vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
-                    + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
-                    + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+            vec2 uv;
+            if (isPacked) {
+                PackedVertexBuffer pvb = PackedVertexBuffer(vAddr);
+                uv = vec2(pvb.v[i0].u, pvb.v[i0].v) * b.x
+                   + vec2(pvb.v[i1].u, pvb.v[i1].v) * b.y
+                   + vec2(pvb.v[i2].u, pvb.v[i2].v) * b.z;
+            } else {
+                VertexBuffer vb = VertexBuffer(vAddr);
+                uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
+                   + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
+                   + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+            }
             texA = textureLod(uTextures[nonuniformEXT(aTex)], uv, alphaLod).a;
         }
         float effA = clamp(texA * (-baseA), 0.0, 0.99);
@@ -83,15 +116,25 @@ bool passesCandidateHit(uint instIdx, uint primIdx, vec2 bary, bool isShadow, bo
     int aTex = materials[matId].albedoTex;
     if (aTex < 0) return true;
 
-    VertexBuffer vb = VertexBuffer(instances[instIdx].vertexAddress);
+    bool isPacked = (instances[instIdx].flags & 8u) != 0u;
+    uint64_t vAddr = instances[instIdx].vertexAddress;
     IndexBuffer ib = IndexBuffer(instances[instIdx].indexAddress);
     uint i0 = ib.i[primIdx * 3u + 0u];
     uint i1 = ib.i[primIdx * 3u + 1u];
     uint i2 = ib.i[primIdx * 3u + 2u];
     vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
-    vec2 uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
-            + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
-            + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+    vec2 uv;
+    if (isPacked) {
+        PackedVertexBuffer pvb = PackedVertexBuffer(vAddr);
+        uv = vec2(pvb.v[i0].u, pvb.v[i0].v) * b.x
+           + vec2(pvb.v[i1].u, pvb.v[i1].v) * b.y
+           + vec2(pvb.v[i2].u, pvb.v[i2].v) * b.z;
+    } else {
+        VertexBuffer vb = VertexBuffer(vAddr);
+        uv = vec2(vb.v[i0].u, vb.v[i0].v) * b.x
+           + vec2(vb.v[i1].u, vb.v[i1].v) * b.y
+           + vec2(vb.v[i2].u, vb.v[i2].v) * b.z;
+    }
     float alpha = textureLod(uTextures[nonuniformEXT(aTex)], uv, alphaLod).a;
     return alpha >= baseA;
 }
@@ -129,16 +172,16 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 
         InstanceGPU inst = instances[instIdx];
-        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+        bool isPacked = (inst.flags & 8u) != 0u;
         IndexBuffer ib = IndexBuffer(inst.indexAddress);
 
         uint i0 = ib.i[primIdx * 3u + 0u];
         uint i1 = ib.i[primIdx * 3u + 1u];
         uint i2 = ib.i[primIdx * 3u + 2u];
 
-        VertexGPU v0 = vb.v[i0];
-        VertexGPU v1 = vb.v[i1];
-        VertexGPU v2 = vb.v[i2];
+        VertexGPU v0 = loadVertexGPU(inst.vertexAddress, i0, isPacked);
+        VertexGPU v1 = loadVertexGPU(inst.vertexAddress, i1, isPacked);
+        VertexGPU v2 = loadVertexGPU(inst.vertexAddress, i2, isPacked);
 
         vec3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
         vec3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
@@ -156,6 +199,9 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         float detSign = (dot(m3[0], c0) < 0.0) ? -1.0 : 1.0;
         mat3 normMat = mat3(c0 * detSign, cross(m3[2], m3[0]) * detSign, cross(m3[0], m3[1]) * detSign);
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+#ifdef PRIMARY_CAR_COORDS
+        res.partPos = localPos;
+#endif
         vec3 prevLocalPos = localPos;
         if (inst.prevVertexAddress != uint64_t(0)) {
             VertexBuffer pvb = VertexBuffer(inst.prevVertexAddress);
@@ -169,6 +215,7 @@ HitSurface traceRayQueryEx(vec3 origin, vec3 dir, float tMin, float tMax, uint c
         res.materialId = inst.materialId;
         res.entityId = inst.entityId;
         res.isDynamic = (inst.flags & 2u) != 0u;
+        res.isWind = (inst.flags & 4u) != 0u;
 
         res.frontFace = (dot(res.geomN, dir) < 0.0);
         if (!res.frontFace) {
@@ -246,40 +293,95 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
         vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 
-        InstanceGPU inst = instances[instIdx];
-        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
-        IndexBuffer ib = IndexBuffer(inst.indexAddress);
+        uint instFlags  = instances[instIdx].flags;
+        uint instMatId  = instances[instIdx].materialId;
+        uint instEntId  = instances[instIdx].entityId;
+        uint64_t vAddr  = instances[instIdx].vertexAddress;
+        uint64_t iAddr  = instances[instIdx].indexAddress;
+        bool isPacked   = (instFlags & 8u) != 0u;
+        IndexBuffer ib  = IndexBuffer(iAddr);
 
         uint i0 = ib.i[primIdx * 3u + 0u];
         uint i1 = ib.i[primIdx * 3u + 1u];
         uint i2 = ib.i[primIdx * 3u + 2u];
 
-        VertexGPU v0 = vb.v[i0];
-        VertexGPU v1 = vb.v[i1];
-        VertexGPU v2 = vb.v[i2];
+        vec3 p0, p1, p2, n0, n1, n2;
+        vec2 uv0, uv1, uv2;
+        vec4 col;
+        vec3 rawT = vec3(0.0);
+        float tanSign = 1.0;
+        bool needTan = !forceOpaque && (materials[instMatId].normalTex >= 0);
+        if (isPacked) {
+            PackedVertexBuffer pvb = PackedVertexBuffer(vAddr);
+            PackedVertexGPU v0 = pvb.v[i0];
+            PackedVertexGPU v1 = pvb.v[i1];
+            PackedVertexGPU v2 = pvb.v[i2];
+            p0 = v0.position; p1 = v1.position; p2 = v2.position;
+            n0 = unpackOctNormalU32(v0.normOct);
+            n1 = unpackOctNormalU32(v1.normOct);
+            n2 = unpackOctNormalU32(v2.normOct);
+            uv0 = vec2(v0.u, v0.v); uv1 = vec2(v1.u, v1.v); uv2 = vec2(v2.u, v2.v);
+            if ((v0.colorRgba8 & v1.colorRgba8 & v2.colorRgba8) == 0xFFFFFFFFu) {
+                col = vec4(1.0);
+            } else {
+                vec4 c0 = unpackUnorm4x8(v0.colorRgba8);
+                vec4 c1 = unpackUnorm4x8(v1.colorRgba8);
+                vec4 c2 = unpackUnorm4x8(v2.colorRgba8);
+                col = c0 * b.x + c1 * b.y + c2 * b.z;
+            }
+            if (needTan) {
+                vec4 t0 = unpackOctTangentU32(v0.tanOct);
+                vec4 t1 = unpackOctTangentU32(v1.tanOct);
+                vec4 t2 = unpackOctTangentU32(v2.tanOct);
+                rawT = t0.xyz * b.x + t1.xyz * b.y + t2.xyz * b.z;
+                tanSign = (abs(t0.w) > 0.5) ? sign(t0.w) : 1.0;
+            }
+        } else {
+            VertexBuffer vb = VertexBuffer(vAddr);
+            VertexGPU v0 = vb.v[i0];
+            VertexGPU v1 = vb.v[i1];
+            VertexGPU v2 = vb.v[i2];
+            p0 = v0.position; p1 = v1.position; p2 = v2.position;
+            n0 = v0.normal; n1 = v1.normal; n2 = v2.normal;
+            uv0 = vec2(v0.u, v0.v); uv1 = vec2(v1.u, v1.v); uv2 = vec2(v2.u, v2.v);
+            col = v0.color * b.x + v1.color * b.y + v2.color * b.z;
+            if (needTan) {
+                rawT = v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z;
+                tanSign = (abs(v0.tangent.w) > 0.5) ? sign(v0.tangent.w) : 1.0;
+            }
+        }
 
-        vec3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
-        vec3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
-        vec2 uv = vec2(v0.u, v0.v) * b.x + vec2(v1.u, v1.v) * b.y + vec2(v2.u, v2.v) * b.z;
+        vec3 localPos = p0 * b.x + p1 * b.y + p2 * b.z;
+        vec3 rawN = n0 * b.x + n1 * b.y + n2 * b.z;
+        vec2 uv = uv0 * b.x + uv1 * b.y + uv2 * b.z;
 
-        vec3 localNFallback = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : vec3(0.0, 1.0, 0.0);
-        vec3 edgeCross = cross((v1.position - v0.position) * 256.0, (v2.position - v0.position) * 256.0);
-        vec3 localGeomN = (dot(edgeCross, edgeCross) > 1e-20) ? normalize(edgeCross) : localNFallback;
-        vec3 localN = (dot(rawN, rawN) > 1e-12) ? normalize(rawN) : localGeomN;
+        float rawNSq = dot(rawN, rawN);
+        bool hasRawN = (rawNSq > 1e-12);
+        vec3 normRawN = hasRawN ? (rawN * inversesqrt(rawNSq)) : vec3(0.0, 1.0, 0.0);
+        vec3 edgeCross = cross((p1 - p0) * 256.0, (p2 - p0) * 256.0);
+        float ecSq = dot(edgeCross, edgeCross);
+        vec3 localGeomN = (ecSq > 1e-20) ? (edgeCross * inversesqrt(ecSq)) : normRawN;
+        vec3 localN = hasRawN ? normRawN : localGeomN;
 
-        mat3 m3 = mat3(inst.model);
+        // Fetch object-to-world straight from RT hardware instead of reading 128 B model+prevModel from InstanceGPU SSBO!
+        mat4x3 o2w = rayQueryGetIntersectionObjectToWorldEXT(rq, true);
+        mat3 m3 = mat3(o2w);
         vec3 c0 = cross(m3[1], m3[2]);
         float detSign = (dot(m3[0], c0) < 0.0) ? -1.0 : 1.0;
         mat3 normMat = mat3(c0 * detSign, cross(m3[2], m3[0]) * detSign, cross(m3[0], m3[1]) * detSign);
-        res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+        res.pos = o2w * vec4(localPos, 1.0);
+#ifdef PRIMARY_CAR_COORDS
+        res.partPos = localPos;
+#endif
         res.prevWorldPos = res.pos;
         res.geomN = safeNormalize(normMat * localGeomN, vec3(0.0, 1.0, 0.0));
         res.normal = safeNormalize(normMat * localN, res.geomN);
         res.uv = uv;
-        res.color = v0.color * b.x + v1.color * b.y + v2.color * b.z;
-        res.materialId = inst.materialId;
-        res.entityId = inst.entityId;
-        res.isDynamic = (inst.flags & 2u) != 0u;
+        res.color = col;
+        res.materialId = instMatId;
+        res.entityId = instEntId;
+        res.isDynamic = (instFlags & 2u) != 0u;
+        res.isWind = (instFlags & 4u) != 0u;
 
         res.frontFace = (dot(res.geomN, dir) < 0.0);
         if (!res.frontFace) {
@@ -289,9 +391,7 @@ HitSurface traceRayQueryIndirect(vec3 origin, vec3 dir, float tMin, float tMax, 
         if (dot(res.normal, res.geomN) < 0.0) {
             res.normal = -res.normal;
         }
-        if (!forceOpaque) {
-            vec3 rawT = v0.tangent.xyz * b.x + v1.tangent.xyz * b.y + v2.tangent.xyz * b.z;
-            float tanSign = (abs(v0.tangent.w) > 0.5) ? sign(v0.tangent.w) : 1.0;
+        if (needTan) {
             vec3 worldT = m3 * rawT;
             worldT -= res.normal * dot(res.normal, worldT);
             if (dot(worldT, worldT) > 1e-8) {
@@ -366,11 +466,17 @@ vec3 traceShadowTransmittance(vec3 origin, vec3 dir, float maxDist) {
                 MaterialGPU dMat = materials[inst.materialId];
                 if (dMat.transmission > 0.5) {
                     uint pi = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
-                    VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+                    bool isPackedD = (inst.flags & 8u) != 0u;
                     IndexBuffer  ib = IndexBuffer(inst.indexAddress);
-                    vec3 p0 = vb.v[ib.i[pi * 3u + 0u]].position;
-                    vec3 p1 = vb.v[ib.i[pi * 3u + 1u]].position;
-                    vec3 p2 = vb.v[ib.i[pi * 3u + 2u]].position;
+                    uint di0 = ib.i[pi * 3u + 0u], di1 = ib.i[pi * 3u + 1u], di2 = ib.i[pi * 3u + 2u];
+                    vec3 p0, p1, p2;
+                    if (isPackedD) {
+                        PackedVertexBuffer pvb = PackedVertexBuffer(inst.vertexAddress);
+                        p0 = pvb.v[di0].position; p1 = pvb.v[di1].position; p2 = pvb.v[di2].position;
+                    } else {
+                        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+                        p0 = vb.v[di0].position; p1 = vb.v[di1].position; p2 = vb.v[di2].position;
+                    }
                     mat3 m3 = mat3(inst.model);
                     vec3 nW = cross(m3 * (p1 - p0), m3 * (p2 - p0));
                     float nL = length(nW);
@@ -430,16 +536,16 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
         vec3 b = vec3(1.0 - bary.x - bary.y, bary.x, bary.y);
 
         InstanceGPU inst = instances[instIdx];
-        VertexBuffer vb = VertexBuffer(inst.vertexAddress);
+        bool isPacked = (inst.flags & 8u) != 0u;
         IndexBuffer ib = IndexBuffer(inst.indexAddress);
 
         uint i0 = ib.i[primIdx * 3u + 0u];
         uint i1 = ib.i[primIdx * 3u + 1u];
         uint i2 = ib.i[primIdx * 3u + 2u];
 
-        VertexGPU v0 = vb.v[i0];
-        VertexGPU v1 = vb.v[i1];
-        VertexGPU v2 = vb.v[i2];
+        VertexGPU v0 = loadVertexGPU(inst.vertexAddress, i0, isPacked);
+        VertexGPU v1 = loadVertexGPU(inst.vertexAddress, i1, isPacked);
+        VertexGPU v2 = loadVertexGPU(inst.vertexAddress, i2, isPacked);
 
         vec3 localPos = v0.position * b.x + v1.position * b.y + v2.position * b.z;
         vec3 rawN = v0.normal * b.x + v1.normal * b.y + v2.normal * b.z;
@@ -457,6 +563,9 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
         float detSign = (dot(m3[0], c0) < 0.0) ? -1.0 : 1.0;
         mat3 normMat = mat3(c0 * detSign, cross(m3[2], m3[0]) * detSign, cross(m3[0], m3[1]) * detSign);
         res.pos = (inst.model * vec4(localPos, 1.0)).xyz;
+#ifdef PRIMARY_CAR_COORDS
+        res.partPos = localPos;
+#endif
         vec3 prevLocalPos = localPos;
         if (inst.prevVertexAddress != uint64_t(0)) {
             VertexBuffer pvb = VertexBuffer(inst.prevVertexAddress);
@@ -470,6 +579,7 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
         res.materialId = inst.materialId;
         res.entityId = inst.entityId;
         res.isDynamic = (inst.flags & 2u) != 0u;
+        res.isWind = (inst.flags & 4u) != 0u;
 
         res.frontFace = (dot(res.geomN, dir) < 0.0);
         if (!res.frontFace) {
@@ -504,17 +614,25 @@ void tracePrimaryRayQueryWithGrad(vec3 origin, vec3 dir, vec2 uv, float tMin, fl
             vec3 dUdP = dB1 * duv1.x + dB2 * duv2.x;
             vec3 dVdP = dB1 * duv1.y + dB2 * duv2.y;
 
-            // Step by 1 OUTPUT display pixel (automatically applies exact DLSS-RR log2(renderScale) mip bias!)
+            // Step by 1 OUTPUT display pixel using analytical pinhole basis differentials (replaces 4 mat4 muls + 4 normalizes)
             float effScale = ((uSettings.flags & RF_DLSS_ACTIVE) != 0u || uSettings.renderScale < 0.99)
                            ? max(0.35, uSettings.renderScale) : 1.0;
             vec2 outRes = vec2(uSettings.width, uSettings.height) / effScale;
             vec2 duvStep = 1.0 / max(vec2(64.0), outRes);
-            vec2 ndcX = (uv + vec2(duvStep.x, 0.0)) * 2.0 - 1.0;
-            vec2 ndcY = (uv + vec2(0.0, duvStep.y)) * 2.0 - 1.0;
-            vec4 vtX = uCam.invProj * vec4(ndcX, 1.0, 1.0);
-            vec4 vtY = uCam.invProj * vec4(ndcY, 1.0, 1.0);
-            vec3 rdX = normalize((uCam.invView * vec4(normalize(vtX.xyz / vtX.w), 0.0)).xyz);
-            vec3 rdY = normalize((uCam.invView * vec4(normalize(vtY.xyz / vtY.w), 0.0)).xyz);
+            float fwdDot = dot(dir, uCam.forward.xyz);
+            vec3 rdX, rdY;
+            if (fwdDot > 0.05) {
+                vec3 rd0 = dir / fwdDot;
+                rdX = normalize(rd0 + uCam.invView[0].xyz * (uCam.invProj[0][0] * 2.0 * duvStep.x));
+                rdY = normalize(rd0 + uCam.invView[1].xyz * (uCam.invProj[1][1] * 2.0 * duvStep.y));
+            } else {
+                vec2 ndcX = (uv + vec2(duvStep.x, 0.0)) * 2.0 - 1.0;
+                vec2 ndcY = (uv + vec2(0.0, duvStep.y)) * 2.0 - 1.0;
+                vec4 vtX = uCam.invProj * vec4(ndcX, 1.0, 1.0);
+                vec4 vtY = uCam.invProj * vec4(ndcY, 1.0, 1.0);
+                rdX = normalize((uCam.invView * vec4(normalize(vtX.xyz / vtX.w), 0.0)).xyz);
+                rdY = normalize((uCam.invView * vec4(normalize(vtY.xyz / vtY.w), 0.0)).xyz);
+            }
 
             float dN = dot(res.pos - origin, res.geomN);
             float denX = dot(rdX, res.geomN);
@@ -542,10 +660,8 @@ bool traceShadowOpaqueRange(vec3 origin, vec3 dir, float tMin, float maxDist) {
 }
 
 float evalSoftRainExposure(vec3 pos, vec3 geomN) {
-    // Near-vertical storm shelter cone (tMax = 8.6m): ground-floor colonnade vaults (y ~ 4.0m) block 100% of rain,
-    // while open central courtyards (roof parapet at y >= 12m) stay 100% uniformly exposed without mid-aisle cutouts!
-    // On horizontal street/floor surfaces (geomN.y >= 0.45), tMin = 1.75m ignores low 0.4-1.45m parked vehicle bodies so
-    // street puddle runoff flows naturally underneath parked cars without stamping a sharp rectangular dry "floor mat" box!
+    vec3 toCamR = pos - uCam.position.xyz;
+    if (dot(toCamR, toCamR) > 1296.0) return 1.0; // >36m away: assume sky-exposed (avoids shelter ray on distant trees/hills)
     const vec3 baseDir = vec3(0.048, 0.998, -0.036);
     vec3 o = pos + geomN * 0.035;
     if (geomN.y < 0.45) {
@@ -554,28 +670,25 @@ float evalSoftRainExposure(vec3 pos, vec3 geomN) {
         return traceShadowOpaque(o, d, 8.6) ? 1.0 : 0.0;
     }
 
+    // Fast path: reuse the TLAS shelter mask already baked into uWaterWaveSampler layer 2
+    // inside the active storm grid (saves 4 shadow rays per horizontal pixel in GBufferRT!).
+    if (uFxSim.waterSimParams.x > 0.5) {
+        vec2 st = (pos.xz - uFxSim.waterWorldOrigin.xy) / uFxSim.waterSimParams.x;
+        if (all(greaterThan(st, vec2(0.01))) && all(lessThan(st, vec2(0.99)))) {
+            return clamp(textureLod(uWaterWaveSampler, vec3(st, 2.0), 0.0).a, 0.0, 1.0);
+        }
+    }
+
+    // Outside the wave domain, 1 jittered vertical shelter ray (instead of 4) keeps rain crisp & fast.
     float nA = valueNoise2D(pos.xz * 0.85 + vec2(3.1, -1.7)) - 0.5;
     float nB = valueNoise2D(pos.xz * 2.10 + vec2(-5.4, 2.9)) - 0.5;
-    vec2 jTilt = vec2(nA * 0.055, nB * 0.055);
-
-    // 2 steep direct-rain rays (gate standing puddles cleanly at roof eaves) +
-    // 2 wide 21-deg wind-mist/capillary wicking rays (wick damp stone ~1.4m under low hanging curtains & arch borders in ANY scene!)
-    const vec2 outerOff[4] = vec2[4](
-        vec2( 0.115,  0.038),
-        vec2(-0.115, -0.038),
-        vec2(-0.135,  0.355),
-        vec2( 0.135, -0.355)
-    );
-    const float rayW[4] = float[4](0.34, 0.34, 0.16, 0.16);
-    float s1 = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        vec3 d = normalize(vec3(baseDir.x + outerOff[i].x + jTilt.x, baseDir.y, baseDir.z + outerOff[i].y + jTilt.y));
-        s1 += traceShadowOpaqueRange(o, d, 1.75, 8.6) ? rayW[i] : 0.0;
-    }
-    return clamp(s1, 0.0, 1.0);
+    vec3 d = normalize(vec3(baseDir.x + nA * 0.14, baseDir.y, baseDir.z + nB * 0.14));
+    return traceShadowOpaqueRange(o, d, 1.75, 8.6) ? 1.0 : 0.0;
 }
 
-SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2 dUVdx, vec2 dUVdy, bool hasGrad) {
+SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2 dUVdx, vec2 dUVdy, bool hasGrad, out float rainMeta, out vec4 primaryWater) {
+    primaryWater=vec4(0.);
+    rainMeta=0.0;
     SurfaceSample surf;
     surf.albedo = mat.baseColor.rgb * h.color.rgb;
     surf.roughness = mat.roughness;
@@ -584,9 +697,11 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
 
     float skyExposed = 1.0;
-    bool checkWet = (uSettings.weatherFx.x > 1e-4) && (mat.transmission <= 0.25) && (h.geomN.y > -0.15);
+    bool checkWet = AETHER_NOT_FAST_PATH && (uSettings.weatherFx.x > 1e-4) && (mat.transmission <= 0.25) && (h.geomN.y > -0.15);
     if (checkWet && uSettings.weatherFx.z > 0.05) {
         skyExposed = evalSoftRainExposure(h.pos, h.geomN);
+        // Signed tag distinguishes a sheltered surface from a missing sample.
+        rainMeta = -1.0 - skyExposed;
     }
 
     // Genuine dual-layer standing water refraction is ray-traced directly inside pathtrace_spec_body.glsl (zero fake 2D UV shift here!)
@@ -611,7 +726,9 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
             surf.metallic *= mr.b;
         }
         if (mat.normalTex >= 0) {
-            vec3 nTex = textureGrad(uTextures[nonuniformEXT(mat.normalTex)], sampleUV, ndx, ndy).xyz * 2.0 - 1.0;
+            vec3 rawN = textureGrad(uTextures[nonuniformEXT(mat.normalTex)], sampleUV, ndx, ndy).xyz;
+            vec3 nTex = rawN * 2.0 - 1.0;
+            if (rawN.b < 0.01) nTex.z = sqrt(max(0.01, 1.0 - dot(nTex.xy, nTex.xy)));
             nTex.xy *= mat.normalStrength;
             surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
             float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
@@ -626,7 +743,7 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
                 surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + toksvigFade * min(0.24, normDev * 0.38)));
             }
         }
-        if (mat.emissiveTex >= 0) {
+        if (mat.emissiveTex >= 0 && mat.emissive.w > 1e-4) {
             surf.emissive *= textureGrad(uTextures[nonuniformEXT(mat.emissiveTex)], sampleUV, adx, ady).rgb;
         }
     } else {
@@ -644,7 +761,9 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
             surf.metallic *= mr.b;
         }
         if (mat.normalTex >= 0) {
-            vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], sampleUV, normMipLod).xyz * 2.0 - 1.0;
+            vec3 rawN = textureLod(uTextures[nonuniformEXT(mat.normalTex)], sampleUV, normMipLod).xyz;
+            vec3 nTex = rawN * 2.0 - 1.0;
+            if (rawN.b < 0.01) nTex.z = sqrt(max(0.01, 1.0 - dot(nTex.xy, nTex.xy)));
             nTex.xy *= mat.normalStrength;
             surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
             float normDev = max(0.0, 1.0 - max(0.0, dot(surf.normal, h.normal)));
@@ -659,14 +778,16 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
                 surf.roughness = sqrt(min(1.0, surf.roughness * surf.roughness + toksvigFade * min(0.24, normDev * 0.38)));
             }
         }
-        if (mat.emissiveTex >= 0) {
+        if (mat.emissiveTex >= 0 && mat.emissive.w > 1e-4) {
             surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], sampleUV, mipLod).rgb;
         }
     }
 
-    evaluateProceduralSurface(mat, samplePos, sampleUV, h.tangent, h.bitangent, surf);
-    if (checkWet) {
-        applyDynamicWetnessAndPuddles(h.pos, h.geomN, mat.transmission, skyExposed, surf);
+    if (AETHER_MAY_PROCEDURAL) {
+        evaluateProceduralSurface(mat, samplePos, sampleUV, h.tangent, h.bitangent, surf);
+    }
+    if (AETHER_NOT_FAST_PATH && checkWet) {
+        applyDynamicWetnessAndPuddles(h.pos, h.geomN, mat.transmission, skyExposed, surf, primaryWater);
     }
 
     if (dot(surf.normal, h.geomN) < 0.18) {
@@ -678,13 +799,19 @@ SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2
     return surf;
 }
 
+SurfaceSample resolveSurfaceWithGrad(MaterialGPU mat, HitSurface h, vec3 V, vec2 dUVdx, vec2 dUVdy, bool hasGrad) {
+    float unused;
+    vec4 discarded;
+    return resolveSurfaceWithGrad(mat,h,V,dUVdx,dUVdy,hasGrad,unused,discarded);
+}
+
 SurfaceSample resolveSurface(MaterialGPU mat, HitSurface h, vec3 V) {
     return resolveSurfaceWithGrad(mat, h, V, vec2(0.0), vec2(0.0), false);
 }
 
 // Fast secondary-bounce surface resolve by materialId (avoids passing 192B MaterialGPU by value across calls!)
-SurfaceSample resolveSurfaceIndirectById(uint matId, HitSurface h, vec3 V, uint diffuseCount,
-                                         out float outFlags, out float outTransmission, out float outSssWeight) {
+SurfaceSample resolveSurfaceIndirectByIdEx(uint matId, HitSurface h, vec3 V, uint diffuseCount, bool skipMR,
+                                           out float outFlags, out float outTransmission, out float outSssWeight, out float outMipLod) {
     SurfaceSample surf;
     vec4 baseCol = materials[matId].baseColor;
     surf.albedo = baseCol.rgb * h.color.rgb;
@@ -693,37 +820,52 @@ SurfaceSample resolveSurfaceIndirectById(uint matId, HitSurface h, vec3 V, uint 
     surf.normal = h.normal;
     vec4 em = materials[matId].emissive;
     surf.emissive = em.rgb * em.w;
+    // Reflect glowing streetlamp cobra-heads (Tag 22) & lit vehicle lamps (Tags 31..38) in puddles, wet asphalt & glossy paint!
+    uint indTag = (materials[matId].gltfAuthored >> 8u) & 255u;
+    if (indTag == 22u) {
+        float duskStorm = clamp(1.32 - uSettings.sunDirIntensity.w * 0.0000095 + uSettings.weatherFx.z * 0.85, 0.12, 1.95);
+        surf.emissive += vec3(1.00, 0.80, 0.50) * (1550.0 * duskStorm);
+    } else if (indTag >= 31u && indTag <= 38u) {
+        if (indTag == 31u) surf.emissive += vec3(1.00, 0.92, 0.80) * 12000.0;
+        else if (indTag == 32u) surf.emissive += vec3(1.00, 0.025, 0.006) * 1850.0;
+        else if (indTag == 33u) surf.emissive += vec3(1.00, 0.025, 0.006) * 7800.0;
+        else if (indTag == 34u) surf.emissive += vec3(0.96, 0.94, 0.88) * 2600.0;
+        else surf.emissive += vec3(1.00, 0.24, 0.005) * 5600.0;
+    }
     outFlags = materials[matId].flags;
     outTransmission = materials[matId].transmission;
     outSssWeight = materials[matId].subsurfaceColor.w;
 
     float baseLod = log2(max(1.0, (h.t * 52.0) / max(240.0, float(uSettings.height))));
     float mipLod = clamp(baseLod + 1.0, 0.5, 4.0);
+    outMipLod = mipLod;
     int aTex = materials[matId].albedoTex;
     if (aTex >= 0) {
         surf.albedo *= textureLod(uTextures[nonuniformEXT(aTex)], h.uv, mipLod).rgb;
     }
     int mrTex = materials[matId].mrTex;
-    if (mrTex >= 0 && (diffuseCount == 0u || surf.metallic > 0.05)) {
+    if (!skipMR && mrTex >= 0 && (diffuseCount == 0u || surf.metallic > 0.05)) {
         vec4 mr = textureLod(uTextures[nonuniformEXT(mrTex)], h.uv, mipLod);
         surf.roughness *= mr.g;
         surf.metallic *= mr.b;
     }
     int nTexId = materials[matId].normalTex;
-    if (nTexId >= 0 && diffuseCount == 0u) {
-        vec3 nTex = textureLod(uTextures[nonuniformEXT(nTexId)], h.uv, mipLod).xyz * 2.0 - 1.0;
+    if (nTexId >= 0 && diffuseCount == 0u && AETHER_NOT_FAST_PATH) {
+        vec3 rawN = textureLod(uTextures[nonuniformEXT(nTexId)], h.uv, mipLod).xyz;
+        vec3 nTex = rawN * 2.0 - 1.0;
+        if (rawN.b < 0.01) nTex.z = sqrt(max(0.01, 1.0 - dot(nTex.xy, nTex.xy)));
         nTex.xy *= materials[matId].normalStrength;
         surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
     }
     int eTex = materials[matId].emissiveTex;
-    if (eTex >= 0) {
+    if (eTex >= 0 && em.w > 1e-4) {
         surf.emissive *= textureLod(uTextures[nonuniformEXT(eTex)], h.uv, mipLod).rgb;
     }
-    if (materials[matId].proceduralType != 0u) {
+    if (AETHER_MAY_PROCEDURAL && materials[matId].proceduralType != 0u) {
         MaterialGPU pMat = materials[matId];
         evaluateProceduralSurface(pMat, h.pos, h.uv, h.tangent, h.bitangent, surf);
     }
-    if (diffuseCount == 0u) {
+    if (AETHER_NOT_FAST_PATH && diffuseCount == 0u) {
         applyDynamicWetnessIndirect(h.pos, h.geomN, outTransmission, surf);
     }
     if (dot(surf.normal, h.geomN) < 0.18) {
@@ -735,6 +877,12 @@ SurfaceSample resolveSurfaceIndirectById(uint matId, HitSurface h, vec3 V, uint 
     return surf;
 }
 
+SurfaceSample resolveSurfaceIndirectById(uint matId, HitSurface h, vec3 V, uint diffuseCount,
+                                         out float outFlags, out float outTransmission, out float outSssWeight) {
+    float dummyLod;
+    return resolveSurfaceIndirectByIdEx(matId, h, V, diffuseCount, false, outFlags, outTransmission, outSssWeight, dummyLod);
+}
+
 // Fast secondary-bounce surface resolve for 1-SPP real-time moving paths (mip-biased cache-friendly textures, skip deep normal maps)
 SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint diffuseCount) {
     SurfaceSample surf;
@@ -743,6 +891,17 @@ SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint
     surf.metallic = mat.metallic;
     surf.normal = h.normal;
     surf.emissive = mat.emissive.rgb * mat.emissive.w;
+    uint indTag2 = (mat.gltfAuthored >> 8u) & 255u;
+    if (indTag2 == 22u) {
+        float duskStorm = clamp(1.32 - uSettings.sunDirIntensity.w * 0.0000095 + uSettings.weatherFx.z * 0.85, 0.12, 1.95);
+        surf.emissive += vec3(1.00, 0.80, 0.50) * (1550.0 * duskStorm);
+    } else if (indTag2 >= 31u && indTag2 <= 38u) {
+        if (indTag2 == 31u) surf.emissive += vec3(1.00, 0.92, 0.80) * 12000.0;
+        else if (indTag2 == 32u) surf.emissive += vec3(1.00, 0.025, 0.006) * 1850.0;
+        else if (indTag2 == 33u) surf.emissive += vec3(1.00, 0.025, 0.006) * 7800.0;
+        else if (indTag2 == 34u) surf.emissive += vec3(0.96, 0.94, 0.88) * 2600.0;
+        else surf.emissive += vec3(1.00, 0.24, 0.005) * 5600.0;
+    }
 
     float baseLod = log2(max(1.0, (h.t * 52.0) / max(240.0, float(uSettings.height))));
     float mipLod = clamp(baseLod + 1.0, 0.5, 4.0);
@@ -755,17 +914,19 @@ SurfaceSample resolveSurfaceIndirect(MaterialGPU mat, HitSurface h, vec3 V, uint
         surf.metallic *= mr.b;
     }
     if (mat.normalTex >= 0 && diffuseCount == 0u) {
-        vec3 nTex = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, mipLod).xyz * 2.0 - 1.0;
+        vec3 rawN = textureLod(uTextures[nonuniformEXT(mat.normalTex)], h.uv, mipLod).xyz;
+        vec3 nTex = rawN * 2.0 - 1.0;
+        if (rawN.b < 0.01) nTex.z = sqrt(max(0.01, 1.0 - dot(nTex.xy, nTex.xy)));
         nTex.xy *= mat.normalStrength;
         surf.normal = normalize(h.tangent * nTex.x + h.bitangent * nTex.y + h.normal * max(0.01, nTex.z));
     }
     if (mat.emissiveTex >= 0) {
         surf.emissive *= textureLod(uTextures[nonuniformEXT(mat.emissiveTex)], h.uv, mipLod).rgb;
     }
-    if (mat.proceduralType != 0u) {
+    if (AETHER_MAY_PROCEDURAL && mat.proceduralType != 0u) {
         evaluateProceduralSurface(mat, h.pos, h.uv, h.tangent, h.bitangent, surf);
     }
-    if (diffuseCount == 0u) {
+    if (AETHER_NOT_FAST_PATH && diffuseCount == 0u) {
         applyDynamicWetnessIndirect(h.pos, h.geomN, mat.transmission, surf);
     }
     if (dot(surf.normal, h.geomN) < 0.18) {

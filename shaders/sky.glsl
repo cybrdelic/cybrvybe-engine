@@ -22,22 +22,7 @@ float phaseHG(float cosT, float g) {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
-float skyHash21(vec2 p) {
-    p = fract(p * vec2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float skyNoise2(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    float a = skyHash21(i);
-    float b = skyHash21(i + vec2(1.0, 0.0));
-    float c = skyHash21(i + vec2(0.0, 1.0));
-    float d = skyHash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
+#include "isla_marine.glsl"
 
 float fbmClouds(vec2 p) {
     float s = 0.0;
@@ -59,9 +44,108 @@ float raySphereIntersectTop(vec3 ro, vec3 rd, float r) {
     return -b + sqrt(h);
 }
 
-vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
+// A fixed angular cloud field shared by camera, reflected and indirect rays.
+// The direct beam receives the layer's mean transmittance on the CPU.
+vec3 layerClouds(vec3 sky, vec3 rd, vec3 sunDir) {
+    vec4 c = uSettings.clouds;
+    if (c.x <= 0.0 || c.z <= 0.0 || rd.y <= 0.0) return sky;
+    vec2 uv = rd.xz / ((rd.y + 0.16) * max(0.1, c.y)) + vec2(c.w, 0.0);
+    float v = clamp(fbmClouds(uv), 0.0, 1.0);
+    float alpha = smoothstep(0.96, 1.24, v + 1.28*c.x) * smoothstep(0.0, 0.18, rd.y);
+    float scatter = pow(max(dot(rd, sunDir), 0.0), 5.0);
+    float Y = dot(sky, vec3(0.2126, 0.7152, 0.0722));
+    vec3 veil = mix(vec3(0.84,0.90,1.0),uSettings.sunColorTurbidity.rgb,0.45)
+              * Y * (1.8 + 1.2*scatter + 0.55*v - 0.95*c.x);
+    return mix(sky, veil, c.z * min(1.0, c.x*8.0) * alpha);
+}
+
+
+float beamFraction(vec3 receiver) {
+    if(uSettings.envMapParams.z> -1.5) return .45;
+    return exp(-marinePath(receiver,normalize(uSettings.sunDirIntensity.xyz)));
+}
+
+// Front-to-back integration for camera misses returning (effInscatter, effTrans).
+// Only occupied samples trace toward the sun. The indirect estimator above does not run this nested loop.
+vec4 visibleMarineClouds(vec3 rd) {
+    vec3 sun=normalize(uSettings.sunDirIntensity.xyz);
+    vec3 eye=uCam.position.xyz;
+    if(rd.y<=.018 || eye.y>=510.0 || cloudExtinction()<=0.0) return vec4(0.0, 0.0, 0.0, 1.0);
+    float lo=max(0.0,(396.0-eye.y)/rd.y);
+    float lengthM=(510.0-eye.y)/rd.y-lo;
+    int steps=clamp(int(ceil(lengthM/7.5)),24,72);
+    float ds=lengthM/float(steps);
+    float sigma=cloudExtinction();
+    vec3 incident=uSettings.sunColorTurbidity.rgb*uSettings.sunDirIntensity.w;
+    vec3 fill=coastalSky(vec3(0,1,0),sun);
+    float mu=clamp(dot(rd,sun),-1.0,1.0);
+    float phase=.68*phaseHG(mu,.69)+.32*phaseHG(mu,-.27);
+    // Successive scattering broadens each lobe. Keep higher orders
+    // bounded and nearly isotropic in the optically thick core.
+    float second=.68*phaseHG(mu,.69*.69)+.32*phaseHG(mu,.27*.27);
+    float trans=1.0;
+    vec3 inscatter=vec3(0.0);
+    // Stratification suppresses horizon bands without moving the cloud field.
+    float shift=fract(52.982*fract(dot(floor(rd.xy*vec2(1537.0,1583.0)),vec2(.06711056,.00583715))));
+    for(int i=0;i<steps && trans>.012;i++){
+        vec3 p=eye+rd*(lo+(float(i)+.12+.76*shift)*ds);
+        vec3 q=marineCoord(p);
+        float bodyVal;
+        float rho=cloudDensitySkip(q, bodyVal);
+        if(rho<.001){
+            // Lipschitz-safe empty-space skipping using signed condensation distance cloudBody(q).
+            if(bodyVal < -.182 - .030*ds) i += 2;
+            else if(bodyVal < -.182 - .015*ds) i += 1;
+            continue;
+        }
+        float sunTau=cloudLightingDepth(p,sun,sigma);
+        float direct=exp(-sunTau);
+        float multi=.78*second*exp(-.40*sunTau)+.035*exp(-.09*sunTau);
+        // Skylight is weaker below a dense cap, brighter at exposed rims.
+        float cap=filteredDeck(q+vec3(0,0,.18))*(1.-q.z);
+        vec3 source=fill*(.68+q.z)*exp(-.91*cap)+incident*(phase*direct+multi);
+        float absorb=1.0-exp(-rho*sigma*ds);
+        inscatter+=source*(trans*absorb);
+        trans*=1.0-absorb;
+    }
+    float air=exp(-.068*lo*.001)*smoothstep(.018,.095,rd.y);
+    return vec4(inscatter * air, mix(1.0, trans, air));
+}
+
+vec3 visibleMarineSky(vec3 rd,vec3 clearSky) {
+    vec4 cl = visibleMarineClouds(rd);
+    return clearSky * cl.a + cl.rgb;
+}
+
+vec3 evalSkyFrom(vec3 origin,vec3 rd, bool includeSunDisk) {
     vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
     float sunLux = uSettings.sunDirIntensity.w;
+
+    if (uSettings.envMapParams.z < 0.0) {
+        vec3 sky = coastalSky(rd,sunDir);
+        float clearBeam=1.0;
+        if(uSettings.envMapParams.z< -1.5) {
+            float depth=marinePath(origin,rd);
+            clearBeam=exp(-depth);
+            if(depth>0.0) {
+                // Single-scattering source with a hemispherical diffuse term.
+                // A distant cloud bank fades into the intervening marine air.
+                float c=clamp(dot(rd,sunDir),-1.0,1.0);
+                vec3 sunlight=uSettings.sunColorTurbidity.rgb*sunLux;
+                vec3 diffuse=coastalSky(vec3(0,1,0),sunDir);
+                // Sky fill persists under the deck. The sunlit rim is
+                // brighter than the optically thick, self-shadowed base.
+                vec3 source=diffuse*1.25+sunlight*(max(0.0,sunDir.y)*.34+phaseHG(c,.65)*.24)
+                            *(.24+.76*exp(-.32*depth));
+                float nearT=exp(-.026/max(rd.y,.001));
+                sky=mix(sky,source,(1.0-clearBeam)*nearT);
+            }
+        } else sky=layerClouds(sky,rd,sunDir);
+        // The table excludes the disk. Match solid angle to the direct sampler.
+        if (includeSunDisk && dot(rd,sunDir) >= SUN_COS_RADIUS && rd.y >= 0.0)
+            sky += uSettings.sunColorTurbidity.rgb * (clearBeam*sunLux / SUN_SOLID_ANGLE);
+        return sky;
+    }
 
     if (uSettings.envMapParams.x > 0.0) {
         float rot = uSettings.envMapParams.y;
@@ -72,6 +156,7 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
         float v = clamp(acos(clamp(r.y, -1.0, 1.0)) / PI, 0.001, 0.999);
         float lod = (includeSunDisk || uSettings.envMapParams.z > 0.0) ? 0.0 : 2.0;
         vec3 env = textureLod(uEnvMap, vec2(u, v), lod).rgb * uSettings.envMapParams.x;
+        env = layerClouds(env,rd,sunDir);
         float cosTheta = dot(rd, sunDir);
         if (includeSunDisk && cosTheta >= SUN_COS_RADIUS && sunLux > 0.01 && rd.y > -0.02) {
             float limb = clamp((cosTheta - SUN_COS_RADIUS) / (1.0 - SUN_COS_RADIUS), 0.0, 1.0);
@@ -85,8 +170,10 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
     // Explicit zero disables the procedural atmosphere. HDRI remains independently controlled.
     if (uSettings.skyExposure <= 0.0 && sunLux <= 0.0) return vec3(0.0);
     float turbidity = clamp(uSettings.sunColorTurbidity.w, 1.0, 8.0);
-    // Scale to true physical sky cd/m^2 (~3,500-8,000 nits zenith on a 95k lux clear day)
-    float skyScale = max(0.0, uSettings.skyExposure) * (max(15000.0, sunLux) * 0.19);
+    float warmHaze = clamp((turbidity - 2.0) * 0.55, 0.0, 1.0);
+    // Physical sky luminance calibrated to direct sun (0.45*sunLux): crisp ~2,200-4,000 nits clear alpine sky -> 4-6:1 sun/shadow contrast!
+    float clearSkyBalance = mix(0.42, 0.92, warmHaze);
+    float skyScale = max(0.0, uSettings.skyExposure) * (max(15000.0, sunLux) * 0.19 * clearSkyBalance);
 
     // Planetary spherical-shell constants (meters)
     const float R_EARTH = 6360000.0;
@@ -144,29 +231,30 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
         sumM += atten * dM;
     }
 
-    float warmHaze = clamp((turbidity - 2.0) * 0.55, 0.0, 1.0);
     vec3 rayCol = sumR * betaR * pr;
     // Neutralize excessive deep-blue skylight saturation in hazy daylight atmospheres
     rayCol = mix(rayCol, vec3(luminance(rayCol)) * vec3(1.02, 0.99, 0.94), warmHaze * 0.82);
-    // Keep clear-sky Rayleigh scatter genuinely cyan-blue even when direct sunlight is warm golden
-    vec3 sunTint = mix(vec3(1.0), uSettings.sunColorTurbidity.rgb, mix(0.12, 0.65, warmHaze));
+    // Keep clear-sky Rayleigh scatter true azure-blue even when direct sunlight is warm golden
+    vec3 sunTint = mix(vec3(1.0), uSettings.sunColorTurbidity.rgb, mix(0.16, 0.65, warmHaze));
     vec3 sky = sunTint * (rayCol + sumM * betaM * pm) * 20.0 * skyScale;
 
-    // Physically-based atmospheric multiple scattering (cyan-blue on clear days, neutral daylight on hazy limestone)
-    float sunElevFactor = clamp(sunDir.y * 1.8 + 0.15, 0.05, 1.0);
+    // Physically-based atmospheric multiple scattering (true Rayleigh azure on clear alpine days, neutral daylight on hazy limestone)
+    float sunElevFactor = clamp(sunDir.y * 1.8 + 0.14, 0.06, 1.0);
     float zenithLift = 1.0 + warmHaze * 0.42 * smoothstep(0.18, 0.92, viewDir.y);
-    vec3 msSky = mix(vec3(0.20, 0.68, 1.18), vec3(1.01, 0.98, 0.92), warmHaze)
-               * sunElevFactor * skyScale * mix(0.24, 0.29, warmHaze) * zenithLift;
+    vec3 msSky = mix(vec3(0.34, 0.54, 1.00), vec3(1.01, 0.98, 0.92), warmHaze)
+               * sunElevFactor * skyScale * mix(0.22, 0.29, warmHaze) * zenithLift;
     sky += msSky;
 
-    // Subtle aerial ground bounce near & below horizon
-    vec3 horizonHaze = mix(vec3(0.36, 0.78, 1.12), vec3(0.94, 0.90, 0.84), warmHaze) * sunElevFactor * skyScale * 0.34;
-    vec3 earthBounce = vec3(0.18, 0.16, 0.14) * sunElevFactor * skyScale * 0.75;
+    // Subtle aerial ground bounce near & below horizon (natural atmospheric blue-white horizon, zero neon cyan!)
+    vec3 horizonHaze = mix(vec3(0.60, 0.74, 0.96), vec3(0.94, 0.90, 0.84), warmHaze) * sunElevFactor * skyScale * 0.30;
+    vec3 earthBounce = vec3(0.18, 0.16, 0.14) * sunElevFactor * skyScale * 0.65;
     sky = mix(earthBounce, sky, horizonFade);
     sky = mix(sky, horizonHaze * 0.8 + sky * 0.35, exp(-max(0.0, viewDir.y) * 14.0) * 0.35);
 
     // High-altitude sunlit cirrus & cumulus wisps
-    if (rd.y > 0.02) {
+    if (uSettings.clouds.x >= 0.0) {
+        sky = layerClouds(sky,rd,sunDir);
+    } else if (rd.y > 0.02) {
         vec2 cloudUV = rd.xz / (rd.y + 0.16) * 0.48 + vec2(uSettings.time * 0.0025, 0.0);
         float density = smoothstep(0.46, 0.78, fbmClouds(cloudUV * 2.1));
         float cloudFade = smoothstep(0.02, 0.24, rd.y);
@@ -185,6 +273,44 @@ vec3 evalSkyAtmosphere(vec3 rd, bool includeSunDisk) {
     }
 
     return max(vec3(0.0), sky);
+}
+
+vec3 evalSkyAtmosphere(vec3 rd,bool includeSunDisk) {
+    return evalSkyFrom(uCam.position.xyz,rd,includeSunDisk);
+}
+
+#ifdef AETHER_BIND_MARINE_LUT
+vec3 sampleMarineSkyInd(vec3 rd, bool includeSunDisk) {
+    float u = fract(atan(rd.z, rd.x) * (1.0 / TWO_PI) + 0.5);
+    float vPx = (rd.y < 0.0 && uSettings.envMapParams.z >= 0.)
+        ? float(MARINE_IND_H - 1)
+        : (float(MARINE_IND_H - 2) * sqrt(asin(clamp(rd.y, 0.0, 1.0)) * (2.0 / PI)));
+    float v = (vPx + 0.5) / float(MARINE_IND_H);
+    vec4 s = textureLod(uMarineSkyInd, vec2(u, v), 0.0);
+    vec3 sky = s.rgb * preExposureLMax();
+    if(uSettings.envMapParams.z<0.) sky*=mix(vec3(1.),vec3(.055,.21,.36),smoothstep(0.,.09,-rd.y));
+    if (includeSunDisk) {
+        vec3 sunDir = normalize(uSettings.sunDirIntensity.xyz);
+        if (dot(rd, sunDir) >= SUN_COS_RADIUS && rd.y >= 0.0) {
+            sky += uSettings.sunColorTurbidity.rgb * (s.a * uSettings.sunDirIntensity.w / SUN_SOLID_ANGLE);
+        }
+    }
+    return sky;
+}
+#endif
+
+vec3 evalCameraSky(vec3 rd) {
+    vec3 sun=normalize(uSettings.sunDirIntensity.xyz);
+    if(uSettings.envMapParams.z< -1.5 && dot(rd,sun)<SUN_COS_RADIUS) {
+        // Subtle natural photographic coastal sky polarization (no cartoon cobalt inflation).
+        vec3 sky = coastalSky(rd,sun);
+        float y = dot(sky,vec3(.2126,.7152,.0722));
+        float blue = smoothstep(.08,.58,(sky.b-sky.r)/max(y,1e-6));
+        float low = min(sky.r,min(sky.g,sky.b));
+        float gain = min(.16 * blue, .22 * low / max(y-low,1e-6));
+        return visibleMarineSky(rd,sky + gain*(sky-vec3(y)));
+    }
+    return evalSkyAtmosphere(rd,true);
 }
 
 #endif

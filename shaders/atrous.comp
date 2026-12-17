@@ -37,7 +37,7 @@ void main() {
     bool bypass = ((uSettings.flags & RF_DENOISER) == 0u) || (totalSamples >= 256u) || (totalSamples >= 64u && pc.stepSize > 4);
 
     vec4 centerND = imageLoad(uNormalDepth, px);
-    if (bypass || centerND.w > 900.0) {
+    if (bypass || centerND.w > 18000.0) {
         if (readPong) {
             imageStore(uDenoisePing, px, cDiff);
             imageStore(uSpecPing,    px, cSpec);

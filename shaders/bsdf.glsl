@@ -2,6 +2,33 @@
 #ifndef AETHER_BSDF_GLSL
 #define AETHER_BSDF_GLSL
 
+// Named botanical foliage tissue classes (conifer needles, broadleaves, dry golden meadow grass, wildflower petals).
+// Other thin materials (cloth, curtains, umbrellas) retain their authored diffuse transmission.
+bool islaLeaf(float f) {
+    return (f == .19 || f == .25 || f == .28 || f == .30 || f == .38);
+}
+
+// Shared selection probability for diffuse sampling and direct-light MIS.
+float thinSideProbability(float f) {
+    if (islaLeaf(f)) return .5;
+    return f > .20 ? clamp(f*.85,0.,.42) : 0.;
+}
+
+// Reciprocal Lambertian sheet. Estimate single-pass pigment survival from
+// double-pass diffuse reflectance. Reserve 4% for interface reflection.
+vec3 thinTransmission(vec3 albedo, float f) {
+    if (!islaLeaf(f)) return albedo * f;
+    vec3 r = clamp(albedo,0.,1.);
+    // Warm golden dry-grass / straw tissue (.28) preserves golden wheat translucency without green chlorophyll shift
+    vec3 tint = (f == .28) ? vec3(1.56, 1.38, 0.72) : vec3(1.22, 1.68, 0.86);
+    vec3 t = sqrt(r) * f * tint;
+    return min(t,max(vec3(0.),vec3(.96)-r));
+}
+
+vec3 thinProjected(vec3 albedo, float f, float ns, float ng) {
+    return thinTransmission(albedo,f) * (islaLeaf(f) ? max(0.,-ng) : abs(ns));
+}
+
 float fresnelSchlickFloat(float cosTheta, float F0) {
     float m = clamp(1.0 - cosTheta, 0.0, 1.0);
     float m2 = m * m;
@@ -103,6 +130,35 @@ void computeLobeProbabilities(MaterialGPU mat, float metallic, out float diffPro
     diffProb = rem * (1.0 - baseSpecRatio);
 }
 
+// Automotive binder lobes. Guenther et al., Table 1, ks * r at
+// normal incidence. Transfer measured shape, retain authored pigment.
+// The narrow interface is evaluated separately as neutral clear lacquer.
+bool vehicleFinish(MaterialGPU m) {
+    uint id=(m.gltfAuthored>>8u)&255u;
+    return id==39u || id==28u;
+}
+float vehicleD(float nh,float alpha) {
+    // The generic denominator floor suppresses the peak of polished paint
+    // and invalidates the VNDF pdf. Rearrange to avoid cancellation at nh=1.
+    float a2=alpha*alpha;
+    float d=(1.-nh)*(1.+nh)+nh*nh*a2;
+    return a2/(PI*d*d);
+}
+#include "vehicle_binder.glsl"
+vec3 binderSpec(vec3 f0,float metal,vec3 pigment,float nv,float nl,float nh,float vh,
+                float D,float G,float flakes) {
+    // Under an IOR 1.5 clear coat the refracted angle cannot reach grazing.
+    float inside=sqrt(.55555556+.44444444*vh*vh);
+    vec3 result=fresnelSchlickVec3(inside,f0)*D*G;
+    if(metal>.01) {
+        // Polaris Silver broad distribution, reduced loading for pearl.
+        float a=.38;
+        vec3 wide=vec3(.065,.082,.088)*mix(vec3(1.),pigment,.52);
+        result=result*flakes+wide*(metal<.2?.095:1.)*vehicleD(nh,a)*G2_GGX(nv,nl,a);
+    }
+    return result/max(1e-5,4.*nv*nl);
+}
+
 void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, vec3 N, vec3 T, vec3 B,
                          out vec3 outDiff, out vec3 outSpec, out float outPdf) {
     float NdotL = dot(N, L);
@@ -126,6 +182,8 @@ void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, ve
 
     float F0_diel = pow((mat.ior - 1.0) / (mat.ior + 1.0), 2.0);
     vec3 F0 = mix(vec3(F0_diel), surf.albedo, metallic);
+    bool paint=vehicleFinish(mat);
+    if(paint) F0=binderF0(metallic,surf.albedo,mat.clearcoat<.1);
     vec3 F = fresnelSchlickVec3(VdotH, F0);
 
     // Specular microfacet GGX (anisotropic when mat.anisotropy > 0) + Kulla-Conty / Turquin multi-scattering energy compensation
@@ -149,6 +207,7 @@ void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, ve
     float msScale = (rough * 0.62) * (1.0 - 0.35 * NdotL);
     spec *= (1.0 + F0 * msScale * fAvg * 1.85);
 
+    if(paint) spec=binderSpec(F0,metallic,surf.albedo,NdotV,NdotL,NdotH,VdotH,D,G,1.);
     vec3 kD = (1.0 - F) * (1.0 - metallic) * (1.0 - mat.transmission);
     vec3 diff = kD * surf.albedo * INV_PI * (1.0 - mat.subsurfaceColor.w * 0.40);
 
@@ -168,7 +227,7 @@ void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, ve
     float coatAlpha = coatRough * coatRough;
     float Dc = 0.0;
     if (coatWeight > 0.001) {
-        Dc = D_GGX(NdotH, coatAlpha);
+        Dc = paint ? vehicleD(clamp(NdotH,0.,1.),coatAlpha) : D_GGX(NdotH, coatAlpha);
         float Gc = G2_GGX(NdotV, NdotL, coatAlpha);
         float Fc = fresnelSchlickFloat(VdotH, 0.04) * coatWeight;
         coatSpec = vec3((Dc * Gc * Fc) / max(1e-5, 4.0 * NdotV * NdotL));
@@ -190,6 +249,37 @@ void evalOpaqueBSDFSplit(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, ve
 
     outDiff = diff * NdotL;
     outSpec = (spec + coatSpec) * NdotL;
+}
+
+// Exact diffuse-only complement to evalOpaqueBSDFSplit (matches outDiff bit-for-bit without GGX/aniso/sheen/PDF math)
+vec3 evalOpaqueBSDFDiffuseOnly(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, vec3 N) {
+    float NdotV = dot(N, V);
+    float NdotL = dot(N, L);
+    if (NdotV <= 1e-4 || NdotL <= 1e-4) return vec3(0.0);
+
+    vec3 hv = V + L;
+    float hLen2 = dot(hv, hv);
+    vec3 H = (hLen2 > 1e-8) ? hv * inversesqrt(hLen2) : N;
+    float VdotH = max(0.0, dot(V, H));
+
+    float metallic = clamp(surf.metallic, 0.0, 1.0);
+    float F0_diel = pow((mat.ior - 1.0) / (mat.ior + 1.0), 2.0);
+    vec3 F0 = mix(vec3(F0_diel), surf.albedo, metallic);
+    bool paint=vehicleFinish(mat);
+    if(paint) F0=binderF0(metallic,surf.albedo,mat.clearcoat<.1);
+    vec3 F = fresnelSchlickVec3(VdotH, F0);
+
+    vec3 kD = (1.0 - F) * (1.0 - metallic) * (1.0 - mat.transmission);
+    vec3 diff = kD * surf.albedo * INV_PI * (1.0 - mat.subsurfaceColor.w * 0.40);
+    if (mat.clearcoat > 0.001) {
+        float Fc = fresnelSchlickFloat(VdotH, 0.04) * mat.clearcoat;
+        diff *= (1.0 - Fc);
+    }
+    if (mat.subsurfaceColor.w > 0.001) {
+        float sssWrap = max(0.0, (dot(N, L) + 0.45) / 1.45);
+        diff += kD * mat.subsurfaceColor.rgb * mat.subsurfaceColor.w * sssWrap * 0.14 * INV_PI;
+    }
+    return diff * NdotL;
 }
 
 vec3 evalOpaqueBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 L, vec3 N, vec3 T, vec3 B, out float outPdf) {
@@ -270,11 +360,11 @@ void sampleBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 geomN, vec3 N,
                         : 0.0;
     if (transThinProb > 0.0 && rand01(rng) < transThinProb) {
         float phi = TWO_PI * xi.x;
-        float cosT = sqrt(max(0.01, xi.y));
+        float cosT = sqrt(max(islaLeaf(mat.flags) ? 0.0 : 0.01, xi.y));
         float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
         outL = normalize(T * (sinT * cos(phi)) + B * (sinT * sin(phi)) - N * cosT);
         outPdf = max(1e-5, cosT * INV_PI * transThinProb);
-        outWeight = surf.albedo * (mat.flags / transThinProb);
+        outWeight = thinTransmission(surf.albedo,mat.flags) / transThinProb;
         outIsDelta = false;
         return;
     }

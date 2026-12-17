@@ -47,12 +47,13 @@ float volNoise3D(vec3 p) {
 // Layered 3D turbulent medium: rolling floor mist + curl-warped billowing smoke tendrils + clear air pockets
 // Evaluated at unjittered froxel center (pCenter) with Nyquist slice-thickness fade -> zero temporal boiling!
 float volEvalDensity(vec3 p, float baseDensity, float heightFalloff, float rayDist, float sliceThick) {
-    // Ultra-light outdoor aerial haze (e.g. Jungle): keep foreground crystal-clear, build wispy organic depth beyond 8m
+    // Ultra-light outdoor aerial haze (e.g. Yosemite / Jungle): keep daylight foreground crystal-clear, while letting night headlights carve crisp cones from 3m out
     if (baseDensity <= 0.0062) {
-        float distMask = smoothstep(8.0, 28.0, rayDist);
+        bool nightOutdoor = (uSettings.sunDirIntensity.w < 500.0 && uSettings.dynamicLightCount > 0u);
+        float distMask = nightOutdoor ? smoothstep(2.5, 14.0, rayDist) : smoothstep(10.0, 32.0, rayDist);
         float h = exp(-max(0.0, p.y - 1.5) * max(0.04, heightFalloff));
-        float mistWisp = mix(0.55, 1.35, volNoise3D(p * 0.18 + vec3(uSettings.time * 0.08, 0.0, uSettings.time * 0.05)));
-        return baseDensity * h * distMask * 0.65 * mistWisp;
+        float mistWisp = mix(0.65, 1.30, volNoise3D(p * 0.18 + vec3(uSettings.time * 0.08, 0.0, uSettings.time * 0.05)));
+        return baseDensity * h * distMask * (nightOutdoor ? 0.85 : 0.62) * mistWisp;
     }
 
     // Theatrical cinema Tyndall haze: silky, optically clean air medium (eliminates curdled 2x value-noise blotches across Venetian & Archive shafts!)
@@ -79,6 +80,7 @@ float volSelfShadowTau(vec3 p, vec3 L, float baseDensity, float heightFalloff, f
 }
 
 // Frostbite / UE5 3-octave energy-conserving multi-scattering + Beer-Powder rim silver-lining
+// Smooth forward-singularity damping prevents unphysical radial starburst explosions when viewing near sunDir while preserving full diagonal crepuscular shafts!
 float volMultiScatterPhase(float cosTheta, float g, float tauLight) {
     float powder = 1.0 - 0.55 * exp(-tauLight * 2.6);
     float ms = 0.0;
@@ -87,10 +89,13 @@ float volMultiScatterPhase(float cosTheta, float g, float tauLight) {
     float c = 1.0;
     for (int oct = 0; oct < 3; ++oct) {
         float ph = phaseHG(cosTheta, g * c);
+        if (oct == 0) {
+            ph = ph / (1.0 + ph * 0.45);
+        }
         float att = exp(-tauLight * b);
-        float rim = (oct == 0) ? mix(0.72, 1.38, powder) : 1.0;
+        float rim = (oct == 0) ? mix(0.72, 1.32, powder) : 1.0;
         ms += a * ph * att * rim;
-        a *= 0.46;
+        a *= 0.44;
         b *= 0.44;
         c *= 0.48;
     }
@@ -212,21 +217,23 @@ void main() {
     if (sigma > 1e-5) {
         float invLMax = 1.0 / preExposureLMax();
 
-        // 1. Directional Sun Volumetric God-Rays (with Ada OMM foliage shadows + 3-octave multi-scatter + Beer-Powder!)
+        // 1. Directional Sun Volumetric God-Rays (with Ada OMM foliage + 650m mountain shadows + physical horizon extinction!)
         vec3 sunDir = safeNormalize(uSettings.sunDirIntensity.xyz, vec3(0.0, 1.0, 0.0));
         float sunInt = uSettings.sunDirIntensity.w;
-        if (sunInt > 10.0 && sunDir.y > -0.02) {
+        float sunHorizExt = smoothstep(0.035, 0.16, sunDir.y);
+        if (sunInt > 250.0 && sunHorizExt > 1e-4) {
             vec3 jitterSun = sampleSunDiskDir(sunDir, rand02(seed));
-            if (traceShadow(pShadow, jitterSun, 90.0)) {
+            if (traceShadow(pShadow, jitterSun, 650.0)) {
                 // Physical sun irradiance normalized into pre-exposed display units and soft-capped for EV100=8..15 stability
-                vec3 sunPre = uSettings.sunColorTurbidity.rgb * (sunInt * 0.45 * invLMax * 0.26);
+                vec3 sunPre = uSettings.sunColorTurbidity.rgb * (sunInt * 0.45 * invLMax * 0.24 * sunHorizExt);
                 float spMax = max(sunPre.r, max(sunPre.g, sunPre.b));
-                if (spMax > 11.0) sunPre *= (11.0 / spMax);
+                if (spMax > 9.0) sunPre *= (9.0 / spMax);
 
                 float pyroShadow = ((uSettings.flags & RF_PYRO_VOL_ACTIVE) != 0u)
                     ? evalPyroTransmittance(pShadow, jitterSun, 24.0) : 1.0;
                 float tauSun = volSelfShadowTau(pCenter, sunDir, density, heightFalloff, dCenter);
-                float msPhase = volMultiScatterPhase(dot(rdCenter, sunDir), max(hgG, 0.78), tauSun);
+                float effG = (density <= 0.0062) ? min(hgG, 0.76) : max(hgG, 0.78);
+                float msPhase = volMultiScatterPhase(dot(rdCenter, sunDir), effG, tauSun);
                 float nearRamp = (density > 0.0062) ? smoothstep(0.75, 2.50, dCenter) : 1.0;
                 scatterPre += sunPre * (sigma * msPhase * godRayStrength * nearRamp * pyroShadow);
             }

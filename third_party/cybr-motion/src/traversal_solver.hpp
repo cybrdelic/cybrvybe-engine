@@ -1,6 +1,7 @@
 #pragma once
 
 #include "motion_internal.hpp"
+#include <cybr_motion/flip_arc.hpp>
 
 #include <algorithm>
 #include <array>
@@ -116,13 +117,28 @@ inline TraversalResult solveTraversalAction(
         };
         const double sFlip = (uAir <= 0.0) ? 0.0 : ((uAir >= 1.0) ? 1.0 : (angMomIntegral(uSpin) / angMomIntegral(1.0)));
 
-        const double floorZ = rootPos[2];
+        // A planned target is the validated foot position at the end of recovery.
+        // Keep the original solver for unplanned cinematic action commands.
+        const bool planned = cmd.hasInteractTarget && optStartPel;
+        const glm::vec3 end = planned ? yUpToMjPos(cmd.interactTargetW) : glm::vec3(0.f);
+        const double floorZ = planned ? optStartPel[2] : rootPos[2];
+        const double rise = planned ? end.z - floorZ : 0.;
         // Grounded Earth-gravity athletic flip height (H = 0.65m, T_air = 0.73s — crisp & weighted, ZERO lunar float!)
         const double apexH  = isSide ? 0.64 : (isBack ? 0.64 : 0.66);
-        const double pelZ   = floorZ + 0.90 - 0.28 * wDip - 0.28 * wLand + apexH * para;
+        const double pelZ   = floorZ + 0.90 - 0.28 * wDip - 0.28 * wLand +
+                              (planned ? flip::lift(actU, rise) : apexH * para);
         // Newton's 1st Law: CONSTANT horizontal momentum in ballistic flight (zero invisible wire speed-up at apex!)
-        const double stepV  = isBack ? -0.65 : (isSide ? 1.95 : 1.75);
-        if (uAir > 0.0 && uAir < 1.0) {
+        // Side flips use the sign of the otherwise unused interaction yaw.
+        const double mirror = isSide && cmd.interactYawRad < 0 ? -1.0 : 1.0;
+        const double stepV  = isBack ? -0.65 : (isSide ? mirror * 1.95 : 1.75);
+        if (planned) {
+            for (int i = 0; i < 2; ++i) {
+                const double travel = end[i] - optStartPel[i];
+                rootPos[i] = optStartPel[i] + actU * travel;
+                rootVel[i] = travel / flip::duration;
+            }
+            rootPos[2] = floorZ + flip::flight(actU) * rise;
+        } else if (uAir > 0.0 && uAir < 1.0) {
             if (isSide) {
                 rootPos[0] -= lat[0] * stepV * dt;
                 rootPos[1] -= lat[1] * stepV * dt;
@@ -139,7 +155,7 @@ inline TraversalResult solveTraversalAction(
         // Crisp takeoff set -> angular-momentum tucked spin -> forward pitch landing absorb (NEVER rolls side-flip into floor!)
         const double prePit  = isSide ? 0.0 : (isBack ? 0.24 * wDip : -0.18 * wDip);
         const double landPit = isSide ? 0.20 * wLand : 0.26 * wLand;
-        const double spinAng = (isBack ? -2.0 * kPi : +2.0 * kPi) * sFlip + (isSide ? 0.0 : (prePit + landPit));
+        const double spinAng = mirror * (isBack ? -2.0 * kPi : +2.0 * kPi) * sFlip + (isSide ? 0.0 : (prePit + landPit));
         double qYaw[4], qSpin[4], qTmp[4];
         quatFromZyx(rootYaw, 0.0, 0.0, qYaw);
         const double spinAxis[3] = {isSide ? 1.0 : 0.0, isSide ? 0.0 : 1.0, 0.0};
@@ -204,9 +220,11 @@ inline TraversalResult solveTraversalAction(
         }
         // Exact analytical vertical velocity matching Earth-gravity parabola (H = 0.65m, T_air = 0.73s!)
         const double vzAir = (uAir > 0.0 && uAir < 1.0) ? ((4.0 * apexH / 0.73) * (1.0 - 2.0 * uAir)) : 0.0;
-        rootVel[0] = (uAir > 0.0 && uAir < 1.0) ? ((isSide ? -lat[0] : fwd[0]) * stepV) : 0.0;
-        rootVel[1] = (uAir > 0.0 && uAir < 1.0) ? ((isSide ? -lat[1] : fwd[1]) * stepV) : 0.0;
-        rootVel[2] = vzAir;
+        if (!planned) {
+            rootVel[0] = (uAir > 0.0 && uAir < 1.0) ? ((isSide ? -lat[0] : fwd[0]) * stepV) : 0.0;
+            rootVel[1] = (uAir > 0.0 && uAir < 1.0) ? ((isSide ? -lat[1] : fwd[1]) * stepV) : 0.0;
+        }
+        rootVel[2] = planned ? flip::verticalSpeed(actU, rise) : vzAir;
         res.poseTag    = isBack ? "acro_backflip" : (isSide ? "acro_sideflip" : "acro_frontflip");
         res.phaseLabel = isBack ? "ACRO: 360 BACK-FLIP" : (isSide ? "ACRO: 360 TUCKED SIDE-FLIP" : "ACRO: 360 FRONT-FLIP");
         res.handled    = true;

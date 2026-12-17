@@ -1,6 +1,8 @@
+#include "stride_ground.hpp"
 #include "physanim_v7.hpp"
 #include "biomech_inbetweener.hpp"
 #include "traversal_solver.hpp"
+#include "traversal_clearance.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -586,6 +588,7 @@ void PhysAnimV7Controller::reset(const glm::vec3& spawnPosYUp, float spawnYawRad
 
     m_simTime = 0.0;
     m_rootPos[0] = x; m_rootPos[1] = y; m_rootPos[2] = zg;
+    std::copy_n(m_rootPos,3,m_safeFoot);
     m_rootVel[0] = std::cos(yaw) * initSpeed;
     m_rootVel[1] = std::sin(yaw) * initSpeed;
     m_rootVel[2] = 0.0;
@@ -713,6 +716,7 @@ void PhysAnimV7Controller::syncFromExternalState(const mjtNum* extQpos46, const 
     m_rootPos[0] = extQpos46[0];
     m_rootPos[1] = extQpos46[1];
     m_rootPos[2] = safeFinite(floorZ, extQpos46[2] - 0.92);
+    std::copy_n(m_rootPos,3,m_safeFoot);
     m_rootVel[0] = clampd(extQvel45[0], -5.0, 5.0);
     m_rootVel[1] = clampd(extQvel45[1], -5.0, 5.0);
     m_rootVel[2] = 0.0;
@@ -753,6 +757,7 @@ PhysAnimV7Controller::WorldHit PhysAnimV7Controller::rayWorld(const double orig[
         if (h.hit && std::isfinite(h.distance) && h.distance >= 0.0f) {
             out.hit  = true;
             out.dist = static_cast<double>(h.distance);
+            out.door=h.door;
             const glm::vec3 pMj = yUpToMjPos(h.point);
             const glm::vec3 nMj = yUpToMjPos(h.normal);
             out.pt[0]  = pMj.x; out.pt[1]  = pMj.y; out.pt[2]  = pMj.z;
@@ -872,13 +877,27 @@ void PhysAnimV7Controller::probeObstacleSpan(
     double wInto[2] = {(nLen > 1e-5) ? (-wh.nrm[0] / nLen) : rXY[0],
                        (nLen > 1e-5) ? (-wh.nrm[1] / nLen) : rXY[1]};
 
-    // Probe obstacle top height just inside hit face
-    const double pIn[2] = {wh.pt[0] + 0.14 * wInto[0], wh.pt[1] + 0.14 * wInto[1]};
-    const double topProbeZ = rootZ + 4.10;
-    double topOrig[3] = {pIn[0], pIn[1], topProbeZ};
-    double down[3]    = {0.0, 0.0, -1.0};
-    WorldHit hTop = rayWorld(topOrig, down, 5.5);
-    outZTop = hTop.hit ? (topProbeZ - hTop.dist) : (wh.pt[2] + 0.50);
+    // Probe obstacle top height just inside hit face — bounded strictly below any ceiling slab/lintel so indoor stairs NEVER look like 3m walls!
+    const double upRef[3] = {wh.pt[0] - 0.04 * wInto[0], wh.pt[1] - 0.04 * wInto[1], rootZ + 0.45};
+    const double upDir[3] = {0.0, 0.0, 1.0};
+    WorldHit hCeil = rayWorld(upRef, upDir, 3.6);
+    const double maxSafeTop = hCeil.hit ? std::max(rootZ + 0.45, rootZ + 0.45 + hCeil.dist - 0.08) : (rootZ + 2.65);
+
+    double bestTop = -1e9;
+    for (double inset : {0.025, 0.075, 0.14}) {
+        const double pIn[2] = {wh.pt[0] + inset * wInto[0], wh.pt[1] + inset * wInto[1]};
+        const double topProbeZ = std::min(rootZ + 2.35, maxSafeTop);
+        double topOrig[3] = {pIn[0], pIn[1], topProbeZ};
+        double down[3]    = {0.0, 0.0, -1.0};
+        WorldHit hTop = rayWorld(topOrig, down, std::max(0.6, topProbeZ - (rootZ - 0.6)));
+        if (hTop.hit && hTop.dist > 0.02) {
+            bestTop = std::max(bestTop, topProbeZ - hTop.dist);
+        }
+    }
+    // A downward probe can land behind a thin panel. Its top cannot be
+    // below the horizontal contact, even for a single-sided mesh.
+    outZTop = (bestTop > -1e8) ? std::max(bestTop, wh.pt[2]) : (wh.pt[2] + 0.50);
+    const double pIn[2] = {wh.pt[0] + 0.06 * wInto[0], wh.pt[1] + 0.06 * wInto[1]};
 
     // Determine whether obstacle is floating overhead (open below) vs grounded solid block!
     outZBot = rootZ;
@@ -948,9 +967,15 @@ PhysAnimV7Controller::TripEvent PhysAnimV7Controller::moveAndSlideXY(const doubl
     const double R = kCapsuleR;
     double rem[2] = {dispXY[0], dispXY[1]};
     const double spd = std::hypot(m_rootVel[0], m_rootVel[1]);
-    const double zProbes[2] = {m_rootPos[2] + 0.36, m_rootPos[2] + std::min(capH - 0.14, 1.38)};
+    const double zProbes[] = {
+        m_rootPos[2] + 0.32,
+        m_rootPos[2] + 0.72,
+        m_rootPos[2] + std::min(capH - 0.06, 0.99),
+        m_rootPos[2] + std::min(capH - 0.22, 1.08),
+        m_rootPos[2] + std::min(capH - 0.10, 1.48)
+    };
 
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = 0; pass < 3; ++pass) {
         const double stepLen = std::hypot(rem[0], rem[1]);
         if (stepLen < 1e-5) break;
         const double dXY[2] = {rem[0] / stepLen, rem[1] / stepLen};
@@ -960,17 +985,51 @@ PhysAnimV7Controller::TripEvent PhysAnimV7Controller::moveAndSlideXY(const doubl
         double bestDist = 1e9;
         WorldHit bestHit{};
         double bestHObs = 0.5;
-        static constexpr double kLatOffs[3] = {0.0, -0.18, +0.18};
+        static constexpr double kLatOffs[5] = {0.0, -0.14, +0.14, -0.26, +0.26};
 
-        for (double zp : zProbes) {
+        if(m_curRaycast && m_curRaycast->capsule){
+            const glm::vec3 start(m_rootPos[1],m_rootPos[2]+kStepMaxH+R+.002,m_rootPos[0]);
+            const auto h=m_curRaycast->capsule(start,start+glm::vec3(rem[1],0,rem[0]),float(R),
+                float(std::max(.001,capH-kStepMaxH-2*R-.002)));
+            if(h.hit){
+                // A grazing jamb can stop both axes. Require a clear lateral
+                // sweep and full-height forward corridor before guiding in.
+                if(pass==0 && m_state==State::Loco && !allowTrip && std::abs(h.normal.y)<.2f){
+                    const glm::vec3 dir(dXY[1],0,dXY[0]),side(-dir.z,0,dir.x);
+                    const float toward=glm::dot(side,h.normal);
+                    const float axis=float(std::max(.001,capH-kStepMaxH-2*R-.002));
+                    if(std::abs(toward)>.12f && std::abs(toward)<.84f){
+                        const auto off=side*std::copysign(.105f,toward);
+                        auto sweep=[&](auto a,auto b){return m_curRaycast->capsule(a,b,float(R),axis).hit;};
+                        if(!sweep(start,start+off) && !sweep(start+off,start+off+dir*.48f)){
+                            auto end=start+off*std::min(.21f,float(stepLen)*5.f);
+                            if(!sweep(start,end)){
+                                m_rootPos[0]+=end.z-start.z;m_rootPos[1]+=end.x-start.x;
+                                rem[0]*=.84;rem[1]*=.84;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                bestHit.hit=true;
+                bestHit.nrm[0]=h.normal.z;
+                bestHit.nrm[1]=h.normal.x;
+                bestDist=h.distance+R;
+                bestHObs=h.point.y-m_rootPos[2];
+            }
+        } else for (double zp : zProbes) {
             for (double lo : kLatOffs) {
                 double orig[3] = {m_rootPos[0] + lo * lat3[0], m_rootPos[1] + lo * lat3[1], zp};
                 WorldHit wh = rayWorld(orig, d3, stepLen + R + 0.16);
                 if (wh.hit && wh.dist >= 0.0 && wh.dist < stepLen + R + 0.14) {
                     double hObs = 0.5;
                     if (isBlockingHit(wh, d3, m_rootPos[2], capH, &hObs)) {
-                        if (wh.dist < bestDist) {
-                            bestDist = wh.dist;
+                        // Each lateral sample sees a chord of the capsule.
+                        // Using the full radius at both edges jams angled entries.
+                        const double reach = std::sqrt(std::max(0.0, R*R - lo*lo));
+                        const double centerDist = wh.dist + R - reach;
+                        if (centerDist < bestDist) {
+                            bestDist = centerDist;
                             bestHit  = wh;
                             bestHObs = hObs;
                         }
@@ -1015,15 +1074,26 @@ PhysAnimV7Controller::TripEvent PhysAnimV7Controller::moveAndSlideXY(const doubl
         if (rvn < 0.0) { m_rootVel[0] -= rvn * nW[0]; m_rootVel[1] -= rvn * nW[1]; }
     }
 
-    // 8-ray radial depenetration safety ring
-    for (int k = 0; k < 8; ++k) {
-        const double ang = static_cast<double>(k) * (kPi * 0.25);
+    // Resolve initial overlaps in solver coordinates, including moving cars.
+    if(m_curRaycast && m_curRaycast->capsule){
+        for(int pass=0;pass<4;++pass){
+            const glm::vec3 p(m_rootPos[1],m_rootPos[2]+kStepMaxH+R+.002,m_rootPos[0]);
+            const auto h=m_curRaycast->capsule(p,p,float(R),float(std::max(.001,capH-kStepMaxH-2*R-.002)));
+            if(!h.hit || h.penetration<=.0001f || std::abs(h.normal.y)>.7f) break;
+            m_rootPos[0]+=h.normal.z*(h.penetration+.001f);
+            m_rootPos[1]+=h.normal.x*(h.penetration+.001f);
+        }
+        return trip;
+    }
+    // Fallback for hosts supplying only a ray callback.
+    for (int k = 0; k < 12; ++k) {
+        const double ang = static_cast<double>(k) * (kPi / 6.0);
         const double rd[3] = {std::cos(ang), std::sin(ang), 0.0};
         for (double zp : zProbes) {
             double orig[3] = {m_rootPos[0], m_rootPos[1], zp};
             WorldHit wh = rayWorld(orig, rd, R + 0.02);
             if (wh.hit && wh.dist >= 0.0 && wh.dist < R && isBlockingHit(wh, rd, m_rootPos[2], capH)) {
-                const double push = (R - wh.dist) + 0.005;
+                const double push = (R - wh.dist) + 0.006;
                 m_rootPos[0] -= rd[0] * push;
                 m_rootPos[1] -= rd[1] * push;
             }
@@ -1042,7 +1112,7 @@ PhysAnimV7Controller::ScanResult PhysAnimV7Controller::scanEnvironment(const dou
     for (double zp : hiProbes) {
         double orig[3] = {x, y, zp};
         WorldHit wh = rayWorld(orig, fwd, 2.35);
-        if (wh.hit && wh.dist > 0.05 && wh.dist < 2.35 && wh.nrm[2] <= 0.65) {
+        if (wh.hit && !wh.door && wh.dist > 0.05 && wh.dist < 2.35 && wh.nrm[2] <= 0.65) {
             double zBot = zg, zTop = zg + 2.0, depth = 0.45;
             double pExit[3]{};
             probeObstacleSpan(wh, fwd, zg, zBot, zTop, depth, pExit);
@@ -1068,7 +1138,14 @@ PhysAnimV7Controller::ScanResult PhysAnimV7Controller::scanEnvironment(const dou
     // 2. Low Obstacle Scan (Vault Box / Hurdle / Mantle Wall / Ladder Tower)
     double origLo[3] = {x, y, zg + 0.38};
     WorldHit wh = rayWorld(origLo, fwd, 2.20);
-    if (wh.hit && wh.dist > 0.05 && wh.dist < 2.20 && wh.nrm[2] <= 0.65) {
+    if(!wh.hit){
+        for(double height:{.68,.92,1.12}){
+            origLo[2]=zg+height;
+            wh=rayWorld(origLo,fwd,2.20);
+            if(wh.hit)break;
+        }
+    }
+    if (wh.hit && !wh.door && wh.dist > 0.05 && wh.dist < 2.20 && wh.nrm[2] <= 0.65) {
         double nLen = std::hypot(wh.nrm[0], wh.nrm[1]);
         double nW[3] = {(nLen > 1e-5) ? (wh.nrm[0] / nLen) : -fwd[0],
                         (nLen > 1e-5) ? (wh.nrm[1] / nLen) : -fwd[1], 0.0};
@@ -1087,16 +1164,21 @@ PhysAnimV7Controller::ScanResult PhysAnimV7Controller::scanEnvironment(const dou
         for (int k = 0; k < 3; ++k) { res.hitPt[k] = wh.pt[k]; res.exitPt[k] = pExitFwd[k]; res.nW[k] = nW[k]; }
         res.zBot = zBot; res.zTop = zTop; res.depth = depthFwd;
 
-        if (!isStairStep && hObs >= 0.34 && hObs <= 0.92 && depthFwd <= 1.15 && wh.dist <= 1.85) {
+        if (!isStairStep && hObs >= 0.34 && hObs < 1.15 && depthFwd >= 0.10 && depthFwd <= 1.15 && wh.dist <= 1.85) {
             res.found = true; res.kind = State::Vault;
             return res;
         }
-        if (hObs >= 1.15 && hObs <= 1.92 && wh.dist <= 0.92) {
+        // Require real solid climbable ledge thickness & standing landing room so thin closed doors & gates NEVER trigger Mantle/Ladder!
+        const double inset=std::min(.36,.5*depthFwd);
+        const double standProbe[3] = {wh.pt[0] + inset * wInto[0], wh.pt[1] + inset * wInto[1], zTop + 0.25};
+        const double upDir[3] = {0.0, 0.0, 1.0};
+        const bool landingClear = (depthFwd >= 0.18) && !rayWorld(standProbe, upDir, 1.15).hit;
+        if (landingClear && hObs >= 1.15 && hObs <= 1.92 && wh.dist <= 0.92) {
             res.found = true; res.kind = State::Mantle;
             return res;
         }
-        // Only trigger ladder climb on real climbable towers (1.92..3.95 m), NOT 4.2m perimeter walls!
-        if (hObs > 1.92 && hObs <= 3.95 && wh.dist <= 0.88) {
+        // Only trigger ladder climb on real climbable towers (1.92..3.95 m), NOT 4.2m perimeter walls or thin doors!
+        if (landingClear && hObs > 1.92 && hObs <= 3.95 && wh.dist <= 0.88) {
             res.found = true; res.kind = State::Ladder;
             return res;
         }
@@ -1406,14 +1488,14 @@ void PhysAnimV7Controller::groundFeetAndFootLockIk(
     const double fy = fwdXY ? fwdXY[1] : 0.0;
     const double* lf = m_dIk->xpos + 3 * m_lfb;
     const double* rf = m_dIk->xpos + 3 * m_rfb;
-    double zGl = std::max(rayGround(lf[0] - 0.04 * fx, lf[1] - 0.04 * fy, pelPos[2] + 0.50),
-                          rayGround(lf[0] + 0.14 * fx, lf[1] + 0.14 * fy, pelPos[2] + 0.50));
-    double zGr = std::max(rayGround(rf[0] - 0.04 * fx, rf[1] - 0.04 * fy, pelPos[2] + 0.50),
-                          rayGround(rf[0] + 0.14 * fx, rf[1] + 0.14 * fy, pelPos[2] + 0.50));
-    if (!doStairIk) {
-        zGl = clampd(zGl, m_rootPos[2] - 0.18, m_rootPos[2] + 0.22);
-        zGr = clampd(zGr, m_rootPos[2] - 0.18, m_rootPos[2] + 0.22);
-    }
+    // Start under table tops and railings. Two samples tolerate cracks.
+    auto groundUnder=[&](const double* foot) {
+        const double from=m_rootPos[2]+.30;
+        const double heel=rayGround(foot[0]-.04*fx,foot[1]-.04*fy,from);
+        const double toe=rayGround(foot[0]+.14*fx,foot[1]+.14*fy,from);
+        return stride_ground::footHeight(heel,toe,m_rootPos[2]);
+    };
+    const double zGl=groundUnder(lf), zGr=groundUnder(rf);
 
     const double soleL = lf[2] - 0.072;
     const double soleR = rf[2] - 0.072;
@@ -1458,6 +1540,13 @@ void PhysAnimV7Controller::solveStrafeStepIk(
         rZ   = zg + 0.072;
         lZ   = zg + 0.072 + 0.13 * std::sin(kPi * u);
     }
+    // Keep swing clearance while the stance leg follows a cross slope.
+    auto offsetHeight=[&](double lateral){
+        const double surface=rayGround(pelPos[0]+lateral*latXY[0],pelPos[1]+lateral*latXY[1],zg+.30);
+        return stride_ground::supported(surface,zg)?surface-zg:0.;
+    };
+    lZ+=offsetHeight(.11+lOff);
+    rZ+=offsetHeight(-.11+rOff);
     const double lTgt[3] = {pelPos[0] + (+0.11 + lOff) * latXY[0], pelPos[1] + (+0.11 + lOff) * latXY[1], lZ};
     const double rTgt[3] = {pelPos[0] + (-0.11 + rOff) * latXY[0], pelPos[1] + (-0.11 + rOff) * latXY[1], rZ};
     solveLegsIkFast(pelPos, pelQuat, qIn, lTgt, rTgt, 7, qOut);
@@ -1482,7 +1571,7 @@ void PhysAnimV7Controller::solveStairStepIk(
     const double fwdXY[2], const double latXY[2], bool onStDn, bool running,
     double pelOut[3], std::array<double, kNDof>& qOut)
 {
-    const double zProbe = m_rootPos[2] + (running ? 1.05 : 0.75);
+    const double zProbe = m_rootPos[2] + (running ? .55 : .42);
     if (!m_stairIk.active) {
         m_stairIk.active = true;
         m_stairIk.half   = -1;
@@ -1491,8 +1580,8 @@ void PhysAnimV7Controller::solveStairStepIk(
         const double rf0[2] = {m_d->xpos[3 * m_rfb + 0], m_d->xpos[3 * m_rfb + 1]};
         snapTreadCenter(lf0, fwdXY, zProbe, lp, lz);
         snapTreadCenter(rf0, fwdXY, zProbe, rp, rz);
-        m_stairIk.stPos[0][0] = lp[0]; m_stairIk.stPos[0][1] = lp[1]; m_stairIk.stPos[0][2] = lz + 0.072;
-        m_stairIk.stPos[1][0] = rp[0]; m_stairIk.stPos[1][1] = rp[1]; m_stairIk.stPos[1][2] = rz + 0.072;
+        m_stairIk.stPos[0][0] = lp[0]; m_stairIk.stPos[0][1] = lp[1]; m_stairIk.stPos[0][2] = stride_ground::stanceHeight(lz,m_rootPos[2],m_rootPos[2]+.072);
+        m_stairIk.stPos[1][0] = rp[0]; m_stairIk.stPos[1][1] = rp[1]; m_stairIk.stPos[1][2] = stride_ground::stanceHeight(rz,m_rootPos[2],m_rootPos[2]+.072);
         for (int k = 0; k < 3; ++k) {
             m_stairIk.swStart[k] = m_stairIk.stPos[1][k];
             m_stairIk.swEnd[k]   = m_stairIk.stPos[1][k];
@@ -1520,14 +1609,27 @@ void PhysAnimV7Controller::solveStairStepIk(
         };
         double pTr[2], zTr = 0.0;
         snapTreadCenter(pCand, fwdXY, zProbe, pTr, zTr);
-        m_stairIk.swEnd[0] = pTr[0]; m_stairIk.swEnd[1] = pTr[1]; m_stairIk.swEnd[2] = zTr + 0.072;
+        if(!std::isfinite(zTr) || std::abs(zTr-m_rootPos[2])>.42){
+            // Fall back to the last reachable tread rather than pinning a foot in space.
+            for(double reach:{.68,.36,0.}){
+                for(int k=0;k<2;++k) pTr[k]=m_rootPos[k]+stepReach*reach*fwdXY[k]+latSgn*latXY[k];
+                zTr=rayGround(pTr[0],pTr[1],m_rootPos[2]+.28);
+                if(stride_ground::supported(zTr,m_rootPos[2])) break;
+                zTr=m_rootPos[2];
+            }
+        }
+        m_stairIk.swEnd[0] = pTr[0]; m_stairIk.swEnd[1] = pTr[1]; m_stairIk.swEnd[2] = clampd(zTr,m_rootPos[2]-.42,m_rootPos[2]+.42) + 0.072;
     }
 
     const double s    = smoothstepd(0.0, 1.0, u);
     const double zHi  = std::max(m_stairIk.swStart[2], m_stairIk.swEnd[2]);
     const double zLin = (1.0 - s) * m_stairIk.swStart[2] + s * m_stairIk.swEnd[2];
     const double arc  = std::sin(kPi * u);
-    const double swZ  = std::max(zLin + (running ? 0.17 : 0.13) * arc, zHi + (running ? 0.065 : 0.045) * arc);
+    // Lift before crossing an uphill riser and lower after a downhill
+    // edge. The endpoints must coincide with the previous and next pins.
+    const double riser=std::max(0.,zHi-zLin);
+    const double clear=smoothstepd(0.,.30,u)*(1.-smoothstepd(.70,1.,u));
+    const double swZ=zLin+riser*clear+(running?.135:.098)*arc*arc;
     const double swTgt[3] = {
         (1.0 - s) * m_stairIk.swStart[0] + s * m_stairIk.swEnd[0],
         (1.0 - s) * m_stairIk.swStart[1] + s * m_stairIk.swEnd[1],
@@ -1545,7 +1647,7 @@ void PhysAnimV7Controller::solveStairStepIk(
         rayGround(pxS + 0.18 * fwdXY[0], pyS + 0.18 * fwdXY[1], zProbe)
     ) / 3.0;
     const double pelBounce = running ? (0.032 * std::sin(kPi * u)) : 0.0;
-    const double zDesPel   = zAvg + (running ? 0.86 : 0.87) + pelBounce;
+    const double zDesPel   = clampd(zAvg,m_rootPos[2]-.22,m_rootPos[2]+.22) + (running ? 0.86 : 0.87) + pelBounce;
     pelOut[0] = pelCand[0];
     pelOut[1] = pelCand[1];
     pelOut[2] = m_smoothPelZ + (running ? 0.42 : 0.35) * (zDesPel - m_smoothPelZ);
@@ -1566,17 +1668,27 @@ void PhysAnimV7Controller::solveWalkStancePinIk(
     if (ph < 0.0) ph += 1.0;
     const int half = (ph < 0.5) ? 0 : 1;
     const double u = (half == 0) ? (ph * 2.0) : ((ph - 0.5) * 2.0);
-    const int stFi = half;
+    const unsigned contacts=m_mmFootContact&3u;
+    if(m_mmActivePrev && !contacts){
+        m_walkPin.half=-1;m_walkPin.captured=false;
+        qOut=qIn;return;
+    }
+    const int stFi=m_mmActivePrev && contacts!=3 ? (contacts==1?0:1) : half;
 
-    if (half != m_walkPin.half) {
-        m_walkPin.half = half;
+    if (stFi != m_walkPin.half) {
+        m_walkPin.half = stFi;
         m_walkPin.captured = false;
         m_walkPin.uCap = 0.0;
     }
 
-    const double zG = rayGround(fPos[stFi][0], fPos[stFi][1], pelPos[2] + 0.45);
+    const double zG = rayGround(fPos[stFi][0], fPos[stFi][1], m_rootPos[2]+.30);
     const double hSole = fPos[stFi][2] - 0.072 - zG;
-    if (!m_walkPin.captured && (hSole < 0.025 || u >= 0.20)) {
+    if (!stride_ground::supported(zG,m_rootPos[2])) {
+        m_walkPin.captured=false;
+        qOut=qIn;
+        return;
+    }
+    if (!m_walkPin.captured && hSole<.06 && (hSole < 0.025 || u >= 0.20)) {
         m_walkPin.captured = true;
         m_walkPin.uCap = u;
         m_walkPin.pin[0] = fPos[stFi][0];
@@ -1760,9 +1872,11 @@ void PhysAnimV7Controller::syncRagdollFloorAndWalls(const TerrainSample& terrain
     const double px = (m_state == State::Ragdoll) ? m_d->qpos[0] : m_rootPos[0];
     const double py = (m_state == State::Ragdoll) ? m_d->qpos[1] : m_rootPos[1];
     const double pz = (m_state == State::Ragdoll) ? m_d->qpos[2] : (m_rootPos[2] + 0.90);
-    double zFloor = 0.0;
+    double zFloor = m_rootPos[2];
     double nFloor[3] = {0.0, 0.0, 1.0};
-    rayGroundNormal(px, py, pz + 0.60, zFloor, nFloor);
+    if (m_state == State::Ragdoll) {
+        rayGroundNormal(px, py, pz + 0.60, zFloor, nFloor);
+    }
     if (m_floorMid >= 0) {
         if (m_state == State::Ragdoll) {
             // Non-retreating one-way ragdoll floor:
@@ -1804,20 +1918,13 @@ void PhysAnimV7Controller::syncRagdollFloorAndWalls(const TerrainSample& terrain
             double nLen = std::hypot(wn.x, wn.y);
             if (nLen > 0.1) {
                 double hn[3] = {wn.x / nLen, wn.y / nLen, 0.0};
-                // Only activate wall proxy if ALL 19 ragdoll bodies are safely on the front side of the wall plane!
-                bool allClear = true;
-                for (int i = 0; i < kNumBodies; ++i) {
-                    const double* bp = m_d->xpos + 3 * m_bodyIds19[i];
-                    const double signedD = (bp[0] - wp.x) * hn[0] + (bp[1] - wp.y) * hn[1];
-                    if (signedD < 0.22) { allClear = false; break; }
-                }
-                if (allClear) {
-                    m_d->mocap_pos[3 * mid + 0] = wp.x - 0.05 * hn[0];
-                    m_d->mocap_pos[3 * mid + 1] = wp.y - 0.05 * hn[1];
-                    m_d->mocap_pos[3 * mid + 2] = zFloor + 1.35;
-                    quatFromXToVec(hn, m_d->mocap_quat + 4 * mid);
-                    continue;
-                }
+                // Anchor the proxy face to the sampled wall even under limb load.
+                constexpr double backShift=.05;
+                m_d->mocap_pos[3 * mid + 0] = wp.x - backShift * hn[0];
+                m_d->mocap_pos[3 * mid + 1] = wp.y - backShift * hn[1];
+                m_d->mocap_pos[3 * mid + 2] = zFloor + 1.35;
+                quatFromXToVec(hn, m_d->mocap_quat + 4 * mid);
+                continue;
             }
         }
         m_d->mocap_pos[3 * mid + 0] = 0.0;
@@ -1847,13 +1954,22 @@ bool PhysAnimV7Controller::stepTick(
     g_biomech.stepAll(kDt);
 
     // Sanitize all caller inputs (strict NaN/Inf immunity!)
-    const double vFwdCmd = clampd(safeFinite(static_cast<double>(cmd.forwardSpeedMps), 0.0), -2.0, 4.4);
-    const double vLatCmd = clampd(safeFinite(static_cast<double>(cmd.lateralSpeedMps), 0.0), -1.8, 1.8);
-    const double wzCmd   = clampd(safeFinite(static_cast<double>(cmd.yawRateRadSec),   0.0), -3.2, 3.2);
-    const bool   sprint  = cmd.sprint || (vFwdCmd > 2.25);
-    const bool   crouch  = cmd.crouchHeld || cmd.slidePressed;
+    const double vFwdCmd = clampd(safeFinite(static_cast<double>(cmd.forwardSpeedMps), 0.0), -2.2, 6.45);
+    const double vLatCmd = clampd(safeFinite(static_cast<double>(cmd.lateralSpeedMps), 0.0), -2.3, 2.3);
+    const double wzCmd   = clampd(safeFinite(static_cast<double>(cmd.yawRateRadSec),   0.0), -7.5, 7.5);
+    const bool   sprint  = cmd.sprint || (vFwdCmd > 3.25);
+    const bool   crouch  = cmd.crouchHeld;
+    const bool   slideEdge = cmd.slidePressed;
     const bool   jumpBtn = cmd.jumpPressed;
     const bool   parkour = cmd.enableParkour;
+    const auto cast = [this](const double* origin, const double* dir, double range) {
+        return rayWorld(origin,dir,range);
+    };
+    const bool world = m_curRaycast && *m_curRaycast;
+    auto warpXY=[&](double x,double y,double height){
+        const double delta[]{x-m_rootPos[0],y-m_rootPos[1]};
+        moveAndSlideXY(delta,height,false);
+    };
 
     if (cmd.weapon.weaponType == WeaponType::None) {
         m_weaponDropped = false;
@@ -1889,10 +2005,24 @@ bool PhysAnimV7Controller::stepTick(
 
     // --- LAYER 1: 360-DEGREE STATE MACHINE + LIVE RAYCAST MOTION WARPING + SLIDE-JUMP/B-HOP ---
     if (m_state == State::Loco) {
-        ScanResult obs = (m_parkourCd == 0) ? scanEnvironment(fwd) : ScanResult{};
+        ScanResult obs = (m_parkourCd == 0 && (vFwdCmd > .2 || (jumpBtn && vFwdCmd>=0 && std::abs(vLatCmd)<.2))) ? scanEnvironment(fwd) : ScanResult{};
+        if (obs.found && world && (obs.kind==State::Vault || obs.kind==State::Mantle || obs.kind==State::Ladder)) {
+            const double into[]{-obs.nW[0],-obs.nW[1]};
+            const bool vault=obs.kind==State::Vault;
+            const double offset=obs.kind==State::Mantle?.72:.55;
+            const double x=vault ? obs.exitPt[0]+1.30*fwd[0] : obs.hitPt[0]+offset*into[0];
+            const double y=vault ? obs.exitPt[1]+1.30*fwd[1] : obs.hitPt[1]+offset*into[1];
+            obs.found = fwd[0]*into[0]+fwd[1]*into[1]>.70 &&
+                clearance::route(cast,m_rootPos,obs.hitPt,into,obs.zTop,x,y,vault?m_rootPos[2]:obs.zTop);
+        }
         const double spdCur = std::hypot(m_rootVel[0], m_rootVel[1]);
 
-        if (jumpBtn) {
+        // The scan has already rejected doors, thin shells and blocked landings.
+        // Commit a deliberate ledge grab before consuming the jump as a takeoff.
+        const bool grab=jumpBtn && parkour && obs.found &&
+            (obs.kind==State::Vault || obs.kind==State::Mantle || obs.kind==State::Ladder);
+        if(grab) m_jumpBufT=0.;
+        if (jumpBtn && !grab) {
             if (m_bhopWindowT > 0.0 && spdCur > 2.3) {
                 ++m_bhopChain;
                 const double vKeep = clampd(spdCur * 0.96, 4.4, 7.2);
@@ -1912,22 +2042,22 @@ bool PhysAnimV7Controller::stepTick(
                 m_rootVel[2] = 4.65;
             }
             m_state = State::Airborne;
-            m_airT = 0.0;
+            m_airT = m_jumpBufT = 0.0;
             m_airWasDrop = false;
             m_airTakeoffSide = (m_d->qpos[7 + 25] < m_d->qpos[7 + 32]) ? 1.0 : -1.0;
             m_fallStartZ = m_rootPos[2];
             clearFootLocks();
-        } else if (obs.found && (parkour || obs.kind == State::Duck || obs.kind == State::Slide)) {
+        } else if (obs.found && parkour) {
             const double wFwd[2]  = {fwd[0], fwd[1]};
             const double wInto[2] = {-obs.nW[0], -obs.nW[1]};
-            if (obs.kind == State::Duck && spdCur > 1.2) {
+            if (obs.kind == State::Duck && spdCur > 1.8) {
                 m_state = State::Duck; m_actT = 0; m_actDur = 44; clearFootLocks();
                 m_warp.p0[0] = m_rootPos[0]; m_warp.p0[1] = m_rootPos[1];
                 m_warp.p1[0] = obs.exitPt[0] + 1.50 * wFwd[0];
                 m_warp.p1[1] = obs.exitPt[1] + 1.50 * wFwd[1];
                 m_warp.wDir[0] = wFwd[0]; m_warp.wDir[1] = wFwd[1];
                 m_warp.zBot = obs.zBot; m_warp.zg = m_rootPos[2];
-            } else if (obs.kind == State::Slide && spdCur > 1.8) {
+            } else if (obs.kind == State::Slide && spdCur > 2.4) {
                 m_state = State::Slide; m_actT = 0; m_actDur = 58; clearFootLocks();
                 m_warp.freeSlide = false;
                 m_warp.leadL = (m_d->qpos[7 + 25] < m_d->qpos[7 + 32]);
@@ -1936,7 +2066,7 @@ bool PhysAnimV7Controller::stepTick(
                 m_warp.p1[1] = obs.exitPt[1] + 1.60 * wFwd[1];
                 m_warp.wDir[0] = wFwd[0]; m_warp.wDir[1] = wFwd[1];
                 m_warp.zBot = obs.zBot; m_warp.zg = m_rootPos[2];
-            } else if (obs.kind == State::Vault && parkour && spdCur > 1.5) {
+            } else if (obs.kind == State::Vault && parkour && (jumpBtn || spdCur > 2.3)) {
                 m_state = State::Vault; m_actT = 0; m_actDur = 42; clearFootLocks();
                 m_warp.p0[0] = m_rootPos[0]; m_warp.p0[1] = m_rootPos[1];
                 m_warp.p1[0] = obs.exitPt[0] + 1.30 * wFwd[0];
@@ -1947,13 +2077,13 @@ bool PhysAnimV7Controller::stepTick(
                 m_warp.wDir[0] = wFwd[0]; m_warp.wDir[1] = wFwd[1];
                 m_warp.zTop = obs.zTop; m_warp.zg = m_rootPos[2];
             } else if (obs.kind == State::Mantle && parkour) {
-                m_state = State::Mantle; m_actT = 0; m_actDur = 64; clearFootLocks();
+                m_state = State::Mantle; m_actT = 0; m_actDur = 50; clearFootLocks();
                 m_warp.p0[0] = m_rootPos[0]; m_warp.p0[1] = m_rootPos[1];
                 m_warp.pLip[0] = obs.hitPt[0]; m_warp.pLip[1] = obs.hitPt[1];
                 m_warp.wDir[0] = wInto[0]; m_warp.wDir[1] = wInto[1];
                 m_warp.zLip = obs.zTop; m_warp.zg = m_rootPos[2];
             } else if (obs.kind == State::Ladder && parkour) {
-                m_state = State::Ladder; m_actT = 0; m_actDur = 112; clearFootLocks();
+                m_state = State::Ladder; m_actT = 0; m_actDur = 94; clearFootLocks();
                 m_warp.p0[0] = m_rootPos[0]; m_warp.p0[1] = m_rootPos[1];
                 m_warp.pWall[0] = obs.hitPt[0]; m_warp.pWall[1] = obs.hitPt[1];
                 m_warp.pBack[0] = obs.exitPt[0]; m_warp.pBack[1] = obs.exitPt[1];
@@ -1964,21 +2094,23 @@ bool PhysAnimV7Controller::stepTick(
             // Instant tactical combat dodge roll right out of standing/crouching combat!
             double wD[2] = {fwd[0], fwd[1]};
             enterRoll(m_rootPos, m_rootPos[2], wD);
-        } else if (crouch && spdCur >= 2.0 && m_parkourCd == 0 && cmd.coverMode == CoverMode::None && cmd.tacticalAction == TacticalAction::None) {
-            // V7 FREE-FORM / GRAVITY-ACCELERATED DOWNHILL SLOPE POWER-SLIDE!
+        // The slide edge can be buffered until the next solver tick, after
+        // run is released. Use actual speed between walk (2.35) and run (3.05).
+        } else if (slideEdge && spdCur >= 2.75 && m_parkourCd == 0 && cmd.coverMode == CoverMode::None && cmd.tacticalAction == TacticalAction::None) {
+            // V7 INSTANT DIRECTIONAL POWER-SLIDE (only fires when sprinting >= 4.15 m/s or holding Shift >= 3.20 m/s so normal C crouch-walk never surprises indoors!)
             double wD[2] = {m_rootVel[0] / std::max(spdCur, 1e-4), m_rootVel[1] / std::max(spdCur, 1e-4)};
-            m_state = State::Slide; m_actT = 0; m_actDur = 130; clearFootLocks();
+            m_state = State::Slide; m_actT = 0; m_actDur = 78; clearFootLocks();
             m_warp.freeSlide = true;
             m_warp.leadL = (m_d->qpos[7 + 25] < m_d->qpos[7 + 32]);
             m_warp.wDir[0] = wD[0]; m_warp.wDir[1] = wD[1];
-            m_warp.vSlide = std::min(6.6, std::max(spdCur + 0.60, 3.85));
+            m_warp.vSlide = std::min(5.85, std::max(spdCur + 1.15, 4.35));
             m_warp.p0[0] = m_rootPos[0]; m_warp.p0[1] = m_rootPos[1];
             m_warp.p1[0] = m_rootPos[0] + 3.0 * wD[0]; m_warp.p1[1] = m_rootPos[1] + 3.0 * wD[1];
             m_warp.zBot = m_rootPos[2] + 1.05; m_warp.zg = m_rootPos[2];
         }
     }
 
-    // Smooth weapon equip blend (0.22s low-ready -> ADS, suppressed cleanly during non-weapon physical actions!)
+    // Smooth weapon equip blend (0.22s low-ready -> ADS, kept active during slides so player can aim & fire mid-slide!)
     const bool suppressAdsForAction =
         (cmd.tacticalAction == TacticalAction::DrawCarbine || cmd.tacticalAction == TacticalAction::HolsterCarbine ||
          cmd.tacticalAction == TacticalAction::DrawPistol  || cmd.tacticalAction == TacticalAction::HolsterPistol ||
@@ -1987,15 +2119,15 @@ bool PhysAnimV7Controller::stepTick(
          cmd.tacticalAction == TacticalAction::EnterCar    || cmd.tacticalAction == TacticalAction::SeatedDrive ||
          cmd.tacticalAction == TacticalAction::ExitCar);
     double tgtAds = 0.0;
-    if (m_state == State::Loco && hasWeapon && !suppressAdsForAction) {
+    if ((m_state == State::Loco || m_state == State::Slide) && hasWeapon && !suppressAdsForAction) {
         if (cmd.coverMode == CoverMode::LowHide) {
             tgtAds = 0.45; // Tuck rifle cleanly into chest high-ready behind low cover barrier
         } else {
-            tgtAds = (cmd.weapon.stance == WeaponStance::Ads) ? 1.0 : ((cmd.weapon.stance == WeaponStance::HipFire) ? 0.85 : 0.55);
+            tgtAds = (cmd.weapon.stance == WeaponStance::Ads) ? 1.0 : ((cmd.weapon.stance == WeaponStance::HipFire) ? 0.94 : 0.82);
         }
     }
-    if (tgtAds > m_adsBlend) m_adsBlend = std::min(tgtAds, m_adsBlend + kDt / 0.22);
-    else                     m_adsBlend = std::max(tgtAds, m_adsBlend - kDt / 0.14);
+    if (tgtAds > m_adsBlend) m_adsBlend = std::min(tgtAds, m_adsBlend + kDt / 0.11);
+    else                     m_adsBlend = std::max(tgtAds, m_adsBlend - kDt / 0.12);
 
     // Smooth tactical crouch-walk & cover blend ramps
     const bool isVehicleAct = (cmd.tacticalAction == TacticalAction::EnterCar ||
@@ -2013,14 +2145,24 @@ bool PhysAnimV7Controller::stepTick(
         cmd.tacticalAction == TacticalAction::ZiplineRide ||
         cmd.tacticalAction == TacticalAction::DiveShoot;
     const double spdNowTmp = std::hypot(m_rootVel[0], m_rootVel[1]);
-    const bool wantCrouchWalk = (m_state == State::Loco) && cmd.crouchHeld && (spdNowTmp < 2.05) &&
+    const bool wantCrouchWalk = (m_state == State::Loco) && cmd.crouchHeld && (spdNowTmp < 3.55 || !cmd.sprint) &&
                                 (cmd.coverMode == CoverMode::None) && !isVehicleAct &&
                                 (cmd.tacticalAction == TacticalAction::None || cmd.tacticalAction == TacticalAction::ReloadWeapon);
     auto ramp01 = [&](double& v, bool on, double durUp, double durDn) {
         if (on) v = std::min(1.0, v + kDt / durUp);
         else    v = std::max(0.0, v - kDt / durDn);
     };
-    ramp01(m_crouchBlend, wantCrouchWalk, 0.34, 0.26);
+    // Sweep the crown over the entire remaining rise before leaving a low opening.
+    bool blockedRise=false;
+    if(m_state==State::Loco && world && m_curRaycast->capsule && !isVehicleAct && !wantCrouchWalk &&
+       (m_crouchBlend>0 || m_coverHideB>0)){
+        const double height=stride_ground::collisionHeight(std::max(m_crouchBlend,m_coverHideB));
+        const glm::vec3 start(m_rootPos[1],m_rootPos[2]+height-kCapsuleR,m_rootPos[0]);
+        const auto ceiling=m_curRaycast->capsule(start,start+glm::vec3(0,1.76-height+.012,0),
+                                                 float(kCapsuleR-.005),.001f);
+        blockedRise=ceiling.hit && ceiling.normal.y<-.35f;
+    }
+    ramp01(m_crouchBlend, wantCrouchWalk || blockedRise, 0.34, 0.26);
     ramp01(m_coverHideB,  m_state == State::Loco && cmd.coverMode == CoverMode::LowHide,       0.22, 0.20);
     ramp01(m_coverPeekB,  m_state == State::Loco && cmd.coverMode == CoverMode::LowPeekFire,   0.18, 0.18);
     ramp01(m_highPeekB,   m_state == State::Loco && cmd.coverMode == CoverMode::HighPeekRight, 0.20, 0.20);
@@ -2045,7 +2187,7 @@ bool PhysAnimV7Controller::stepTick(
     if (m_state == State::Loco) {
         m_coupling = 1.0;
         const double prevRootYaw = m_rootYaw;
-        const double dYawStep = clampd(wzCmd * kDt, -0.145, 0.145);
+        const double dYawStep = clampd(wzCmd * kDt, -0.150, 0.150);
         const double yawRate  = dYawStep / kDt;
         const double dyawLook = clampd(wzCmd * 0.25, -0.8, 0.8);
         m_rootYaw = wrapPi(m_rootYaw + dYawStep);
@@ -2059,32 +2201,40 @@ bool PhysAnimV7Controller::stepTick(
         const double slopeFwd   = nG[0] * fwd[0] + nG[1] * fwd[1];
         const double thetaSlope = isSlope ? std::asin(clampd(slopeFwd, -0.75, 0.75)) : 0.0;
 
-        const double zgAhead = rayGround(m_rootPos[0] + 0.42 * fwd[0], m_rootPos[1] + 0.42 * fwd[1], m_rootPos[2] + 0.85);
-        const double zgNear  = rayGround(m_rootPos[0] + 0.20 * fwd[0], m_rootPos[1] + 0.20 * fwd[1], m_rootPos[2] + 0.85);
-        const double zgFar   = rayGround(m_rootPos[0] + 1.55 * fwd[0], m_rootPos[1] + 1.55 * fwd[1], m_rootPos[2] + 0.95);
-        const double dzAhead = zgAhead - zgHere;
-        const double dzNear  = zgNear  - zgHere;
-        // Genuine stair risers are 0.08..0.34m (never trigger false stair-climb on 0.56m loot crates or 1.08m cover walls!)
-        const bool onStUp   = (!isSlope) && parkour && ((dzAhead > 0.08 && dzAhead < 0.34) || (dzNear > 0.08 && dzNear < 0.34));
-        const bool onStDn   = (!isSlope) && parkour && (!onStUp) && ((dzAhead < -0.08 && dzAhead > -0.34) || (dzNear < -0.08 && dzNear > -0.34));
+        const auto travel=stride_ground::direction(fwd,lat,vFwdCmd,vLatCmd,m_rootVel);
+        const double stride[2]={travel.x,travel.y};
+        auto riseAt=[&](double reach,double height){
+            return rayGround(m_rootPos[0]+reach*stride[0],m_rootPos[1]+reach*stride[1],
+                             m_rootPos[2]+height)-zgHere;
+        };
+        const double dzAhead=riseAt(.42,.39), dzNear=riseAt(.20,.39);
+        const double dzFar=riseAt(1.15,.95);
+        // Detect stairs across bottom, middle, AND top 5 steps regardless of parkour toggle!
+        const bool stepUpNear = (dzAhead > 0.10 && dzAhead < 0.36) || (dzNear > 0.10 && dzNear < 0.36);
+        const bool stepDnNear = (dzAhead < -0.10 && dzAhead > -0.36) || (dzNear < -0.10 && dzNear > -0.36);
+        const bool onStUp=travel.speed>.05 && !isSlope && stepUpNear && dzFar<1.35;
+        const bool onStDn=travel.speed>.05 && !isSlope && !onStUp && stepDnNear && dzFar> -1.35;
         const bool stairRun = (onStUp || onStDn) && sprint;
-        const bool stairsSoon = (!isSlope) && parkour && ((zgFar - zgHere) > 0.10) && ((zgFar - zgHere) < 0.90);
 
         double vDesFwd = vFwdCmd;
         if (stairRun) {
-            const double stCap = onStUp ? 2.05 : 1.85;
+            const double stCap = onStUp ? 2.45 : 2.25;
             vDesFwd = clampd(vFwdCmd, -stCap, stCap);
         } else if (onStUp || onStDn) {
-            vDesFwd = clampd(vFwdCmd, -0.75, 0.75);
-        } else if (stairsSoon && !sprint) {
-            vDesFwd = clampd(vFwdCmd, -1.05, 1.05);
+            vDesFwd = clampd(vFwdCmd, -1.45, 1.45);
         } else if (m_crouchBlend > 0.25) {
-            // Match CC0 dirCrouchWalk's exact 1.10 m/s capture velocity so crouch-walk runs at 1.0x natural human cadence!
-            vDesFwd = clampd(vFwdCmd, -0.95, 1.12);
-        } else if (hasWeapon && !sprint) {
-            vDesFwd = clampd(vFwdCmd, -1.35, 1.65);
+            vDesFwd = clampd(vFwdCmd, -1.20, 1.50);
+        } else if (hasWeapon && !cmd.sprint) {
+            vDesFwd = clampd(vFwdCmd, -1.85, 3.15);
         }
-        const double vDesLat = vLatCmd;
+        double vDesLat = (m_crouchBlend > 0.25) ? clampd(vLatCmd, -1.25, 1.25) : vLatCmd;
+
+        // Apply the gait limit to total horizontal speed before external forces.
+        if(onStUp || onStDn || m_crouchBlend>.25){
+            const double cap=m_crouchBlend>.25 ? 1.5 : stairRun ? (onStUp?2.45:2.25) : 1.45;
+            const double factor=stride_ground::scale(vDesFwd,vDesLat,cap);
+            vDesFwd*=factor; vDesLat*=factor;
+        }
 
         // Non-KO external shove -> physical lateral/oblique stagger catch-step!
         if (!extImp.isKoHit && pushMag > 1.0) {
@@ -2105,18 +2255,34 @@ bool PhysAnimV7Controller::stepTick(
             fwd[1] * vDesFwd + lat[1] * (vDesLat + m_shoveLatVel),
         };
         double dv[2] = {vTgt[0] - m_rootVel[0], vTgt[1] - m_rootVel[1]};
-        double dvN = std::hypot(dv[0], dv[1]);
-        const double maxDv = (m_bhopWindowT > 0.0 ? 1.5 : 6.0) * kDt;
-        if (dvN > maxDv) { dv[0] *= (maxDv / dvN); dv[1] *= (maxDv / dvN); }
+        const double response=stride_ground::response(m_rootVel[0],m_rootVel[1],vTgt[0],vTgt[1],kDt,m_bhopWindowT>0);
+        dv[0]*=response;dv[1]*=response;
         m_rootVel[0] += dv[0]; m_rootVel[1] += dv[1]; m_rootVel[2] = 0.0;
 
+        const double preSlide[2]={m_rootVel[0],m_rootVel[1]};
         // 360-DEGREE HORIZONTAL CAPSULE SWEEP-AND-SLIDE (bypassed cleanly during vehicle/wallrun/rope/zipline/flip traversals!)
         if (!isKinematicTraversal) {
             double dispXY[2] = {m_rootVel[0] * kDt, m_rootVel[1] * kDt};
-            tripEvent = moveAndSlideXY(dispXY, (m_crouchBlend > 0.4 || m_coverHideB > 0.4) ? 1.24 : 1.76, !parkour);
+            tripEvent = moveAndSlideXY(dispXY, stride_ground::collisionHeight(std::max(m_crouchBlend,m_coverHideB)), !parkour);
 
-            // LIVE GROUND / LEDGE-DROP CHECK (AUTOMATIC GRAVITY FALL OFF ANY LEDGE > 0.42m!)
-            const double zgNxt = rayGround(m_rootPos[0], m_rootPos[1], m_rootPos[2] + 0.70);
+            // LIVE GROUND / LEDGE-DROP CHECK (AUTOMATIC GRAVITY FALL OFF ANY LEDGE > 0.42m, plus hard world void-floor guard!)
+            const double ground = rayGround(m_rootPos[0], m_rootPos[1], m_rootPos[2] + kStepMaxH + 0.01);
+            double zgNxt=world?clearance::support(cast,m_rootPos,m_rootPos[2],ground):ground;
+            // Recover a penetrated sole only on the recent support plane.
+            // A ceiling or tabletop above that plane cannot lift the actor.
+            if(world && m_rootPos[2]<m_safeFoot[2]-.24 && m_rootPos[2]>m_safeFoot[2]-.9 &&
+               std::hypot(m_rootPos[0]-m_safeFoot[0],m_rootPos[1]-m_safeFoot[1])<.30){
+                const double above[]={m_rootPos[0],m_rootPos[1],m_safeFoot[2]+.10},down[]={0,0,-1};
+                const auto slab=rayWorld(above,down,.20);
+                if(slab.hit && slab.nrm[2]>.70 && clearance::ascend(cast,above,.01)>.009){
+                    zgNxt=m_rootPos[2]=above[2]-slab.dist;
+                    clearFootLocks();
+                }
+            }
+            if(world && std::abs(zgNxt-m_rootPos[2])<.14){
+                std::copy_n(m_rootPos,3,m_safeFoot);
+                m_safeFoot[2]=zgNxt;
+            }
             if (zgNxt < m_rootPos[2] - 0.42) {
                 m_state = State::Airborne;
                 m_airT = 0.0;
@@ -2126,7 +2292,7 @@ bool PhysAnimV7Controller::stepTick(
                 m_rootVel[2] = 0.0;
                 m_fallStartZ = m_rootPos[2];
                 clearFootLocks();
-            } else if (std::abs(zgNxt - m_rootPos[2]) <= 0.45) {
+            } else if (std::abs(zgNxt - m_rootPos[2]) <= 0.48) {
                 m_rootPos[2] += (isSlope ? 0.72 : 0.50) * (zgNxt - m_rootPos[2]);
             }
         }
@@ -2199,8 +2365,11 @@ bool PhysAnimV7Controller::stepTick(
             mq.curVLat = vLatAct;
             mq.curWz   = yawRate;
             // Pass POST-CLAMP desired speeds so armed walks match walk clips instead of 3.5 m/s sprints (eliminates 2x foot skate!)
-            mq.desVFwd = vDesFwd;
-            mq.desVLat = vDesLat;
+            // Do not request a looping run into a wall. Project commanded
+            // displacement onto the available velocity after contact.
+            const bool blocked=std::hypot(preSlide[0]-m_rootVel[0],preSlide[1]-m_rootVel[1])>.05;
+            mq.desVFwd = blocked?vFwdAct:vDesFwd;
+            mq.desVLat = blocked?vLatAct:vDesLat;
             mq.desWz   = wzCmd;
             mq.strafeFacingLock = hasWeapon || (m_adsBlend > 0.15)
                                || (!sprint && std::abs(vLatCmd) > 0.45 && std::abs(vLatCmd) > 0.55 * std::abs(vFwdCmd));
@@ -2246,19 +2415,10 @@ bool PhysAnimV7Controller::stepTick(
                 m_mmFlags       = fr.flags;
                 poseTag         = "mm_" + std::to_string(mmr.transitionId);
 
-                // Root-motion velocity coupling across braking stops, sharp cuts, and steady strides so planted feet NEVER skate!
+                // Keep root velocity strictly responsive to player input (zero mocap clip velocity drag or transition kinks!)
                 const double desSpdCmd = std::hypot(vDesFwd, vDesLat);
                 const bool   isHardStop = (spdAct > 1.15 && desSpdCmd < 0.25);
                 const bool   isSharpCut = (std::abs(wzCmd) > 1.25 && spdAct > 1.10);
-                if (m_shoveStumbleT <= 0.0) {
-                    const double blendRm = isHardStop ? 0.28 : (isSharpCut ? 0.18 : ((spdAct > 0.35 && m_crouchBlend < 0.25) ? 0.08 : 0.0));
-                    if (blendRm > 0.0) {
-                        const double mmVxW = fwd[0] * fr.vFwd + lat[0] * fr.vLat;
-                        const double mmVyW = fwd[1] * fr.vFwd + lat[1] * fr.vLat;
-                        m_rootVel[0] = (1.0 - blendRm) * m_rootVel[0] + blendRm * mmVxW;
-                        m_rootVel[1] = (1.0 - blendRm) * m_rootVel[1] + blendRm * mmVyW;
-                    }
-                }
 
                 if (m_shoveStumbleT > 0.0) {
                     const DirClip& sc = (m_shoveLatVel > 0.0) ? m_blend->dirStrafeL : m_blend->dirStrafeR;
@@ -2595,8 +2755,8 @@ bool PhysAnimV7Controller::stepTick(
             }
             applyAimOffset2D(qR, m_jmin, m_jmax, aimYawRel, aimPitchCmd + 0.32 * clampd(g_biomech.recoilMuzzle.x, -0.25, 0.45), sAds);
 
-            const double rpm = isShotgun ? 135.0 : (isPistol ? 420.0 : 750.0);
-            if (hasWeapon && cmd.weapon.fire && sAds > 0.65 && m_fireCooldown <= 0.0 && cmd.tacticalAction != TacticalAction::ReloadWeapon) {
+            const double rpm = isShotgun ? 95.0 : (isPistol ? 420.0 : 720.0);
+            if (hasWeapon && cmd.weapon.fire && sAds > 0.20 && m_fireCooldown <= 0.0 && cmd.tacticalAction != TacticalAction::ReloadWeapon) {
                 ++m_shotsFired;
                 m_fireCooldown = 60.0 / rpm;
                 recoilImpulse  = isShotgun ? -290.0 : (isPistol ? -85.0 : -175.0);
@@ -2642,6 +2802,11 @@ bool PhysAnimV7Controller::stepTick(
             m_tactStartPel[0] = m_rootPOut[0];
             m_tactStartPel[1] = m_rootPOut[1];
             m_tactStartPel[2] = m_rootPOut[2];
+            // Planned flips interpolate between ground contacts. Do not add
+            // pelvis height twice, especially on consecutive flips.
+            if (cmd.hasInteractTarget && (tact == TacticalAction::AcroBackFlip ||
+                    tact == TacticalAction::AcroFrontFlip || tact == TacticalAction::AcroSideCartwheel))
+                m_tactStartPel[2] = m_rootPos[2];
             m_tactStartYaw = m_rootYaw;
             m_prevTactAction = tact;
         }
@@ -2708,6 +2873,18 @@ bool PhysAnimV7Controller::stepTick(
             qUp[14] = -0.88 * wHip - 0.34 * wOut * (1.0 - wHip);
             applyUpperBodyMaskedLayer(qLocoBase, qUp, 0.42, 0.32, 1.0, 1.0, qR, qdR);
             phaseLabel = (tact == TacticalAction::DrawPistol) ? "V7 DRAW 2011 FROM HIP HOLSTER" : "V7 HOLSTER 2011 PISTOL";
+        } else if(tact==TacticalAction::RestSeat && cmd.hasInteractTarget){
+            const double a=smoothstepd(0.,1.,actU);
+            const auto seat=yUpToMjPos(cmd.interactTargetW);
+            for(int k=0;k<3;++k) tactPelOverride[k]=m_tactStartPel[k]*(1-a)+seat[k]*a;
+            useTactPelOverride=useTactYawOverride=useTactRotOverride=true;
+            tactYawTarget=wrapPi(m_rootYaw+wrapPi(cmd.interactYawRad-m_rootYaw)*a);
+            tactPitOverride=.26*std::sin(kPi*a)-.07*a;
+            tactRolOverride=0.;
+            for(int j=0;j<kNDof;++j){qR[j]*=1.-a;qdR[j]*=1.-a;}
+            for(int j:{25,32}){qR[j]-=1.46*a;qR[j+3]+=1.42*a;qR[j+4]+=.04*a;}
+            qR[11]-=.42*a;qR[18]-=.42*a;qR[14]-=.77*a;qR[21]-=.77*a;
+            poseTag="seat_rest";
         } else if (tact == TacticalAction::LootPickup) {
             // Proximal-to-distal asymmetric athletic lunge-reach (eyes -> torso lean & weight shift over lead left leg -> hand grasp beat -> rise!)
             const double uHead  = staggeredPhase(actU, 1.45, +0.070);
@@ -3016,7 +3193,7 @@ bool PhysAnimV7Controller::stepTick(
                 qR[32] = -0.72 * (wDip + wLandV) - 0.48 * paraV; qR[33] = 0.12; qR[35] = 1.32 * (wDip + wLandV) + 0.92 * paraV; qR[36] = -0.42 * (wDip + wLandV) + 0.22 * paraV;
                 phaseLabel = "EMOTE: VICTORY CHEER";
             }
-        } else if (tact == TacticalAction::AcroBackFlip) {
+        } else if (tact == TacticalAction::AcroBackFlip && !cmd.hasInteractTarget) {
             // =========================================================================
             // TRUE ZERO-PINNING MUJOCO RIGID-BODY BALLISTIC 360 BACK-FLIP!
             // Phase 1 (actU < 0.18): Deep counter-movement squat + explosive triple-extension launch
@@ -3152,7 +3329,7 @@ bool PhysAnimV7Controller::stepTick(
                 m_rootPos[0] = m_flipLandPel[0]; m_rootPos[1] = m_flipLandPel[1]; m_rootPos[2] = m_flipFloorZ;
                 m_rootVel[0] = m_rootVel[1] = m_rootVel[2] = 0.0;
             }
-        } else if (tact == TacticalAction::AcroFrontFlip ||
+        } else if (tact == TacticalAction::AcroBackFlip || tact == TacticalAction::AcroFrontFlip ||
                    tact == TacticalAction::AcroSideCartwheel || tact == TacticalAction::WallRunLeft ||
                    tact == TacticalAction::WallRunRight || tact == TacticalAction::LedgeHangMantle ||
                    tact == TacticalAction::RopeSwing || tact == TacticalAction::ZiplineRide ||
@@ -3283,7 +3460,8 @@ bool PhysAnimV7Controller::stepTick(
             useTactPelOverride ? tactPelOverride[2] : (m_rootPos[2] + rzR),
         };
         const bool isStrafing = !useMm && (poseTag == "strafe_l" || poseTag == "strafe_r");
-        const bool isWalking  = !useMm && (poseTag.rfind("loco_core", 0) == 0 && spdAct > 0.25 && spdAct < 1.85 && m_shoveStumbleT <= 0.0);
+        const bool isWalking  = (spdAct > 0.20 && spdAct < 1.95 && m_shoveStumbleT <= 0.0)
+                             && (useMm || poseTag.rfind("loco_core", 0) == 0);
         std::string ikTag = useMm ? "loco_mm" : "loco_flat";
 
         if (useTactPelOverride || useTactQuatOverride) {
@@ -3294,10 +3472,10 @@ bool PhysAnimV7Controller::stepTick(
         } else if (onStUp || onStDn) {
             double pelGnd[3];
             std::array<double, kNDof> qStTmp{};
-            solveStairStepIk(pelCand, quatRaw, qIn, fwd, lat, onStDn, stairRun, pelGnd, qStTmp);
+            solveStairStepIk(pelCand, quatRaw, qIn, stride, lat, onStDn, stairRun, pelGnd, qStTmp);
             inertializeRoot("loco_stair", pelGnd, m_rootVel, quatRaw, 0.120, pelTargetPos, pelTargetVel, rootQuat);
             double pelTmp[3];
-            solveStairStepIk(pelTargetPos, rootQuat, qIn, fwd, lat, onStDn, stairRun, pelTmp, qIn);
+            solveStairStepIk(pelTargetPos, rootQuat, qIn, stride, lat, onStDn, stairRun, pelTmp, qIn);
             if (m_hasPrevQLegs) {
                 for (int k = 0; k < 14; ++k) qdIn[25 + k] = clampd((qIn[25 + k] - m_prevQLegs[k]) / kDt, -14.0, 14.0);
             }
@@ -3334,7 +3512,7 @@ bool PhysAnimV7Controller::stepTick(
                 const double minFootZ = std::min(lfMoc[2], rfMoc[2]);
                 const double hSwingL = clampd(lfMoc[2] - minFootZ, 0.0, 0.13);
                 const double hSwingR = clampd(rfMoc[2] - minFootZ, 0.0, 0.13);
-                const double wideBase = 0.058 * sCr;
+                const double wideBase = 0.024 * sCr;
                 const double lTgtC[3] = {lfMoc[0] + wideBase * lat[0], lfMoc[1] + wideBase * lat[1], zGlC + 0.072 + hSwingL};
                 const double rTgtC[3] = {rfMoc[0] - wideBase * lat[0], rfMoc[1] - wideBase * lat[1], zGrC + 0.072 + hSwingR};
                 // Drop pelvis truly LOW (-23cm -> 0.57m!) + stride-coupled vertical bob & lateral COM shift over stance foot!
@@ -3533,6 +3711,13 @@ bool PhysAnimV7Controller::stepTick(
                 for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wIk) * qIn[j] + wIk * qIk[j];
             }
             ikTag = "tact_loot_ik";
+        } else if(tact==TacticalAction::CarryObject && cmd.hasInteractTarget){
+            auto target=yUpToMjPos(cmd.interactTargetW);
+            const double right[3]={target.x,target.y,target.z};
+            const double forward[3]={fwd[0],fwd[1],0},up[3]={0,0,1};
+            std::array<double,kNDof> pose{};
+            solveArmsIkFast(pelTargetPos,rootQuat,qIn,nullptr,right,nullptr,nullptr,nullptr,forward,nullptr,up,10,pose);
+            for(int j=18;j<=24;++j) qIn[j]+=smoothstepd(0.,.24,actU)*(pose[j]-qIn[j]);
         } else if (tact == TacticalAction::TerminalInteract && cmd.hasInteractTarget) {
             // Curved approach arc + TWO crisp tactile button taps with brief contact dwell & fingertip rebound!
             const double wIk = minJerkWindow(0.10, 0.32, actU) * (1.0 - minJerkWindow(0.74, 0.96, actU));
@@ -3691,8 +3876,16 @@ bool PhysAnimV7Controller::stepTick(
     else if (m_state == State::Airborne) {
         m_mmActivePrev = false;
         m_coupling = 1.0;
+        // A short edge grace period only applies after walking off support.
+        // Consume the drop flag so a second press cannot grant another launch.
+        if(stride_ground::lateJump(jumpBtn,m_airWasDrop,m_airT,m_rootVel[2]) &&
+           (!world || clearance::ascend(cast,m_rootPos,.10)>.09)) {
+            m_rootVel[2]=4.65;
+            m_airT=m_jumpBufT=0;
+            m_airWasDrop=m_isSlideJump=false;
+            m_bhopChain=0;
+        } else if(jumpBtn && m_rootVel[2]<0) m_jumpBufT=.12;
         m_airT += kDt;
-        if (jumpBtn && m_airT > 0.16) m_jumpBufT = 0.12;
 
         m_rootYaw = wrapPi(m_rootYaw + clampd(wzCmd * kDt, -0.14, 0.14));
         fwd[0] = std::cos(m_rootYaw); fwd[1] = std::sin(m_rootYaw); fwd[2] = 0.0;
@@ -3712,7 +3905,11 @@ bool PhysAnimV7Controller::stepTick(
         m_rootVel[2] -= 9.81 * kDt;
         double dispXY[2] = {m_rootVel[0] * kDt, m_rootVel[1] * kDt};
         moveAndSlideXY(dispXY, 1.50, false);
-        m_rootPos[2] += m_rootVel[2] * kDt;
+        const double previousZ=m_rootPos[2];
+        const double dz=m_rootVel[2]*kDt;
+        const double safeRise=world && dz>0 ? clearance::ascend(cast,m_rootPos,dz) : dz;
+        if (safeRise<dz) m_rootVel[2]=0;
+        m_rootPos[2] += safeRise;
         m_fallStartZ = std::max(m_fallStartZ, m_rootPos[2]);
 
         // Optional mid-air ledge catch
@@ -3720,13 +3917,16 @@ bool PhysAnimV7Controller::stepTick(
         if (parkour && m_parkourCd == 0 && !m_isSlideJump && m_bhopChain == 0) {
             double origC[3] = {m_rootPos[0], m_rootPos[1], m_rootPos[2] + 1.15};
             WorldHit hc = rayWorld(origC, fwd, 0.85);
-            if (hc.hit && hc.dist > 0.08 && hc.dist < 0.85 && hc.nrm[2] <= 0.65) {
+            if (hc.hit && !hc.door && hc.dist > 0.08 && hc.dist < 0.85 && hc.nrm[2] <= 0.65) {
                 double zBot = 0.0, zTop = 0.0, depth = 0.0, pEx[3]{};
                 probeObstacleSpan(hc, fwd, m_rootPos[2], zBot, zTop, depth, pEx);
                 const double hRel = zTop - m_rootPos[2];
-                if (hRel >= 0.45 && hRel <= 1.85) {
+                const double into[]{-hc.nrm[0],-hc.nrm[1]};
+                if (vFwdCmd>.2 && hRel >= 0.45 && hRel <= 1.85 &&
+                    (!world || clearance::route(cast,m_rootPos,hc.pt,into,zTop,
+                         hc.pt[0]+.72*into[0],hc.pt[1]+.72*into[1],zTop))) {
                     double nLen = std::hypot(hc.nrm[0], hc.nrm[1]);
-                    m_state = State::Mantle; m_actT = 0; m_actDur = 60;
+                    m_state = State::Mantle; m_actT = 0; m_actDur = 50;
                     m_warp.p0[0] = m_rootPos[0]; m_warp.p0[1] = m_rootPos[1];
                     m_warp.pLip[0] = hc.pt[0]; m_warp.pLip[1] = hc.pt[1];
                     m_warp.wDir[0] = (nLen > 1e-5) ? (-hc.nrm[0] / nLen) : fwd[0];
@@ -3738,12 +3938,35 @@ bool PhysAnimV7Controller::stepTick(
         }
 
         // Ground touchdown + Instant B-Hop Chain & Land-into-Slide Combo!
-        const double zgUnder = rayGround(m_rootPos[0], m_rootPos[1], m_rootPos[2] + 0.65);
+        const double rawFloor = rayGround(m_rootPos[0],m_rootPos[1],std::max(previousZ,m_rootPos[2])+kStepMaxH+.01);
+        double zgUnder = world && m_rootVel[2]<=0 ?
+            clearance::support(cast,m_rootPos,previousZ,rawFloor) : rawFloor;
+        constexpr double gravityDir[]{0,0,-1};
+        if(world && m_rootVel[2]<0 && m_rootPos[2]<m_safeFoot[2]-1.25 &&
+           zgUnder<m_rootPos[2]-.4 && !rayWorld(m_rootPos,gravityDir,256.).hit){
+            std::copy_n(m_safeFoot,3,m_rootPos);
+            std::fill_n(m_rootVel,3,0.);
+            zgUnder=m_rootPos[2];
+            m_fallStartZ=zgUnder;
+            clearFootLocks();
+        }
         const double hAgl    = std::max(0.0, m_rootPos[2] - zgUnder);
-        if (!caughtLedge && m_rootVel[2] <= 0.0 && m_rootPos[2] <= zgUnder + 0.07) {
+        if (!caughtLedge && m_rootVel[2] <= 0.0 && m_rootPos[2] <= zgUnder + .001) {
             const double dropH = std::max(0.0, m_fallStartZ - zgUnder);
             m_rootPos[2] = zgUnder;
-            if ((jumpBtn || m_jumpBufT > 0.0) && dropH < 2.6 && hSpd > 2.2) {
+            const bool canJump=stride_ground::landingJump(jumpBtn,m_jumpBufT,dropH,crouch) &&
+                (!world || clearance::ascend(cast,m_rootPos,.10)>.09);
+            m_jumpBufT=0;
+            if(canJump && hSpd<=2.2) {
+                // Preserve slow and standing takeoffs without a horizontal boost.
+                m_rootVel[2]=4.65;
+                m_airT=0;
+                m_bhopChain=0;
+                m_isSlideJump=m_airWasDrop=false;
+                m_fallStartZ=zgUnder;
+                m_airTakeoffSide=-m_airTakeoffSide;
+                clearFootLocks();
+            } else if (canJump) {
                 ++m_bhopChain;
                 const double vKeep = clampd(hSpd * 0.96, 4.4, 7.2);
                 double steer[2] = {fwd[0] * moveFwdN + lat[0] * moveLatN, fwd[1] * moveFwdN + lat[1] * moveLatN};
@@ -3990,17 +4213,33 @@ bool PhysAnimV7Controller::stepTick(
             qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);
             phaseLabel = "V7 SLIDE-JUMP SUPER BOOST";
         } else if (isFreeSlide) {
+            // WARZONE / APEX TAP-SLIDE-CANCEL: tapping C/Ctrl again after 0.18s pops cleanly back into sprint/stand with preserved momentum!
+            if (slideEdge && m_actT >= 9) {
+                const double vExit = std::max(3.35, std::min(4.45, m_warp.vSlide * 0.90));
+                m_state = State::Loco;
+                m_parkourCd = 6;
+                m_rootVel[0] = m_warp.wDir[0] * vExit;
+                m_rootVel[1] = m_warp.wDir[1] * vExit;
+                m_rootVel[2] = 0.0;
+                clearFootLocks();
+            }
             // V7 PHYSICS-DRIVEN FREE / GRAVITY-ACCELERATED DOWNHILL SLOPE POWER-SLIDE (LIVING SECONDARY MOTION!)
             double wYaw = std::atan2(m_warp.wDir[1], m_warp.wDir[0]);
             wYaw = wrapPi(wYaw + clampd(wzCmd * kDt * 0.5, -0.03, 0.03));
             m_warp.wDir[0] = std::cos(wYaw); m_warp.wDir[1] = std::sin(wYaw);
-            m_rootYaw = wrapPi(m_rootYaw + 0.30 * wrapPi(wYaw - m_rootYaw));
+            // When aiming/firing mid-slide, allow upper body yaw to track camera aim direction!
+            if (hasWeapon && m_adsBlend > 0.25) {
+                const double dYawSl = clampd(wzCmd * kDt, -0.15, 0.15);
+                m_rootYaw = wrapPi(m_rootYaw + dYawSl);
+            } else {
+                m_rootYaw = wrapPi(m_rootYaw + 0.30 * wrapPi(wYaw - m_rootYaw));
+            }
 
             double zgS = 0.0, nG[3] = {0.0, 0.0, 1.0};
             rayGroundNormal(m_rootPos[0], m_rootPos[1], m_rootPos[2] + 0.70, zgS, nG);
             const double sinDown = nG[0] * m_warp.wDir[0] + nG[1] * m_warp.wDir[1];
             const double thetaSl = std::asin(clampd(sinDown, -0.75, 0.75));
-            const double aSl     = (sinDown > 0.10) ? (9.81 * sinDown - 0.85) : (9.81 * sinDown - 3.60);
+            const double aSl     = (sinDown > 0.08) ? (9.81 * sinDown - 0.75) : (9.81 * sinDown - 3.95);
             m_warp.vSlide = clampd(m_warp.vSlide + aSl * kDt, 0.8, 6.9);
             m_rootVel[0]  = m_warp.wDir[0] * m_warp.vSlide;
             m_rootVel[1]  = m_warp.wDir[1] * m_warp.vSlide;
@@ -4020,27 +4259,28 @@ bool PhysAnimV7Controller::stepTick(
 
             // Two-stage athletic entry: hips drop FIRST (wDrop), then chest reclines smoothly (wIn)!
             const double tSl   = static_cast<double>(m_actT) * kDt;
-            const double wDrop = smoothstepd(0.02, 0.20, tSl);
-            const double wIn   = smoothstepd(0.04, 0.22, tSl);
+            const double wDrop = smoothstepd(0.02, 0.18, tSl);
+            const double wIn   = smoothstepd(0.04, 0.20, tSl);
             const double spdN  = clampd((m_warp.vSlide - 2.5) / 4.0, 0.0, 1.0);
             const double sway1 = std::sin(2.0 * kPi * 1.90 * tSl);
             const double sway2 = std::cos(2.0 * kPi * 1.15 * tSl);
             const double sSide = m_warp.leadL ? 1.0 : -1.0;
+            const bool   armedSlide = hasWeapon && (m_adsBlend > 0.20);
 
             std::array<double, kNDof> qSl{}, qZero{}, qIn{}, qdIn{};
-            // Natural open-chest torso twist toward brace hand while eyes counter-turn down the slope!
-            qSl[0] = 0.22 + 0.06 * sway2 - 0.08 * spdN;
-            qSl[1] = -0.10 * sSide + 0.04 * sway1;
-            qSl[2] = +0.20 * sSide + 0.05 * sway2;
-            qSl[3] = 0.16 + 0.05 * sway2;
-            qSl[4] = -0.08 * sSide;
-            qSl[5] = +0.24 * sSide + 0.04 * sway1;
-            qSl[6] = 0.30 - 0.24 * thetaSl + 0.04 * sway2;
-            qSl[8] = -0.34 * sSide;
-            qSl[9] = 0.14 - 0.12 * thetaSl;
-            qSl[10] = -0.18 * sSide;
+            // Natural open-chest torso twist toward brace hand (or upright tactical aim posture when firing mid-slide!)
+            qSl[0] = (armedSlide ? 0.34 : 0.22) + 0.05 * sway2 - 0.06 * spdN;
+            qSl[1] = armedSlide ? 0.0 : (-0.10 * sSide + 0.04 * sway1);
+            qSl[2] = armedSlide ? 0.0 : (+0.20 * sSide + 0.05 * sway2);
+            qSl[3] = (armedSlide ? 0.24 : 0.16) + 0.04 * sway2;
+            qSl[4] = armedSlide ? 0.0 : (-0.08 * sSide);
+            qSl[5] = armedSlide ? 0.0 : (+0.24 * sSide + 0.04 * sway1);
+            qSl[6] = 0.28 - 0.20 * thetaSl + 0.04 * sway2;
+            qSl[8] = armedSlide ? 0.0 : (-0.34 * sSide);
+            qSl[9] = 0.12 - 0.10 * thetaSl;
+            qSl[10] = armedSlide ? 0.0 : (-0.18 * sSide);
 
-            double rolSl = -0.26 * sSide + 0.04 * sway1;
+            double rolSl = armedSlide ? (-0.08 * sSide) : (-0.26 * sSide + 0.04 * sway1);
             const double freeShF = -0.45 - 0.38 * spdN + 0.24 * sway2;
             const double freeShA =  0.42 + 0.30 * spdN + 0.16 * sway1;
             const double freeElb = -1.25 + 0.28 * sway2;
@@ -4058,40 +4298,43 @@ bool PhysAnimV7Controller::stepTick(
                 qSl[25] = -1.05; qSl[26] = 0.88; qSl[27] = +0.70; qSl[28] = 2.15;
             }
             inertialize("slope_slide", qSl, qZero, 0.145, qIn, qdIn);
-            const double pitSl = -0.96 + thetaSl - 0.10 * spdN + 0.04 * sway2;
+            const double pitSl = (armedSlide ? -0.54 : -0.94) + thetaSl - 0.08 * spdN + 0.04 * sway2;
             const double pitR  = (1.0 - wIn) * 0.16 + wIn * pitSl;
             const double rolR  = wIn * rolSl;
-            const double rzUse = (1.0 - wDrop) * 0.88 + wDrop * 0.23;
+            const double rzUse = (1.0 - wDrop) * 0.88 + wDrop * (armedSlide ? 0.34 : 0.24);
             double quatRaw[4]; quatFromZyx(m_rootYaw, pitR, rolR, quatRaw);
             double pelRaw[3] = {m_rootPos[0], m_rootPos[1], m_rootPos[2] + rzUse};
             inertializeRoot("slope_slide", pelRaw, m_rootVel, quatRaw, 0.135, pelTargetPos, pelTargetVel, rootQuat);
 
-            // 6-DOF Trailing Support Palm skimming flush on ramp surface OUTSIDE the abducted thigh (zero R_Hand vs R_Thigh self-clip!)
-            const double wLatV[2] = {-m_warp.wDir[1], m_warp.wDir[0]};
-            const double latS = m_warp.leadL ? -0.40 : +0.40;
-            const double pTr[2] = {m_rootPos[0] - 0.32 * m_warp.wDir[0] + latS * wLatV[0],
-                                   m_rootPos[1] - 0.32 * m_warp.wDir[1] + latS * wLatV[1]};
-            const double zTr = rayGround(pTr[0], pTr[1], m_rootPos[2] + 0.70);
-            const double palmTgt[3] = {pTr[0], pTr[1], zTr + 0.022};
-            const double nSurfDn[3] = {-nG2[0], -nG2[1], -nG2[2]};
-            const double fTrail[3]  = {m_warp.wDir[0], m_warp.wDir[1], -std::sin(thetaSl)};
-            std::array<double, kNDof> qIk{};
-            if (m_warp.leadL) {
-                armLockTgtR = 0.80 * wIn;
-                solveArmsIkFast(pelTargetPos, rootQuat, qIn, nullptr, palmTgt, nullptr, nullptr, nullptr, nSurfDn, nullptr, fTrail, 10, qIk);
-            } else {
-                armLockTgtL = 0.80 * wIn;
-                solveArmsIkFast(pelTargetPos, rootQuat, qIn, palmTgt, nullptr, nullptr, nullptr, nSurfDn, nullptr, fTrail, nullptr, 10, qIk);
+            // 6-DOF Trailing Support Palm (only when unarmed; when armed, keep BOTH hands locked on firearm!)
+            if (!armedSlide) {
+                const double wLatV[2] = {-m_warp.wDir[1], m_warp.wDir[0]};
+                const double latS = m_warp.leadL ? -0.40 : +0.40;
+                const double pTr[2] = {m_rootPos[0] - 0.32 * m_warp.wDir[0] + latS * wLatV[0],
+                                       m_rootPos[1] - 0.32 * m_warp.wDir[1] + latS * wLatV[1]};
+                const double zTr = rayGround(pTr[0], pTr[1], m_rootPos[2] + 0.70);
+                const double palmTgt[3] = {pTr[0], pTr[1], zTr + 0.022};
+                const double nSurfDn[3] = {-nG2[0], -nG2[1], -nG2[2]};
+                const double fTrail[3]  = {m_warp.wDir[0], m_warp.wDir[1], -std::sin(thetaSl)};
+                std::array<double, kNDof> qIk{};
+                if (m_warp.leadL) {
+                    armLockTgtR = 0.80 * wIn;
+                    solveArmsIkFast(pelTargetPos, rootQuat, qIn, nullptr, palmTgt, nullptr, nullptr, nullptr, nSurfDn, nullptr, fTrail, 10, qIk);
+                } else {
+                    armLockTgtL = 0.80 * wIn;
+                    solveArmsIkFast(pelTargetPos, rootQuat, qIn, palmTgt, nullptr, nullptr, nullptr, nSurfDn, nullptr, fTrail, nullptr, 10, qIk);
+                }
+                for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wIn) * qIn[j] + wIn * qIk[j];
             }
-            for (int j = 0; j < kNDof; ++j) qIn[j] = (1.0 - wIn) * qIn[j] + wIn * qIk[j];
             inertializePost("slope_slide", qIn, qdIn, 0.115, qIn, qdIn);
             m_smoothPelZ = pelTargetPos[2]; m_smoothPit = pitR; m_smoothRol = rolR;
             for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
             qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);
-            phaseLabel = (sinDown > 0.10) ? "V7 DOWNHILL SLOPE POWER-SLIDE" : "V7 FREE POWER-SLIDE";
+            phaseLabel = (sinDown > 0.10) ? "V7 DOWNHILL SLOPE POWER-SLIDE" : (armedSlide ? "V7 TACTICAL COMBAT SLIDE" : "V7 FREE POWER-SLIDE");
             ++m_actT;
-            if (m_warp.vSlide < 1.55 || (!crouch && m_actT >= 22 && sinDown < 0.14) || m_actT >= m_actDur) {
-                if (m_state == State::Slide) { m_state = State::Loco; m_parkourCd = 10; }
+            const bool extendHill = (sinDown > 0.10 && m_warp.vSlide > 2.2);
+            if (m_state == State::Slide && (m_warp.vSlide < 1.65 || (!crouch && m_actT >= 28 && !extendHill) || (!extendHill && m_actT >= m_actDur))) {
+                m_state = State::Loco; m_parkourCd = 8;
             }
         } else {
             // OBSTACLE-WARPED DUCK / VAULT / BAR-SLIDE
@@ -4286,7 +4529,19 @@ bool PhysAnimV7Controller::stepTick(
             const double pNow[2]   = {m_warp.p0[0] + spanXY[0] * sU, m_warp.p0[1] + spanXY[1] * sU};
             const double rate = (m_state == State::Slide) ? (1.16 - 0.32 * u) : 1.0;
             const double durS = std::max(static_cast<double>(m_actDur) * kDt, 0.1);
-            m_rootPos[0] = pNow[0]; m_rootPos[1] = pNow[1]; m_rootPos[2] = m_warp.zg;
+            // Enforce horizontal wall collision during Duck / Slide (Vault intentionally crosses obstacle!)
+            if (m_state != State::Vault) {
+                const double slideDisp[2] = {pNow[0] - m_rootPos[0], pNow[1] - m_rootPos[1]};
+                moveAndSlideXY(slideDisp, 1.16, false);
+                const double gHere = rayGround(m_rootPos[0], m_rootPos[1], m_rootPos[2] + 0.55);
+                if (gHere > -1.0 && std::abs(gHere - m_rootPos[2]) < 0.35) {
+                    m_rootPos[2] += 0.5 * (gHere - m_rootPos[2]);
+                    m_warp.zg = m_rootPos[2];
+                }
+            } else {
+                warpXY(pNow[0],pNow[1],1.16);
+                m_rootPos[2]=m_warp.zg;
+            }
             m_rootVel[0] = (spanXY[0] / durS) * rate;
             m_rootVel[1] = (spanXY[1] / durS) * rate;
             m_rootVel[2] = 0.0;
@@ -4294,7 +4549,7 @@ bool PhysAnimV7Controller::stepTick(
             std::array<double, kNDof> qIn{}, qdIn{};
             inertialize(stTag, qR, qdR, 0.130, qIn, qdIn);
             double quatRaw[4]; quatFromZyx(m_rootYaw, pitR, rolR, quatRaw);
-            double pelRaw[3] = {pNow[0], pNow[1], m_warp.zg + rzUse};
+            double pelRaw[3] = {m_rootPos[0], m_rootPos[1], m_warp.zg + rzUse};
             if (m_state == State::Duck) {
                 groundFeetAndFootLockIk(pelRaw, quatRaw, qIn, qdIn, false, m_warp.wDir, 2.5, pelRaw, qIn);
             }
@@ -4400,13 +4655,15 @@ bool PhysAnimV7Controller::stepTick(
         const double gpit = 0.08 * wGr + 0.34 * wPu + 0.38 * wPr + 0.06 * wSt;
         const double grol = -0.07 * wPu + 0.08 * wPr;
         // Continuous rootPos[2] tracks pelvis climb smoothly -> ELIMINATES 637mm binary 1.56m step teleport at overW==0.62!
-        m_rootPos[0] = gXY[0]; m_rootPos[1] = gXY[1];
+        const double approach = minJerkWindow(0.,.22,u);
         m_rootPos[2] = clampd(gz - 0.92, m_warp.zg, m_warp.zLip);
+        warpXY(m_warp.p0[0]+(gXY[0]-m_warp.p0[0])*approach,
+               m_warp.p0[1]+(gXY[1]-m_warp.p0[1])*approach,1.16);
         const double vM = (overW > 0.5) ? 0.8 : 0.0;
         m_rootVel[0] = vM * m_warp.wDir[0]; m_rootVel[1] = vM * m_warp.wDir[1]; m_rootVel[2] = 0.0;
 
         inertialize("mantle", qR, qZero, 0.135, qIn, qdIn);
-        double pelRaw[3] = {gXY[0], gXY[1], gz};
+        double pelRaw[3] = {m_rootPos[0], m_rootPos[1], gz};
         double quatRaw[4]; quatFromZyx(m_rootYaw, gpit, grol, quatRaw);
         inertializeRoot("mantle", pelRaw, m_rootVel, quatRaw, 0.135, pelTargetPos, pelTargetVel, rootQuat);
 
@@ -4552,16 +4809,15 @@ bool PhysAnimV7Controller::stepTick(
         }
         m_smoothPelZ = pelTargetPos[2]; m_smoothPit = 0.06; m_smoothRol = 0.0;
         // Continuously track m_rootPos up the ladder & over the top-out -> ELIMINATES 432mm exit root teleport!
-        m_rootPos[0] = pelTargetPos[0];
-        m_rootPos[1] = pelTargetPos[1];
         m_rootPos[2] = clampd(pelTargetPos[2] - 0.90, m_warp.z0, m_warp.zTop);
+        warpXY(pelTargetPos[0],pelTargetPos[1],1.16);
+        pelTargetPos[0]=m_rootPos[0]; pelTargetPos[1]=m_rootPos[1];
         for (int j = 0; j < kNDof; ++j) qDes[j] = clampd(qIn[j] + m_vl[j] * qdIn[j], m_jmin[j], m_jmax[j]);
         qDes[0] = std::max(-0.02, qDes[0]); qDes[3] = std::max(-0.02, qDes[3]);
         ++m_actT;
         if (m_actT >= m_actDur) {
-            m_rootPos[0] = m_warp.pWall[0] + 0.55 * m_warp.wDir[0];
-            m_rootPos[1] = m_warp.pWall[1] + 0.55 * m_warp.wDir[1];
             m_rootPos[2] = m_warp.zTop;
+            warpXY(m_warp.pWall[0]+.55*m_warp.wDir[0],m_warp.pWall[1]+.55*m_warp.wDir[1],1.16);
             m_state = State::Loco; m_parkourCd = 20;
         }
     }
@@ -4620,17 +4876,23 @@ bool PhysAnimV7Controller::stepTick(
         quatAxisAngle(diagAx, rotAng, qRollAx);
         quatMul(qYaw, qRollAx, quatRaw);
 
-        // Authentic momentum-preserving ground-friction deceleration carrying smoothly into next move!
+        // Authentic momentum-preserving ground-friction deceleration carrying smoothly into next move, with wall sweep!
         const double sFwd   = u * (1.28 - 0.28 * u);
         const double pXY[2] = {m_warp.p0[0] + (m_warp.distRoll * sFwd) * m_warp.wDir[0],
                                m_warp.p0[1] + (m_warp.distRoll * sFwd) * m_warp.wDir[1]};
+        const double rollDisp[2] = {pXY[0] - m_rootPos[0], pXY[1] - m_rootPos[1]};
+        moveAndSlideXY(rollDisp, 1.18, false);
+        const double gRoll = rayGround(m_rootPos[0], m_rootPos[1], m_rootPos[2] + 0.55);
+        if (gRoll > -1.0 && std::abs(gRoll - m_rootPos[2]) < 0.35) {
+            m_rootPos[2] += 0.5 * (gRoll - m_rootPos[2]);
+            m_warp.zg = m_rootPos[2];
+        }
         const double vR     = (m_warp.distRoll / std::max(static_cast<double>(m_actDur) * kDt, 0.1)) * (1.28 - 0.56 * u);
-        double pelRaw[3]    = {pXY[0], pXY[1], m_warp.zg + rzRoll};
+        double pelRaw[3]    = {m_rootPos[0], m_rootPos[1], m_warp.zg + rzRoll};
         double velRaw[3]    = {vR * m_warp.wDir[0], vR * m_warp.wDir[1], 0.0};
 
         // Fluid 0.095s entry inertialization so Sprint -> Dive -> Shoulder Roll -> Rise flows seamlessly with ZERO snaps!
         inertializeRoot("roll", pelRaw, velRaw, quatRaw, 0.095, pelTargetPos, pelTargetVel, rootQuat);
-        m_rootPos[0] = pXY[0]; m_rootPos[1] = pXY[1]; m_rootPos[2] = m_warp.zg;
         m_rootVel[0] = 1.85 * m_warp.wDir[0]; m_rootVel[1] = 1.85 * m_warp.wDir[1]; m_rootVel[2] = 0.0;
         inertialize("roll", qR, qdR, 0.095, qIn, qdIn);
         m_smoothPelZ = pelTargetPos[2]; m_smoothPit = 0.08; m_smoothRol = 0.0;
@@ -4884,20 +5146,24 @@ bool PhysAnimV7Controller::stepTick(
             m_d->xfrc_applied[6 * pushBid + 2] += extImp.force[2];
         }
 
-        // Real rifle/weapon mass, ballistic shoulder-pocket recoil, reload tactile jolts & parkour contact compression!
-        if (m_state == State::Loco && m_adsBlend > 0.20) {
+        // Real rifle/weapon mass, ballistic shoulder-pocket recoil (BOTH hipfire & ADS!), reload tactile jolts & parkour contact compression!
+        if (m_state == State::Loco) {
             const double wM4 = smoothstepd(0.20, 0.85, m_adsBlend);
-            m_d->xfrc_applied[6 * m_thoB + 2] -= 18.0 * wM4;
-            m_d->xfrc_applied[6 * m_lhb  + 2] -=  7.0 * wM4;
-            m_d->xfrc_applied[6 * m_rhb  + 2] -=  6.5 * wM4;
+            if (wM4 > 0.01) {
+                m_d->xfrc_applied[6 * m_thoB + 2] -= 18.0 * wM4;
+                m_d->xfrc_applied[6 * m_lhb  + 2] -=  7.0 * wM4;
+                m_d->xfrc_applied[6 * m_rhb  + 2] -=  6.5 * wM4;
+            }
             const double cY = std::cos(m_rootYaw), sY = std::sin(m_rootYaw);
             if (std::abs(recoilImpulse) > 1.0) {
-                m_d->xfrc_applied[6 * m_thoB + 0] += recoilImpulse * cY;
-                m_d->xfrc_applied[6 * m_thoB + 1] += recoilImpulse * sY;
+                const double hipScale = 0.65 + 0.35 * wM4;
+                const double rImp = recoilImpulse * hipScale;
+                m_d->xfrc_applied[6 * m_thoB + 0] += rImp * cY;
+                m_d->xfrc_applied[6 * m_thoB + 1] += rImp * sY;
                 // Asymmetric right-shoulder recoil torque twists thorax & kicks right hand physically!
-                m_d->xfrc_applied[6 * m_thoB + 5] += recoilImpulse * 0.16;
-                m_d->xfrc_applied[6 * m_rhb  + 0] += recoilImpulse * 0.28 * cY;
-                m_d->xfrc_applied[6 * m_rhb  + 1] += recoilImpulse * 0.28 * sY;
+                m_d->xfrc_applied[6 * m_thoB + 5] += rImp * 0.16;
+                m_d->xfrc_applied[6 * m_rhb  + 0] += rImp * 0.32 * cY;
+                m_d->xfrc_applied[6 * m_rhb  + 1] += rImp * 0.32 * sY;
             }
             // Reload mag-strip / mag-seat / bolt-catch tactile impulses into thorax & hands!
             if (std::abs(g_biomech.reloadJoltZ.x) > 0.01) {
@@ -4936,11 +5202,14 @@ bool PhysAnimV7Controller::stepTick(
     // --- POPULATE 19-BODY SNAPSHOT & HONEST TELEMETRY ---
     m_wasAirbornePrev = (m_state == State::Airborne);
     m_prevPelVz       = m_rootVel[2];
-    const double zFloorNow = rayGround(m_d->qpos[0], m_d->qpos[1], m_d->qpos[2] + 0.60);
+    const bool walkingFloor=m_state==State::Loco && !isKinematicTraversal && !isVehicleAct;
+    const double footProbe=walkingFloor?m_rootPos[2]+(m_stairIk.active?.52:.30):m_d->qpos[2]+.50;
+    const double floorHit=rayGround(m_d->qpos[0],m_d->qpos[1],walkingFloor?m_rootPos[2]+.30:m_d->qpos[2]+.60);
+    const double zFloorNow=walkingFloor && !stride_ground::supported(floorHit,m_rootPos[2])?m_rootPos[2]:floorHit;
     double zGlNow = 0.0, nGlMj[3] = {0.0, 0.0, 1.0};
     double zGrNow = 0.0, nGrMj[3] = {0.0, 0.0, 1.0};
-    rayGroundNormal(m_d->xpos[3 * m_lfb + 0], m_d->xpos[3 * m_lfb + 1], m_d->qpos[2] + 0.50, zGlNow, nGlMj);
-    rayGroundNormal(m_d->xpos[3 * m_rfb + 0], m_d->xpos[3 * m_rfb + 1], m_d->qpos[2] + 0.50, zGrNow, nGrMj);
+    rayGroundNormal(m_d->xpos[3 * m_lfb + 0], m_d->xpos[3 * m_lfb + 1], footProbe, zGlNow, nGlMj);
+    rayGroundNormal(m_d->xpos[3 * m_rfb + 0], m_d->xpos[3 * m_rfb + 1], footProbe, zGrNow, nGrMj);
     if (m_state == State::Loco && !m_stairIk.active) {
         zGlNow = clampd(zGlNow, zFloorNow - 0.18, zFloorNow + 0.22);
         zGrNow = clampd(zGrNow, zFloorNow - 0.18, zFloorNow + 0.22);

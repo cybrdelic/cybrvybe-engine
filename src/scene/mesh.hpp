@@ -1,21 +1,55 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "core/surface_types.hpp"
 #include <string>
 #include <vector>
 
 namespace aether {
 
+// CPU authors the compact inputs. Only a renderer with a live compute pipeline
+// enables this path. Fixed inputs remain immutable for each revision.
+struct DeformData {
+    std::vector<u8> fixed, frame;
+    u32 kind=0, revision=0;  // 1 palm, 2 hair, 3 skin
+    bool ready=false, pending=false, validate=false;
+    mutable bool boundsDirty=false;
+};
+
 struct MeshData {
     std::string name;
     std::vector<VertexGPU> vertices;
+    std::vector<glm::vec3> positions; // Compact 12B/vert CPU positions retained after static GPU upload
     std::vector<u32> indices;
-    glm::vec3 aabbMin{0.0f};
-    glm::vec3 aabbMax{0.0f};
+    mutable glm::vec3 aabbMin{0.0f};
+    mutable glm::vec3 aabbMax{0.0f};
     bool dynamic = false;
     bool gpuDirty = true;
     bool resetPrevVb = false;
+    // Fixed-capacity debris only. The remaining vertices must be VertexGPU{}.
+    u32 livePrefix = ~0u;
     bool alphaTested = false;
+    DeformData deform;
+    // Live cut pages have fixed GPU capacity and a shorter CPU collision range.
+    u32 cutTriangles=0;
+    u64 cutRevision=0;
+    // Cached once at import/addMesh time so hot runtime paths never string-scan mesh names.
+    MeshRoleFlags roleFlags = MeshRoleFlags::None;
+    SurfaceClass surfaceClass = SurfaceClass::Unknown;
+
+    std::size_t positionCount() const { return !vertices.empty() ? vertices.size() : positions.size(); }
+    const glm::vec3& positionAt(std::size_t i) const { return !vertices.empty() ? vertices[i].position : positions[i]; }
+    std::size_t compactCpuVertices() {
+        if (dynamic || vertices.empty()) return 0;
+        const std::size_t oldBytes = vertices.size() * sizeof(VertexGPU);
+        positions.resize(vertices.size());
+        for (std::size_t i = 0; i < vertices.size(); ++i) {
+            positions[i] = vertices[i].position;
+        }
+        std::vector<VertexGPU>().swap(vertices);
+        const std::size_t newBytes = positions.size() * sizeof(glm::vec3);
+        return (oldBytes > newBytes) ? (oldBytes - newBytes) : 0;
+    }
 };
 
 void computeBounds(MeshData& mesh);

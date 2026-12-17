@@ -3,7 +3,9 @@
 #include "core/types.hpp"
 #include "ecs/ecs.hpp"
 #include "scene/material.hpp"
+#include "scene/world_module.hpp"
 #include "scene/mesh.hpp"
+#include "scene/tire_traces.hpp"
 #include "scene/skeleton.hpp"
 
 #include <array>
@@ -59,7 +61,9 @@ enum class ShowcaseSceneId : u32 {
     KinoWillysMotor = 34,     // Willys MB: Go-Devil L134 Flathead Engine Cutaway (4 cams)
     KinoWillysRods = 35,      // Willys MB: Crankshaft, Connecting Rods & Valve Springs (3 cams)
     KinoWillysRails = 36,     // Willys MB: Boxed Double-Drop Ladder Frame & Rivets (2 cams)
-    MotionSandbox = 37        // Unity/UE-Style Prototype Parkour & Motion Sandbox Arena
+    MotionSandbox = 37,       // Unity/UE-Style Prototype Parkour & Motion Sandbox Arena
+    IslaVista = 38,
+    SimulatureForest = 39     // Simulature v17 Ecological Yosemite Ponderosa Forest (Crown Shyness + God Rays + Drivable Vehicles)
 };
 
 struct AssetCatalogEntry {
@@ -105,7 +109,8 @@ struct CameraPreset {
 enum class TextureFormat : u8 {
     RGBA8 = 0,
     BC1   = 1, // 8 bytes per 4x4 block (opaque RGB, 8x VRAM reduction)
-    BC3   = 2  // 16 bytes per 4x4 block (RGBA / linear maps, 4x VRAM reduction)
+    BC3   = 2, // 16 bytes per 4x4 block (RGBA / linear maps, 4x VRAM reduction)
+    BC5   = 3  // 16 bytes per 4x4 block (RG tangent-space normal maps, Z reconstructed in shader)
 };
 
 struct TextureData {
@@ -125,11 +130,27 @@ struct TextureData {
     glm::vec3 sampleLinearUV(f32 u, f32 v) const;
 };
 
+struct SceneVehicleSpawn {
+    u8 kind = 2u;             // 0 = Supra 2JZ-GTE, 1 = RAV4 4WD, 2 = 1944 Willys MB 4x4, 4 = NOVA 80-X V12
+    glm::vec3 pos{0.0f};      // World XZ + approximate ground Y hint (for under-canopy ground raycast)
+    f32 yawRad = 0.0f;
+};
+
+struct SceneCampfireSpawn {
+    glm::vec3 pos{0.0f};
+    f32 powerNits = 7800.0f;
+};
+
 struct SceneEnvironment {
     glm::vec3 sunDir{0.52f, 0.42f, 0.74f};
     f32 sunIntensity = 85000.0f; // lux-scale solar intensity
     glm::vec3 sunColor{1.0f, 0.93f, 0.83f};
     f32 skyTurbidity = 2.3f;
+    // Negative cover keeps the original sky model, including baked panoramas.
+    f32 cloudCover = -1.0f;
+    f32 cloudScale = 1.0f;
+    f32 cloudOpacity = .78f;
+    f32 cloudOffset = 0.0f;
     f32 skyExposure = 0.65f;
     f32 fogDensity = 0.008f;
     f32 fogHeightFalloff = 0.055f;
@@ -177,12 +198,32 @@ struct SceneEnvironment {
     f32 defaultBloomStrength = 0.014f;
 
     std::vector<CameraPreset> cameraPresets;
+
+    // Declarative scene gameplay manifest (lets ANY scene opt into on-foot spawn + drivable fleet with zero engine boilerplate!)
+    bool hasPlayerSpawn = false;
+    glm::vec3 playerSpawnPos{0.0f, 0.0f, 2.0f};
+    f32 playerSpawnYawRad = 3.14159265f;
+    std::vector<SceneVehicleSpawn> vehicleSpawns;
+    std::vector<SceneCampfireSpawn> campfireSpawns;
+    bool allowTimeOfDayCycle = false;
+    int timeOfDayPreset = 0;
 };
 
 class Scene {
 public:
     void clear();
     void loadShowcase(ShowcaseSceneId id);
+    // Replacing a loaded scene must invalidate even equal-sized GPU tables.
+    void adoptReload(Scene&& next) {
+        next.m_clearVersion = m_clearVersion + 1;
+        next.m_textureVersion = m_textureVersion + 1;
+        next.m_topologyVersion = m_topologyVersion + 1;
+        next.m_transformVersion = m_transformVersion + 1;
+        next.m_visualVersion = m_visualVersion;
+        next.m_materialsDirty = true;
+        *this = std::move(next);
+    }
+    bool hasEditorPlacements() const { return !m_placedAssets.empty() || !m_fixtureEntities.empty(); }
 
     u32 addMesh(MeshData mesh);
     u32 addMaterial(MaterialEntry mat);
@@ -193,6 +234,7 @@ public:
     bool stepAnimations(f32 dt);
     void setCharacterRootTransform(u32 skeletonId, const glm::mat4& rootTransform, bool updatePrevTransform = true);
     void setCharacterVisible(u32 skeletonId, bool visible);
+    void setCharacterFirstPerson(u32 skeletonId, bool fpHeadHidden);
     void markCharacterSkeletonDirty(u32 skeletonId);
     u32 findAnimationClip(u32 skeletonId, const std::string& nameSubstr) const;
     void setCharacterAnimationState(u32 skeletonId, u32 clipIdx, f32 playbackSpeed = 1.0f, f32 blendSec = 0.18f, bool loop = true);
@@ -226,6 +268,7 @@ public:
     LightFixture spawnSpotlightFixture(glm::vec3 pos, glm::vec3 aimDir, glm::vec3 color, f32 emissiveNits = 42000.0f);
     void aimSpotlightFixture(const LightFixture& fx, glm::vec3 aimDir);
     void spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emissiveNits = 32000.0f);
+    void spawnCampfireRingFixture(glm::vec3 floorPos, f32 emissiveNits = 7800.0f);
     LightFixture spawnLanternFixture(glm::vec3 pos, glm::vec3 color, f32 emissiveNits = 28000.0f);
     void moveLanternFixture(const LightFixture& fx, glm::vec3 newPos);
     void clearLightFixtures();
@@ -244,6 +287,10 @@ public:
     const std::vector<EmissiveTriGPU>& emissiveTris() const { return m_emissiveTris; }
     f32 totalEmissivePower() const { return m_totalEmissivePower; }
 
+    std::vector<DynamicLightGPU> roomLights;
+    std::vector<DynamicLightGPU> persistentVehicleLights;
+    std::vector<Entity> fragmentPool;
+    u32 fragmentRevision=0, activeMaterialRevision=0;
     std::vector<DynamicLightGPU>& dynamicLights() { return m_dynamicLights; }
     const std::vector<DynamicLightGPU>& dynamicLights() const { return m_dynamicLights; }
     // Dynamic kinematic prop groups (held 3D weapons, muzzle flash, tracer bolt, live moving vehicles)
@@ -251,18 +298,95 @@ public:
         struct Entry {
             Entity entity = INVALID_ENTITY;
             glm::mat4 localMatrix{1.0f};
+            glm::vec3 animationOffset{};
         };
         std::vector<Entry> entries;
         glm::mat4 rootMatrix{1.0f};
         bool visible = false;
+        u64 lastHistoryFrame=0;
+        float animationWeight=0;
     };
+    u64 propFrame=0;
+    void beginPropFrame(){++propFrame;}
     void setDynamicPropTransform(DynamicPropGroup& group, const glm::mat4& rootMatrix, bool visible, bool updatePrevTransform = true);
+
+    // Interactive openable architectural doors & sliding glass patio/balcony doors (resident dynamic transforms, 0 TLAS/BVH rebuilds!)
+    enum class DoorKind : u8 { Hinged = 0, Sliding = 1 };
+    struct InteractiveDoor {
+        std::string label;                  // e.g. "Patio Slider", "Balcony Slider", "Hallway Door"
+        DoorKind kind = DoorKind::Hinged;
+        DynamicPropGroup prop;              // Resident door leaf + glass + frame + handle entities (mesh.dynamic == false)
+        glm::vec3 pivotWorld{0.0f};         // Hinge world pos (Hinged) or closed origin (Sliding)
+        glm::vec3 hingeAxis{0.0f, 1.0f, 0.0f};
+        f32 maxOpenAngleRad = 1.62f;        // Signed swing angle in radians for Hinged
+        glm::vec3 slideDeltaWorld{0.0f};    // Total open slide vector in meters for Sliding
+        // Local-space collider OBB relative to animated rootMatrix (solid when closed, moves live with door leaf!)
+        glm::vec3 colliderLocalCenter{0.0f};
+        f32 colliderYaw=0; // leaf axes relative to the closed root, radians
+        glm::vec3 colliderHalfExtents{0.45f, 1.05f, 0.04f};
+        glm::vec3 interactAnchorLocal{0.0f}; // Handle / leaf anchor relative to currentRoot
+        glm::vec3 interactAnchorWorld{0.0f}; // Handle / doorway midpoint for [E] prompt & distance check
+        f32 open01 = 0.0f;                  // 0 = closed, 1 = fully open
+        f32 target01 = 0.0f;
+        f32 vel01 = 0.0f;
+        bool pushable = true;               // Shoulder-push opens unlocked hinged doors
+        bool moving = false;
+        glm::vec2 paneOpening{};
+        bool glassBroken = false;           // Keeps shattered sliding door glass broken across spring settle
+        u32 glassSubEntryIdx = UINT32_MAX;  // Index in prop.entries for glass pane (updated dynamically when broken)
+        glm::mat4 currentRoot{1.0f};
+        glm::mat4 currentColliderWorld{1.0f};
+        glm::mat4 currentColliderInvWorld{1.0f};
+        glm::vec3 currentWorldMin{0.0f};
+        glm::vec3 currentWorldMax{0.0f};
+    };
+    u32 addInteractiveDoor(InteractiveDoor door);
+    std::vector<InteractiveDoor>& interactiveDoors() { return m_interactiveDoors; }
+    const std::vector<InteractiveDoor>& interactiveDoors() const { return m_interactiveDoors; }
+    bool isInteractiveDoorEntity(Entity e) const;
+    void setDoorOccupant(glm::vec3 feet, f32 radius) {
+        m_occupantChest=feet+glm::vec3(0,.95f,0);
+        m_occupantRadius=radius;
+    }
+    void updateInteractiveDoors(f32 dt, bool forceSnap = false);
+    i32 findNearestInteractiveDoor(glm::vec3 pos, glm::vec3 fwd, f32 maxDist = 2.45f) const;
+    bool toggleInteractiveDoor(u32 doorIdx, bool& outIsSliding, bool& outOpening);
+    bool breachInteractiveDoor(u32 doorIdx, glm::vec3 impulseDir);
+    void pushInteractiveDoorsWithCapsule(glm::vec3 pos, glm::vec3 vel, f32 radius, glm::vec3 intentDir = glm::vec3(0.0f));
+    void setAllInteractiveDoorsOpen(bool open, bool instant = false);
+    struct PathTracedOpticState {
+        glm::vec3 originWorld{0.0f};
+        f32 opticType = 0.0f;          // 0=off, 1=EOTech EXPS3, 2=M4 Reflex, 3=2011 Trijicon SRO
+        glm::vec3 fwdWorld{0.0f, 0.0f, -1.0f};
+        f32 magnification = 1.0f;      // 1.0 = 1x collimator, 3.0 = G33 3x inline optical lens
+        glm::vec3 rightWorld{1.0f, 0.0f, 0.0f};
+        f32 apertureRadiusM = 0.018f;
+        glm::vec3 upWorld{0.0f, 1.0f, 0.0f};
+        f32 glowIntensity = 1.0f;
+    };
+    void setPathTracedOptic(const PathTracedOpticState& st) { m_pathTracedOptic = st; }
+    const PathTracedOpticState& pathTracedOptic() const { return m_pathTracedOptic; }
+
     void ensureActionWeaponProps();
-    DynamicPropGroup& actionRifleProp()      { return m_actionRifleProp; }
-    DynamicPropGroup& actionRifleMagProp()   { return m_actionRifleMagProp; }
-    DynamicPropGroup& actionPistolProp()     { return m_actionPistolProp; }
+    bool selectStreetArt(int art);
+    int streetArt() const { return m_streetArt; }
+    DynamicPropGroup& actionRifleProp()        { return m_actionRifleProp; }
+    DynamicPropGroup& actionRifleMagProp()     { return m_actionRifleMagProp; }
+    DynamicPropGroup& actionRifleBoltProp()    { return m_actionRifleBoltProp; }
+    DynamicPropGroup& actionRifleG33Prop()     { return m_actionRifleG33Prop; }
+    DynamicPropGroup& actionShotgunProp()      { return m_actionShotgunProp; }
+    DynamicPropGroup& actionPistolProp()       { return m_actionPistolProp; }
+    DynamicPropGroup& actionPistolSlideProp()  { return m_actionPistolSlideProp; }
+    DynamicPropGroup& actionPistolMagProp()    { return m_actionPistolMagProp; }
+    DynamicPropGroup& actionPistolTriggerProp(){ return m_actionPistolTriggerProp; }
+    DynamicPropGroup& actionPistolHammerProp() { return m_actionPistolHammerProp; }
     DynamicPropGroup& muzzleFlashProp()      { return m_muzzleFlashProp; }
+    static constexpr size_t effectSlots=12;
+    struct EffectGeometry { DynamicPropGroup line,burst,fragment; };
+    std::array<EffectGeometry,effectSlots> effects{};
     DynamicPropGroup& tracerBoltProp()       { return m_tracerBoltProp; }
+    DynamicPropGroup& bulletImpactProp()     { return m_bulletImpactProp; }
+    DynamicPropGroup& shellCasingProp()      { return m_shellCasingProp; }
     DynamicPropGroup& actionCarProp()        { return m_actionCarProp; }
     DynamicPropGroup& actionCarDoorLProp()   { return m_actionCarDoorLProp; }
     DynamicPropGroup& actionCarWheelsFProp() { return m_actionCarWheelsFProp; }
@@ -278,6 +402,7 @@ public:
 
     struct SecondaryClothParams {
         glm::vec3 hemSwayLocal{0.0f};
+        std::array<glm::vec4, 12> hemRing{};
         f32 breathExpand = 0.0f;
         bool active = false;
     };
@@ -287,6 +412,8 @@ public:
     void clearDynamicLights() {
         m_dynamicLights.clear();
         m_manualDynamicLights.clear();
+        m_muzzleLightIdx = m_carHeadlightLIdx = m_carHeadlightRIdx = -1;
+        m_carTaillightIdx = m_carCabinLightIdx = -1;
         for (auto& g : m_placedAssets) g.lightLocalOffsets.clear();
     }
 
@@ -334,6 +461,7 @@ public:
         bool respawn = false;
     };
 
+    TireTraces tireTraces;
     std::vector<ParticleEmitterGPU>& particleEmitters() { return m_particleEmitters; }
     const std::vector<ParticleEmitterGPU>& particleEmitters() const { return m_particleEmitters; }
     void clearParticleEmitters() {
@@ -375,13 +503,19 @@ public:
     void stepDynamicEffects(f32 simTime, f32 dt);
     void stepStormRain(const PhysicsWorld& physics, glm::vec3 camPos, glm::vec3 camFwd, glm::vec3 camRight,
                        glm::vec3 camVel, f32 tanHalfFovX, f32 rainIntensity, f32 wetness, f32 puddleCov,
-                       f32 simTime, f32 dt);
+                       f32 simTime, f32 dt, f32 renderWidth);
     void stepPhysicalEmbers3D(const PhysicsWorld& physics, glm::vec3 camPos, bool fireEmbersEnabled,
                               f32 wetness, f32 puddleCov, f32 simTime, f32 dt);
     void triggerPhysicalWaterSplash(glm::vec3 hitPos, glm::vec3 hitNormal, glm::vec3 impactVel,
                                     f32 dropRadiusM, f32 localWaterDepthM, u32 rngSalt, bool isHero = false);
+    void prepareStormRain();
     void clearStormRain();
+    u32 stormCursor=0;
+    bool stormPrepared() const {return !m_stormRaindrops.empty();}
+    bool eastInstalled=false;
     void clearPhysicalEmbers3D();
+    // Keep pooled water geometry in stable TLAS slots during a storm.
+    u32 stormMaterialId() const { return m_waterDropMatReady ? m_waterDropMat : ~0u; }
     bool hasActiveStormRain() const { return m_stormRainActiveCount > 0u || m_activeSplashVisuals; }
     bool hasActiveEmbers3D() const { return m_activeEmber3DCount > 0u; }
     void addWaterImpulse(glm::vec2 xz, f32 radiusM, f32 strength);
@@ -421,15 +555,29 @@ public:
     const SceneEnvironment& environment() const { return m_env; }
 
     ShowcaseSceneId activeShowcase() const { return m_activeShowcase; }
+    const WorldProfile& worldProfile() const { return m_worldProfile; }
+    IWorldModule* activeWorldModule() const { return m_activeWorldModule; }
+    const RoadCorridor* activeRoadCorridor() const { return m_activeWorldModule ? m_activeWorldModule->roadCorridor() : nullptr; }
+    bool isCoastalStudy() const { return m_activeWorldModule && m_activeWorldModule->isCoastalStudy(*this); }
+    bool isWorldWeatherEnabled() const { return m_activeWorldModule && m_activeWorldModule->isWeatherEnabled(); }
     u32 clearVersion() const { return m_clearVersion; }
     u32 topologyVersion() const { return m_topologyVersion; }
-    u32 transformVersion() const { return m_transformVersion; }
+    u32 transformVersion() const { return m_transformVersion + m_visualVersion; }
+    u32 colliderVersion() const { return m_transformVersion; }
+    void bumpVisualVersion() { ++m_visualVersion; }
     u32 textureVersion() const { return m_textureVersion; }
     void bumpTopologyVersion() { ++m_topologyVersion; ++m_transformVersion; }
     void bumpTransformVersion() { ++m_transformVersion; }
+    std::vector<Entity> dirtyStaticColliders;
+    u32 dirtyStaticColliderRevision = 0;
+    void markStaticColliderDirty(Entity e) {
+        dirtyStaticColliders.push_back(e);
+        ++dirtyStaticColliderRevision;
+        ++m_visualVersion;
+    }
 
     bool materialsDirty() const { return m_materialsDirty; }
-    void markMaterialsDirty() { m_materialsDirty = true; }
+    void markMaterialsDirty() { ++activeMaterialRevision; m_materialsDirty = true; }
     void clearMaterialsDirty() { m_materialsDirty = false; }
     bool hasWaterPoolMaterial() const {
         for (const auto& m : m_materials) {
@@ -498,6 +646,7 @@ private:
     u32 m_clearVersion = 1;
     u32 m_topologyVersion = 1;
     u32 m_transformVersion = 1;
+    u32 m_visualVersion = 0;
     u32 m_textureVersion = 1;
     bool m_materialsDirty = true;
 
@@ -536,11 +685,23 @@ private:
     std::vector<Entity> m_projectiles;
     std::vector<Entity> m_fixtureEntities;
     std::vector<ParticleEmitterGPU> m_particleEmitters;
+    int m_streetArt=0;
+    DynamicPropGroup m_alternateArt[3][4]{};
     DynamicPropGroup m_actionRifleProp{};
     DynamicPropGroup m_actionRifleMagProp{};
+    DynamicPropGroup m_actionRifleBoltProp{};
+    DynamicPropGroup m_actionRifleG33Prop{};
+    DynamicPropGroup m_actionShotgunProp{};
     DynamicPropGroup m_actionPistolProp{};
+    DynamicPropGroup m_actionPistolSlideProp{};
+    DynamicPropGroup m_actionPistolMagProp{};
+    DynamicPropGroup m_actionPistolTriggerProp{};
+    DynamicPropGroup m_actionPistolHammerProp{};
+    PathTracedOpticState m_pathTracedOptic{};
     DynamicPropGroup m_muzzleFlashProp{};
     DynamicPropGroup m_tracerBoltProp{};
+    DynamicPropGroup m_bulletImpactProp{};
+    DynamicPropGroup m_shellCasingProp{};
     DynamicPropGroup m_actionCarProp{};
     DynamicPropGroup m_actionCarDoorLProp{};
     DynamicPropGroup m_actionCarWheelsFProp{};
@@ -619,6 +780,15 @@ private:
         f32 strength = -0.20f;
     };
     struct StormSplashState {
+        bool rainField=false;
+        glm::vec3 rainPulse{};
+        void updateRainPulse(){
+            float speed=glm::clamp(-impactVel.y,1.8f,10.5f);
+            float t=age*std::sqrt(9.81f/std::max(.0011f,dropRadiusM));
+            float pulse=std::exp(-1.35f*t);
+            rainPulse={.18f*speed*pulse*std::cos(1.4f*t),
+                       speed*(.19f*std::exp(-2.f*(t-1.35f)*(t-1.35f))-.27f*pulse),.12f*pulse};
+        }
         Entity entity = INVALID_ENTITY;
         u32 dynamicMeshId = UINT32_MAX;
         glm::vec3 pos{0.0f};
@@ -711,6 +881,12 @@ private:
     f32 m_charColliderRadius = 0.0f;
     std::vector<PlacedAssetGroup> m_placedAssets;
     u32 m_nextPlacedAssetUid = 1u;
+    glm::vec3 m_occupantChest{};
+    f32 m_occupantRadius = 0;
+    std::vector<InteractiveDoor> m_interactiveDoors;
+    std::vector<Entity> m_interactiveDoorEntities;
+    WorldProfile m_worldProfile;
+    IWorldModule* m_activeWorldModule = nullptr;
 };
 
 } // namespace aether

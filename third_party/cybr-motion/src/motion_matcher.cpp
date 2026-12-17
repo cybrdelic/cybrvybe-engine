@@ -230,7 +230,15 @@ uint32_t MotionMatcher::searchExactAabb(
                 if (m_frames[fi].clipEndDist < 18) continue;
                 ++framesTested;
                 const float* fPtr = m_features.data() + static_cast<std::size_t>(fi) * kMmFeatDim;
-                const float  d2   = l2DistSq(qNorm, fPtr, bestDist);
+                // Nonnegative support penalties preserve the lower bound of
+                // the pose search. Prefer transitions that retain the stance leg.
+                float d2=l2DistSq(qNorm,fPtr,bestDist);
+                if(hasCurCandidate && curCandidate<n){
+                    auto from=m_frames[curCandidate].footContact&3;
+                    auto to=m_frames[fi].footContact&3;
+                    if(from && to && !(from&to)) d2+=2.25f;
+                    if(from && !to) d2+=.65f;
+                }
                 if (d2 < bestDist) {
                     bestDist = d2;
                     bestIdx  = fi;
@@ -269,7 +277,7 @@ MotionMatchResult MotionMatcher::step(const MotionMatchQuery& q) {
     const uint32_t nextNatural = m_hasCur ? (m_curIdx + 1u) : 0u;
     const bool nearClipEnd = !m_hasCur || (nextNatural >= m_header.numFrames) || (m_frames[nextNatural].clipEndDist < 12);
     const bool cooledDown  = (m_framesSinceSearch >= 5);
-    const bool needSearch  = q.forceSearch || nearClipEnd || (m_framesSinceSearch >= 8)
+    const bool needSearch  = q.forceSearch || hardStopEdge || hardStartEdge || nearClipEnd || (m_framesSinceSearch >= 8)
                           || (cooledDown && (dVelCmd > 0.85 || hardStopEdge || hardStartEdge || sharpTurn));
 
     if (needSearch) {

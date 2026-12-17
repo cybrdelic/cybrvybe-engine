@@ -1,6 +1,8 @@
 #pragma once
+#include <algorithm>
 
 #include "gpu/vk_context.hpp"
+#include "renderer/frame_work.hpp"
 #include "gpu/vk_swapchain.hpp"
 #include "gpu/vk_resources.hpp"
 #include "gpu/shader_compiler.hpp"
@@ -12,7 +14,9 @@
 #include "gameplay/camera.hpp"
 
 #include <array>
+#include <algorithm>
 #include <functional>
+#include <future>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -251,11 +255,13 @@ struct VerifyGateMetrics {
 
 class Renderer {
 public:
-    bool init(GLFWwindow* window, u32 width, u32 height, bool headless, bool enableDlss = true);
+    bool init(GLFWwindow* window, u32 width, u32 height, bool headless, bool enableDlss = true,
+              std::future<void>* pendingNgx = nullptr, float initialScale = 1.f);
     void shutdown();
 
     void resize(u32 width, u32 height);
     void syncSceneResources(Scene& scene);
+    void invalidateEnvironmentMap() { m_loadedEnvMapPath.clear(); }
     bool reloadShaders(const std::function<void(u32 done, u32 total, const char* phase)>& onProgress = {});
 
     void resetAccumulation();
@@ -264,12 +270,18 @@ public:
     u32 accumFrameCount() const { return m_accumFrameCount; }
 
     void beginInteractiveFrame(const RendererSettings& settings);
+    bool captureHud = false;
+    uint64_t completedFrames = 0;
     void renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                                 f32 totalTime, f32 dt, bool sceneSimulating,
                                 const std::function<void(VkCommandBuffer)>& drawImGuiOverlay);
 
     void renderLoadingFrame(const std::function<void(VkCommandBuffer)>& drawImGuiOverlay);
 
+    // Between presents only. One serial worker owns these targets across requests.
+    enum class ViewResult { Compiling, Rendered, Failed };
+    bool drainAgentView();
+    ViewResult sampleAgentView(PhysicalCamera& camera, u32 sample, u32 strip, u32 strips, const std::string& finalPng);
     bool renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
                              u32 totalSamples, const std::string& outPngPath);
 
@@ -286,7 +298,12 @@ public:
     ExposureStateGPU readExposureState() const;
     HdrDisplayMode hdrDisplayMode() const { return m_swapchain.hdrMode(); }
     const VkContext& context() const { return m_ctx; }
-    const std::vector<PassTiming>& passTimings() const { return m_renderGraph.timings(); }
+    const std::vector<PassTiming>& passTimings() const { return m_renderGraphs[m_lastCompletedSlot & 1u].timings(); }
+    f64 lastFrameGpuMs() const {
+        f64 sum = 0.0;
+        for (const auto& pt : passTimings()) sum += pt.gpuMs;
+        return sum;
+    }
     u32 width() const { return m_width; }
     u32 height() const { return m_height; }
     u32 renderWidth() const { return m_renderWidth; }
@@ -314,31 +331,48 @@ private:
     static constexpr u32 ARENA_FLUID_W = 192;
     static constexpr u32 ARENA_FLUID_H = 128;
     static constexpr u32 ARENA_FLUID_D = 192;
-    static constexpr u32 WATER_WAVE_RES = 1024;
+    static constexpr u32 WATER_WAVE_RES = 384;
     static constexpr u32 WATER_WAVE_LAYERS = 3;
     static constexpr u32 GPU_PARTICLE_COUNT = 512;
     static constexpr u32 MAX_PARTICLE_EMITTERS = 24;
 
+    static constexpr u32 CLOUD_BEAM_RES = 192;
+    static constexpr u32 MARINE_IND_W = 256;
+    static constexpr u32 MARINE_IND_H = 128;
+
     bool createDescriptorsAndPipelines();
     void destroyPipelines();
     void persistPipelineCache();
-    bool ensurePathtraceRefPipeline();
+    bool ensurePathtraceRefPipeline(bool agent = false);
+    void releaseAgentView();
     bool ensureNonRrPipelines(bool needRestirGI);
     void createResolutionImages(u32 outW, u32 outH, f32 renderScale);
+    bool ensureEffectImages(bool fire, bool arena, bool waves, bool fog);
+    bool ensureLazyResolutionResources(bool needNonRr, bool needTaa, bool needFg, bool needFx, bool needDiRes);
+    void updateSceneMaterialFlags(const Scene& scene);
     void destroyResolutionImages();
     void recreateSwapchainSemaphores();
+    void waitAllInFlight();
+    void flushPendingFgPresent();
+    void uploadInstancesSync(u32 slot, const std::vector<InstanceGPU>& instances);
     void stepFrameWeatherSim(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt);
-    void updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt);
-    void updateSet0Bindings();
+    void updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, const RendererSettings& settings, f32 totalTime, f32 dt, u32 frameSlot = 0u);
+    void updateSet0Bindings(u32 onlySlot = ~0u);
     void updateStaticDescriptorBindings();
     void updateDynamicResolution(const RendererSettings& settings, f64 lastGpuMs);
     void prepareDlssFeature(const RendererSettings& settings);
-    void recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings, bool simOnly = false);
+    void recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& camera, const RendererSettings& settings,
+                            bool simOnly = false, u32 frameSlot = 0u,
+                            const std::function<VkCommandBuffer()>& midFrameSplit = nullptr,
+                            bool copyPrevReal = false);
 
     VkContext m_ctx;
     VkSwapchain m_swapchain;
     VkAccelManager m_accel;
-    RenderGraph m_renderGraph;
+    std::array<RenderGraph, 2> m_renderGraphs{};
+    u32 m_lastCompletedSlot = 0;
+    std::array<bool, 2> m_slotSubmitted{false, false};
+    bool m_pipelinedActive = false;
     ShaderCompiler m_shaderCompiler;
     DlssContext m_dlss;
     bool m_dlssActiveThisFrame = false;
@@ -373,7 +407,7 @@ private:
     u32 m_allocRenderWidth = 1280;
     u32 m_allocRenderHeight = 720;
     f32 m_activeRenderScale = 1.0f;
-    f32 m_drsAvgGpuMs = 16.0f;
+    f32 m_drsAvgGpuMs = 0.0f;
     f32 m_lastFrameDtMs = 16.6f;
     f32 m_lastSimTime = 0.0f;
     bool m_lightingCutThisFrame = false;
@@ -383,12 +417,17 @@ private:
     u32 m_prevBrazierCount = 0;
     bool m_hasArenaFluidThisFrame = false;
     bool m_hasWaterWaveThisFrame = false;
+    bool m_hasActiveParticleSources = false;
+    bool m_marinePrepValid = false;
+    glm::ivec2 m_lastBeamAnchor{0, 0};
     bool m_arenaFluidActive = false;
     bool m_arenaNeedsClear = true;
     u32 m_arenaResidualFrames = 0;
     glm::vec3 m_arenaBoxMin{-6.4f, -0.32f, -6.4f};
     glm::ivec3 m_arenaScrollDelta{0};
     bool m_waterWaveNeedsClear = true;
+    bool m_localPressure=false;
+    u32 m_budgetTicks=0;
     bool m_hasWaterOrigin = false;
     glm::vec2 m_waterCoarseMin{-12.8f, -12.8f};
     glm::vec2 m_waterFineMin{-2.2f, -2.2f};
@@ -401,6 +440,14 @@ private:
     u32 m_accumFrameCount = 1;
     u32 m_emissiveCount = 0;
     u32 m_stillFrames = 0;
+    bool m_sceneHasProcedural = false;
+    bool m_sceneHasSubsurface = false;
+    bool m_sceneHasBlendMats = false;
+    bool m_sceneHasStaticAlphaTest = false;
+    u32 m_materialFlagActiveRev=~0u;
+    u32 m_materialFlagSyncClearVer = ~0u;
+    u32 m_materialFlagSyncTopoVer = ~0u;
+    std::size_t m_materialFlagSyncCount = 0;
 
     VkSampler m_linearSampler = VK_NULL_HANDLE;
     VkSampler m_clampSampler = VK_NULL_HANDLE;
@@ -408,23 +455,26 @@ private:
     GpuImage m_defaultEnvMap{};
     GpuImage m_envMap{};
     std::string m_loadedEnvMapPath{};
+    std::string m_lastEnvPathRaw{};
     bool m_loadedEnvPreservesRadiance = false;
     bool m_envHasSolarPeak = false;
     float m_envStorageScale = 1.0f;
     glm::vec3 m_envPeakDirLocal{0.0f, 1.0f, 0.0f};
     u32 m_envMipLevels = 1;
 
-    // Scene GPU buffers
-    GpuBuffer m_cameraUBO{};
-    GpuBuffer m_settingsUBO{};
-    GpuBuffer m_materialSSBO{};
-    GpuBuffer m_instanceSSBO{};
-    GpuBuffer m_emissiveSSBO{};
-    GpuBuffer m_dynamicLightSSBO{};
+    // Scene GPU buffers (host-written per-frame buffers double-buffered for 2-frames-in-flight)
+    std::array<GpuBuffer, 2> m_cameraUBO{};
+    std::array<GpuBuffer, 2> m_settingsUBO{};
+    std::array<MaterialUpload, 2> m_materialUpload{};
+    ParticleWork m_particleWork;
+    std::array<GpuBuffer, 2> m_materialSSBO{};
+    std::array<GpuBuffer, 2> m_instanceSSBO{};
+    std::array<GpuBuffer, 2> m_emissiveSSBO{};
+    std::array<GpuBuffer, 2> m_dynamicLightSSBO{};
     GpuBuffer m_particleSSBO{};
     GpuBuffer m_projParticleSSBO{};
-    GpuBuffer m_particleEmitterSSBO{};
-    GpuBuffer m_fxSimStateSSBO{};
+    std::array<GpuBuffer, 2> m_particleEmitterSSBO{};
+    std::array<GpuBuffer, 2> m_fxSimStateSSBO{};
     GpuBuffer m_pyroEmissiveCdfSSBO{};
     GpuBuffer m_diReservoirCurr{};
     GpuBuffer m_diReservoirPrev{};
@@ -432,9 +482,10 @@ private:
     GpuBuffer m_giReservoirPrev{};
     GpuBuffer m_radianceCacheSSBO{};
     GpuBuffer m_exposureSSBO{};
-    u32 m_materialCap = 0;
-    u32 m_instanceCap = 0;
-    u32 m_emissiveCap = 0;
+    std::array<u32, 2> m_materialCap{0u, 0u};
+    std::array<u32, 2> m_instanceCap{0u, 0u};
+    std::array<bool, 2> m_instanceSlotSynced{false, false};
+    std::array<u32, 2> m_emissiveCap{0u, 0u};
 
     std::vector<GpuImage> m_sceneTextures;
     u32 m_maxBindlessTextures = 4096;
@@ -466,12 +517,13 @@ private:
     GpuImage m_specPong{};
     GpuImage m_currMoments{};
     GpuImage m_albedoHistory{};
-    GpuImage m_outputLDR{};  // full output resolution
+    GpuImage m_outputLDR{};      // full output resolution
+    GpuImage m_outputLDRPrev{};  // previous real LDR frame for half-frame paced FG
     GpuImage m_taaCurr{};    // pre-CAS clean TAAU output image
     GpuImage m_taaHistory{}; // display-res previous frame for Halton-8 TAAU
     std::array<GpuImage, BLOOM_MIPS> m_bloomMips{};
 
-    // 3D Temporal Froxel Volumetric Fog (160x90x64 exponential radial depth)
+    // 3D temporal fog volumes, allocated at VOL_FROXEL_* on first use.
     GpuImage m_volFroxelCurr{};
     GpuImage m_volFroxelPrev{};
     GpuImage m_volFroxelAccum{};
@@ -517,6 +569,10 @@ private:
     GpuImage m_dlssSpecMotion{};
     GpuImage m_dlssOutput{};
     GpuImage m_dlssgInterp{};
+    GpuImage m_cloudBeamMap{};
+    GpuImage m_marineSkyInd{};
+    GpuImage m_marineCloudTile{};
+    std::array<GpuImage, 2> m_marineSkyVis{};
 
     // Descriptors
     VkDescriptorPool m_descPool = VK_NULL_HANDLE;
@@ -527,6 +583,23 @@ private:
     VkDescriptorSetLayout m_fluidSetLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout m_waterWaveSetLayout = VK_NULL_HANDLE;
     std::array<VkDescriptorSet, 2> m_set0{};
+    struct SceneBindings {
+        struct Buffer {
+            VkBuffer handle{};
+            VkDeviceSize offset{}, range{};
+            bool operator==(const Buffer&) const = default;
+        };
+        std::array<Buffer,17> buffers{};
+        VkDescriptorSet set{};
+        VkAccelerationStructureKHR tlas{};
+        u64 generation{};
+        VkImageView environment{};
+        VkSampler sampler{};
+        bool operator==(const SceneBindings&) const = default;
+    };
+    std::array<SceneBindings,2> m_boundScene{};
+    std::vector<VkDescriptorImageInfo> m_boundTextures;
+    bool m_texturesDirty = true;
     std::array<VkDescriptorSet, 2> m_set1{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomDownSets{};
     std::array<VkDescriptorSet, BLOOM_MIPS> m_bloomUpSets{};
@@ -553,12 +626,71 @@ private:
 
     VkPipeline m_gbufferPipe = VK_NULL_HANDLE;
     VkPipeline m_restirDIPipe = VK_NULL_HANDLE;
+    VkPipeline m_restirDIFastPipe = VK_NULL_HANDLE;
+    VkPipeline m_restirDICoastalPipe = VK_NULL_HANDLE;
+    VkPipeline m_restirDIWetCoastalPipe = VK_NULL_HANDLE;
+    VkPipeline m_marineSkyPipe = VK_NULL_HANDLE;
     VkPipeline m_pathtraceSpecPipe = VK_NULL_HANDLE;
     VkPipeline m_pathtracePipe = VK_NULL_HANDLE;
     VkPipeline m_pathtraceRefPipe = VK_NULL_HANDLE;
+    VkPipeline m_agentPipe = VK_NULL_HANDLE;
+    // Keep local fixtures out of the persistent gameplay light budget.
+    struct ViewLights {
+        std::vector<DynamicLightGPU> regular, rooms;
+        u32 clear=~0u;
+        std::vector<DynamicLightGPU> select(glm::vec3 eye) const {
+            auto result=regular;
+            if(result.size()>=MAX_DYNAMIC_LIGHTS || rooms.empty())return result;
+            const size_t cap=std::min<size_t>(6,MAX_DYNAMIC_LIGHTS-result.size());
+            // The first excluded light sets a continuous fade at the selection boundary.
+            std::array<std::pair<float,size_t>,7> nearLights{};
+            nearLights.fill({196.f,rooms.size()});
+            auto it=std::lower_bound(rooms.begin(),rooms.end(),eye.x-14.f,
+                [](const auto& light,float x){return light.posRadius.x<x;});
+            for(;it!=rooms.end() && it->posRadius.x<eye.x+14.f;++it){
+                if(it->colorIntensity.w<=1e-4f)continue;
+                auto d=glm::vec3(it->posRadius)-eye;
+                // Downward pendants below the eye usually belong to a lower
+                // storey. Penalize rather than discard them near open stairs.
+                const float below=std::max(0.f,-d.y-.45f);
+                const float above=std::max(0.f,d.y-1.95f);
+                std::pair<float,size_t> candidate{glm::dot(d,d)+5.f*(below*below+above*above),size_t(it-rooms.begin())};
+                if(candidate.first>=196.f)continue;
+                for(size_t k=0;k<=cap;++k)if(candidate<nearLights[k]) std::swap(candidate,nearLights[k]);
+            }
+            for(size_t k=0;k<cap && nearLights[k].second<rooms.size();++k){
+                auto light=rooms[nearLights[k].second];
+                float gap=std::sqrt(nearLights[cap].first)-std::sqrt(nearLights[k].first);
+                light.colorIntensity.w*=glm::smoothstep(0.f,1.f,gap);
+                result.push_back(light);
+            }
+            return result;
+        }
+    };
+    std::array<ViewLights,2> m_viewLights;
+    struct AgentView {
+        std::future<VkPipeline> build;
+        VkDescriptorPool pool{};
+        VkDescriptorSet sets[2]{};
+        GpuBuffer camera{}, settings{}, lights{};
+        GpuImage average{}, display{};
+        RenderSettingsUBO lighting{};
+    } m_agent;
     RtRayGenPass m_gbufferRt{};
+    RtRayGenPass m_gbufferFastRt{};
+    RtRayGenPass m_gbufferFastNoBlendRt{};
+    RtRayGenPass m_gbufferWetNoBlendRt{};
     RtRayGenPass m_pathtraceSpecRt{};
+    RtRayGenPass m_pathtraceSpecFastRt{};
+    RtRayGenPass m_pathtraceSpecCoastalRt{};
+    RtRayGenPass m_pathtraceSpecWetCoastalRt{};
     RtRayGenPass m_pathtraceGiRt{};
+    RtRayGenPass m_pathtraceGiFastQueryRt{};
+    RtRayGenPass m_pathtraceGiFastUpdateRt{};
+    RtRayGenPass m_pathtraceGiCoastalQueryRt{};
+    RtRayGenPass m_pathtraceGiWetCoastalRt{};
+    RtRayGenPass m_wetQuery{},m_wetUpdate{};
+    RtRayGenPass m_pathtraceGiCoastalUpdateRt{};
     bool m_useRtGbuf = true;
     bool m_useRtSpec = true;
     bool m_useRtGi   = true;
@@ -584,10 +716,21 @@ private:
     u32 m_activeParticleEmitterCount = 0;
     std::unordered_map<std::string, u64> m_loadedShaderHashes;
 
-    VkCommandBuffer m_cmd = VK_NULL_HANDLE;
-    VkSemaphore m_imgAvailSem = VK_NULL_HANDLE;
+    std::array<VkCommandBuffer, 2> m_cmds{};
+    VkCommandBuffer m_realCmd = VK_NULL_HANDLE;
+    VkCommandBuffer m_halfCmd = VK_NULL_HANDLE;
+    VkSemaphore m_realAvailable = VK_NULL_HANDLE;
+    VkSemaphore m_fgHalfSem = VK_NULL_HANDLE;
+    VkFence m_fgHalfFence = VK_NULL_HANDLE;
+    std::array<VkSemaphore, 2> m_imgAvailSems{};
     std::vector<VkSemaphore> m_renderDoneSems;
-    VkFence m_inFlightFence = VK_NULL_HANDLE;
+    std::array<VkFence, 2> m_inFlightFences{};
+    bool m_fgHasPrevReal = false;
+    struct PendingFgPresent {
+        bool valid = false;
+        u32 imageIndex = 0;
+        VkSemaphore renderDoneSem = VK_NULL_HANDLE;
+    } m_pendingFgPresent{};
 
     // NVIDIA Reflex Low Latency (VK_NV_low_latency2)
     VkSemaphore m_reflexSleepSem = VK_NULL_HANDLE;

@@ -38,6 +38,10 @@ const uint RF_POST_FX_HDR          = 1u << 23;
 const uint RF_POST_DOF_HDR         = 1u << 24;
 const uint RF_PYRO_VOL_ACTIVE      = 1u << 25;
 const uint RF_DYNAMIC_LIGHTING     = 1u << 26;
+const uint RF_NO_SPARKS            = 1u << 27;
+const uint RF_SPARSE_GI            = 1u << 28;
+const uint RF_NO_SECONDARY_VOLUME  = 1u << 29;
+const uint RF_MARINE_LUT_ACTIVE    = 1u << 30;
 
 const uint RADIANCE_CACHE_SIZE = 262144u;
 const uint GPU_PARTICLE_COUNT  = 512u;
@@ -54,9 +58,61 @@ struct VertexGPU {
     vec4 color;
 };
 
+struct PackedVertexGPU {
+    vec3 position;
+    float u;
+    float v;
+    uint normOct;
+    uint tanOct;
+    uint colorRgba8;
+};
+
 layout(buffer_reference, scalar) readonly buffer VertexBuffer {
     VertexGPU v[];
 };
+
+layout(buffer_reference, scalar) readonly buffer PackedVertexBuffer {
+    PackedVertexGPU v[];
+};
+
+vec3 octDecodeVec(vec2 e) {
+    vec3 v = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        vec2 s = vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
+        v.xy = (1.0 - abs(v.yx)) * s;
+    }
+    return normalize(v);
+}
+
+vec3 unpackOctNormalU32(uint p) {
+    if (p == 0u) return vec3(0.0);
+    float ex = float((p & 0xFFFFu) - 1u) * (2.0 / 65534.0) - 1.0;
+    float ey = float(p >> 16u) * (2.0 / 65535.0) - 1.0;
+    return octDecodeVec(vec2(ex, ey));
+}
+
+vec4 unpackOctTangentU32(uint p) {
+    if (p == 0u) return vec4(0.0, 0.0, 0.0, 1.0);
+    float ex = float(p & 0x7FFFu) * (2.0 / 32766.0) - 1.0;
+    float ey = float((p >> 16u) & 0x7FFFu) * (2.0 / 32767.0) - 1.0;
+    float s = ((p & 0x80000000u) != 0u) ? -1.0 : 1.0;
+    return vec4(octDecodeVec(vec2(ex, ey)), s);
+}
+
+VertexGPU loadVertexGPU(uint64_t addr, uint idx, bool packed) {
+    if (!packed) {
+        return VertexBuffer(addr).v[idx];
+    }
+    PackedVertexGPU p = PackedVertexBuffer(addr).v[idx];
+    VertexGPU outV;
+    outV.position = p.position;
+    outV.u = p.u;
+    outV.normal = unpackOctNormalU32(p.normOct);
+    outV.v = p.v;
+    outV.tangent = unpackOctTangentU32(p.tanOct);
+    outV.color = unpackUnorm4x8(p.colorRgba8);
+    return outV;
+}
 
 layout(buffer_reference, scalar) readonly buffer IndexBuffer {
     uint i[];
@@ -167,6 +223,10 @@ layout(set = 0, binding = 0, std140) uniform CameraUBO {
     vec4 right;    // xyz = right, w = focusDistance
     vec4 up;       // xyz = up, w = sensorHeightMm
     vec4 prevPosition;
+    vec4 opticOriginType; // xyz = lens world center, w = opticType (0=off, 1=EOTech, 2=M4, 3=SRO)
+    vec4 opticFwdMag;     // xyz = world optical bore forward, w = magnification (1.0..3.0)
+    vec4 opticRightRad;   // xyz = world optical right, w = aperture radius (m)
+    vec4 opticUpGlow;     // xyz = world optical up, w = reticle HDR intensity scale
 } uCam;
 
 layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
@@ -209,6 +269,7 @@ layout(set = 0, binding = 1, std140) uniform RenderSettingsUBO {
     uint prevWidth;
     uint prevHeight;
     uint particleEmitterCount;
+    vec4 clouds; // cover, scale, opacity, horizontal offset
 } uSettings;
 
 struct ParticleGPU {
@@ -260,6 +321,9 @@ layout(set = 0, binding = 9, std430) buffer RadianceCacheBuf {
 
 layout(set = 0, binding = 10, std430) buffer ExposureStateBuf {
     ExposureStateGPU uExposure;
+    // One optional vec4 after the original 16-byte exposure state.
+    // A live shader reload on an older host sees a zero-length tail.
+    vec4 frameAir[];
 };
 
 layout(set = 0, binding = 11, std430) buffer GIReservoirCurrBuf {
@@ -321,6 +385,22 @@ vec3 evalDynamicSpotProfile(DynamicLightGPU dl, vec3 lightToPointDir) {
     if (cosTheta <= outerCos) return vec3(0.0);
     float innerCos = max(outerCos + 1e-4, dl.spotParams.x);
 
+    // Vehicle low beams, positive horizontal angle toward the curb in
+    // right-hand traffic. Smooth shield transition and broad foreground fill.
+    if (dl.spotParams.z == 1. && dl.spotParams.w >= 1.) {
+        vec3 axis=normalize(dl.dirSpot.xyz);
+        vec3 side=cross(axis,vec3(0,1,0));
+        side=dot(side,side)<1e-6 ? vec3(1,0,0) : normalize(side);
+        vec2 q=vec2(dot(lightToPointDir,side),dot(lightToPointDir,cross(side,axis)))/cosTheta;
+        bool sealed=dl.spotParams.w<1.5;
+        float edge=(sealed?.012:.019)*smoothstep(-.035,.12,q.x);
+        float pen=sealed?.024:.009;
+        float shield=1.-smoothstep(edge-pen,edge+pen,q.y);
+        vec2 h=(q-vec2(.042,-.020))/vec2(.16,sealed?.075:.045);
+        vec2 f=(q-vec2(.02,-.092))/vec2(.36,.128);
+        float beam=.79*exp(-dot(h,h))+.32*exp(-dot(f,f));
+        return vec3((shield*beam+.007*exp(-dot(q,q)*13.))*smoothstep(outerCos,innerCos,cosTheta));
+    }
     if (dl.spotParams.z > 1.5) {
         // Dual-lobe tactical LED flashlight optics: intense hotspot + subtle TIR reflector ring + soft peripheral spill
         float midCos = mix(outerCos, innerCos, 0.42);
@@ -504,17 +584,20 @@ float worldCascadeDither(vec3 worldPos) {
     ivec3 ip = ivec3(floor(p));
     vec3 f = fract(p);
     f = f * f * (3.0 - 2.0 * f);
-    float h000 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,0,0)), 911u)) & 1023u);
-    float h100 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,0,0)), 911u)) & 1023u);
-    float h010 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,1,0)), 911u)) & 1023u);
-    float h110 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,1,0)), 911u)) & 1023u);
-    float h001 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,0,1)), 911u)) & 1023u);
-    float h101 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,0,1)), 911u)) & 1023u);
-    float h011 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(0,1,1)), 911u)) & 1023u);
-    float h111 = float(xxhash32Seed(uvec4(uvec3(ip + ivec3(1,1,1)), 911u)) & 1023u);
-    float h = mix(mix(mix(h000, h100, f.x), mix(h010, h110, f.x), f.y),
-                  mix(mix(h001, h101, f.x), mix(h011, h111, f.x), f.y), f.z);
-    return (h * (1.0 / 1023.0) - 0.5) * 0.22;
+    uvec3 b = uvec3(ip);
+    uint base0 = b.x * 374761393u + b.y * 668265263u + b.z * 2147483647u;
+    const uvec4 offs = uvec4(0u, 374761393u, 668265263u, 374761393u + 668265263u);
+    uvec4 h0 = (uvec4(base0) + offs) ^ 911u;
+    h0 = ((h0 >> 16u) ^ h0) * 0x45d9f3bu;
+    h0 = ((h0 >> 16u) ^ h0) & 1023u;
+    uvec4 h1 = (uvec4(base0 + 2147483647u) + offs) ^ 911u;
+    h1 = ((h1 >> 16u) ^ h1) * 0x45d9f3bu;
+    h1 = ((h1 >> 16u) ^ h1) & 1023u;
+    vec4 v0 = vec4(h0);
+    vec4 v1 = vec4(h1);
+    float z0 = mix(mix(v0.x, v0.y, f.x), mix(v0.z, v0.w, f.x), f.y);
+    float z1 = mix(mix(v1.x, v1.y, f.x), mix(v1.z, v1.w, f.x), f.y);
+    return (mix(z0, z1, f.z) * (1.0 / 1023.0) - 0.5) * 0.22;
 }
 
 // World-anchored spatial tent dither + gentle low-discrepancy R2 rotation:
@@ -557,7 +640,20 @@ uint hashRadianceCellLodWithTag(vec3 worldPos, vec3 N, uint lod, float cellSize,
     h2 *= 0x846ca68bu;
     h2 ^= h2 >> 13u;
     outTag = h2 | 1u; // non-zero tag marks occupied cell
-    return h % RADIANCE_CACHE_SIZE;
+    return h & (RADIANCE_CACHE_SIZE - 1u);
+}
+
+// Power-of-two alternate bucket for 2-way associative radiance cache probing (tags are always odd).
+uint alternateRadianceIndex(uint home, uint tag) {
+    return home ^ (tag & (RADIANCE_CACHE_SIZE - 1u));
+}
+
+uint lookupRadianceCell2Way(vec3 worldPos, vec3 N, uint lod, float cellSize, bool allowAlt, out uint outTag) {
+    uint home = hashRadianceCellLodWithTag(worldPos, N, lod, cellSize, outTag);
+    if (allowAlt && radCache[home].keyTag != outTag) {
+        return alternateRadianceIndex(home, outTag);
+    }
+    return home;
 }
 
 uint hashRadianceCellWithTag(vec3 worldPos, vec3 N, vec3 camPos, out uint outTag) {
@@ -632,7 +728,7 @@ float preExposureLMax() {
     ((mat).albedoTex < 0) && ((mat).proceduralType == 0u) && ( \
         ((mat).transmission > 0.25) \
         || ((met) > 0.7 && (rgh) < 0.22) \
-        || ((mat).clearcoat > 0.35 && (mat).clearcoatRoughness < 0.08 && luminance(baseAlb) < 0.15) \
+        || ((met) > 0.5 && (mat).clearcoat > 0.35 && (mat).clearcoatRoughness < 0.08 && luminance(baseAlb) < 0.15) \
         || ((mat).subsurfaceColor.w > 0.25) \
     ) \
 )
@@ -641,7 +737,7 @@ float preExposureLMax() {
     || ((mat).subsurfaceColor.w > 0.25) \
     || ((mat).clearcoat > 0.15) \
     || (isClothMaterial(mat) && (met) > 0.35 && (rgh) < 0.68) \
-    || ((mat).flags <= 0.15 && (((met) > 0.25 && (rgh) < 0.75) || (rgh) < 0.52)) \
+    || ((mat).flags <= 0.15 && (((met) > 0.25 && (rgh) < 0.72) || (rgh) < 0.26)) \
 )
 
 // --- Canonical 3D Temporal Froxel Volumetric Grid (320x180x128 exponential radial depth = 8x finer shafts & Venetian blind ribbons) ---

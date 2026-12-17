@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/types.hpp"
+#include "core/surface_types.hpp"
 #include <string>
 
 namespace aether {
@@ -8,6 +9,8 @@ namespace aether {
 struct MaterialEntry {
     std::string name;
     MaterialGPU gpu{};
+    SurfaceClass surfaceClass = SurfaceClass::Unknown;
+    MaterialFeatureFlags features = MaterialFeatureFlags::None;
 };
 
 namespace materials {

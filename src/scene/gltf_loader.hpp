@@ -11,6 +11,7 @@ struct GltfImportOptions {
     bool autoPlayAnimations = true;
     f32 yawRad = 0.0f;
     std::string initialClipName{};
+    bool bypassCooked = false;
 };
 
 bool loadGltfScene(const std::string& path, Scene& scene, glm::vec3 offset = glm::vec3(0.0f),

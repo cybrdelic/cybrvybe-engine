@@ -8,6 +8,26 @@ void main() {
     uint idx = gl_GlobalInvocationID.x;
     if (idx >= RADIANCE_CACHE_SIZE) return;
 
+    // One invocation owns each cell after the GI pass barrier. A clear or
+    // eviction zeroes both resolved vectors and tag together (except the
+    // prewarm sentinel). Claims always install an odd tag before adding taps.
+    // Read only the two integer fields for an empty slot.
+    if ((uSettings.flags & RF_SPARSE_GI) != 0u && radCache[idx].sampleCount == 0u) {
+        if (radCache[idx].keyTag != 0u) {
+            bool dynamicLight = (uSettings.flags & RF_DYNAMIC_LIGHTING) != 0u;
+            float weight = radCache[idx].resolvedRad.w * (dynamicLight ? 0.72 : 0.9985);
+            if (weight < 0.015) {
+                radCache[idx].resolvedRad = vec4(0.0);
+                radCache[idx].resolvedShDir = vec4(0.0);
+                radCache[idx].keyTag = 0u;
+            } else {
+                radCache[idx].resolvedRad.w = weight;
+            }
+        }
+        if (idx == 0u) radCache[idx].resolvedShDir.w = 1.0;
+        return;
+    }
+
     RadianceCacheCellGPU cell = radCache[idx];
     if (cell.sampleCount > 0u) {
         // Pre-exposed diffuse irradiance E_0/(pi*Lmax) + L1 SH directional flux ratio G_1/E_0

@@ -1,4 +1,9 @@
+#include "core/street_perf.hpp"
+#include "core/engine_config.hpp"
+#include "core/spike_watchdog.hpp"
 #include "app_entry.hpp"
+#include "app/cli_options.hpp"
+#include "app/self_tests.hpp"
 #include "core/job_system.hpp"
 #include "core/log.hpp"
 #include "core/timer.hpp"
@@ -10,7 +15,10 @@
 #include "renderer/renderer.hpp"
 #include "scene/gltf_loader.hpp"
 #include "scene/scene.hpp"
+#include "scene/scene_pack.hpp"
 #include "scene/skeleton.hpp"
+#include "scene/world_module.hpp"
+#include "gameplay/coastal_cycle.hpp"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -19,6 +27,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <future>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -34,685 +43,22 @@
 #include <windows.h>
 #endif
 
-namespace {
-
-using namespace aether;
-
-bool runSelfTest() {
-    AETHER_INFO("SelfTest", "=== Running CYBRVYBE Engine Self-Test ===");
-
-    // 1. JobSystem test
-    {
-        JobSystem jobs(4);
-        std::vector<int> data(256, 0);
-        jobs.parallelFor(0, data.size(), [&](std::size_t i) { data[i] = static_cast<int>(i * 2); });
-        for (std::size_t i = 0; i < data.size(); ++i) {
-            if (data[i] != static_cast<int>(i * 2)) return false;
-        }
-        AETHER_INFO("SelfTest", "JobSystem parallelFor passed");
-    }
-
-    // 2. Physical Camera ISO 2720 EV100 + Camera Rig calibration test
-    {
-        PhysicalCamera cam;
-        cam.fStop = 16.0f;
-        cam.shutterSpeedInv = 125.0f;
-        cam.iso = 100.0f;
-        const f32 sunny16EV = cam.computeManualEV100();
-        if (std::abs(sunny16EV - 14.96578f) > 0.02f) {
-            AETHER_ERROR("SelfTest", "Sunny-16 EV100 calibration mismatch: got %.4f", sunny16EV);
-            return false;
-        }
-        cam.setMode(CameraMode::Orbit);
-        cam.setMode(CameraMode::Drone);
-        cam.setMode(CameraMode::Play);
-        AETHER_INFO("SelfTest", "PhysicalCamera ISO 2720 EV100 (%.2f) & Orbit/Drone/Play modes passed", sunny16EV);
-    }
-
-    // 3. Scene + Procedural Mesh + ECS + Physics test
-    {
-        Scene scene;
-        scene.loadShowcase(ShowcaseSceneId::Courtyard);
-        if (scene.meshes().empty() || scene.materials().empty() || scene.emissiveTris().empty()) {
-            AETHER_ERROR("SelfTest", "Scene showcase failed to populate meshes/materials/emissive lights");
-            return false;
-        }
-        for (const auto& m : scene.meshes()) {
-            if (m.vertices.empty() || m.indices.empty()) return false;
-            for (const auto& v : m.vertices) {
-                if (!std::isfinite(v.normal.x) || !std::isfinite(v.tangent.x)) {
-                    AETHER_ERROR("SelfTest", "Non-finite vertex attributes in mesh %s", m.name.c_str());
-                    return false;
-                }
-            }
-        }
-        // Verify UVSphere outward triangle winding consistency
-        {
-            MeshData sph = procedural::createUVSphere(1.0f, 16, 12);
-            for (std::size_t i = 0; i + 2 < sph.indices.size(); i += 3) {
-                const auto& v0 = sph.vertices[sph.indices[i]];
-                const auto& v1 = sph.vertices[sph.indices[i + 1]];
-                const auto& v2 = sph.vertices[sph.indices[i + 2]];
-                glm::vec3 gn = glm::cross(v1.position - v0.position, v2.position - v0.position);
-                if (glm::dot(gn, gn) < 1e-10f) continue;
-                glm::vec3 vn = v0.normal + v1.normal + v2.normal;
-                if (glm::dot(gn, vn) < 0.0f) {
-                    AETHER_ERROR("SelfTest", "UVSphere triangle %zu has inverted winding", i / 3);
-                    return false;
-                }
-            }
-        }
-
-        PhysicsWorld physics;
-        for (int i = 0; i < 15; ++i) {
-            physics.step(scene, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
-        }
-
-        // Verify static triangle-mesh BVH collision in an isolated clean scene (sphere bounces cleanly off static wall)
-        {
-            Scene bvhScene;
-            bvhScene.loadShowcase(ShowcaseSceneId::Cornell); // clean room with open center
-            PhysicsWorld bvhPhys;
-            u32 wallMesh = bvhScene.addMesh(procedural::createBox({2.0f, 2.0f, 0.25f}));
-            u32 wallMat = bvhScene.addMaterial(materials::makeMatte("TestWall", {0.7f, 0.7f, 0.7f}, 0.6f));
-            Entity wall = bvhScene.registry().create();
-            Transform wTf{};
-            wTf.position = glm::vec3(0.0f, 1.5f, -1.5f);
-            bvhScene.registry().emplace<Transform>(wall, wTf);
-            bvhScene.registry().emplace<PrevTransform>(wall, PrevTransform{wTf.matrix()});
-            bvhScene.registry().emplace<MeshRenderer>(wall, MeshRenderer{wallMesh, wallMat, true, true});
-
-            Entity proj = bvhScene.spawnPhysicsSphere({0.0f, 1.5f, 0.0f}, {0.0f, 0.5f, -12.0f}, 0.25f, bvhScene.goldBallMaterialId(), 2.0f);
-            for (int f = 0; f < 16; ++f) {
-                bvhPhys.step(bvhScene, 1.0f / 60.0f, static_cast<f32>(f) / 60.0f);
-            }
-            const auto& pTf = bvhScene.registry().get<Transform>(proj);
-            const auto& pRb = bvhScene.registry().get<RigidBody>(proj);
-            if (!(pTf.position.z > -1.25f && pRb.velocity.z > 0.5f)) {
-                AETHER_ERROR("SelfTest", "Static mesh BVH sphere collision failed (z=%.3f, vz=%.3f)", pTf.position.z, pRb.velocity.z);
-                return false;
-            }
-            PhysicsRayHit staticHit = bvhPhys.raycast(bvhScene, {0.0f, 1.5f, 1.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, true);
-            if (!staticHit.hit || staticHit.entity != wall) {
-                AETHER_ERROR("SelfTest", "Static mesh BVH raycast failed");
-                return false;
-            }
-
-            // Verify spatial-hash broadphase (>64 bodies) still resolves Plane-vs-Box collisions cleanly
-            for (int si = 0; si < 70; ++si) {
-                f32 fx = -2.0f + static_cast<f32>(si % 10) * 0.4f;
-                f32 fz = -2.0f + static_cast<f32>(si / 10) * 0.4f;
-                bvhScene.spawnPhysicsSphere({fx, 1.2f, fz}, {0.0f, 0.0f, 0.0f}, 0.12f, bvhScene.glassBallMaterialId(), 1.0f);
-            }
-            Entity testBox = bvhScene.spawnPhysicsBox({0.0f, 0.6f, 1.2f}, {0.25f, 0.25f, 0.25f}, bvhScene.goldBallMaterialId(), 2.0f);
-            for (int f = 0; f < 45; ++f) {
-                bvhPhys.step(bvhScene, 1.0f / 60.0f, static_cast<f32>(f) / 60.0f);
-            }
-            const f32 boxY = bvhScene.registry().get<Transform>(testBox).position.y;
-            if (!std::isfinite(boxY) || boxY < 0.15f) {
-                AETHER_ERROR("SelfTest", "Spatial-hash >64-body Plane-vs-Box collision failed (boxY=%.3f)", boxY);
-                return false;
-            }
-        }
-        AETHER_INFO("SelfTest", "ECS + Procedural Meshes + Static BVH / Rigid / XPBD Physics passed");
-    }
-
-    // 4. Skeletal Animation Hierarchy & 4-Bone Linear Blend Skinning (LBS) unit test
-    {
-        SkeletonData skel{};
-        skel.name = "TestRig";
-        skel.joints.resize(2);
-        skel.joints[0].name = "Root";
-        skel.joints[0].parentIndex = -1;
-        skel.joints[0].bindTranslation = glm::vec3(0.0f, 0.0f, 0.0f);
-        skel.joints[1].name = "Tip";
-        skel.joints[1].parentIndex = 0;
-        skel.joints[1].bindTranslation = glm::vec3(0.0f, 1.0f, 0.0f);
-        skel.evaluate(UINT32_MAX, 0.0f, true);
-        for (auto& j : skel.joints) j.inverseBindMatrix = glm::inverse(j.worldMatrix);
-
-        AnimationClip clip{};
-        clip.name = "Bend90";
-        clip.duration = 1.0f;
-        AnimationChannel ch{};
-        ch.targetJoint = 1;
-        ch.path = AnimationPath::Rotation;
-        ch.interp = AnimationInterp::Linear;
-        ch.times = {0.0f, 1.0f};
-        ch.quatValues = {
-            glm::quat(1.0f, 0.0f, 0.0f, 0.0f),
-            glm::angleAxis(glm::half_pi<f32>(), glm::vec3(0.0f, 0.0f, 1.0f)) // +90 deg around Z
-        };
-        clip.channels.push_back(std::move(ch));
-        skel.clips.push_back(std::move(clip));
-
-        // Vertex sitting at (0, 2, 0) bound 100% to bone 1 (pivot at (0, 1, 0)):
-        // Rotating bone 1 by +90 deg around Z moves local offset (0, 1, 0) -> (-1, 0, 0), world pos -> (-1, 1, 0).
-        MeshData m{};
-        m.dynamic = true;
-        VertexGPU v{};
-        v.position = glm::vec3(0.0f, 2.0f, 0.0f);
-        v.normal = glm::vec3(1.0f, 0.0f, 0.0f);
-        v.tangent = glm::vec4(0.0f, 1.0f, 0.0f, 1.0f);
-        m.vertices.push_back(v);
-        std::vector<glm::vec3> bindP = {v.position};
-        std::vector<glm::vec3> bindN = {v.normal};
-        std::vector<glm::vec4> bindT = {v.tangent};
-        std::vector<glm::uvec4> jts = {glm::uvec4(1u, 0u, 0u, 0u)};
-        std::vector<glm::vec4> wts = {glm::vec4(1.0f, 0.0f, 0.0f, 0.0f)};
-
-        skel.evaluate(0u, 1.0f, false);
-        applyLinearBlendSkinning(skel, bindP, bindN, bindT, jts, wts, m);
-        glm::vec3 expectedPos(-1.0f, 1.0f, 0.0f);
-        glm::vec3 expectedNrm(0.0f, 1.0f, 0.0f);
-        if (glm::length(m.vertices[0].position - expectedPos) > 1e-4f ||
-            glm::length(m.vertices[0].normal - expectedNrm) > 1e-4f || !m.gpuDirty) {
-            AETHER_ERROR("SelfTest", "Skeletal 4-bone LBS mismatch: pos=(%.3f,%.3f,%.3f) nrm=(%.3f,%.3f,%.3f)",
-                m.vertices[0].position.x, m.vertices[0].position.y, m.vertices[0].position.z,
-                m.vertices[0].normal.x, m.vertices[0].normal.y, m.vertices[0].normal.z);
-            return false;
-        }
-
-        // Verify cross-fade animation blending (evaluateBlended midpoint between 0 deg and +90 deg = +45 deg)
-        AnimationClip clipIdle{};
-        clipIdle.name = "IdleZero";
-        clipIdle.duration = 1.0f;
-        AnimationChannel chIdle{};
-        chIdle.targetJoint = 1;
-        chIdle.path = AnimationPath::Rotation;
-        chIdle.interp = AnimationInterp::Linear;
-        chIdle.times = {0.0f, 1.0f};
-        chIdle.quatValues = {glm::quat(1.0f, 0.0f, 0.0f, 0.0f), glm::quat(1.0f, 0.0f, 0.0f, 0.0f)};
-        clipIdle.channels.push_back(std::move(chIdle));
-        skel.clips.push_back(std::move(clipIdle));
-
-        skel.evaluateBlended(1u, 0.0f, true, 0u, 1.0f, false, 0.5f);
-        applyLinearBlendSkinning(skel, bindP, bindN, bindT, jts, wts, m);
-        const f32 c45 = std::sqrt(0.5f);
-        glm::vec3 expectedBlendPos(-c45, 1.0f + c45, 0.0f);
-        if (glm::length(m.vertices[0].position - expectedBlendPos) > 1e-3f) {
-            AETHER_ERROR("SelfTest", "Skeletal cross-fade blend mismatch: pos=(%.3f,%.3f,%.3f)",
-                m.vertices[0].position.x, m.vertices[0].position.y, m.vertices[0].position.z);
-            return false;
-        }
-
-        // Verify Character Capsule-vs-Static-BVH grounding & gravity settling
-        {
-            Scene capScene;
-            capScene.loadShowcase(ShowcaseSceneId::Cornell);
-            PhysicsWorld capPhys;
-            // Open front floor in Cornell box (away from center wax sphere at z=0.55)
-            glm::vec3 capPos(0.0f, 0.85f, 1.65f);
-            glm::vec3 capVel(0.0f, 0.0f, 0.0f);
-            bool capGrounded = false;
-            for (int step = 0; step < 60; ++step) {
-                capPhys.moveCharacterCapsule(capScene, capPos, capVel, 0.34f, 1.72f, 1.0f / 60.0f, capGrounded);
-            }
-            if (!capGrounded || std::abs(capPos.y) > 0.02f || std::abs(capVel.y) > 0.02f) {
-                AETHER_ERROR("SelfTest", "Character capsule grounding failed: y=%.3f vy=%.3f grounded=%d",
-                    capPos.y, capVel.y, capGrounded ? 1 : 0);
-                return false;
-            }
-        }
-        AETHER_INFO("SelfTest", "Skeletal Animation, 4-Bone LBS Cross-Fade Blending & Character Capsule BVH passed");
-    }
-
-    // 4b. Asset Spawner & Base-Center 3D Placement Pivot Normalization / Ray-Picking test
-    {
-        Scene spScene;
-        spScene.loadShowcase(ShowcaseSceneId::Cornell);
-        int relicCat = Scene::findCatalogAssetBySlug("prop_torus_relic");
-        if (relicCat < 0 || Scene::assetCatalog().size() < 25) {
-            AETHER_ERROR("SelfTest", "Asset catalog missing expected entries");
-            return false;
-        }
-        int g0 = spScene.spawnCatalogAsset(relicCat, {1.15f, 0.42f, -0.35f}, 45.0f, 1.25f);
-        if (g0 < 0 || spScene.placedAssets().size() != 1) {
-            AETHER_ERROR("SelfTest", "spawnCatalogAsset failed");
-            return false;
-        }
-        // Verify base-center ground contact pivot (localBoundsMin.y == 0)
-        if (std::abs(spScene.placedAssets()[g0].localBoundsMin.y) > 1e-4f) {
-            AETHER_ERROR("SelfTest", "PlacedAssetGroup base-center ground pivot failed (minY=%.4f)",
-                spScene.placedAssets()[g0].localBoundsMin.y);
-            return false;
-        }
-        // Verify 3D ray picking hits the placed asset at its relocated world position
-        int picked = spScene.pickPlacedAsset({1.15f, 0.72f, 2.0f}, {0.0f, 0.0f, -1.0f}, 10.0f);
-        if (picked != g0) {
-            AETHER_ERROR("SelfTest", "pickPlacedAsset failed (expected %d, got %d)", g0, picked);
-            return false;
-        }
-        int g1 = spScene.duplicatePlacedAsset(g0, {-1.8f, 0.0f, 0.0f});
-        if (g1 < 0 || spScene.placedAssets().size() != 2) {
-            AETHER_ERROR("SelfTest", "duplicatePlacedAsset failed");
-            return false;
-        }
-        spScene.removePlacedAsset(g0);
-        if (spScene.placedAssets().size() != 1) {
-            AETHER_ERROR("SelfTest", "removePlacedAsset failed");
-            return false;
-        }
-
-        // Verify SpawnerTemplate VRAM/mesh deduplication (even after removing all placed instances!)
-        spScene.clearPlacedAssets();
-        const std::size_t meshesAfterFirstLoad = spScene.meshes().size();
-        int g2 = spScene.spawnCatalogAsset(relicCat, {-0.75f, 0.0f, 0.25f}, 15.0f, 2.5f);
-        if (g2 < 0 || spScene.meshes().size() != meshesAfterFirstLoad) {
-            AETHER_ERROR("SelfTest", "SpawnerTemplate failed to reuse existing BLASes (meshes %zu -> %zu)",
-                meshesAfterFirstLoad, spScene.meshes().size());
-            return false;
-        }
-
-        // Verify PhysicsWorld static BVH dynamically tracks moved & scaled (2.5x) placed assets at long range (14m)
-        PhysicsWorld spPhys;
-        PhysicsRayHit hitOld = spPhys.raycast(spScene, {1.15f, 0.72f, 14.0f}, {0.0f, 0.0f, -1.0f}, 14.1f, true);
-        if (hitOld.hit && std::find(spScene.placedAssets()[g2].entities.begin(),
-                                    spScene.placedAssets()[g2].entities.end(), hitOld.entity) != spScene.placedAssets()[g2].entities.end()) {
-            AETHER_ERROR("SelfTest", "PhysicsWorld hit stale position of deleted placed asset");
-            return false;
-        }
-        PhysicsRayHit hitNew = spPhys.raycast(spScene, {-0.75f, 0.35f, 14.0f}, {0.0f, 0.0f, -1.0f}, 15.0f, true);
-        if (!hitNew.hit || std::find(spScene.placedAssets()[g2].entities.begin(),
-                                     spScene.placedAssets()[g2].entities.end(), hitNew.entity) == spScene.placedAssets()[g2].entities.end()) {
-            AETHER_ERROR("SelfTest", "PhysicsWorld failed to hit 2.5x scaled placed asset at (-0.75, 0.35, 0.25)");
-            return false;
-        }
-        spScene.placedAssets()[g2].position = glm::vec3(0.85f, 0.0f, 4.5f);
-        spScene.updatePlacedAssetTransform(g2, true);
-        PhysicsRayHit hitMoved = spPhys.raycast(spScene, {0.85f, 0.35f, 18.0f}, {0.0f, 0.0f, -1.0f}, 18.0f, true);
-        if (!hitMoved.hit || std::find(spScene.placedAssets()[g2].entities.begin(),
-                                       spScene.placedAssets()[g2].entities.end(), hitMoved.entity) == spScene.placedAssets()[g2].entities.end()) {
-            AETHER_ERROR("SelfTest", "PhysicsWorld failed to track moved placed asset without bumpTopologyVersion()");
-            return false;
-        }
-
-        // Verify spawning & deleting fire brazier compacts particleEmitters cleanly (zero leaked emitter slots)
-        int bzCat = Scene::findCatalogAssetBySlug("fx_fire_brazier");
-        if (bzCat >= 0) {
-            const std::size_t emBefore = spScene.particleEmitters().size();
-            int gBz = spScene.spawnCatalogAsset(bzCat, {0.0f, 0.0f, 0.0f}, 0.0f, 1.0f);
-            if (gBz < 0 || spScene.particleEmitters().size() <= emBefore) {
-                AETHER_ERROR("SelfTest", "Fire brazier spawn did not register particle emitter");
-                return false;
-            }
-            spScene.removePlacedAsset(gBz);
-            if (spScene.particleEmitters().size() != emBefore) {
-                AETHER_ERROR("SelfTest", "removePlacedAsset leaked fire brazier particle emitter (%zu vs %zu)",
-                    spScene.particleEmitters().size(), emBefore);
-                return false;
-            }
-        }
-        AETHER_INFO("SelfTest", "Asset Spawner (%zu catalog items), Template Deduplication, Emitter Compaction & Dynamic Scaled BVH passed",
-            Scene::assetCatalog().size());
-    }
-
-    // 4c. UV-Textured Emissive NEE Culling, Mirrored Negative-Scale Outward Normals, Solid Glass vs Gobo Colliders & Camera Isolation test
-    {
-        Scene emScene;
-        emScene.clear();
-        // 4x4 RGBA8 emissive atlas: left half (x=0,1) pitch black, right half (x=2,3) bright orange
-        TextureData td{};
-        td.name = "HalfLitEmissiveAtlas";
-        td.width = 4;
-        td.height = 4;
-        td.srgb = false;
-        td.format = TextureFormat::RGBA8;
-        td.pixels.resize(4 * 4 * 4, 0);
-        for (u32 y = 0; y < 4; ++y) {
-            for (u32 x = 2; x < 4; ++x) {
-                std::size_t off = (y * 4 + x) * 4;
-                td.pixels[off + 0] = 255;
-                td.pixels[off + 1] = 128;
-                td.pixels[off + 2] = 0;
-                td.pixels[off + 3] = 255;
-            }
-        }
-        i32 texId = emScene.addTexture(std::move(td));
-        // Simulate Renderer::syncSceneResources retaining 16x16 thumbnail and freeing raw CPU pixels!
-        emScene.mutableTextures()[static_cast<std::size_t>(texId)].ensureLinearThumb();
-        std::vector<u8>().swap(emScene.mutableTextures()[static_cast<std::size_t>(texId)].pixels);
-
-        MaterialEntry emMat{};
-        emMat.name = "TexturedEmissiveSign";
-        emMat.gpu.emissive = glm::vec4(1.0f, 1.0f, 1.0f, 500.0f);
-        emMat.gpu.emissiveTex = texId;
-        u32 emMatId = emScene.addMaterial(std::move(emMat));
-
-        MeshData quad{};
-        quad.name = "SplitUvQuad";
-        // Tri 0: dark left half (u in [0.05, 0.35]); Tri 1: lit right half (u in [0.65, 0.95]), facing +Z locally
-        quad.vertices = {
-            {{-1.0f, 0.0f, 0.0f}, 0.05f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{ 0.0f, 0.0f, 0.0f}, 0.35f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{-0.5f, 1.0f, 0.0f}, 0.20f, {0,0,1}, 0.9f, {1,0,0,1}, {1,1,1,1}},
-            {{ 0.0f, 0.0f, 0.0f}, 0.65f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{ 1.0f, 0.0f, 0.0f}, 0.95f, {0,0,1}, 0.1f, {1,0,0,1}, {1,1,1,1}},
-            {{ 0.5f, 1.0f, 0.0f}, 0.80f, {0,0,1}, 0.9f, {1,0,0,1}, {1,1,1,1}},
-        };
-        quad.indices = {0, 1, 2, 3, 4, 5};
-        computeBounds(quad);
-        u32 quadMeshId = emScene.addMesh(std::move(quad));
-
-        Entity mirEnt = emScene.registry().create();
-        Transform mirTf{};
-        mirTf.scale = glm::vec3(-1.0f, 1.0f, 1.0f); // negative-determinant mirrored transform!
-        emScene.registry().emplace<Transform>(mirEnt, mirTf);
-        emScene.registry().emplace<PrevTransform>(mirEnt, PrevTransform{mirTf.matrix()});
-        emScene.registry().emplace<MeshRenderer>(mirEnt, MeshRenderer{quadMeshId, emMatId, true, true});
-        emScene.rebuildEmissiveLights();
-
-        if (emScene.emissiveTris().size() != 1u) {
-            AETHER_ERROR("SelfTest", "UV-textured rebuildEmissiveLights failed to cull unlit black triangle (got %zu tris, expected 1)",
-                emScene.emissiveTris().size());
-            return false;
-        }
-        const auto& et = emScene.emissiveTris()[0];
-        glm::vec3 emN = glm::cross(glm::vec3(et.v1) - glm::vec3(et.v0), glm::vec3(et.v2) - glm::vec3(et.v0));
-        if (emN.z <= 0.0f || et.emission.g <= 0.0f || et.emission.b > 1e-2f) {
-            AETHER_ERROR("SelfTest", "Mirrored textured EmissiveTriGPU normal/color mismatch (emN.z=%.3f rgb=%.1f,%.1f,%.1f)",
-                emN.z, et.emission.r, et.emission.g, et.emission.b);
-            return false;
-        }
-
-        // Verify shadow-only gobo (!primaryVisible) is non-solid, while alphaTested transmissive glTF glass IS solid!
-        MeshData pane = procedural::createBox({1.0f, 1.0f, 0.1f});
-        pane.alphaTested = true;
-        u32 paneMesh = emScene.addMesh(std::move(pane));
-        MaterialEntry glassMat = materials::makeGlass("TestGltfWindshield", {0.95f, 0.98f, 1.0f}, 0.02f, 1.50f);
-        glassMat.gpu.gltfAlphaMode = 1u;
-        u32 glassMatId = emScene.addMaterial(std::move(glassMat));
-        u32 goboMatId = emScene.addMaterial(materials::makeMatte("TestVenetianGobo", {0.1f, 0.1f, 0.1f}, 0.8f));
-
-        Entity goboEnt = emScene.registry().create();
-        Transform goboTf{{0.0f, 0.0f, 2.0f}};
-        emScene.registry().emplace<Transform>(goboEnt, goboTf);
-        emScene.registry().emplace<PrevTransform>(goboEnt, PrevTransform{goboTf.matrix()});
-        emScene.registry().emplace<MeshRenderer>(goboEnt, MeshRenderer{paneMesh, goboMatId, true, true, false, false});
-
-        Entity glassEnt = emScene.registry().create();
-        Transform glassTf{{0.0f, 0.0f, -2.0f}};
-        emScene.registry().emplace<Transform>(glassEnt, glassTf);
-        emScene.registry().emplace<PrevTransform>(glassEnt, PrevTransform{glassTf.matrix()});
-        emScene.registry().emplace<MeshRenderer>(glassEnt, MeshRenderer{paneMesh, glassMatId, true, false, true, true});
-
-        PhysicsWorld gPhys;
-        PhysicsRayHit gHit = gPhys.raycast(emScene, {0.0f, -0.5f, 5.0f}, {0.0f, 0.0f, -1.0f}, 20.0f, true);
-        if (!gHit.hit || gHit.entity != glassEnt) {
-            AETHER_ERROR("SelfTest", "Gobo/Glass collider filter failed (hit=%d entity=%u expected=%u)",
-                gHit.hit ? 1 : 0, gHit.entity, glassEnt);
-            return false;
-        }
-
-        // Verify PhysicalCamera preset isolation & close-up 0.55m Orbit re-entry
-        PhysicalCamera pCam;
-        SceneEnvironment defEnv{};
-        defEnv.defaultSensorHeightMm = 24.0f;
-        pCam.applySceneDefaults(defEnv);
-        pCam.lensShiftUpNdc = 0.30f;
-        pCam.applyCameraPreset({"Macro20", {0, 1, 1}, {0, 1, 0.45f}, 85.0f, 2.0f, 0.55f, 0.0f, 20.25f});
-        if (std::abs(pCam.sensorHeightMm - 20.25f) > 1e-3f || std::abs(pCam.lensShiftUpNdc) > 1e-5f) {
-            AETHER_ERROR("SelfTest", "Camera preset sensorHeight/lensShift apply failed");
-            return false;
-        }
-        pCam.applyCameraPreset({"StandardDefaultSensor", {0, 1, 3}, {0, 1, 0}, 50.0f, 4.0f, 0.55f, 0.0f, 0.0f});
-        if (std::abs(pCam.sensorHeightMm - 24.0f) > 1e-3f) {
-            AETHER_ERROR("SelfTest", "Camera preset failed to restore default 24mm sensor height (got %.2f)", pCam.sensorHeightMm);
-            return false;
-        }
-        pCam.updateBasis(1920, 1080);
-        pCam.setMode(CameraMode::Drone);
-        pCam.focusDistance = 0.55f;
-        pCam.setMode(CameraMode::Orbit);
-        if (std::abs(pCam.orbitDistance - 0.55f) > 1e-3f) {
-            AETHER_ERROR("SelfTest", "Close-up Orbit re-entry clamped focusDistance (got %.3f, expected 0.550)", pCam.orbitDistance);
-            return false;
-        }
-        AETHER_INFO("SelfTest", "UV-Textured Emissive Culling, Mirrored Normals, Glass/Gobo Colliders & Camera Preset Isolation passed");
-    }
-
-    // 5. GLSL 4.60 -> SPIR-V 1.6 compilation test (all Realtime + Post-FX + DLSS Prep shaders)
-    if (!Renderer::runShaderCompileSelfTest()) {
-        return false;
-    }
-
-    AETHER_INFO("SelfTest", "=== All Self-Tests Passed ===");
-    return true;
-}
-
-ShowcaseSceneId parseSceneArg(const std::string& s) {
-    if (s == "cornell") return ShowcaseSceneId::Cornell;
-    if (s == "calibration") return ShowcaseSceneId::Calibration;
-    if (s == "sponza_base" || s == "sponza-base") return ShowcaseSceneId::SponzaBase;
-    if (s == "sponza_ivy" || s == "sponza-ivy" || s == "ivy") return ShowcaseSceneId::SponzaIvy;
-    if (s == "jungle_ruins" || s == "jungle-ruins" || s == "pyramid" || s == "jungle") return ShowcaseSceneId::JungleRuins;
-    if (s == "gems" || s == "spectrocity" || s == "spectrocity_gems") return ShowcaseSceneId::SpectrocityGems;
-    if (s == "firearms" || s == "guns" || s == "armory") return ShowcaseSceneId::FirearmsStudio;
-    if (s == "cars" || s == "automotive" || s == "showroom" || s == "vehicles") return ShowcaseSceneId::AutomotiveShowroom;
-    if (s == "sandbox" || s == "obstacle" || s == "parkour" || s == "motion_sandbox" || s == "motion-sandbox") return ShowcaseSceneId::MotionSandbox;
-    if (s == "kino_archive" || s == "kino-archive" || s == "deakins" || s == "wallace") return ShowcaseSceneId::KinoDeakinsArchive;
-    if (s == "kino_rain" || s == "kino-rain" || s == "noir_alley" || s == "noir-alley") return ShowcaseSceneId::KinoNoirRainAlley;
-    if (s == "kino_venetian" || s == "kino-venetian" || s == "noir_office" || s == "venetian") return ShowcaseSceneId::KinoVenetianNoir;
-    if (s == "kino_fire" || s == "kino-fire" || s == "sanctuary" || s == "fire_sanctuary") return ShowcaseSceneId::KinoFireSanctuary;
-
-    // Codex 01a26228 — 8 Sculta Human Performance Kino Scenes
-    if (s == "kino_be_breach" || s == "kino_human_breach" || s == "be_01" || s == "the_breach") return ShowcaseSceneId::KinoHumanBreach;
-    if (s == "kino_be_train" || s == "kino_be_night_train" || s == "kino_human_train" || s == "be_02" || s == "night_train") return ShowcaseSceneId::KinoHumanNightTrain;
-    if (s == "kino_be_after_hours" || s == "kino_human_after_hours" || s == "be_03" || s == "after_hours") return ShowcaseSceneId::KinoHumanAfterHours;
-    if (s == "kino_be_call" || s == "kino_be_the_call" || s == "kino_human_call" || s == "be_04" || s == "the_call") return ShowcaseSceneId::KinoHumanTheCall;
-    if (s == "kino_be_underpass" || s == "kino_human_underpass" || s == "be_05" || s == "underpass") return ShowcaseSceneId::KinoHumanUnderpass;
-    if (s == "kino_be_below_deck" || s == "kino_human_below_deck" || s == "be_06" || s == "below_deck") return ShowcaseSceneId::KinoHumanBelowDeck;
-    if (s == "kino_be_challenge" || s == "kino_human_challenge" || s == "be_07" || s == "challenge") return ShowcaseSceneId::KinoHumanChallenge;
-    if (s == "kino_be_first_light" || s == "kino_human_first_light" || s == "be_08" || s == "first_light") return ShowcaseSceneId::KinoHumanFirstLight;
-
-    // Codex 01a261e9 — 8 Toyota RAV4 & 2AZ-FE Kino Scene Suites
-    if (s == "kino_rav4_feature" || s == "rav4_feature" || s == "rav4_eventide") return ShowcaseSceneId::KinoRav4Feature;
-    if (s == "kino_rav4_noir" || s == "rav4_noir") return ShowcaseSceneId::KinoRav4Noir;
-    if (s == "kino_rav4_premiere" || s == "rav4_premiere") return ShowcaseSceneId::KinoRav4Premiere;
-    if (s == "kino_rav4_loft" || s == "rav4_loft") return ShowcaseSceneId::KinoRav4Loft;
-    if (s == "kino_rav4_atlas" || s == "rav4_atlas" || s == "2az_atlas") return ShowcaseSceneId::KinoRav4Atlas;
-    if (s == "kino_rav4_fine" || s == "rav4_fine" || s == "rav4_foundry") return ShowcaseSceneId::KinoRav4Fine;
-    if (s == "kino_rav4_bench" || s == "rav4_bench") return ShowcaseSceneId::KinoRav4Bench;
-    if (s == "kino_rav4_garage" || s == "rav4_garage" || s == "rav4_service") return ShowcaseSceneId::KinoRav4Garage;
-
-    // Codex 01a261e9 — 7 Willys MB & Go-Devil L134 Kino Scene Suites
-    if (s == "kino_willys_vigil" || s == "willys_vigil" || s == "willys_blue") return ShowcaseSceneId::KinoWillysVigil;
-    if (s == "kino_willys_horizon" || s == "willys_horizon" || s == "willys_salt") return ShowcaseSceneId::KinoWillysHorizon;
-    if (s == "kino_willys_timber" || s == "willys_timber" || s == "willys_pine") return ShowcaseSceneId::KinoWillysTimber;
-    if (s == "kino_willys_chassis" || s == "willys_chassis" || s == "willys_rolling") return ShowcaseSceneId::KinoWillysChassis;
-    if (s == "kino_willys_motor" || s == "willys_motor" || s == "godevil") return ShowcaseSceneId::KinoWillysMotor;
-    if (s == "kino_willys_rods" || s == "willys_rods") return ShowcaseSceneId::KinoWillysRods;
-    if (s == "kino_willys_rails" || s == "willys_rails") return ShowcaseSceneId::KinoWillysRails;
-    if (s == "sponza" || s == "sponza_curtains" || s == "sponza-curtains") return ShowcaseSceneId::Sponza;
-    return ShowcaseSceneId::Courtyard;
-}
-
-bool parseVec3(const std::string& s, glm::vec3& out) {
-    std::size_t c1 = s.find(',');
-    std::size_t c2 = (c1 == std::string::npos) ? std::string::npos : s.find(',', c1 + 1);
-    if (c1 == std::string::npos || c2 == std::string::npos) return false;
-    try {
-        out = glm::vec3(std::stof(s.substr(0, c1)),
-                        std::stof(s.substr(c1 + 1, c2 - c1 - 1)),
-                        std::stof(s.substr(c2 + 1)));
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-void showGuiError(const char* msg) {
-#ifdef _WIN32
-    if (GetConsoleWindow() == nullptr) {
-        MessageBoxA(nullptr, msg, "CYBRVYBE Engine — Startup Error", MB_OK | MB_ICONERROR);
-    }
-#else
-    (void)msg;
-#endif
-}
-
-const char* showcaseTitle(ShowcaseSceneId id) {
-    switch (id) {
-    case ShowcaseSceneId::Courtyard:   return "Sunlit Courtyard";
-    case ShowcaseSceneId::Cornell:     return "Cornell Box";
-    case ShowcaseSceneId::Calibration: return "Calibration Studio";
-    case ShowcaseSceneId::Sponza:      return "Full-Fledged Sponza (Main + Curtains + Ivy)";
-    case ShowcaseSceneId::SponzaBase:  return "Intel Sponza Architecture (3.7M tris)";
-    case ShowcaseSceneId::SponzaIvy:          return "Intel Sponza + Ivy Growth";
-    case ShowcaseSceneId::JungleRuins:        return "Intel Jungle Ruins";
-    case ShowcaseSceneId::SpectrocityGems:    return "Spectrocity Gems Studio";
-    case ShowcaseSceneId::FirearmsStudio:     return "CYBR-Geo Firearms Studio";
-    case ShowcaseSceneId::AutomotiveShowroom: return "5-Car Automotive Showroom";
-    case ShowcaseSceneId::KinoDeakinsArchive: return "Kino: Blade Runner 2049 Water Archive";
-    case ShowcaseSceneId::KinoNoirRainAlley:  return "Kino: Midnight Neon Rain Alley (1969 Charger)";
-    case ShowcaseSceneId::KinoVenetianNoir:   return "Kino: Venetian Blind Noir Office";
-    case ShowcaseSceneId::KinoFireSanctuary:  return "Kino: Sanctuary of Fire & Moon";
-    case ShowcaseSceneId::KinoHumanBreach:    return "Kino Human 01: The Breach (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanNightTrain:return "Kino Human 02: Night Train (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanAfterHours:return "Kino Human 03: After Hours (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanTheCall:   return "Kino Human 04: The Call (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanUnderpass: return "Kino Human 05: Underpass (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanBelowDeck: return "Kino Human 06: Below Deck (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanChallenge: return "Kino Human 07: Challenge (Codex 01a26228)";
-    case ShowcaseSceneId::KinoHumanFirstLight:return "Kino Human 08: First Light (Codex 01a26228)";
-    case ShowcaseSceneId::KinoRav4Feature:    return "Kino RAV4: Eventide, Surge & Cinder Sets";
-    case ShowcaseSceneId::KinoRav4Noir:       return "Kino RAV4: Nocturne, Optics & Exploded Noir";
-    case ShowcaseSceneId::KinoRav4Premiere:   return "Kino RAV4: Premiere, Unlatched & Driver";
-    case ShowcaseSceneId::KinoRav4Loft:       return "Kino RAV4: Overhead Exploded Loft";
-    case ShowcaseSceneId::KinoRav4Atlas:      return "Kino RAV4: Architectural & 2AZ-FE Cutaway Atlas";
-    case ShowcaseSceneId::KinoRav4Fine:       return "Kino RAV4: Garnet, Tide & 2AZ-FE Foundry";
-    case ShowcaseSceneId::KinoRav4Bench:      return "Kino RAV4: After-Hours Service Bay & Intake";
-    case ShowcaseSceneId::KinoRav4Garage:     return "Kino RAV4: Midnight Service Open-Hood Garage";
-    case ShowcaseSceneId::KinoWillysVigil:    return "Kino Willys MB: Night Hangar Vigil";
-    case ShowcaseSceneId::KinoWillysHorizon:  return "Kino Willys MB: Desert Salt Horizon";
-    case ShowcaseSceneId::KinoWillysTimber:   return "Kino Willys MB: Pine Forest Timber";
-    case ShowcaseSceneId::KinoWillysChassis:  return "Kino Willys MB: Rolling Chassis & Undercarriage";
-    case ShowcaseSceneId::KinoWillysMotor:    return "Kino Willys MB: Go-Devil L134 Flathead Engine";
-    case ShowcaseSceneId::KinoWillysRods:     return "Kino Willys MB: Crankshaft, Rods & Valve Train";
-    case ShowcaseSceneId::KinoWillysRails:    return "Kino Willys MB: Boxed Double-Drop Ladder Frame";
-    }
-    return "CYBRVYBE Scene";
-}
-
-void drawLoadingOverlay(const std::string& sceneTitle, const std::string& statusLabel,
-                        f32 progress, u32 texDone, u32 texTotal, f64 elapsedSec) {
-    ImGui_ImplVulkan_NewFrame();
-    ImGui_ImplGlfw_NewFrame();
-    ImGui::NewFrame();
-
-    const ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(vp->GetCenter(), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(540.0f, 0.0f), ImGuiCond_Always);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24.0f, 20.0f));
-    ImGui::Begin("##CybrvybeLoading", nullptr,
-        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-        ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
-
-    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "CYBRVYBE ENGINE // VULKAN 1.3 PATH TRACING");
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::Text("Loading: %s", sceneTitle.c_str());
-    ImGui::Spacing();
-
-    char barText[64];
-    std::snprintf(barText, sizeof(barText), "%d%%", static_cast<int>(std::clamp(progress, 0.0f, 1.0f) * 100.0f));
-    ImGui::ProgressBar(std::clamp(progress, 0.0f, 1.0f), ImVec2(-1.0f, 22.0f), barText);
-    ImGui::Spacing();
-
-    ImGui::TextWrapped("%s", statusLabel.c_str());
-    if (texTotal > 0) {
-        ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.86f, 1.0f),
-            "Textures decoded: %u / %u   |   Elapsed: %.1f s", texDone, texTotal, elapsedSec);
-    } else {
-        ImGui::TextColored(ImVec4(0.75f, 0.80f, 0.86f, 1.0f), "Elapsed: %.1f s", elapsedSec);
-    }
-
-    ImGui::End();
-    ImGui::PopStyleVar();
-    ImGui::Render();
-}
-
-void loadSceneAsyncWithSplash(GLFWwindow* window, Renderer& renderer, Scene& scene,
-                              const std::string& title, std::function<void()> loadFn) {
-    resetLoadProgress();
-    std::atomic<bool> loadDone{false};
-    auto t0 = std::chrono::steady_clock::now();
-
-    std::thread loader([&]() {
-        loadFn();
-        loadDone.store(true, std::memory_order_release);
-    });
-
-    while (!loadDone.load(std::memory_order_acquire) && !glfwWindowShouldClose(window)) {
-        glfwPollEvents();
-        int fbW = 0, fbH = 0;
-        glfwGetFramebufferSize(window, &fbW, &fbH);
-        if (fbW >= 16 && fbH >= 16) {
-            if (static_cast<u32>(fbW) != renderer.width() || static_cast<u32>(fbH) != renderer.height()) {
-                renderer.resize(static_cast<u32>(fbW), static_cast<u32>(fbH));
-            }
-            std::string statusLabel;
-            f32 frac = 0.0f;
-            u32 texDone = 0, texTotal = 0;
-            getLoadProgress(statusLabel, frac, texDone, texTotal);
-            f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
-            drawLoadingOverlay(title, statusLabel, std::min(0.88f, frac), texDone, texTotal, elapsed);
-            renderer.renderLoadingFrame([](VkCommandBuffer cmd) {
-                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-            });
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(16));
-    }
-
-    if (loader.joinable()) loader.join();
-
-    if (!glfwWindowShouldClose(window)) {
-        int fbW = 0, fbH = 0;
-        glfwGetFramebufferSize(window, &fbW, &fbH);
-        if (fbW >= 16 && fbH >= 16) {
-            std::string unused;
-            f32 frac = 0.0f;
-            u32 texDone = 0, texTotal = 0;
-            getLoadProgress(unused, frac, texDone, texTotal);
-            f64 elapsed = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
-            drawLoadingOverlay(title,
-                "Building Vulkan RT Acceleration Structures (BLAS) & Uploading GPU Textures...",
-                0.94f, texDone, texTotal, elapsed);
-            renderer.renderLoadingFrame([](VkCommandBuffer cmd) {
-                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-            });
-        }
-        glfwPollEvents();
-        renderer.syncSceneResources(scene);
-        glfwPollEvents();
-    }
-}
-
-void settleScenePhysicsIfDynamic(Scene& sc, PhysicsWorld& phys, int steps = 48) {
-    phys.snapshotPrevTransforms(sc);
-    bool hasActive = !sc.registry().view<ClothBody>().empty();
-    if (!hasActive) {
-        for (Entity e : sc.registry().view<RigidBody>()) {
-            const auto& rb = sc.registry().get<RigidBody>(e);
-            if (!rb.isStatic && rb.invMass > 0.0f) {
-                hasActive = true;
-                break;
-            }
-        }
-    }
-    if (hasActive) {
-        for (int i = 0; i < steps; ++i) {
-            phys.step(sc, 1.0f / 60.0f, static_cast<f32>(i) / 60.0f);
-        }
-    }
-}
-
-} // namespace
 
 namespace aether {
 
-int runAetherApp(int argc, char** argv) {
-
+static int runStudio(int argc, char** argv) {
+    ensureBuiltInWorldsRegistered();
+    const auto* agentSession = aether::envCStr("CYBRVYBE_AGENT_SESSION");
+    const bool privateSession = aether::envCStr("CYBRVYBE_LIVE_CHECK") && agentSession && *agentSession;
+    const bool agentShell = aether::envCStr("CODEX_THREAD_ID") && !aether::envCStr("CYBRVYBE_DESKTOP_REQUEST") && !privateSession;
+    for (const auto& wm : WorldRegistry::instance().modules()) {
+        if (IWorldLiveHost* host = wm->liveHost()) {
+            if (auto rc = host->handleSpecialCli(argc, argv, agentShell)) {
+                return *rc;
+            }
+        }
+    }
+    bool resumeHost = false, showAvatar = false, preload = false;
     bool selfTest = false;
     bool verifyRtx = false;
     bool verifySkipFps = false;
@@ -744,7 +90,7 @@ int runAetherApp(int argc, char** argv) {
     std::string camMotionMode = "default";
     std::string qualityPresetArg;
     std::string dlssArg;
-    int dlssFgOverride = -1; // -1 = default (ON in interactive Studio, OFF in headless), 0 = force off, 1 = force on
+    int dlssFgOverride = -1; // -1 = use preset default, 0 = force off, 1 = force on
     f32 drsTargetFps = 0.0f;
     bool disableReflex = false;
     u32 maxFpsOverride = 0;
@@ -765,6 +111,8 @@ int runAetherApp(int argc, char** argv) {
     int debugViewOverride = -1;
     bool forceFlashlight = false;
     std::string gltfPath;
+    std::string scenePackPath;
+    std::string scenePackTitle;
     std::string characterGltfPath;
     std::string characterClip;
     f32 characterScale = 1.0f;
@@ -777,6 +125,7 @@ int runAetherApp(int argc, char** argv) {
     bool hasHdrPeakDir = false;
     std::string envMapOverride;
     f32 envIntensityOverride = -1.0f;
+    f32 cloudCoverOverride = -1.0f;
     f32 envRotOverride = 1e9f;
     bool hasSunDirOverride = false;
     glm::vec3 sunDirOverride(0.0f, 1.0f, 0.0f);
@@ -792,6 +141,9 @@ int runAetherApp(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--self-test") selfTest = true;
+        else if (arg == "--isla-resume") resumeHost = true;
+        else if (arg == "--isla-ready") preload = true;
+        else if (arg == "--isla-avatar") showAvatar = true;
         else if (arg == "--verify-rtx") verifyRtx = true;
         else if (arg == "--skip-fps") verifySkipFps = true;
         else if (arg == "--fast-gates") verifyFastGates = true;
@@ -842,6 +194,7 @@ int runAetherApp(int argc, char** argv) {
         else if (arg == "--debug-view" && i + 1 < argc) debugViewOverride = std::clamp(std::stoi(argv[++i]), 0, 6);
         else if (arg == "--flashlight") forceFlashlight = true;
         else if (arg == "--gltf" && i + 1 < argc) gltfPath = argv[++i];
+        else if (arg == "--scene-pack" && i + 1 < argc) { scenePackPath = argv[++i]; sceneExplicit = true; }
         else if (arg == "--character-gltf" && i + 1 < argc) characterGltfPath = argv[++i];
         else if (arg == "--character-scale" && i + 1 < argc) characterScale = std::clamp(std::stof(argv[++i]), 0.0005f, 100.0f);
         else if (arg == "--character-clip" && i + 1 < argc) characterClip = argv[++i];
@@ -859,6 +212,7 @@ int runAetherApp(int argc, char** argv) {
             sceneExposureScale = std::stof(argv[++i]);
         else if (arg == "--env-map" && i + 1 < argc) envMapOverride = argv[++i];
         else if (arg == "--env-intensity" && i + 1 < argc) envIntensityOverride = std::max(0.0f, std::stof(argv[++i]));
+        else if (arg == "--cloud-cover" && i + 1 < argc) cloudCoverOverride = std::clamp(std::stof(argv[++i]), 0.0f, 1.0f);
         else if (arg == "--env-rot" && i + 1 < argc) envRotOverride = std::stof(argv[++i]);
         else if (arg == "--sun-dir" && i + 1 < argc) hasSunDirOverride = parseVec3(argv[++i], sunDirOverride);
         else if (arg == "--sun-intensity" && i + 1 < argc) sunIntensityOverride = std::max(0.0f, std::stof(argv[++i]));
@@ -912,6 +266,16 @@ int runAetherApp(int argc, char** argv) {
     }
 
     const bool interactiveMode = (!benchmark && !headless && !headlessPhysics && !verifyRtx && !daemonMode && recordRawPath.empty() && recordBatchPath.empty());
+    IWorldLiveHost* initialLiveHost = WorldRegistry::instance().findLiveHost(sceneId);
+    IWorldLiveHost* anyLiveHost = WorldRegistry::instance().anyLiveHost();
+    struct ScopedPrivateRenderWatch {
+        IWorldLiveHost* host = nullptr;
+        ~ScopedPrivateRenderWatch() { if (host) host->stopPrivateRenderWatch(); }
+    } privateWatchGuard;
+    if (anyLiveHost && (privateSession || (agentShell && !interactiveMode && !headlessPhysics && !selfTest))) {
+        anyLiveHost->startPrivateRenderWatch(true);
+        privateWatchGuard.host = anyLiveHost;
+    }
     if ((!authoredHdrPath.empty() || lensShiftY != 0.0f) && !neutralGltf) return 2;
     if (!std::isfinite(hdrRotate) || !std::isfinite(hdrStrength) || hdrStrength <= 0.0f ||
         !std::isfinite(lensShiftY) || std::abs(lensShiftY) > 2.0f) return 2;
@@ -928,7 +292,7 @@ int runAetherApp(int argc, char** argv) {
     const bool offlineReference = headless && forceReference && !forceRealtime &&
         !benchmark && recordRawPath.empty();
     if (selfTest) {
-        return runSelfTest() ? 0 : 1;
+        return runEngineSelfTests() ? 0 : 1;
     }
 
     if (headlessPhysics) {
@@ -1001,7 +365,7 @@ int runAetherApp(int argc, char** argv) {
         auto tSuite0 = std::chrono::steady_clock::now();
         std::printf("=== 1. Running --self-test ===\n");
         std::fflush(stdout);
-        if (!runSelfTest()) {
+        if (!runEngineSelfTests()) {
             std::fprintf(stderr, "FAIL: --self-test failed!\n");
             return 1;
         }
@@ -1183,7 +547,11 @@ int runAetherApp(int argc, char** argv) {
     }
 
     auto populateScene = [&]() {
-        if (!gltfPath.empty() && !sceneExplicit) {
+        if (!scenePackPath.empty()) {
+            if (!loadScenePackFromJson(scenePackPath, scene, &scenePackTitle)) {
+                throw std::runtime_error("Scene pack failed to load: " + scenePackPath);
+            }
+        } else if (!gltfPath.empty() && !sceneExplicit) {
             scene.clear();
             scene.environment().sunDir = glm::normalize(glm::vec3(-0.34f, 0.80f, -0.48f));
             auto& env = scene.environment();
@@ -1223,6 +591,12 @@ int runAetherApp(int argc, char** argv) {
         }
     };
 
+    auto applySurfaceOverrides = [&]() {
+        if (wetnessOverride >= 0.0f) settings.rainWetness = wetnessOverride;
+        if (puddleOverride >= 0.0f) settings.puddleCoverage = puddleOverride;
+        if (rainOverride >= 0.0f) settings.rainIntensity = rainOverride;
+        if (causticsOverride >= 0.0f) settings.waterCausticsStrength = causticsOverride;
+    };
     auto finalizeSceneCameraAndScale = [&]() {
         if (hasCamPos) scene.environment().defaultCamPos = camPosOverride;
         if (hasCamTarget) scene.environment().defaultOrbitTarget = camTargetOverride;
@@ -1252,9 +626,6 @@ int runAetherApp(int argc, char** argv) {
             else if (qualityPresetArg == "medium") settings.applyQualityPreset(QualityPreset::Medium);
             else if (qualityPresetArg == "low")    settings.applyQualityPreset(QualityPreset::Low);
         }
-        if (renderScaleOverride > 0.0f) {
-            settings.renderScale = renderScaleOverride;
-        }
         if (drsTargetFps > 0.0f && !forceReference) {
             settings.dynamicResEnabled = true;
             settings.targetFps = drsTargetFps;
@@ -1273,16 +644,14 @@ int runAetherApp(int argc, char** argv) {
         if (!neutralGltf) {
             settings.applySceneEnvironmentFX(scene.environment());
         }
+        if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
         if (fogDensityOverride >= 0.0f) {
             scene.environment().fogDensity = fogDensityOverride;
             scene.environment().fogHeightFalloff = 0.14f;
             scene.environment().godRayStrength = (fogDensityOverride > 0.001f) ? 1.0f : 0.0f;
             settings.volumetricEnabled = (fogDensityOverride > 0.001f);
         }
-        if (wetnessOverride >= 0.0f) settings.rainWetness = wetnessOverride;
-        if (puddleOverride >= 0.0f) settings.puddleCoverage = puddleOverride;
-        if (rainOverride >= 0.0f) settings.rainIntensity = rainOverride;
-        if (causticsOverride >= 0.0f) settings.waterCausticsStrength = causticsOverride;
+        applySurfaceOverrides();
         if (focusOverride > 0.0f) camera.focusDistance = focusOverride;
         if (forceDof) settings.dofEnabled = true;
         if (debugViewOverride >= 0) {
@@ -1297,6 +666,7 @@ int runAetherApp(int argc, char** argv) {
                 if (env.envMapIntensity <= 2.0f && envIntensityOverride < 0.0f) env.envMapIntensity = 12000.0f;
             }
             if (envIntensityOverride >= 0.0f) env.envMapIntensity = envIntensityOverride;
+            if (cloudCoverOverride >= 0.0f) env.cloudCover = cloudCoverOverride;
             if (envRotOverride < 1e8f) env.envMapRotationDeg = envRotOverride;
             if (hasSunDirOverride && glm::length(sunDirOverride) > 1e-4f) env.sunDir = glm::normalize(sunDirOverride);
             if (sunIntensityOverride >= 0.0f) env.sunIntensity = sunIntensityOverride;
@@ -1413,7 +783,12 @@ int runAetherApp(int argc, char** argv) {
             return allOk ? 0 : 1;
         }
 
+        if (initialLiveHost) initialLiveHost->onBeforeOfflineRender(daemonMode, privateSession, agentShell);
         populateScene();
+        VehicleManager manifestVehicles;
+        if (!scene.environment().vehicleSpawns.empty()) {
+            manifestVehicles.spawnFromSceneManifest(scene, physics);
+        }
         finalizeSceneCameraAndScale();
     if (initialCamPreset >= 0 && initialCamPreset < static_cast<int>(scene.environment().cameraPresets.size())) {
         camera.applyCameraPreset(scene.environment().cameraPresets[initialCamPreset]);
@@ -1442,6 +817,44 @@ int runAetherApp(int argc, char** argv) {
                     std::printf("OK bye\n");
                     std::fflush(stdout);
                     break;
+                } else if (cmd == "daylight") {
+                    float fill, sunlight, cover;
+                    if ((iss >> fill >> sunlight >> cover) && fill >= 0.f && fill <= 1e6f &&
+                            sunlight >= 0.f && sunlight <= 1e6f && cover >= -1.f && cover <= 1.f) {
+                        auto& sky = scene.environment();
+                        sky.envMapIntensity = fill;
+                        sky.sunIntensity = sunlight;
+                        sky.cloudCover = cover;
+                        renderer.requestDlssReset();
+                        std::printf("OK daylight %.1f %.1f %.3f\n", fill, sunlight, cover);
+                    } else {
+                        std::printf("ERR daylight requires HDR strength, sun lux and cloud cover (-1 for default)\n");
+                    }
+                } else if (cmd == "tod") {
+                    int tidx = 0;
+                    if (iss >> tidx) {
+                        auto& env = scene.environment();
+                        env.timeOfDayPreset = ((tidx % 4) + 4) % 4;
+                        const char* label = applyOutdoorTimeOfDayPreset(env, env.timeOfDayPreset);
+                        camera.exposureCompensation = env.defaultExpComp;
+                        settings.applySceneEnvironmentFX(env);
+                        const bool lightsOn = (env.sunDir.y < 0.16f);
+                        for (auto& v : manifestVehicles.vehicles()) {
+                            v.headlightsOn = lightsOn;
+                            v.stopLights = lightsOn;
+                        }
+                        scene.persistentVehicleLights.clear();
+                        scene.stepDynamicEffects(0.5f, 1.0f / 60.0f);
+                        const std::size_t baseDynLights = scene.dynamicLights().size();
+                        if (manifestVehicles.hasVehicles()) manifestVehicles.appendHeadlights(scene);
+                        for (std::size_t li = baseDynLights; li < scene.dynamicLights().size(); ++li) {
+                            scene.persistentVehicleLights.push_back(scene.dynamicLights()[li]);
+                        }
+                        renderer.resetCacheAndExposure(camera.computeManualEV100());
+                        std::printf("OK tod %d %s (headlights=%d)\n", env.timeOfDayPreset, label, int(lightsOn));
+                    } else {
+                        std::printf("ERR usage_tod_<0..3>\n");
+                    }
                 } else if (cmd == "reload") {
                     bool ok = renderer.reloadShaders();
                     f64 ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
@@ -1506,6 +919,8 @@ int runAetherApp(int argc, char** argv) {
                     u32 nSpp = 1u;
                     if (iss >> outP) {
                         iss >> nSpp;
+                        scene.stepDynamicEffects(0.6f, 1.0f / 60.0f);
+                        if (manifestVehicles.hasVehicles()) manifestVehicles.appendHeadlights(scene);
                         bool ok = renderer.renderHeadlessToPNG(scene, camera, settings, std::max(1u, nSpp), outP);
                         std::printf("%s png %s\n", ok ? "OK" : "ERR", outP.c_str());
                     } else {
@@ -1515,6 +930,8 @@ int runAetherApp(int argc, char** argv) {
                     std::string motion, outP;
                     u32 nFrames = 36u;
                     if (iss >> motion >> nFrames >> outP) {
+                        scene.stepDynamicEffects(0.6f, 1.0f / 60.0f);
+                        if (manifestVehicles.hasVehicles()) manifestVehicles.appendHeadlights(scene);
                         bool ok = renderer.recordRealtimeRaw(scene, camera, settings, std::max(1u, nFrames), outP, motion);
                         f64 wallMs = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - tCmd0).count();
                         std::printf("%s shot %s frames=%u wall_ms=%.0f -> %s\n", ok ? "OK" : "ERR", motion.c_str(), nFrames, wallMs, outP.c_str());
@@ -1560,7 +977,18 @@ int runAetherApp(int argc, char** argv) {
                         std::printf("ERR usage_weather_<rain>_<wet>_<puddles>_[caustics]\n");
                     }
                 } else {
-                    std::printf("ERR unknown_cmd %s\n", cmd.c_str());
+                    std::string rest;
+                    std::getline(iss, rest);
+                    while (!rest.empty() && (rest.front() == ' ' || rest.front() == '\t')) rest.erase(rest.begin());
+                    std::string worldReply;
+                    if (IWorldModule* wm = scene.activeWorldModule(); wm && wm->onDaemonCommand(scene, cmd, rest, worldReply)) {
+                        settings.applySceneEnvironmentFX(scene.environment());
+                        renderer.syncSceneResources(scene);
+                        renderer.resetCacheAndExposure(camera.computeManualEV100());
+                        std::printf("%s\n", worldReply.c_str());
+                    } else {
+                        std::printf("ERR unknown_cmd %s\n", cmd.c_str());
+                    }
                 }
                 std::fflush(stdout);
             }
@@ -1644,6 +1072,20 @@ int runAetherApp(int argc, char** argv) {
     }
 
     // Interactive Windowed Mode: open Vulkan window immediately with animated loading splash
+    IWorldLiveHost* liveHost = initialLiveHost;
+    const bool allowLive = tourStops.empty() && gltfPath.empty();
+    const bool liveCheck = aether::envCStr("CYBRVYBE_LIVE_CHECK") != nullptr;
+    // The test has a distinct session namespace, fake gate and hidden window.
+    const bool priorityCheck = privateSession && aether::envCStr("CYBRVYBE_PRIORITY_CHECK");
+    const bool fixedVisualStep = liveCheck && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+        aether::envCStr("CYBRVYBE_RENDER_CHECK") && !street_perf::enabled;
+    if (liveHost) {
+        int earlyRc = 0;
+        if (!liveHost->prepareInteractiveSession(argc, argv, allowLive, liveCheck, agentShell,
+                                                 resumeHost, preload, showAvatar, earlyRc)) {
+            return earlyRc;
+        }
+    }
     setLogFile("cybrvybe_engine.log");
     if (!glfwInit()) {
         AETHER_ERROR("Main", "glfwInit failed");
@@ -1651,6 +1093,14 @@ int runAetherApp(int argc, char** argv) {
         return 1;
     }
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
+    const bool watchActiveInit = liveHost && liveHost->isWatchEnabled();
+    if (preload && (!watchActiveInit || aether::envCStr("CYBRVYBE_DISABLE_STANDBY"))) {
+        glfwTerminate();
+        return 0;
+    }
+    const bool startHiddenNav = liveHost && liveHost->shouldStartHiddenForNavigationPreview(
+        preload, exitAfterFrames != 0u, liveCheck, resumeHost, initialCamPreset);
+    if (liveCheck || preload || startHiddenNav) glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
     GLFWwindow* window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height),
                                           "CYBRVYBE Engine // Vulkan 1.3 Real-Time Path Tracing", nullptr, nullptr);
     if (!window) {
@@ -1673,8 +1123,30 @@ int runAetherApp(int argc, char** argv) {
         }
     }
 
+    const auto startup = std::chrono::steady_clock::now();
+    if (liveHost && startHiddenNav) {
+        liveHost->prepareNavigationPreview(window, width, height, preload, exitAfterFrames != 0u,
+                                           liveCheck, resumeHost, initialCamPreset);
+    }
+    // Scene import touches only CPU state. Start it while the driver prepares
+    // pipelines, then join before any upload, camera setup or frame uses it.
+    std::future<void> earlyLoad;
+    if (liveHost && liveHost->wantsEarlyAsyncLoad(gltfPath.empty())) {
+        earlyLoad = std::async(std::launch::async, [&]() {
+            populateScene();
+            settleScenePhysicsIfDynamic(scene, physics, 64);
+        });
+    }
     Renderer renderer;
-    if (!renderer.init(window, width, height, false)) {
+    std::future<void> pendingNgx;
+    const bool fastStreet = liveHost && liveHost->isFastStreetEnabled();
+    // Avoid allocating a native set of images only to replace it on the first frame.
+    float initialScale = 1.f;
+    if (!forceReference && drsTargetFps <= 0) {
+        if (renderScaleOverride > 0.f) initialScale = renderScaleOverride;
+        if (fastStreet && showAvatar && dlssArg=="rr") initialScale = std::min(initialScale, .58f);
+    }
+    if (!renderer.init(window, width, height, false, true, fastStreet ? &pendingNgx : nullptr, initialScale)) {
         AETHER_ERROR("Main", "Renderer Vulkan initialization failed.");
         showGuiError("Failed to initialize Vulkan 1.3 ray-tracing renderer.\nCheck cybrvybe_engine.log for details.");
         glfwDestroyWindow(window);
@@ -1682,13 +1154,36 @@ int runAetherApp(int argc, char** argv) {
         return 1;
     }
 
-    const std::string initialTitle = (!gltfPath.empty() && !sceneExplicit)
-        ? std::filesystem::path(gltfPath).filename().string()
-        : showcaseTitle(sceneId);
+    const std::string initialTitle = !scenePackTitle.empty()
+        ? scenePackTitle
+        : ((!gltfPath.empty() && !sceneExplicit)
+            ? std::filesystem::path(gltfPath).filename().string()
+            : showcaseTitle(sceneId));
+    GameplayController controller;
+    std::atomic<bool> uploadComplete{false};
+    std::future<void> prepareCollisions;
     loadSceneAsyncWithSplash(window, renderer, scene, initialTitle, [&]() {
-        populateScene();
-        settleScenePhysicsIfDynamic(scene, physics, 64);
+        if (earlyLoad.valid()) earlyLoad.get();
+        else {
+            populateScene();
+            settleScenePhysicsIfDynamic(scene, physics, 64);
+        }
+        if (!scene.environment().vehicleSpawns.empty()) {
+            controller.vehicles.spawnFromSceneManifest(scene, physics);
+        }
+        // Static positions, indices, transforms and materials are complete.
+        // The GPU uploader uses separate scratch storage and texture pixels.
+        const auto& presets=scene.environment().cameraPresets;
+        if (fastStreet && showAvatar && initialCamPreset>=0 && size_t(initialCamPreset)<presets.size()) {
+            prepareCollisions=std::async(std::launch::async,[&,entry=presets[initialCamPreset]]{
+                physics.prepareStreetCollisions(scene,entry,uploadComplete);
+            });
+        }
     });
+    uploadComplete.store(true,std::memory_order_relaxed);
+    if (prepareCollisions.valid()) prepareCollisions.get();
+    if (pendingNgx.valid()) pendingNgx.get();
+    bool firstPresented = false;
 
     if (glfwWindowShouldClose(window)) {
         renderer.shutdown();
@@ -1731,15 +1226,13 @@ int runAetherApp(int argc, char** argv) {
             settings.dynamicResEnabled = true;
             settings.targetFps = drsTargetFps;
         }
-        if (renderScaleOverride > 0.0f) {
-            settings.renderScale = renderScaleOverride;
-        }
         if (forceFlashlight) {
             settings.flashlightEnabled = true;
         }
         if (!neutralGltf) {
             settings.applySceneEnvironmentFX(scene.environment());
         }
+        if (renderScaleOverride > 0.0f) settings.renderScale = renderScaleOverride;
         if (fogDensityOverride >= 0.0f) {
             settings.volumetricEnabled = (fogDensityOverride > 0.001f);
         }
@@ -1750,33 +1243,134 @@ int runAetherApp(int argc, char** argv) {
             settings.applyGameEffectsPreset();
         }
     }
+    // Interactive presets reapply the scene defaults after camera setup.
+    // Honor explicit startup options once, then leave the editor in control.
+    applySurfaceOverrides();
     camera.autoExposure = forceGameFx;
     renderer.resetCacheAndExposure(camera.computeManualEV100());
 
-    GameplayController controller;
+    if (liveHost && liveHost->restoreInitialCameraView(camera, controller, width, height, resumeHost)) {
+        renderer.resetCacheAndExposure(camera.computeManualEV100());
+    }
+    if (liveHost && liveHost->isNavigationPreviewActive()) {
+        liveHost->finishNavigationPreview(window, camera, showAvatar);
+    }
+    bool upgradePending = false;
+    std::vector<float> streetFrameMs;
+    std::chrono::steady_clock::time_point previousPlayFrame{};
     SceneModifiers modifiers;
     modifiers.onSceneLoaded(scene, physics);
     StudioUI ui;
     Clock clock;
+    StreetTime streetTime;
     f32 totalTime = 0.0f;
     u32 screenshotCounter = 1;
     u32 interactiveFramesRendered = 0;
+    // Isolated inspection runs only. The normal camera and desktop never orbit.
+    const bool inspectVehicle = liveCheck && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+        aether::envCStr("CYBR_TEST_DRIVE") && aether::envCStr("IV_LAMP_VIEW") &&
+        aether::envCStr("IV_PANEL_ORBIT") && !captureOnExitPath.empty();
+    const bool temporalStudy = inspectVehicle && aether::envCStr("IV_PANEL_TEMPORAL");
+    constexpr u32 inspectionDwell = 24;
     std::size_t activeTourIdx = 0;
     u32 tourStopFrames = 0;
     bool tourPendingSwitch = false;
     bool tourPendingPreset = false;
+    int liveCapture = 0;
+    if (liveHost && liveHost->isWatchEnabled()) {
+        AETHER_INFO("Live", "Watching %s", liveHost->watchRootString().c_str());
+    }
 
+    using StartupClock = std::chrono::steady_clock;
+    std::optional<StartupClock::time_point> wake;
+    bool parked = false;
+    StartupClock::time_point expires{};
+    if (liveHost) {
+        liveHost->initLiveLoop(liveCheck, priorityCheck, exitAfterFrames, aether::envCStr("CYBRVYBE_AGENT_SESSION") != nullptr);
+    }
+    auto parkGame = [&] {
+        controller.gamepad.stop();
+        if (controller.playMode) glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
+        glfwHideWindow(window);
+        parked = true;
+        auto restoredExp = liveHost ? liveHost->consumeRestoredStandbyExpiry() : std::nullopt;
+        expires = restoredExp ? *restoredExp : (StartupClock::now() + std::chrono::minutes(30));
+        AETHER_INFO("Startup", "Standby, rendering paused for up to 30 min (Play=%d)", int(controller.street.active()));
+    };
+    CoastalCycle coastalCycle;
+#ifdef _WIN32
+    // Give only the latency-critical simulation/present thread one priority
+    // step while playing. Never pin cores or boost the compiler/worker pool.
+    struct InteractiveScheduling {
+        int initial=GetThreadPriority(GetCurrentThread());
+        bool active=false;
+        void update(bool play) {
+            if(play==active || initial!=THREAD_PRIORITY_NORMAL) return;
+            if(SetThreadPriority(GetCurrentThread(),play ? THREAD_PRIORITY_ABOVE_NORMAL : initial))
+                active=play;
+        }
+        ~InteractiveScheduling(){update(false);}
+    } playThread;
+#endif
     while (!glfwWindowShouldClose(window)) {
-        glfwPollEvents();
+#ifdef _WIN32
+        playThread.update(!parked && controller.playMode && controller.street.active() &&
+                          !controller.game.paused() &&
+                          (glfwGetWindowAttrib(window,GLFW_FOCUSED) || street_perf::enabled));
+#endif
+        if (parked) glfwWaitEventsTimeout(.025);
+        else glfwPollEvents();
+        IWorldLiveHost* activeLiveHost = allowLive && scene.activeWorldModule() ? scene.activeWorldModule()->liveHost() : nullptr;
+        if (!liveHost && activeLiveHost) liveHost = activeLiveHost;
+        const bool activeLiveWorld = (liveHost != nullptr && activeLiveHost == liveHost);
+        if (liveHost && liveHost->shouldInterceptCloseForStandby(window, activeLiveWorld, firstPresented, parked,
+                                                                 liveCheck, upgradePending, exitAfterFrames,
+                                                                 scene, controller, liveCapture)) {
+            parkGame();
+        }
+        if (glfwWindowShouldClose(window)) break;
+        if (liveHost) {
+            liveHost->syncActiveWorldState(activeLiveWorld, liveCheck, liveCapture);
+            if (liveHost->isWatchEnabled()) {
+                const bool wasParked = parked;
+                const auto tickRes = liveHost->tickLiveSession(window, renderer, scene, camera, controller,
+                                                               parked, preload, liveCheck, priorityCheck,
+                                                               firstPresented, upgradePending, expires);
+                if (tickRes.wakeFromStandby) {
+                    wake = StartupClock::now();
+                    if (wasParked && !parked) clock.reset();
+                }
+                if (tickRes.triggerCapture) liveCapture = 12;
+                if (tickRes.breakForStandbyTransfer || tickRes.breakAndExit) break;
+                if (tickRes.continueParked) continue;
+            }
+        }
         int fbW = 0, fbH = 0;
         glfwGetFramebufferSize(window, &fbW, &fbH);
         if (fbW < 16 || fbH < 16) {
             glfwWaitEventsTimeout(0.05);
             continue;
         }
+        if (liveHost && liveHost->pollAndReload(
+                window, renderer, scene, physics, camera, controller, modifiers,
+                liveCheck, exitAfterFrames, fbW, fbH,
+                [&](const std::string& title, std::function<void()> fn) {
+                    loadSceneAsyncWithSplash(window, renderer, scene, title, std::move(fn));
+                })) {
+            if (glfwWindowShouldClose(window)) break;
+            clock.tick();
+            continue;
+        }
+        street_perf::split("events");
+        SpikeWatchdog::instance().beginFrame();
         renderer.beginInteractiveFrame(settings);
+        street_perf::split("pacing");
         f32 dt = clock.tick();
-        totalTime += dt;
+        if (!fixedVisualStep && controller.playMode && controller.street.active() && !controller.game.paused())
+            dt=streetTime.consume(clock.wallDt());
+        else streetTime.pending=0;
+        if (fixedVisualStep) dt = 1.f / 60.f;
+
 
         if (static_cast<u32>(fbW) != renderer.width() || static_cast<u32>(fbH) != renderer.height()) {
             renderer.resize(static_cast<u32>(fbW), static_cast<u32>(fbH));
@@ -1786,11 +1380,92 @@ int runAetherApp(int argc, char** argv) {
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        ui.draw(scene, camera, physics, renderer, settings, controller, modifiers, clock.fps(), actions);
-        ImGui::Render();
+        // Editor actions feed the controller. Street telemetry consumes its results.
+        const bool deferStreetHud = controller.playMode && controller.street.active();
+        if (!deferStreetHud)
+            ui.draw(scene, camera, physics, renderer, settings, controller, modifiers, clock.fps(), actions);
 
-        controller.update(window, camera, scene, physics, dt, actions);
-        bool modifiersActive = modifiers.update(scene, camera, physics, settings, dt, actions);
+        if (showAvatar && ((liveHost && liveHost->isWatchEnabled()) || scene.worldProfile().isOpenWorld)) {
+            if (liveHost && liveHost->hasPendingPlayerRestore()) {
+                liveHost->applyPendingPlayerRestorePreEnter(controller);
+            }
+            controller.enterPlayMode(window, camera, scene, physics, actions);
+            if (liveHost && liveHost->hasPendingPlayerRestore()) {
+                liveHost->applyPendingPlayerRestorePostEnter(scene, controller);
+            }
+            showAvatar = false;
+        }
+        street_perf::split("ui");
+        // Snapshot start-of-frame PrevTransform ONCE before controller/vehicle/NPC/destruction/physics motion
+        // so every moving vehicle, spinning wheel, NPC, debris shard & collapse slab keeps true object motion vectors!
+        if (!(controller.street.active() && controller.game.paused())) {
+            physics.snapshotPrevTransforms(scene);
+        }
+        {
+            SpikeWatchdog::ScopedStage stCtrl(FrameStageId::Controller);
+            controller.update(window, camera, scene, physics, dt, actions);
+        }
+        if (inspectVehicle && interactiveFramesRendered < 10 * inspectionDwell) {
+            // Recover vehicle-local axes from the standard rear inspection pose.
+            const glm::vec3 up(0.f,1.f,0.f);
+            glm::vec3 rear = camera.position - camera.orbitTarget;
+            rear.y = 0.f;
+            const float offset = aether::envCStr("IV_LAMP_OPPOSITE") ? 1.65f : -1.65f;
+            const auto back = glm::normalize(3.95f*rear-offset*glm::cross(rear,up));
+            const auto right = glm::cross(back,up);
+            const u32 index = temporalStudy ? 1u : interactiveFramesRendered / inspectionDwell;
+            const float angle = glm::radians(45.f*float(index%8));
+            const auto centre = camera.orbitTarget - 1.60f*back;
+            const auto radial = std::cos(angle)*back + std::sin(angle)*right;
+            const bool high = index>=8;
+            camera.position = centre + radial*(high?3.9f:index==4?4.04f:6.6f) + up*(high?5.4f:.72f);
+            camera.orbitTarget = centre;
+            auto look = glm::normalize(centre-camera.position);
+            camera.yawDeg=glm::degrees(std::atan2(look.z,look.x));
+            camera.pitchDeg=glm::degrees(std::asin(look.y));
+            camera.focalLengthMm=camera.sensorHeightMm*(index==4?.82f:index==0?1.88f:1.22f);
+            camera.markMoved();
+        }
+        if(!deferStreetHud) {
+            if (IWorldModule* wm = scene.activeWorldModule())
+                wm->onHudDraw(camera.position, camera.forward());
+            ImGui::Render();
+        }
+        street_perf::split("input");
+        const bool menuPaused = controller.street.active() && controller.game.paused();
+        const bool winFocused = (glfwGetWindowAttrib(window, GLFW_FOCUSED) != 0);
+        // Dispatch world-module hotkeys (e.g. Forest Mycelium X-Ray [M] & Season cycle [F10 / N]) generically
+        if (IWorldModule* wm = scene.activeWorldModule()) {
+            static bool s_worldKeyMPrev = false;
+            static bool s_worldKeyF10Prev = false;
+            static bool s_worldKeyNPrev = false;
+            const bool worldInput = winFocused && !ImGui::GetIO().WantTextInput;
+            auto handleWorldKey = [&](int key, bool& prevState) {
+                const bool down = worldInput && (glfwGetKey(window, key) == GLFW_PRESS);
+                if (down && !prevState) {
+                    std::string notice;
+                    bool reqSync = false;
+                    if (wm->onKeyToggle(scene, key, controller.vehicles.isInVehicle(), notice, reqSync)) {
+                        settings.applySceneEnvironmentFX(scene.environment());
+                        if (!notice.empty()) {
+                            controller.todNoticeText = std::move(notice);
+                            controller.todNoticeTimer = 3.8f;
+                        }
+                        if (reqSync) {
+                            renderer.syncSceneResources(scene);
+                            renderer.requestDlssReset();
+                        }
+                    }
+                }
+                prevState = down;
+            };
+            handleWorldKey(GLFW_KEY_M, s_worldKeyMPrev);
+            handleWorldKey(GLFW_KEY_F10, s_worldKeyF10Prev);
+            handleWorldKey(GLFW_KEY_N, s_worldKeyNPrev);
+        }
+        controller.character.weaponAudio().setMuted(menuPaused || !controller.playMode || !winFocused);
+        if (!menuPaused) totalTime += dt;
+        bool modifiersActive = !menuPaused && modifiers.update(scene, camera, physics, settings, dt, actions);
 
         if (!tourStops.empty() && activeTourIdx < tourStops.size()) {
             if (tourPendingSwitch) {
@@ -1863,11 +1538,12 @@ int runAetherApp(int argc, char** argv) {
         }
         if (actions.exitPlayMode && controller.playMode) {
             if (controller.character.active) scene.setCharacterVisible(controller.character.skeletonId, true);
-            controller.exitPlayMode(window, camera);
+            controller.exitPlayMode(window, camera, &scene, &physics);
         }
         if (actions.applyPresetIdx >= 0) {
             const auto& presets = scene.environment().cameraPresets;
             if (actions.applyPresetIdx < static_cast<int>(presets.size())) {
+                if (controller.street.active()) controller.exitPlayMode(window, camera, &scene, &physics);
                 const glm::vec3 prevPos = camera.position;
                 camera.applyCameraPreset(presets[actions.applyPresetIdx]);
                 if (glm::distance(prevPos, camera.position) > 3.5f) {
@@ -1881,14 +1557,16 @@ int runAetherApp(int argc, char** argv) {
         if (actions.setCameraMode) {
             camera.setMode(actions.targetCameraMode);
             controller.droneCursorLocked = false;
+            if (glfwRawMouseMotionSupported())
+                glfwSetInputMode(window, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
             glfwSetInputMode(window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
         }
         if (actions.togglePlayCharacter) {
             if (controller.playMode) {
                 if (controller.character.active) scene.setCharacterVisible(controller.character.skeletonId, true);
-                controller.exitPlayMode(window, camera);
+                controller.exitPlayMode(window, camera, &scene, &physics);
             } else {
-                controller.enterPlayMode(window, camera, scene, actions);
+                controller.enterPlayMode(window, camera, scene, physics, actions);
             }
         }
         if (controller.playMode && controller.character.active && !controller.character.firstPerson) {
@@ -1901,6 +1579,21 @@ int runAetherApp(int argc, char** argv) {
         if (actions.toggleFlashlight) {
             settings.flashlightEnabled = !settings.flashlightEnabled;
             renderer.resetAccumulation();
+        }
+        if (actions.cycleTimeOfDay && scene.environment().allowTimeOfDayCycle) {
+            auto& env = scene.environment();
+            env.timeOfDayPreset = (env.timeOfDayPreset + 1) % 4;
+            const char* label = applyOutdoorTimeOfDayPreset(env, env.timeOfDayPreset);
+            camera.exposureCompensation = env.defaultExpComp;
+            settings.applySceneEnvironmentFX(env);
+            const bool lightsOn = (env.sunDir.y < 0.16f);
+            for (auto& v : controller.vehicles.vehicles()) {
+                v.headlightsOn = lightsOn;
+                v.stopLights = lightsOn;
+            }
+            controller.todNoticeText = std::string("Atmosphere: ") + label + "   [F9] Cycle";
+            controller.todNoticeTimer = 3.8f;
+            renderer.resetCacheAndExposure(camera.computeManualEV100());
         }
         if (actions.sceneGeometryAdded) {
             renderer.syncSceneResources(scene);
@@ -1915,13 +1608,18 @@ int runAetherApp(int argc, char** argv) {
             }
             renderer.resetAccumulation();
         }
+        if(deferStreetHud && (actions.switchScene || actions.resetScene)) ImGui::Render();
         if (actions.switchScene) {
-            if (controller.playMode) controller.exitPlayMode(window, camera);
+            if (controller.playMode) controller.exitPlayMode(window, camera, &scene, &physics);
+            controller.onSceneReset();
             controller.character.reset();
             ShowcaseSceneId target = actions.targetScene;
             loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(target), [&]() {
                 scene.loadShowcase(target);
                 settleScenePhysicsIfDynamic(scene, physics, 64);
+                if (!scene.environment().vehicleSpawns.empty()) {
+                    controller.vehicles.spawnFromSceneManifest(scene, physics);
+                }
             });
             if (glfwWindowShouldClose(window)) break;
             camera.applySceneDefaults(scene.environment());
@@ -1953,52 +1651,310 @@ int runAetherApp(int argc, char** argv) {
             continue;
         }
         if (actions.resetScene) {
-            if (controller.playMode) controller.exitPlayMode(window, camera);
+            if (controller.playMode) controller.exitPlayMode(window, camera, &scene, &physics);
+            controller.onSceneReset();
             controller.character.reset();
             ShowcaseSceneId current = scene.activeShowcase();
             loadSceneAsyncWithSplash(window, renderer, scene, showcaseTitle(current), [&]() {
                 scene.loadShowcase(current);
                 settleScenePhysicsIfDynamic(scene, physics, 64);
+                if (!scene.environment().vehicleSpawns.empty()) {
+                    controller.vehicles.spawnFromSceneManifest(scene, physics);
+                }
             });
             if (glfwWindowShouldClose(window)) break;
             camera.applySceneDefaults(scene.environment());
             settings.applySceneEnvironmentFX(scene.environment());
+            if (!settings.offlineReference && renderScaleOverride > 0.f) settings.renderScale = renderScaleOverride;
             modifiers.onSceneLoaded(scene, physics);
             renderer.resetCacheAndExposure(camera.computeManualEV100());
             continue;
         }
         if (actions.reloadShaders) {
+            if (liveHost) liveHost->onBeforeShaderReload();
             renderer.reloadShaders();
         }
         if (actions.sceneMutated) {
             renderer.resetAccumulation();
         }
 
+        const bool coastActive = controller.street.active() && controller.playMode &&
+            scene.worldProfile().hasCoastalAtmosphere && scene.isWorldWeatherEnabled();
+        coastalCycle.tick(scene,settings,coastActive,menuPaused?0.f:dt,controller.character.position,controller.vehicles.isInVehicle());
+        controller.vehicles.roadWetness=coastActive?settings.rainWetness:0.f;
+        controller.people.hour=std::fmod(12.f+coastalCycle.time/50.f,24.f);
         scene.setRuntimeRainIntensity(settings.rainIntensity);
-        bool physChanged = physics.step(scene, dt, totalTime);
-        scene.stepDynamicEffects(totalTime, dt);
+        street_perf::split("modifiers");
+        bool physChanged = false;
+        {
+            SpikeWatchdog::ScopedStage stPhys(FrameStageId::Physics);
+            physChanged = !menuPaused && physics.step(scene, dt, totalTime);
+        }
+        if (!menuPaused) {
+            scene.stepDynamicEffects(totalTime, dt);
+            const f32 worldDt = (!settings.restirDIEnabled && !controller.playMode && !camera.movedSinceLastFrame()) ? 0.0f : dt;
+            if (IWorldModule* wm = scene.activeWorldModule()) {
+                wm->onTick(scene, camera.position, camera.forward(), worldDt, totalTime,
+                           winFocused && !daemonMode && !headless);
+            }
+            if (controller.vehicles.hasVehicles())
+                controller.vehicles.appendHeadlights(scene);
+        } else if (IWorldModule* wm = scene.activeWorldModule()) {
+            wm->onTick(scene, camera.position, camera.forward(), 0.0f, totalTime, false);
+        }
         bool anyDynamicMotion = physChanged || modifiersActive
                              || !scene.fireProjectiles().empty() || !scene.fireForces().empty() || !scene.heroDroplets().empty();
-        if (controller.character.active && controller.character.isRagdollRunning()) {
-            controller.character.postPhysicsUpdate(scene, physics, camera, dt);
+        street_perf::split("world");
+        if (!menuPaused && controller.vehicles.isInVehicle()) {
             anyDynamicMotion = true;
         }
-        if (scene.stepAnimations(dt)) {
+        if (controller.playMode && !menuPaused && controller.character.active && controller.character.isRagdollRunning() && !controller.vehicles.isInVehicle()) {
+            controller.character.postPhysicsUpdate(scene, physics, camera, dt);
+            if (controller.street.active()) {
+                const auto tel = controller.character.ragdollTelemetry();
+                const auto p=controller.character.position;
+                if (scene.worldProfile().hasStreetNpcsAndTraffic) {
+                    if (tel.weaponShotsFired>controller.people.lastReport) controller.people.alert(p);
+                    controller.people.lastReport=tel.weaponShotsFired;
+                }
+                if (controller.game.observe(tel.weaponShotsFired,p.x,p.y,p.z,tel.isAirborne,tel.isKo,dt))
+                    controller.gamepad.play(Feedback::Pulse);
+                if (controller.game.health <= 0.f) {
+                    const auto objective = controller.game.objective;
+                    controller.game = {};
+                    controller.game.propsLoaded = true;
+                    controller.game.objective = objective;
+                    controller.character.teleportTo(scene, controller.street.spawn, controller.street.yaw);
+                    camera.markMoved();
+                }
+                controller.gamepad.play(controller.street.feedback(tel.isAirborne, tel.isSliding,
+                    tel.parkourMode == "vault" || tel.parkourMode == "mantle" || tel.parkourMode == "hurdle",
+                    tel.speed, dt));
+            }
             anyDynamicMotion = true;
+        }
+        if(deferStreetHud){
+            if(controller.playMode && controller.street.active())
+                ui.draw(scene,camera,physics,renderer,settings,controller,modifiers,clock.fps(),actions);
+            if (IWorldModule* wm = scene.activeWorldModule())
+                wm->onHudDraw(camera.position, camera.forward());
+            ImGui::Render();
+        }
+        if(street_perf::enabled && aether::envCStr("IV_POSE_VIEW")){
+            auto p=controller.character.position;
+            const auto side=aether::envCStr("IV_POSE_VIEW")[0]=='L'?-1.f:1.f;
+            camera.position=p+glm::vec3(1.3f*side,1.40f,-.65f);
+            camera.orbitTarget=p+glm::vec3(0.f,1.24f,-.26f);
+            const auto d=glm::normalize(camera.orbitTarget-camera.position);
+            camera.yawDeg=glm::degrees(std::atan2(d.z,d.x));
+            camera.pitchDeg=glm::degrees(std::asin(d.y));
+            camera.markMoved();
+        }
+        if(street_perf::enabled && aether::envCStr("IV_WEST_INTERIOR")){
+            const auto p=controller.character.position;
+            float gap=100.f;
+            auto& reg=scene.registry();
+            static std::vector<Entity> testSeats;
+            if(testSeats.empty())for(auto e:reg.view<MeshRenderer>()){
+                auto id=reg.get<MeshRenderer>(e).meshId;
+                if(id<scene.meshes().size() && scene.meshes()[id].name.starts_with("IV2_Move_Chair"))testSeats.push_back(e);
+            }
+            for(auto e:testSeats){
+                if(!reg.has<MeshRenderer>(e) || !reg.has<Transform>(e))continue;
+                auto& mr=reg.get<MeshRenderer>(e);
+                if(!mr.visible || mr.meshId>=scene.meshes().size())continue;
+                const auto& m=scene.meshes()[mr.meshId];
+                if(!m.name.starts_with("IV2_Move_Chair"))continue;
+                const auto& tf=reg.get<Transform>(e);
+                const auto q=glm::vec3(glm::inverse(tf.matrix())*glm::vec4(p,1));
+                auto d=(q-glm::clamp(q,m.aabbMin,m.aabbMax))*tf.scale;
+                if(std::abs(d.y)<1.2f)gap=std::min(gap,std::hypot(d.x,d.z));
+            }
+            street_perf::append("seatGap",gap);
+            if(aether::envCStr("IV_SIDE_VIEW")){
+                camera.position={85.7f,1.63f,7.45f};
+                camera.orbitTarget={84.55f,.58f,9.04f};
+                const auto d=glm::normalize(camera.orbitTarget-camera.position);
+                camera.yawDeg=glm::degrees(std::atan2(d.z,d.x));
+                camera.pitchDeg=glm::degrees(std::asin(d.y));
+                camera.markMoved();
+            }
+        }
+        street_perf::split("avatar");
+        if (!menuPaused && scene.stepAnimations(dt)) {
+            anyDynamicMotion = true;
+        }
+        // Opt-in private Play close-up. Follow a live pedestrian without
+        // modifying the pose, visibility flags, or movement path under test.
+        if (liveCheck && controller.street.active() && aether::envCStr("CYBRVYBE_AGENT_SESSION") &&
+            aether::envCStr("IV_CHECK_RESIDENT") && !controller.people.residents.empty()) {
+            const auto& a=controller.people.residents.front();
+            const glm::vec3 forward(std::sin(a.yaw),0.f,std::cos(a.yaw));
+            const auto target=a.pos+glm::vec3(0.f,1.35f*a.scale,0.f);
+            camera.position=target+1.84f*forward+glm::vec3(.05f,.17f,-.32f);
+            const auto view=glm::normalize(target-camera.position);
+            camera.yawDeg=glm::degrees(std::atan2(view.z,view.x));
+            camera.pitchDeg=glm::degrees(std::asin(view.y));
+            camera.rollDeg=0.f;
+            camera.focusDistance=glm::distance(camera.position,target);
+            camera.focalLengthMm=35.f;
+        }
+        // Opt-in smooth Kino 2.39:1 cinema dolly camera override (CYBR_KINO_SHOT="x0,y0,z0,x1,y1,z1,tx0,ty0,tz0,tx1,ty1,tz1,mm,fStart,fCount")
+        if (static const char* kinoEnv = aether::envCStr("CYBR_KINO_SHOT"); kinoEnv && kinoEnv[0] != '\0') {
+            // Hide player avatar on non-driving architectural cinema dollies so ONLY diverse sidewalk residents appear (zero twin-clone in road!)
+            if (!aether::envCStr("CYBR_TEST_DRIVE") && controller.character.skeletonId < scene.skeletons().size()) {
+                scene.setCharacterVisible(controller.character.skeletonId, false);
+            }
+            float v[15]{};
+            if (std::sscanf(kinoEnv, "%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f,%f",
+                            &v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6],&v[7],&v[8],&v[9],&v[10],&v[11],&v[12],&v[13],&v[14]) == 15) {
+                const float fStart = v[13], fCount = std::max(1.f, v[14]);
+                const float u = std::clamp((static_cast<float>(interactiveFramesRendered) - fStart) / fCount, 0.f, 1.f);
+                const float s = u * u * (3.f - 2.f * u);
+                const glm::vec3 eye0(v[0], v[1], v[2]), eye1(v[3], v[4], v[5]);
+                const glm::vec3 aim0(v[6], v[7], v[8]), aim1(v[9], v[10], v[11]);
+                camera.position = glm::mix(eye0, eye1, s);
+                const glm::vec3 target = glm::mix(aim0, aim1, s);
+                const glm::vec3 view = glm::normalize(target - camera.position);
+                camera.yawDeg = glm::degrees(std::atan2(view.z, view.x));
+                camera.pitchDeg = glm::degrees(std::asin(std::clamp(view.y, -0.999f, 0.999f)));
+                camera.rollDeg = 0.f;
+                camera.focusDistance = glm::distance(camera.position, target);
+                camera.focalLengthMm = v[12];
+                camera.sensorHeightMm = 15.06f; // 36mm horizontal gate at 2.39:1
+            }
         }
         camera.updateBasis(renderer.width(), renderer.height());
 
-        renderer.renderInteractiveFrame(scene, camera, settings, totalTime, dt, anyDynamicMotion, [](VkCommandBuffer cmd) {
-            ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
-        });
+        // Use DLSS reconstruction to reduce the street's interaction cost.
+        // Keep the editor's requested resolution intact when returning to it.
+        const auto editorScale = settings.renderScale;
+        const bool walking = controller.street.active();
+        if (walking && !settings.dynamicResEnabled && settings.upscalerMode==UpscalerMode::DLSS_RR)
+            settings.renderScale = std::min(editorScale, .58f);
+        street_perf::split("animation");
+        renderer.captureHud=liveCheck && exitAfterFrames && interactiveFramesRendered+1==exitAfterFrames;
+        // The Play camera is calibrated for clear daylight. Recover the direct
+        // light lost to the passing front without changing the editor camera,
+        // an explicit exposure override, automatic metering, or the day/night curve.
+        const auto authoredComp=camera.exposureCompensation;
+        if(coastActive && !camera.autoExposure && expCompOverride>=1e8f && coastalCycle.initial.power>0.f){
+            const float day=.5f+.5f*std::cos(coastalCycle.time*.005236f);
+            const float clear=coastalCycle.initial.power*(.19f+.81f*day);
+            const float transmission=std::clamp(scene.environment().sunIntensity/clear,.16f,1.f);
+            camera.exposureCompensation=authoredComp-std::log2(transmission);
+        }
+        {
+            SpikeWatchdog::ScopedStage stRender(FrameStageId::RenderSubmit);
+            renderer.renderInteractiveFrame(scene, camera, settings, totalTime, dt, anyDynamicMotion, [](VkCommandBuffer cmd) {
+                ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+            });
+        }
+        SpikeWatchdog::instance().endFrame(renderer.lastFrameGpuMs());
 
+        camera.exposureCompensation=authoredComp;
+        if(liveCheck && walking && aether::envCStr("CYBRVYBE_AGENT_SESSION") && aether::envCStr("CYBRVYBE_CHECK_CAMERA")) {
+            const int index=int(interactiveFramesRendered)+1;
+            if(index==7 || index==24 || index==26 || index==59 || index==60 || index==63) {
+                auto& player=controller.character;
+                const auto offset=camera.position-player.position;
+                AETHER_INFO("View","frame=%d first=%d aiming=%d prop=%d offset=%.3f %.3f %.3f distance=%.3f",
+                    index,int(player.firstPerson),int(controller.game.aiming),int(scene.actionRifleProp().visible),
+                    offset.x,offset.y,offset.z,glm::length(offset));
+            }
+        }
+        const auto returned=StartupClock::now();
+        if (wake || !walking) {
+            previousPlayFrame={};
+            streetFrameMs.clear();
+        }
+        if (walking && previousPlayFrame!=StartupClock::time_point{} && streetFrameMs.size()<400) {
+            streetFrameMs.push_back(std::chrono::duration<float,std::milli>(returned-previousPlayFrame).count());
+            if (streetFrameMs.size()==40 || streetFrameMs.size()==70 || streetFrameMs.size()==100) {
+                auto start=streetFrameMs.end()-30;
+                std::sort(start,streetFrameMs.end());
+                AETHER_INFO("Walk","30 interactive frames at %.2f scale, median %.2f ms, p95 %.2f ms",
+                    renderer.activeRenderScale(), .5f*(start[14]+start[15]),start[28]);
+            }
+        }
+        if(streetFrameMs.size()==400) {
+            auto start=streetFrameMs.begin()+100;
+            std::sort(start,streetFrameMs.end());
+            AETHER_INFO("Walk","300 interactive frames median %.2f ms p95 %.2f p99 %.2f, scale %.2f wet %.2f driving %d",
+                start[149],start[284],start[296],renderer.activeRenderScale(),settings.rainWetness,int(controller.vehicles.isDriving()));
+            streetFrameMs.resize(100);
+        }
+        if(walking) previousPlayFrame=returned;
+        settings.renderScale = editorScale;
+        if (wake) {
+            AETHER_INFO("Startup","Shortcut request to interactive frame %.1f ms",
+                std::chrono::duration<double,std::milli>(StartupClock::now()-*wake).count());
+            if (walking && controller.character.active) {
+                const auto p = controller.character.position;
+                AETHER_INFO("Startup","Resumed Play frame at %.4f %.4f %.4f", p.x,p.y,p.z);
+            }
+            wake.reset();
+        }
+        if (!firstPresented) {
+            firstPresented = true;
+            if (liveHost) liveHost->onFirstFramePresented();
+            AETHER_INFO("Startup", "First interactive frame returned in %.1f ms",
+                std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-startup).count());
+        }
+        if (preload && firstPresented && interactiveFramesRendered>=3 && !upgradePending) {
+            preload=false;
+            parkGame();
+        }
+        if(street_perf::enabled && aether::envCStr("IV_CONTACT_IMAGES") && !captureOnExitPath.empty()){
+            static int age=-1;
+            const auto* car=controller.vehicles.activeVehicle();
+            if(car && car->damage01>0 && age<0)age=0;
+            if(age>=0 && age<=14){
+                if(age==0 || age==4 || age==14){
+                    const auto dir=std::filesystem::path(captureOnExitPath).parent_path();
+                    renderer.captureOutputPNG((dir/("contact-"+std::to_string(age)+".png")).string());
+                }
+                ++age;
+            }
+        }
         if (actions.captureScreenshot) {
             std::error_code ec;
             std::filesystem::create_directories("renders", ec);
             std::string path = "renders/capture_" + std::to_string(screenshotCounter++) + ".png";
             renderer.captureOutputPNG(path);
         }
+        if (liveCapture && --liveCapture == 0) {
+            const auto path = liveHost
+                ? liveHost->liveCaptureOutputPath(liveCheck, aether::envCStr("CYBRVYBE_AGENT_SESSION") != nullptr)
+                : (std::filesystem::current_path() / "live-session.png");
+            renderer.captureOutputPNG(path.string());
+            AETHER_INFO("Live", "Captured current view at %.4f %.4f %.4f", camera.position.x, camera.position.y, camera.position.z);
+        }
         ++interactiveFramesRendered;
+        if (static const char* seqDir = aether::envCStr("CYBR_VIDEO_SEQ_DIR"); seqDir && seqDir[0] != '\0') {
+            static const u32 seqStart = aether::envCStr("CYBR_VIDEO_START")
+                ? static_cast<u32>(std::max(1, std::atoi(aether::envCStr("CYBR_VIDEO_START")))) : 24u;
+            static const u32 seqStep = aether::envCStr("CYBR_VIDEO_STEP")
+                ? static_cast<u32>(std::max(1, std::atoi(aether::envCStr("CYBR_VIDEO_STEP")))) : 1u;
+            if (interactiveFramesRendered >= seqStart && ((interactiveFramesRendered - seqStart) % seqStep) == 0u) {
+                char fname[32];
+                std::snprintf(fname, sizeof(fname), "f_%05u.png", interactiveFramesRendered);
+                const auto seqPath = std::filesystem::path(seqDir) / fname;
+                std::error_code ec;
+                std::filesystem::create_directories(seqPath.parent_path(), ec);
+                renderer.captureOutputPNG(seqPath.string());
+            }
+        }
+        if (temporalStudy && interactiveFramesRendered>=81 && interactiveFramesRendered<=96) {
+            const auto dir=std::filesystem::path(captureOnExitPath).parent_path();
+            renderer.captureOutputPNG((dir/("sample-"+std::to_string(interactiveFramesRendered)+".png")).string());
+        }
+        if (!temporalStudy && inspectVehicle && interactiveFramesRendered<=10*inspectionDwell &&
+            interactiveFramesRendered%inspectionDwell==0) {
+            const auto folder=std::filesystem::path(captureOnExitPath).parent_path();
+            const auto index=interactiveFramesRendered/inspectionDwell-1;
+            renderer.captureOutputPNG((folder/("angle-"+std::to_string(index)+".png")).string());
+        }
         if (!tourStops.empty() && activeTourIdx < tourStops.size() && !tourPendingSwitch && !tourPendingPreset) {
             ++tourStopFrames;
             if (studioTourMotionPair && studioTourFrames >= 3u && tourStopFrames == studioTourFrames - 1u) {
@@ -2027,12 +1983,25 @@ int runAetherApp(int argc, char** argv) {
                 }
             }
         }
+        // Only transition at a completed frame in an idle, clean live editor.
+        if (upgradePending && liveHost && liveHost->isWatchEnabled() && !liveCapture && !controller.playMode &&
+            !controller.droneCursorLocked && !scene.hasEditorPlacements() && !liveHost->isChanging() &&
+            modifiers.materialStudy == MaterialStudyMode::AuthoredPBR &&
+            modifiers.lightStudy == LightStudyMode::Off && modifiers.mood == AtmosphereMood::SceneDefault &&
+            !ImGui::IsAnyItemActive() && !ImGui::GetIO().WantTextInput &&
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) != GLFW_PRESS &&
+            glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) != GLFW_PRESS &&
+            !glfwWindowShouldClose(window)) {
+            upgradePending = false;
+            liveHost->tryUpgradeTransfer(window, camera, controller, settings, fbW, fbH);
+        }
         if (exitAfterFrames > 0u && interactiveFramesRendered >= exitAfterFrames) {
             if (!captureOnExitPath.empty()) {
                 std::error_code ec;
                 auto parentDir = std::filesystem::path(captureOnExitPath).parent_path();
                 if (!parentDir.empty()) std::filesystem::create_directories(parentDir, ec);
                 renderer.captureOutputPNG(captureOnExitPath);
+                if (liveCheck) AETHER_INFO("Agent", "Captured current view at %.4f %.4f %.4f",camera.position.x,camera.position.y,camera.position.z);
             }
             AETHER_INFO("Main", "Completed %u interactive Studio frames (%.1f FPS); shutting down cleanly.",
                 interactiveFramesRendered, clock.fps());
@@ -2040,10 +2009,32 @@ int runAetherApp(int argc, char** argv) {
         }
     }
 
+#ifdef _WIN32
+    playThread.update(false);
+#endif
+    WorldRegistry::instance().shutdownAll();
     renderer.shutdown();
     glfwDestroyWindow(window);
     glfwTerminate();
     return 0;
+}
+
+int runAetherApp(int argc, char** argv) {
+    ensureBuiltInWorldsRegistered();
+    for (;;) {
+        const int rc = runStudio(argc, argv);
+        if (rc) return rc;
+        bool shouldRestart = false;
+        for (const auto& wm : WorldRegistry::instance().modules()) {
+            if (IWorldLiveHost* host = wm->liveHost()) {
+                if (host->handlePostStudioStandbyLoop()) {
+                    shouldRestart = true;
+                    break;
+                }
+            }
+        }
+        if (!shouldRestart) return 0;
+    }
 }
 
 } // namespace aether

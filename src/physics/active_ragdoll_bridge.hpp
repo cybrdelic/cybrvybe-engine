@@ -107,6 +107,16 @@ public:
 private:
     void testAetherProjectiles(Scene& scene);
 
+    struct ProbeMemoEntry {
+        glm::vec3 a{}, b{};
+        float length = 0.0f;
+        float height = 0.0f;
+        cybr::motion::RayHit value{};
+        u32 gen = 0;
+    };
+    ProbeMemoEntry m_probeMemo[512]{};
+    u32 m_probeGen = 0;
+
     cybr::motion::MotionSession m_session;
     cybr::motion::RetargetedPose m_poseScratch;
 };

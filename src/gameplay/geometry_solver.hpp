@@ -102,6 +102,7 @@ struct CharacterAnthropometry {
 struct FirearmMetrics {
     bool valid = false;
     Aabb3f overallAabb{};
+    std::vector<Aabb3f> contactBounds;
     Aabb3f gripAabb{};
     Aabb3f triggerAabb{};
     Aabb3f foregripAabb{};
@@ -109,11 +110,13 @@ struct FirearmMetrics {
     Aabb3f underbarrelAabb{};
     Aabb3f muzzleAabb{};
     Aabb3f magAabb{};
+    Aabb3f opticReticleAabb{};
 
-    bool hasForegrip    = false;
-    bool hasStock       = false;
-    bool hasUnderbarrel = false;
-    bool hasMag         = false;
+    bool hasForegrip     = false;
+    bool hasStock        = false;
+    bool hasUnderbarrel  = false;
+    bool hasMag          = false;
+    bool hasOpticReticle = false;
 
     f32 stockLenBehindGrip() const {
         if (!hasStock || !gripAabb.valid || !stockAabb.valid) return 0.0f;
@@ -141,9 +144,11 @@ struct FirearmMetrics {
         }
         const glm::vec3 fs = foregripAabb.size();
         const f32 rIdx = ch.fingerRadius[0][1];
-        const f32 rawPx = foregripAabb.min.x - 0.85f * rIdx;
-        const f32 px = std::min(rawPx, rGripX + maxErgSpan);
-        const f32 py = foregripAabb.min.y + 0.36f * fs.y;
+        const f32 rawPx = (fs.x > 0.14f) ? (foregripAabb.min.x + 0.36f * fs.x) : (foregripAabb.min.x - 0.85f * rIdx);
+        const f32 lo=std::max(foregripAabb.min.x,rGripX+.12f);
+        const f32 hi=std::min(foregripAabb.max.x,rGripX+maxErgSpan);
+        const f32 px=lo<=hi?std::clamp(rawPx,lo,hi):std::clamp(rGripX+maxErgSpan,foregripAabb.min.x,foregripAabb.max.x);
+        const f32 py = foregripAabb.min.y + 0.38f * fs.y;
         const f32 pz = foregripAabb.min.z - ch.palmHalfThickness - 0.35f * rIdx;
         return glm::vec3(px, py, pz);
     }
@@ -184,6 +189,42 @@ struct FirearmMetrics {
         if (muzzleAabb.valid) return glm::vec3(muzzleAabb.max.x + 0.004f, muzzleAabb.center().y, 0.0f);
         if (overallAabb.valid) return glm::vec3(overallAabb.max.x + 0.004f, 0.0f, 0.0f);
         return glm::vec3(0.505f, 0.0f, 0.0f);
+    }
+
+    // Exact 3D center of the firearm's holographic/reflex sight reticle in weapon-local meters (+X fwd, +Y up, +Z right)
+    glm::vec3 opticReticleLocal() const {
+        const f32 len = overallAabb.valid ? overallAabb.size().x : 0.78f;
+        if (hasOpticReticle && opticReticleAabb.valid) {
+            // On Benelli M4 shotgun, lift 1.7mm above reticle quad center for a crisp 6-o'clock lollipop hold over the tritium bead!
+            const f32 yBias = (len > 0.85f) ? 0.0017f : 0.0f;
+            return glm::vec3(opticReticleAabb.center().x, opticReticleAabb.center().y + yBias, 0.0f);
+        }
+        // Exact measured sight centers for alternate sculpted Isla Vista firearms (prevents ADS staring into receiver metal!)
+        if (overallAabb.valid && overallAabb.max.y > 0.115f && len > 0.62f && len < 0.72f) {
+            return glm::vec3(0.0257f, 0.1188f, 0.0f); // Slate-Graphite upper optical visor
+        }
+        if (overallAabb.valid && overallAabb.max.y > 0.110f && len > 0.96f && len < 1.05f) {
+            return glm::vec3(0.1100f, 0.1120f, 0.0f); // Vesper raised top rail sightline
+        }
+        if (len > 0.85f) return glm::vec3(0.1240f, 0.0432f, 0.0f); // Benelli M4 tactical red-dot + 6-o'clock tritium front bead
+        if (len > 0.42f) return glm::vec3(0.1200f, 0.0688f, 0.0f); // MK18 EOTech EXPS3 + G33 magnifier
+        return glm::vec3(0.0350f, 0.0274f, 0.0f);                  // CYBR-2011 SRO competition reflex sight
+    }
+
+    // Authentic 1st-person ADS eye-box distance behind the 3D reticle plane (natural arm-extended pistol & cheek-weld rifle relief!)
+    f32 adsEyeReliefM() const {
+        const f32 len = overallAabb.valid ? overallAabb.size().x : 0.78f;
+        if (len > 0.85f) return 0.088f; // M4 shotgun wide CQB red-dot window
+        if (len > 0.42f) return 0.145f; // MK18 EOTech EXPS3 + G33 optical eyebox
+        return 0.235f;                  // CYBR-2011 pistol realistic extended 2-hand competition SRO sightline (clear of reciprocating slide!)
+    }
+
+    // Ejection port origin in weapon-local meters (+X fwd, +Y up, +Z right)
+    glm::vec3 ejectionPortLocal() const {
+        const f32 len = overallAabb.valid ? overallAabb.size().x : 0.78f;
+        if (len > 0.85f) return glm::vec3(0.140f, 0.008f, 0.022f);
+        if (len > 0.42f) return glm::vec3(0.115f, 0.008f, 0.024f);
+        return glm::vec3(0.088f, 0.012f, 0.015f);
     }
 
     // Exact ADS reach distances (shoulder pocket -> right palm, shoulder pocket -> left palm) derived from real stock & foregrip geometry!
@@ -265,8 +306,10 @@ inline Aabb3f computePropGroupAabb(const Scene& scene, const Scene::DynamicPropG
         if (!scene.registry().has<MeshRenderer>(entry.entity)) continue;
         const u32 mid = scene.registry().get<MeshRenderer>(entry.entity).meshId;
         if (mid >= scene.meshes().size()) continue;
-        for (const auto& v : scene.meshes()[mid].vertices) {
-            box.expand(glm::vec3(entry.localMatrix * glm::vec4(v.position, 1.0f)));
+        const auto& m = scene.meshes()[mid];
+        const std::size_t nP = m.positionCount();
+        for (std::size_t pi = 0; pi < nP; ++pi) {
+            box.expand(glm::vec3(entry.localMatrix * glm::vec4(m.positionAt(pi), 1.0f)));
         }
     }
     return box;
@@ -497,17 +540,21 @@ inline FirearmMetrics measureFirearmMetrics(
 
     for (const auto& entry : mainProp.entries) {
         if (!scene.registry().has<MeshRenderer>(entry.entity)) continue;
-        const u32 mid = scene.registry().get<MeshRenderer>(entry.entity).meshId;
-        if (mid >= scene.meshes().size() || scene.meshes()[mid].vertices.empty()) continue;
+        const auto& mr = scene.registry().get<MeshRenderer>(entry.entity);
+        const u32 mid = mr.meshId;
+        if (mid >= scene.meshes().size() || scene.meshes()[mid].positionCount() == 0) continue;
         const auto& mesh = scene.meshes()[mid];
         const std::string nm = detail_geom::toLowerCopy(mesh.name);
 
         Aabb3f sub{};
-        for (const auto& v : mesh.vertices) {
-            sub.expand(glm::vec3(entry.localMatrix * glm::vec4(v.position, 1.0f)));
+        const std::size_t nP = mesh.positionCount();
+        for (std::size_t pi = 0; pi < nP; ++pi) {
+            sub.expand(glm::vec3(entry.localMatrix * glm::vec4(mesh.positionAt(pi), 1.0f)));
         }
         if (!sub.valid) continue;
         out.overallAabb.expand(sub);
+        if(glm::length(sub.size())>.035f && (sub.min.y<-.04f || sub.max.y>.04f || sub.size().z>.055f))
+            out.contactBounds.push_back(sub);
         if (sub.max.x > maxMuzzlePartX) {
             maxMuzzlePartX = sub.max.x;
             frontmostBox = sub;
@@ -540,9 +587,22 @@ inline FirearmMetrics measureFirearmMetrics(
         } else if (nm.find("barrel") != std::string::npos) {
             barrelFallback.expand(sub);
         }
-        if (nm.find("pmag") != std::string::npos || nm.find("mag_tube") != std::string::npos) {
+        const bool longGuess = (out.overallAabb.valid && out.overallAabb.size().x > 0.42f);
+        if (nm.find("pmag") != std::string::npos || nm.find("mag_basepad") != std::string::npos ||
+            (!longGuess && nm.find("mag_tube") != std::string::npos)) {
             out.magAabb.expand(sub);
             out.hasMag = true;
+        }
+        if (nm.find("reticle") != std::string::npos) {
+            out.opticReticleAabb.expand(sub);
+            out.hasOpticReticle = true;
+        }
+        if (!out.hasOpticReticle && mr.materialId < scene.materials().size()) {
+            const std::string& matNm = scene.materials()[mr.materialId].name;
+            if (matNm.find("HoloCrimsonReticle") != std::string::npos) {
+                out.opticReticleAabb.expand(sub);
+                out.hasOpticReticle = true;
+            }
         }
     }
 
@@ -648,12 +708,13 @@ inline VehicleMetrics measureVehicleMetrics(
     for (const auto& entry : bodyProp.entries) {
         if (!scene.registry().has<MeshRenderer>(entry.entity)) continue;
         const u32 mid = scene.registry().get<MeshRenderer>(entry.entity).meshId;
-        if (mid >= scene.meshes().size() || scene.meshes()[mid].vertices.empty()) continue;
+        if (mid >= scene.meshes().size() || scene.meshes()[mid].positionCount() == 0) continue;
         const auto& mesh = scene.meshes()[mid];
         const std::string nm = detail_geom::toLowerCopy(mesh.name);
         Aabb3f sub{};
-        for (const auto& v : mesh.vertices) {
-            sub.expand(glm::vec3(entry.localMatrix * glm::vec4(v.position, 1.0f)));
+        const std::size_t nP = mesh.positionCount();
+        for (std::size_t pi = 0; pi < nP; ++pi) {
+            sub.expand(glm::vec3(entry.localMatrix * glm::vec4(mesh.positionAt(pi), 1.0f)));
         }
         if (nm.find("bucket__driver") != std::string::npos || (nm.find("seat") != std::string::npos && nm.find("driver") != std::string::npos)) {
             out.driverSeatAabb.expand(sub);
@@ -762,19 +823,8 @@ inline void solveFingersToTargetObb(
         glm::mat4 curParentW = handW;
         const f32 fRad = ch.fingerRadius[s][fi] + extraSkinClearance;
 
-        // Thumbs-forward style keeps thumb extended naturally along rail/slide without curling into grip
-        if (fi == 0 && style == FingerGraspStyle::ThumbForward) {
-            const f32 thumbCurls[3] = {0.16f, 0.22f, 0.14f};
-            for (int pi = 0; pi < 3; ++pi) {
-                const i32 ji = ch.fingerJoints[s][fi][pi];
-                if (ji < 0 || static_cast<std::size_t>(ji) >= skel.joints.size()) continue;
-                auto& j = skel.joints[static_cast<std::size_t>(ji)];
-                glm::quat qD = glm::angleAxis(thumbCurls[pi], glm::vec3(1.0f, 0.0f, 0.0f));
-                if (pi == 0) qD = glm::angleAxis(sideSgn * thumbOppZ, glm::vec3(0.0f, 0.0f, 1.0f)) * qD;
-                j.localRotation = glm::normalize(j.bindRotation * qD);
-            }
-            continue;
-        }
+        // Extended thumbs use the same contact search with a smaller curl range.
+        const bool extended=fi==0 && style==FingerGraspStyle::ThumbForward;
 
         // Trigger finger (Index on Right Pistol/Rifle Grip): aim straight along trigger guard / pull onto real trigger!
         if (fi == 1 && style == FingerGraspStyle::WrapGrip && optTriggerWorld != nullptr) {
@@ -813,9 +863,10 @@ inline void solveFingersToTargetObb(
             auto& j = skel.joints[static_cast<std::size_t>(ji)];
             const f32 len = ch.fingerPhalanxLen[s][fi][pi];
 
-            const f32 minC = (fi == 0) ? 0.20f : ((pi == 0) ? 0.38f : ((pi == 1) ? 0.48f : 0.34f));
+            const f32 minC=extended?-.08f:(fi==0?.20f:(pi==0?.38f:(pi==1?.48f:.34f)));
             f32 maxC = (fi == 0) ? ((pi == 0) ? 0.56f : ((pi == 1) ? 0.68f : 0.48f))
                                  : ((pi == 0) ? 1.24f : ((pi == 1) ? 1.38f : 1.02f));
+            if(extended) maxC=pi==0?.16f:(pi==1?.22f:.14f);
             if (style == FingerGraspStyle::ThumbForward && fi >= 1) {
                 // Snug outer wrap for support hand: curls smoothly until 0.0 mm SDF contact on grip/foregrip!
                 maxC *= 0.94f;
