@@ -9,7 +9,7 @@
 
 namespace aether {
 
-// Plug-in interface for compiled Scene Modules (e.g. Isla Vista, Simulature Forest, future worlds).
+// Plug-in interface for external Scene Packs and World Modules.
 // New worlds register themselves into SceneRegistry instead of adding hardcoded if/else branches to engine files.
 struct ISceneModule {
     virtual ~ISceneModule() = default;
@@ -39,7 +39,7 @@ private:
 // sun/sky/clouds/god-rays, camera presets, player spawn, drivable vehicle fleet, and campfires!
 bool loadScenePackFromJson(const std::filesystem::path& manifestPath, Scene& scene, std::string* outTitle = nullptr);
 
-// Built-in outdoor Yosemite / Alpine atmosphere presets for live Time-of-Day cycling (F9 / daemon `tod 0..3`):
+// Built-in outdoor Alpine atmosphere presets for live Time-of-Day cycling (F9 / daemon `tod 0..3`):
 //   0 = Golden Morning God Rays
 //   1 = High Sierra Alpine Noon
 //   2 = Alpenglow Sunset

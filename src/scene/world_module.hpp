@@ -51,7 +51,7 @@ struct WorldProfile {
     u32  dryRefitBudget = 128u;           // Dry TLAS refit count before periodic rebuild
 };
 
-// Generic parametric road centerline/slope curve for traffic & pedestrian lanes (decouples engine from del_playa_route).
+// Generic parametric road centerline/slope curve for traffic & pedestrian lanes.
 struct RoadCorridor {
     std::function<f32(f32)> centerZ;
     std::function<f32(f32)> slopeDZDX;
@@ -194,7 +194,7 @@ public:
     virtual void drawStudioSceneStatusControls(Renderer& renderer) { (void)renderer; }
 };
 
-// Plugin contract for any real-time CYBRVYBE world (Isla Vista, Yosemite Forest, future biomes/cities).
+// Plugin contract for any real-time CYBRVYBE world (open-world biomes, cities, interiors).
 class IWorldModule {
 public:
     virtual ~IWorldModule() = default;
@@ -242,7 +242,7 @@ public:
     }
 };
 
-// Global registry allowing world repos (cybrvybe-isla, cybrvybe-forest, etc.) to self-register at startup.
+// Global registry allowing external world repositories to self-register at startup.
 class WorldRegistry {
 public:
     static WorldRegistry& instance() {

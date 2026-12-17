@@ -131,7 +131,7 @@ bool VehicleManager::loadOneVehicle(Scene& scene, const PhysicsWorld& physics, c
         mat.gpu.gltfAlphaMode = 1u; // Strictly opaque fast-path (staticAlpha=0(), blend=0()!)
         mat.gpu.gltfAlphaFactor = 1.0f;
         mat.gpu.baseColor.a = 1.0f;
-        mat.gpu.emissive = glm::vec4(0.0f); // 0 emissive tris on Isla Vista fast-path!
+        mat.gpu.emissive = glm::vec4(0.0f); // 0 emissive tris on open-world fast-path!
         mat.gpu.subsurfaceColor.a = 0.0f;
         mat.gpu.proceduralType = 0u;
         mat.gpu.transmission = 0.0f;
@@ -1348,8 +1348,9 @@ void VehicleManager::update(Scene& scene,
                     if (mid < scene.materials().size()) {
                         const u32 tag = (scene.materials()[mid].gpu.gltfAuthored >> 8u) & 0xFFu;
                         const auto& name=scene.materials()[mid].name;
-                        if(tag==12u || name=="YosemiteForestFloor") {
-                            w.offRoad=true; w.roadGrip=(name=="YosemiteForestFloor")?.78f:.72f; w.surfaceRoughness=(name=="YosemiteForestFloor")?.68f:.92f; w.rollingScale=(name=="YosemiteForestFloor")?1.55f:2.3f;
+                        const bool isForestFloor = (name.find("ForestFloor") != std::string::npos);
+                        if(tag==12u || isForestFloor) {
+                            w.offRoad=true; w.roadGrip=isForestFloor?.78f:.72f; w.surfaceRoughness=isForestFloor?.68f:.92f; w.rollingScale=isForestFloor?1.55f:2.3f;
                         } else if(tag==1u) {
                             w.roadGrip=.94f; w.surfaceRoughness=.34f; w.rollingScale=1.08f;
                         } else if(tag==4u && (name.find("repair")!=std::string::npos || name=="Cold patch" || name=="Chip seal")) {
@@ -1624,7 +1625,7 @@ void VehicleManager::update(Scene& scene,
                 -std::sin(m_chasePitch),
                 std::cos(m_chasePitch) * std::cos(viewYaw)));
             const glm::vec3 fullCam = pivot - backDir * armDist + glm::vec3(0.0f, 0.35f, 0.0f);
-            // Protect chase camera against clipping through Del Playa houses or palm trunks with smooth spring pullback!
+            // Protect chase camera against clipping through houses or trunks with smooth spring pullback!
             const glm::vec3 toCam = fullCam - pivot;
             const f32 toCamLen = glm::length(toCam);
             f32 targetFrac = 1.0f;

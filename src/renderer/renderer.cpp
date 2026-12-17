@@ -2458,7 +2458,7 @@ void Renderer::syncSceneResources(Scene& scene) {
             int w = 0, h = 0, comp = 0;
             float* rawF = stbi_loadf(resolvedEnvPath.c_str(), &w, &h, &comp, 4);
             if (rawF && w > 0 && h > 0) {
-                const bool isCoastalLut = std::string_view(resolvedEnvPath).ends_with("isla-air-v1.hdr");
+                const bool isCoastalLut = std::string_view(resolvedEnvPath).ends_with("-air-v1.hdr");
                 if (isCoastalLut) {
                     const u32 cw = static_cast<u32>(w);
                     const u32 ch = static_cast<u32>(h);

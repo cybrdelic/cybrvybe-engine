@@ -460,7 +460,7 @@ void CollapseOrchestrator::spawnRoofCollapseProxy(Scene& scene, ActiveBuilding& 
                             std::clamp(nearPos.z, bp.boundsMin.z + 1.2f, bp.boundsMax.z - 1.2f));
     const glm::quat pitchRot = glm::angleAxis(0.32f, glm::vec3(0.0f, 0.0f, 1.0f));
 
-    // Never drop a flat untextured proxy plank straight through an intact un-hidden pitched roof in live Isla Vista!
+    // Never drop a flat untextured proxy plank straight through an intact un-hidden pitched roof!
     if (scene.worldProfile().useProxyCollapseSlab && m_ready && jolt && jolt->isReady()) {
         const u32 slotIdx = allocProxySlot(jolt, focusPos, scene);
         auto& proxy = m_proxies[slotIdx];

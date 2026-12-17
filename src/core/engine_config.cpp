@@ -76,7 +76,7 @@ EngineConfig parseEngineConfig() {
     cfg.world.residualWet       = cfg.session.agentSession && envFlagSet("IV_RESIDUAL_WET");
     cfg.world.weatherTest       = envFlagSet("IV_WEATHER_TEST");
     cfg.world.cpuRain           = envFlagSet("IV_CPU_RAIN");
-    cfg.world.baselineSky       = envFlagSet("CYBR_ISLA_BASELINE_SKY");
+    cfg.world.baselineSky       = envFlagSet("CYBR_BASELINE_SKY");
     cfg.world.disableNavigation = envFlagSet("CYBRVYBE_DISABLE_NAVIGATION");
     cfg.world.navigationPreview = envFlagSet("CYBRVYBE_NAVIGATION_PREVIEW");
     cfg.world.disableStandby    = envFlagSet("CYBRVYBE_DISABLE_STANDBY");

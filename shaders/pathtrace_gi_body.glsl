@@ -72,7 +72,7 @@ void main() {
         buildONB(sampleBaseN, gT, gB);
         vec2 xi = rand02(seed);
         float phi = TWO_PI * xi.x;
-        float cosG = sqrt(max(islaLeaf(matFlags) ? 0.0 : 0.01, xi.y));
+        float cosG = sqrt(max(thinBacklitLeaf(matFlags) ? 0.0 : 0.01, xi.y));
         float sinG = sqrt(max(0.0, 1.0 - cosG * cosG));
         vec3 giDir = normalize(gT * (sinG * cos(phi)) + gB * (sinG * sin(phi)) + sampleBaseN * cosG);
         float selProb = sampleTrans ? transThinP : max(0.2, 1.0 - transThinP);
@@ -241,7 +241,7 @@ void main() {
         float minHitT = 500.0;
         // Stratify the existing selection variate across both sides on non-split path;
         // steady-state DLSS-RR query path stays 100% unbiased at 1 ray via temporal Transformer accumulation.
-        bool leaf = !isPrewarmPass && islaLeaf(matFlags);
+        bool leaf = !isPrewarmPass && thinBacklitLeaf(matFlags);
         if (SPEC_GI_ROLE != 1u && SPEC_FAST_PATH == 0u && leaf) nGiRays = max(nGiRays, 2);
         float transThinP = isPrewarmPass ? 0. : thinSideProbability(matFlags);
         float giCap = min(uSettings.fireflyClamp, ((SPEC_FAST_PATH == 1u || uSettings.accumFrameCount <= 1u) ? 48.0 : 96.0) * lMax);

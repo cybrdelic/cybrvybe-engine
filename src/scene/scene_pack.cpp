@@ -83,7 +83,7 @@ const char* applyOutdoorTimeOfDayPreset(SceneEnvironment& env, int presetIdx) {
         env.exposureEV100 = 14.55f;
         env.defaultExpComp = 1.25f;
         return "02 High Sierra Alpine Noon";
-    case 2: // Yosemite Alpenglow Sunset (low west-southwest blazing amber sun lighting Half Dome cliffs + slicing across cathedral trunks!)
+    case 2: // Alpine Alpenglow Sunset (low west-southwest blazing amber sun slicing across high terrain)
         env.sunDir = glm::normalize(glm::vec3(-0.88f, 0.22f, 0.42f));
         env.sunIntensity = 225000.0f;
         env.sunColor = glm::vec3(1.00f, 0.56f, 0.24f);
@@ -98,7 +98,7 @@ const char* applyOutdoorTimeOfDayPreset(SceneEnvironment& env, int presetIdx) {
         env.hgG = 0.76f;
         env.exposureEV100 = 13.40f;
         env.defaultExpComp = 1.75f;
-        return "03 Yosemite Alpenglow Sunset";
+        return "03 Alpine Alpenglow Sunset";
     default: // Starry Blue-Hour Twilight (sun genuinely below horizon -> ZERO sun flare, rich blue-hour + headlights + campfire!)
         env.sunDir = glm::normalize(glm::vec3(-0.62f, -0.05f, -0.78f));
         env.sunIntensity = 0.0f;

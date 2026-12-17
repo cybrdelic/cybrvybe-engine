@@ -124,7 +124,7 @@ struct CoastalCycle {
                               glm::vec3(.88f,.93f,1.00f), cover);
         env.sunIntensity=glm::mix(initial.power*(.19f+.81f*daylight), 11800.f, cover);
         env.envMapIntensity=glm::mix(initial.sky*(.39f+.61f*daylight), 26500.f, cover);
-        // Scale Del Playa streetlamp spotlights (flagged with spotParams.w > 1.0 rated cd) automatically in dusk/overcast/storm!
+        // Scale streetlamp spotlights (flagged with spotParams.w > 1.0 rated cd) automatically in dusk/overcast/storm!
         const float lampLevel = std::clamp(
             glm::smoothstep(0.32f, 0.08f, env.sunDir.y) + 0.85f * glm::smoothstep(0.38f, 0.85f, cover) + 0.65f * rain,
             0.0f, 1.35f);

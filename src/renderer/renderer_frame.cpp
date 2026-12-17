@@ -467,7 +467,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
     // and the unsplit GI pass when using them in a storm.
     const bool wetSkyReady = m_lastSunDir.y > -.02f && !m_sceneHasBlendMats && m_restirDIWetCoastalPipe && m_pathtraceSpecWetCoastalRt.pipe && m_pathtraceGiWetCoastalRt.pipe && m_useRtSpec && m_useRtGi && m_pathtraceSpecRt.pipe && m_pathtraceGiRt.pipe && m_ctx.supportsRayTracingPipeline();
     const bool useMarineLutsThisFrame = dlssRRMode && settings.restirDIEnabled
-                                     && std::string_view(m_loadedEnvMapPath).ends_with("isla-air-v1.hdr")
+                                     && std::string_view(m_loadedEnvMapPath).ends_with("-air-v1.hdr")
                                      && aether::wind::weatherEnabled()
                                      && (m_marineSkyPipe != VK_NULL_HANDLE)
                                      && (m_accumFrameCount <= 1u)
@@ -536,7 +536,7 @@ void Renderer::updateSceneBuffers(Scene& scene, const PhysicalCamera& camera, co
         glm::radians(env.envMapRotationDeg),
         (env.envMapPreserveRadiance && m_envHasSolarPeak) ? std::cos(glm::radians(5.5f)) : 0.0f,
         static_cast<f32>(m_envMipLevels));
-    if (std::string_view(m_loadedEnvMapPath).ends_with("isla-air-v1.hdr")) {
+    if (std::string_view(m_loadedEnvMapPath).ends_with("-air-v1.hdr")) {
         // A negative cone marks transport data, never an equirectangular HDRI.
         sUbo.envMapParams.z = -1.f;
         sUbo.envMapParams.x *= (sunDirWorld.y >= 0.f ? env.sunIntensity : 0.f)/16000.f;
@@ -979,7 +979,7 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
         return;
     }
 
-    const bool coastalMarineSky = std::string_view(m_loadedEnvMapPath).ends_with("isla-air-v1.hdr")
+    const bool coastalMarineSky = std::string_view(m_loadedEnvMapPath).ends_with("-air-v1.hdr")
                                && aether::wind::weatherEnabled()
                                && (m_marineSkyPipe != VK_NULL_HANDLE);
     const bool envDomeRisActive = (m_envMap.view != VK_NULL_HANDLE) && (m_envMipLevels > 1u)

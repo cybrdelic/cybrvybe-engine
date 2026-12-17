@@ -28,7 +28,7 @@ void applyArchSurfaceDetail(uint tag, HitSurface hit, vec3 V, float normDev, flo
         float gutterGrime = clamp(coastalFadeOut(-0.02, 0.20, hit.pos.y) * 0.26 + isCurbSide * coastalFadeOut(-0.02, 0.32, hit.pos.y) * 0.22 + runoff, 0.0, 0.44);
         float cav = 1.0 - clamp(normDev * 0.76 * distFade, 0.0, 0.38);
         surf.albedo *= valMod * tempTint * (1.0 - gutterGrime + curbBevel) * cav;
-        // Authentic chipped, sun-faded Isla Vista red fire-zone curb paint synced to actual hydrants (X = 76.5, 113.5, 158.0)
+        // Chipped, sun-faded red fire-zone curb paint synced to curb hydrants
         float roadZ = 13.34 + 0.18 * p.x;
         float dCurbZ = abs(abs(p.y - roadZ) - 4.46);
         float nearHydrant = max(max(coastalFadeOut(3.6, 4.4, abs(p.x - 76.5)), coastalFadeOut(3.8, 4.6, abs(p.x - 113.5))),
@@ -119,7 +119,7 @@ void applyArchSurfaceDetail(uint tag, HitSurface hit, vec3 V, float normDev, flo
         break;
     }
     case 4u: {
-        // 4: Photorealistic Del Playa asphalt (crushed-basalt & sparkling quartz aggregate, meandering glossy tar cracks, tire sheen & gutter grit)
+        // 4: Photorealistic weathered asphalt (crushed-basalt & sparkling quartz aggregate, meandering glossy tar cracks, tire sheen & gutter grit)
         vec2 p = hit.pos.xz;
         float isFlat = smoothstep(0.60, 0.90, abs(hit.geomN.y));
         float baseLum = luminance(surf.albedo);

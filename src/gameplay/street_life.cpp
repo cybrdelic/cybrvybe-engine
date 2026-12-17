@@ -177,7 +177,7 @@ void StreetLife::start(Scene& s, const PhysicsWorld& physics, u32 player) {
                 pants.gpu.baseColor = {pantsPal[i % 6][0], pantsPal[i % 6][1], pantsPal[i % 6][2], keepA};
                 draw.materialId = s.addMaterial(std::move(pants));
             }
-            mesh.name = (isHairLod ? "Del Playa resident hair " : "Del Playa resident ") + std::to_string(i);
+            mesh.name = (isHairLod ? "Street resident hair " : "Street resident ") + std::to_string(i);
             draw.meshId = skin.meshId = s.addMesh(std::move(mesh));
             skin.skeletonId = id; skin.playing = skin.dirty = true; skin.animTime = i * .22f;
             draw.visible = draw.primaryVisible = draw.secondaryVisible = true;

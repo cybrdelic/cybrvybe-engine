@@ -99,7 +99,7 @@ GIReservoirGPU runSpatialGIReuse(
     float Wc = min(rCanon.sampleNormalW.w, wCap);
     float pHatC = rCanon.radiancePHat.w;
 
-    if (mat.flags > 0.20 || islaLeaf(mat.flags)) {
+    if (mat.flags > 0.20 || thinBacklitLeaf(mat.flags)) {
         rCanon.sampleNormalW.w = (Mc > 0.0 && pHatC > 1e-6) ? Wc : 0.0;
         return rCanon;
     }

@@ -155,7 +155,7 @@ inline MeshRoleFlags classifyMeshRolesOnce(std::string_view name) {
     }
     if (isPalmTrunk || has("garage") || has("pole") || has("fence") || has("lattice") || has("trunk") ||
         has("bench") || has("bin") || has("sign") || has("hydrant") || has("mailbox") ||
-        has("lamp") || has("bicycle") || has("surfboard") || has("isla_surf")) {
+        has("lamp") || has("bicycle") || has("surfboard")) {
         flags |= MeshRoleFlags::NonWallProp;
     }
     if (has("ynez") || has("pacific") || has("ocean") || has("sky") || has("horizon")) {

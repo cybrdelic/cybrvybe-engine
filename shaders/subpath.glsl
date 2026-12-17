@@ -410,7 +410,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                 } else if (sunBeam > 0.008 && mat.flags > 0.01 && dot(hit.geomN, jitterSun) < 0.0 && ((SPEC_FAST_PATH != 0u) ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, jitterSun, spSunMaxT) : traceShadow(hit.pos - hit.geomN * 0.002, jitterSun, spSunMaxT))) {
                     // A front irradiance cell must never contain back illumination.
                     vec3 lightBack = INV_PI * sunIrradiance * lightScale;
-                    vec3 irrBack = islaLeaf(mat.flags) ? vec3(0.) : lightBack * abs(cosSun) * mat.flags;
+                    vec3 irrBack = thinBacklitLeaf(mat.flags) ? vec3(0.) : lightBack * abs(cosSun) * mat.flags;
                     vec3 sunC = thinProjected(surf.albedo,mat.flags,cosSun,dot(hit.geomN,jitterSun)) * lightBack;
                     outLo += throughput * sunC;
                     if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * sunC);
@@ -499,7 +499,7 @@ void traceIndirectSubpath(vec3 startRo, vec3 startRd, bool startWasDelta, float 
                                 : (suffixThroughput * dynC);
                         }
                     } else if (mat.flags > 0.01 && ng < 0.0 && ((SPEC_FAST_PATH == 1u) ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02)) : traceShadow(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02)))) {
-                        vec3 irrBack = islaLeaf(mat.flags) ? vec3(0.) : INV_PI * abs(ns) * mat.flags * dIrr;
+                        vec3 irrBack = thinBacklitLeaf(mat.flags) ? vec3(0.) : INV_PI * abs(ns) * mat.flags * dIrr;
                         vec3 dynC = thinProjected(surf.albedo,mat.flags,ns,ng) * INV_PI * dIrr;
                         outLo += throughput * dynC;
                         if (recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * dynC);

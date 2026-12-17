@@ -302,7 +302,7 @@ public:
             shoulderCap.valid = true;
         }
 
-        // Unified coastal ocean breeze + running air drag (coupled to Isla Vista's exact gust wave!)
+        // Unified ocean/wind breeze + running air drag (coupled to world gust wave!)
         const glm::vec3 relAirW = oceanWindW - charVelW * 0.48f;
         const f32 airSpd = glm::length(relAirW);
         const glm::vec3 clampedAirW = (airSpd > 8.5f) ? (relAirW * (8.5f / airSpd)) : relAirW;
@@ -522,7 +522,7 @@ public:
         const f32 targetEx = std::clamp((speedHoriz + armSpeedMps * 0.45f) / 4.8f, 0.0f, 1.0f);
         m_exertionSmooth += (targetEx - m_exertionSmooth) * (1.0f - std::exp(-3.0f * dt));
 
-        // 2nd-order cloth hem sway coupled to horizontal acceleration + Isla Vista ocean gust ripples!
+        // 2nd-order cloth hem sway coupled to horizontal acceleration + ocean gust ripples!
         glm::vec3 accelW(0.0f);
         if (m_hasPrevRootVel) {
             accelW = (rootVelW - m_prevRootVel) / std::max(dt, 1e-3f);

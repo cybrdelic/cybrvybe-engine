@@ -47,7 +47,7 @@ float volNoise3D(vec3 p) {
 // Layered 3D turbulent medium: rolling floor mist + curl-warped billowing smoke tendrils + clear air pockets
 // Evaluated at unjittered froxel center (pCenter) with Nyquist slice-thickness fade -> zero temporal boiling!
 float volEvalDensity(vec3 p, float baseDensity, float heightFalloff, float rayDist, float sliceThick) {
-    // Ultra-light outdoor aerial haze (e.g. Yosemite / Jungle): keep daylight foreground crystal-clear, while letting night headlights carve crisp cones from 3m out
+    // Ultra-light outdoor aerial haze (open-world biomes): keep daylight foreground crystal-clear, while letting night headlights carve crisp cones from 3m out
     if (baseDensity <= 0.0062) {
         bool nightOutdoor = (uSettings.sunDirIntensity.w < 500.0 && uSettings.dynamicLightCount > 0u);
         float distMask = nightOutdoor ? smoothstep(2.5, 14.0, rayDist) : smoothstep(10.0, 32.0, rayDist);

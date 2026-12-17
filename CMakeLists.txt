@@ -237,9 +237,7 @@ endif()
 set(CYBR_MOTION_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 add_subdirectory("${CYBR_MOTION_DIR}" "${CMAKE_BINARY_DIR}/_deps/cybr_motion-build")
 
-# Optional pluggable world modules & standalone executable targets
-option(AETHER_WITH_ISLA_VISTA "Build built-in Isla Vista world module" OFF)
-option(AETHER_WITH_YOSEMITE_FOREST "Build built-in Yosemite Forest world module" OFF)
+# Optional standalone executable targets (set OFF when embedding aether_core into a world repo)
 option(AETHER_BUILD_APPS "Build cybrvybe_engine and cybrvybe_studio executables" ON)
 
 # Core static library shared between CLI (cybrvybe_engine), GUI (cybrvybe_studio), and thin world repos
@@ -298,28 +296,8 @@ set(AETHER_CORE_SOURCES
     src/app/self_tests.cpp
     src/app_entry.cpp
 )
-if (AETHER_WITH_ISLA_VISTA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/isla_vista/world_module.cpp")
-    list(APPEND AETHER_CORE_SOURCES
-        src/scene/isla_vista/module.cpp
-        src/scene/isla_vista/world_upgrade.cpp
-        src/scene/isla_vista/world_module.cpp
-        src/scene/isla_vista/live_host.cpp
-    )
-endif()
-if (AETHER_WITH_YOSEMITE_FOREST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/simulature_forest/world_module.cpp")
-    list(APPEND AETHER_CORE_SOURCES
-        src/scene/simulature_forest/module.cpp
-        src/scene/simulature_forest/world_module.cpp
-    )
-endif()
 
 add_library(aether_core OBJECT ${AETHER_CORE_SOURCES})
-if (AETHER_WITH_ISLA_VISTA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/isla_vista/world_module.cpp")
-    target_compile_definitions(aether_core PUBLIC AETHER_WITH_ISLA_VISTA=1)
-endif()
-if (AETHER_WITH_YOSEMITE_FOREST AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/scene/simulature_forest/world_module.cpp")
-    target_compile_definitions(aether_core PUBLIC AETHER_WITH_YOSEMITE_FOREST=1)
-endif()
 
 # Keep SDL private to the input backend. GLFW owns the window and event loop.
 add_library(aether_pad STATIC src/gameplay/gamepad.cpp)
@@ -516,10 +494,4 @@ if (AETHER_BUILD_APPS)
         set_target_properties(cybrvybe_studio PROPERTIES LINK_FLAGS "/ENTRY:mainCRTStartup")
     endif()
     aether_stage_runtime_deps(cybrvybe_studio)
-
-    if(AETHER_WITH_ISLA_VISTA AND AETHER_GAMEPAD AND SDL3_FOUND)
-        add_executable(check_walk EXCLUDE_FROM_ALL src/gameplay/check_walk.cpp)
-        target_link_libraries(check_walk PRIVATE aether_core SDL3::SDL3)
-        aether_stage_runtime_deps(check_walk)
-    endif()
 endif()

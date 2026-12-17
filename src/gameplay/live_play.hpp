@@ -50,7 +50,7 @@ public:
         next = Clock::now() + std::chrono::milliseconds(400);
         namespace fs = std::filesystem;
         const auto folder = project / "build-fast" / "gameplay";
-        const auto dll = folder / "isla_play.dll";
+        const auto dll = folder / "street_play.dll";
         std::error_code ec;
         const auto stamp = fs::last_write_time(dll, ec);
         const bool exists = !ec;
@@ -82,7 +82,7 @@ public:
                               std::to_string(++serial) + ".dll");
         if (!fs::copy_file(dll, copy, fs::copy_options::overwrite_existing, ec)) return;
         auto candidate = LoadLibraryExW(copy.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        auto fn = candidate ? reinterpret_cast<Apply>(GetProcAddress(candidate, "islaPlay")) : nullptr;
+        auto fn = candidate ? reinterpret_cast<Apply>(GetProcAddress(candidate, "streetPlayRules")) : nullptr;
         Frame probe{};
         seen = stamp;
         if (!fn || !fn(abi, &probe) || !valid(probe)) {

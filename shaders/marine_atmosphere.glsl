@@ -1,5 +1,5 @@
-#ifndef ISLA_MARINE_GLSL
-#define ISLA_MARINE_GLSL
+#ifndef MARINE_ATMOSPHERE_GLSL
+#define MARINE_ATMOSPHERE_GLSL
 
 // 8 x 4 tiles. Concentrate samples near the horizon in both angles.
 vec3 coastalTile(float index, vec2 pixel) {

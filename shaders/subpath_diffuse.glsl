@@ -197,7 +197,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             }
             float camHitDist = length(hit.pos - uCam.position.xyz);
             float minCacheHitT = (SPEC_FAST_PATH != 0u)
-                ? (islaLeaf(matFlags) ? (qCellSize * 0.50) : max(qCellSize * 0.45, min(0.14, camHitDist * 0.06)))
+                ? (thinBacklitLeaf(matFlags) ? (qCellSize * 0.50) : max(qCellSize * 0.45, min(0.14, camHitDist * 0.06)))
                 : max(qCellSize * 0.90, min(fastSecondRay ? 0.24 : 0.32, camHitDist * 0.10));
             bool isTransientLight = (SPEC_FAST_PATH != 0u) ? false : ((uSettings.flags & (RF_LIGHTING_CUT | RF_CACHE_WARMING | RF_DYNAMIC_LIGHTING)) != 0u);
             bool singleFrame = (SPEC_FAST_PATH == 1u) || (uSettings.accumFrameCount <= 1u);
@@ -396,7 +396,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
             // A bent shading normal can make both sides eligible. Preserve
             // front priority and retry the back only on a blocked front ray.
             float geomSun = dot(hit.geomN, jitterSun);
-            bool leafHit = islaLeaf(matFlags);
+            bool leafHit = thinBacklitLeaf(matFlags);
             bool front = cosSun > 0.0 && (!leafHit || geomSun > 0.0);
             bool back = matFlags > 0.01 && geomSun < 0.0;
             vec3 backOrigin = hit.pos - hit.geomN * 0.002;
@@ -547,7 +547,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
                 } else if (matFlags > 0.01 && ng < 0.0 &&
                            (forceOpaque ? traceShadowOpaque(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02))
                                         : traceShadow(hit.pos - hit.geomN * 0.002, dL, max(0.02, dDist - 0.02)))) {
-                    vec3 irrBack = islaLeaf(matFlags) ? vec3(0.) : INV_PI * abs(ns) * matFlags * dIrr;
+                    vec3 irrBack = thinBacklitLeaf(matFlags) ? vec3(0.) : INV_PI * abs(ns) * matFlags * dIrr;
                     vec3 dynC = thinProjected(surf.albedo,matFlags,ns,ng) * INV_PI * dIrr;
                     if (SPEC_GI_ROLE != 2u) outLo += throughput * dynC;
                     if (SPEC_GI_ROLE != 1u && recordCacheSample) suffixRadiance += isCacheRoot ? irrBack : (suffixThroughput * dynC);
@@ -599,7 +599,7 @@ void traceDiffuseSubpath(vec3 startRo, vec3 startRd, float startPdf,
         buildONB(baseN, bT, bB);
         vec2 uH = rand02(seed);
         float phiH = TWO_PI * uH.x;
-        float cosH = sqrt(max(islaLeaf(matFlags) ? 0.0 : 0.01, uH.y));
+        float cosH = sqrt(max(thinBacklitLeaf(matFlags) ? 0.0 : 0.01, uH.y));
         float sinH = sqrt(max(0.0, 1.0 - cosH * cosH));
         vec3 nextDir = normalize(bT * (sinH * cos(phiH)) + bB * (sinH * sin(phiH)) + baseN * cosH);
         // Glossy metallic bounce focus on non-cache-root secondary hits (preserves D->S->E indirect metallic reflections!)

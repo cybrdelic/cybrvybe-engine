@@ -1019,7 +1019,7 @@ void Scene::spawnFireBrazierFixture(glm::vec3 floorPos, glm::vec3 color, f32 emi
 }
 
 void Scene::spawnCampfireRingFixture(glm::vec3 floorPos, f32 emissiveNits) {
-    // Authentic ground-level Yosemite river-stone campfire ring + crossed charred logs + glowing coals + 3D CFD fire!
+    // Ground-level river-stone campfire ring + crossed charred logs + glowing coals + 3D CFD fire!
     MaterialEntry stoneMat{};
     stoneMat.name = "CampfireRiverStone";
     stoneMat.gpu.baseColor = glm::vec4(0.062f, 0.056f, 0.049f, 1.0f);
@@ -1054,7 +1054,7 @@ void Scene::spawnCampfireRingFixture(glm::vec3 floorPos, f32 emissiveNits) {
     coalCoreMat.gpu.normalStrength = 1.5f;
     u32 coalCoreId = addMaterial(coalCoreMat);
 
-    // 1. Ring of 12 rounded river boulders resting cleanly on the Yosemite dirt clearing (radius = 0.56 m)
+    // 1. Ring of 12 rounded river boulders resting cleanly on the clearing floor (radius = 0.56 m)
     u32 stoneMeshA = addMesh(createCharcoalChunk(0.145f, 13u));
     u32 stoneMeshB = addMesh(createCharcoalChunk(0.125f, 37u));
     for (int si = 0; si < 12; ++si) {

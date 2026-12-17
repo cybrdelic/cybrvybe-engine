@@ -4,20 +4,20 @@
 
 // Named botanical foliage tissue classes (conifer needles, broadleaves, dry golden meadow grass, wildflower petals).
 // Other thin materials (cloth, curtains, umbrellas) retain their authored diffuse transmission.
-bool islaLeaf(float f) {
+bool thinBacklitLeaf(float f) {
     return (f == .19 || f == .25 || f == .28 || f == .30 || f == .38);
 }
 
 // Shared selection probability for diffuse sampling and direct-light MIS.
 float thinSideProbability(float f) {
-    if (islaLeaf(f)) return .5;
+    if (thinBacklitLeaf(f)) return .5;
     return f > .20 ? clamp(f*.85,0.,.42) : 0.;
 }
 
 // Reciprocal Lambertian sheet. Estimate single-pass pigment survival from
 // double-pass diffuse reflectance. Reserve 4% for interface reflection.
 vec3 thinTransmission(vec3 albedo, float f) {
-    if (!islaLeaf(f)) return albedo * f;
+    if (!thinBacklitLeaf(f)) return albedo * f;
     vec3 r = clamp(albedo,0.,1.);
     // Warm golden dry-grass / straw tissue (.28) preserves golden wheat translucency without green chlorophyll shift
     vec3 tint = (f == .28) ? vec3(1.56, 1.38, 0.72) : vec3(1.22, 1.68, 0.86);
@@ -26,7 +26,7 @@ vec3 thinTransmission(vec3 albedo, float f) {
 }
 
 vec3 thinProjected(vec3 albedo, float f, float ns, float ng) {
-    return thinTransmission(albedo,f) * (islaLeaf(f) ? max(0.,-ng) : abs(ns));
+    return thinTransmission(albedo,f) * (thinBacklitLeaf(f) ? max(0.,-ng) : abs(ns));
 }
 
 float fresnelSchlickFloat(float cosTheta, float F0) {
@@ -360,7 +360,7 @@ void sampleBSDF(MaterialGPU mat, SurfaceSample surf, vec3 V, vec3 geomN, vec3 N,
                         : 0.0;
     if (transThinProb > 0.0 && rand01(rng) < transThinProb) {
         float phi = TWO_PI * xi.x;
-        float cosT = sqrt(max(islaLeaf(mat.flags) ? 0.0 : 0.01, xi.y));
+        float cosT = sqrt(max(thinBacklitLeaf(mat.flags) ? 0.0 : 0.01, xi.y));
         float sinT = sqrt(max(0.0, 1.0 - cosT * cosT));
         outL = normalize(T * (sinT * cos(phi)) + B * (sinT * sin(phi)) - N * cosT);
         outPdf = max(1e-5, cosT * INV_PI * transThinProb);

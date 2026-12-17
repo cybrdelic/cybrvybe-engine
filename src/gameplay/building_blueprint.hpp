@@ -105,7 +105,7 @@ struct BuildingStructuralBlueprint {
     std::vector<StructuralBay> bays;
 };
 
-// Pure-CPU blueprint registry (~2.5 MB RAM across all Isla Vista buildings; 0 B VRAM until breached!).
+// Pure-CPU architectural blueprint registry (0 B VRAM until breached!).
 class BlueprintRegistry {
 public:
     void clear() { m_buildings.clear(); m_nextBayId = 1u; }
@@ -125,7 +125,7 @@ public:
     // Lazily populate authentic 4-layer framing/rebar/insulation/MEP members inside a bay (<0.05 ms).
     static void populateBayInternals(StructuralBay& bay);
 
-    // Fallback on-demand bay synthesizer for arbitrary non-Isla-Vista walls/slabs (e.g. Cornell/Sponza).
+    // Fallback on-demand bay synthesizer for arbitrary walls/slabs (e.g. Cornell/Sponza).
     StructuralBay* synthesizeFallbackBay(glm::vec3 hitPos, glm::vec3 hitNormal, glm::vec3 meshMinW, glm::vec3 meshMaxW, WallArchetype arch);
 
     const std::vector<BuildingStructuralBlueprint>& buildings() const { return m_buildings; }

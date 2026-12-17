@@ -1,14 +1,14 @@
 // Live C++ gameplay rules. Saving this file triggers a background rebuild in
-// Isla Vista Studio. Keep all state in the host and return only value data.
+// Studio. Keep all state in the host and return only value data.
 #include "live_rules.hpp"
 #include <cmath>
 
-#ifdef ISLA_LIVE_MODULE
+#ifdef AETHER_LIVE_PLAY_MODULE
 #define PLAY_EXPORT extern "C" __declspec(dllexport)
 #else
 #define PLAY_EXPORT static
 #endif
-PLAY_EXPORT bool islaPlay(std::uint32_t abi, aether::play::Frame* frame) {
+PLAY_EXPORT bool streetPlayRules(std::uint32_t abi, aether::play::Frame* frame) {
     using namespace aether::play;
     if (!frame || abi != aether::play::abi) return false;
     auto& f = *frame;

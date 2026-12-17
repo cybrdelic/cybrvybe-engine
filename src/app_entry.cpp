@@ -141,9 +141,9 @@ static int runStudio(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         if (arg == "--self-test") selfTest = true;
-        else if (arg == "--isla-resume") resumeHost = true;
-        else if (arg == "--isla-ready") preload = true;
-        else if (arg == "--isla-avatar") showAvatar = true;
+        else if (arg == "--world-resume") resumeHost = true;
+        else if (arg == "--world-ready") preload = true;
+        else if (arg == "--world-avatar") showAvatar = true;
         else if (arg == "--verify-rtx") verifyRtx = true;
         else if (arg == "--skip-fps") verifySkipFps = true;
         else if (arg == "--fast-gates") verifyFastGates = true;

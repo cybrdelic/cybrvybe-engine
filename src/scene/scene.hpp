@@ -62,8 +62,7 @@ enum class ShowcaseSceneId : u32 {
     KinoWillysRods = 35,      // Willys MB: Crankshaft, Connecting Rods & Valve Springs (3 cams)
     KinoWillysRails = 36,     // Willys MB: Boxed Double-Drop Ladder Frame & Rivets (2 cams)
     MotionSandbox = 37,       // Unity/UE-Style Prototype Parkour & Motion Sandbox Arena
-    IslaVista = 38,
-    SimulatureForest = 39     // Simulature v17 Ecological Yosemite Ponderosa Forest (Crown Shyness + God Rays + Drivable Vehicles)
+    WorldPluginBase = 38      // Base ShowcaseSceneId for externally registered IWorldModule plugins
 };
 
 struct AssetCatalogEntry {

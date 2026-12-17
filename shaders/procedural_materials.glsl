@@ -695,7 +695,7 @@ void evaluateProceduralSurface(MaterialGPU mat, vec3 worldPos, vec2 uv, vec3 T, 
         if (mat.normalStrength < 0.30) {
             float camDist = length(worldPos - uCam.position.xyz);
             float nearFade = smoothstep(42.0, 2.5, camDist);
-            // Lively crystal-clear Yosemite snowmelt ripples flowing downstream (+X) with crisp sky/sun facets & zero DLSS-RR aliasing
+            // Lively crystal-clear alpine snowmelt ripples flowing downstream (+X) with crisp sky/sun facets & zero DLSS-RR aliasing
             vec2 flowA = vec2(worldPos.x * 1.45 - tW * 0.85, worldPos.z * 2.10);
             vec2 flowB = vec2(worldPos.x * 3.10 - tW * 1.38 + 3.7, worldPos.z * 3.90 + 1.9);
             vec2 flowC = vec2(worldPos.x * 6.20 - tW * 1.95 - 2.1, worldPos.z * 7.40 - 4.3);

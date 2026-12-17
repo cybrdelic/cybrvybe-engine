@@ -1,7 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "common.glsl"
-#include "isla_marine.glsl"
+#include "marine_atmosphere.glsl"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 #include "air_column.glsl"

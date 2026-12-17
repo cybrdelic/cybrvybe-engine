@@ -22,7 +22,7 @@ float phaseHG(float cosT, float g) {
     return (1.0 - g2) / (4.0 * PI * denom * sqrt(denom));
 }
 
-#include "isla_marine.glsl"
+#include "marine_atmosphere.glsl"
 
 float fbmClouds(vec2 p) {
     float s = 0.0;

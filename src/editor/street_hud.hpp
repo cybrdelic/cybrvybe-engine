@@ -184,7 +184,7 @@ struct Canvas {
 // The HUD and pause guide share the same rows. Reserve space below the
 // radar and telemetry, leaving the projection center unchanged.
 struct Binding { const char* action; const char* keys; };
-inline void controls(Canvas& c, const GameplayController& ctl, float w, float bottom, bool guide=false, bool isIsla=true) {
+inline void controls(Canvas& c, const GameplayController& ctl, float w, float bottom, bool guide=false, bool hasStreet=true) {
     const bool drive = ctl.vehicles.isInVehicle();
     const Binding foot[] = {
         {"Move","LS / WASD"},{"Look","RS / Mouse"},{"Run","L3"},{"Sprint","Hold L3 / Shift"},
@@ -195,8 +195,8 @@ inline void controls(Canvas& c, const GameplayController& ctl, float w, float bo
         {"Fire","R2 / LMB"},{"Reload","L2+Square / R"},
         {"View","Touch / V"},{"Aim view","L2+R3 / V"},{"Shoulder","L2+Left / X"},{"Zoom","L2+Up / B"},
         {"Light","Up / L"},{"Trial","Down / Y"},
-        {isIsla?"Map":"Mycelium X-Ray",isIsla?"Pause / M":"M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"},
-        {isIsla?"Courier":"Season",isIsla?"F7":"F10 / N"},{isIsla?"Save":"Time of Day",isIsla?"F8":"F9"},{"Strafe lock","N key"}
+        {hasStreet?"Map":"World Overlay",hasStreet?"Pause / M":"M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"},
+        {hasStreet?"Courier":"Season",hasStreet?"F7":"F10 / N"},{hasStreet?"Save":"Time of Day",hasStreet?"F8":"F9"},{"Strafe lock","N key"}
     };
     const Binding car[] = {
         {"Steer","LS / A D"},{"Accelerate","R2 / W"},{"Brake / reverse","L2 / S"},
@@ -204,8 +204,8 @@ inline void controls(Canvas& c, const GameplayController& ctl, float w, float bo
         {"Orbit","RS / Mouse"},{"View","Touch / V"},{"Rear view","R3 / C"},
         {"Turn","O+Left/Right | , ."},{"Hazard","O+Down | /"},{"Lights","Right / H"},{"RAV4 lock","Up / B"},{"Handling","Left / G"},
         {"Manual","Cross / N"},{"Downshift","L1 / ["},{"Upshift","Square / ]"},
-        {"Trial","Down / T"},{isIsla?"Courier":"Season",isIsla?"F7":"F10"},{isIsla?"Save":"Time of Day",isIsla?"F8":"F9"},
-        {isIsla?"Map":"Mycelium X-Ray",isIsla?"Pause / M":"M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"}
+        {"Trial","Down / T"},{hasStreet?"Courier":"Season",hasStreet?"F7":"F10"},{hasStreet?"Save":"Time of Day",hasStreet?"F8":"F9"},
+        {hasStreet?"Map":"World Overlay",hasStreet?"Pause / M":"M"},{"Pause","Options / Esc"},{"Guide / Studio","F6 / Tab"}
     };
     const auto* entries = drive ? car : foot;
     const int count = drive ? int(sizeof car/sizeof *car) : int(sizeof foot/sizeof *foot);

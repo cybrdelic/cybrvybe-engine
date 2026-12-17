@@ -648,16 +648,6 @@ const std::vector<AssetCatalogEntry>& Scene::assetCatalog() {
         {"fx_fire_brazier",      "Live Volumetric FX & Lighting",    "Live FX: 3D Volumetric Navier-Stokes Fire Brazier",          1.0f},
         {"fx_neon_magenta",      "Live Volumetric FX & Lighting",    "Live FX: Cyberpunk Neon Tube Fixture (Magenta)",             1.0f},
         {"fx_neon_cyan",         "Live Volumetric FX & Lighting",    "Live FX: Cyberpunk Neon Tube Fixture (Electric Cyan)",       1.0f},
-
-        // Keep published catalog indices stable for saved scenes.
-        {"isla_bicycles", "Isla Vista Props", "Bicycle rack - five cruisers", 1.0f},
-        {"isla_sofa", "Isla Vista Props", "Weathered sofa - blanket and crate", 1.0f},
-        {"isla_surf", "Isla Vista Props", "Surfboard rack - boards and wetsuit", 1.0f},
-        {"isla_tower", "Isla Vista Props", "Lifeguard tower - weathered timber", 1.0f},
-        {"isla_generator", "Isla Vista Props", "Portable generator - twin lights", 1.0f},
-        {"isla_cabinet", "Isla Vista Props", "Utility cabinet - faded green", 1.0f},
-        {"isla_barrier", "Isla Vista Props", "Road barrier - beacon and steel fence", 1.0f},
-        {"isla_atv", "Isla Vista Props", "Utility ATV - olive and graphite", 1.0f},
     };
     return kCatalog;
 }
@@ -1178,11 +1168,8 @@ int Scene::spawnCatalogAsset(int catalogIdx, glm::vec3 worldPos, f32 yawDeg, f32
 
     bool ok = false;
 
-    if (item.category == "Isla Vista Props") {
-        ok = spawnGltfCands({"assets/isla_props/" + slug + ".glb"}, true, "", false);
-    } else if (slug == "human_be_neutral") {
-        ok = spawnGltfCands({"assets/codex_kino/human_be_neutral.gltf",
-                             "C:/Users/alexf/Documents/ChatGPT/cybr/output/sculta-human-study/performance-pass/Gameplay 2K.glb"});
+    if (slug == "human_be_neutral") {
+        ok = spawnGltfCands({"assets/codex_kino/human_be_neutral.gltf"});
     } else if (slug == "human_be_night_train") {
         ok = spawnGltfCands({"assets/codex_kino/human_be_night_train.gltf"});
     } else if (slug == "human_be_war_cry") {

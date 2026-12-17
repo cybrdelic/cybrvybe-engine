@@ -199,7 +199,7 @@ struct FirearmMetrics {
             const f32 yBias = (len > 0.85f) ? 0.0017f : 0.0f;
             return glm::vec3(opticReticleAabb.center().x, opticReticleAabb.center().y + yBias, 0.0f);
         }
-        // Exact measured sight centers for alternate sculpted Isla Vista firearms (prevents ADS staring into receiver metal!)
+        // Exact measured sight centers for alternate sculpted open-world firearms (prevents ADS staring into receiver metal!)
         if (overallAabb.valid && overallAabb.max.y > 0.115f && len > 0.62f && len < 0.72f) {
             return glm::vec3(0.0257f, 0.1188f, 0.0f); // Slate-Graphite upper optical visor
         }

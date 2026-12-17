@@ -47,7 +47,7 @@ public:
         Count = FootHard + 32
     };
 
-    // Live Ray-Traced Vehicle Acoustics packet (updated at 50-60 Hz from 16 acoustic rays cast against Isla Vista BVH)
+    // Live Ray-Traced Vehicle Acoustics packet (updated at 50-60 Hz from 16 acoustic rays cast against world BVH)
     struct VehicleAudioState {
         bool active = false;
         uint8_t vehicleKind = 0; // 0 = Supra 2JZ-GTE I6 Twin-Turbo, 1 = RAV4 2AZ-FE I4, 2 = Willys Go-Devil Flathead I4

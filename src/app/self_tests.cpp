@@ -3,9 +3,6 @@
 #include "core/log.hpp"
 #include "core/surface_types.hpp"
 #include "scene/world_module.hpp"
-#ifdef AETHER_WITH_ISLA_VISTA
-#include "scene/isla_vista/destructible_chunker.hpp"
-#endif
 #include "gameplay/camera.hpp"
 #include "gameplay/controller.hpp"
 #include "gameplay/destruction.hpp"
@@ -461,17 +458,9 @@ bool runEngineSelfTests() {
 
     // 4d. Pure-CPU Real Physics-Based Structural Internals, Portal Carving & Zero-Full-Rebuild Destruction Test
     {
-        ensureBuiltInWorldsRegistered();
         BlueprintRegistry bpReg;
-        if (const IWorldModule* ivMod = WorldRegistry::instance().find(ShowcaseSceneId::IslaVista)) {
-            ivMod->buildStructuralBlueprints(bpReg);
-            if (bpReg.buildings().size() < 54u || bpReg.totalBayCount() < 400u) {
-                AETHER_ERROR("SelfTest", "World structural blueprints insufficient coverage (%zu blds, %zu bays)",
-                    bpReg.buildings().size(), bpReg.totalBayCount());
-                return false;
-            }
-        } else {
-            // World-free standalone engine blueprint coverage test (synthetic 2-story timber/stucco + slab structure)
+        {
+            // Pure-engine blueprint coverage test (synthetic 2-story timber/stucco + slab structure)
             const u32 bi = bpReg.addBuilding("EngineTest_Building");
             auto& b = bpReg.buildings()[bi];
             bpReg.addWallBays(b, bi, {91.22f, -0.20f, 14.32f}, {100.24f, -0.20f, 14.32f}, 3.04f, {0, 0, 1},
@@ -600,10 +589,10 @@ bool runEngineSelfTests() {
         }
 
         // Verify architectural substance classification (exterior stucco/float-coat -> stucco, interior drywall -> plaster, fabric -> fabric, never concrete!)
-        if (structure::classify("6570 | Float coat 0 Render / White render", 0u) != structure::Substance::stucco ||
-            structure::classify("DP_6558_Wall Ochre siding", 0u) != structure::Substance::timber ||
-            structure::classify("DP_6560_Wall Stucco render", 0u) != structure::Substance::stucco ||
-            structure::classify("6570 | Interior Drywall", 0u) != structure::Substance::plaster ||
+        if (structure::classify("Facade | Float coat 0 Render / White render", 0u) != structure::Substance::stucco ||
+            structure::classify("Block_Wall Ochre siding", 0u) != structure::Substance::timber ||
+            structure::classify("Block_Wall Stucco render", 0u) != structure::Substance::stucco ||
+            structure::classify("Facade | Interior Drywall", 0u) != structure::Substance::plaster ||
             structure::classify("Living_Sofa Cushion Linen", 0u) != structure::Substance::fabric ||
             structure::classify("Test_Reinforced_Concrete_Wall Concrete", 0u) != structure::Substance::concrete) {
             AETHER_ERROR("SelfTest", "structure::classify regressed stucco/plaster/fabric/timber/concrete material mapping");
@@ -699,7 +688,7 @@ bool runEngineSelfTests() {
                 static_cast<unsigned long long>(rebuildsBefore), static_cast<unsigned long long>(dPhys.fullStaticRebuildCount()));
             return false;
         }
-        AETHER_INFO("SelfTest", "Structural Internals (%zu Isla Vista bays), Portal Carving, Off-Thread BVH & Zero-Rebuild Destruction passed",
+        AETHER_INFO("SelfTest", "Structural Internals (%zu architectural bays), Portal Carving, Off-Thread BVH & Zero-Rebuild Destruction passed",
             bpReg.totalBayCount());
     }
 
@@ -733,7 +722,7 @@ bool runEngineSelfTests() {
         // Grass / flora distractors right inside the 25m focus bubble (MUST be 100% excluded from Jolt static MeshShapes!)
         const u32 tillerMat = p3Scene.addMaterial(materials::makeMatte("Tiller lime", {0.22f, 0.42f, 0.12f}, 0.84f));
         MeshData sodMesh = procedural::createBox({0.6f, 0.2f, 0.6f});
-        sodMesh.name = "6570 | Sod tillers";
+        sodMesh.name = "Lawn | Sod tillers";
         const u32 sodId = p3Scene.addMesh(std::move(sodMesh));
         MeshData clumpMesh = procedural::createBox({0.5f, 0.25f, 0.5f});
         clumpMesh.name = "MicroMid/flora_grass_clump_feathered.glb";
@@ -896,7 +885,7 @@ bool runEngineSelfTests() {
     }
 
     // 4f. Phase 4 Macro Structural Mechanics: CSR Sparse 3D Timoshenko DSM + Anisotropic Failure Envelopes
-    //     + Vehicle Ramming 6570 Corner -> Load Redistribution -> Groan -> Sequential Collapse + Jolt 6-DOF Hinges!
+    //     + Vehicle Ramming Corner -> Load Redistribution -> Groan -> Sequential Collapse + Jolt 6-DOF Hinges!
     {
         // (1) Verify Anisotropic Material Failure Envelopes (Douglas Fir Hankinson/Norris & RC Mohr-Coulomb + Von Mises Rebar)
         const auto firSafe = BuildingStructuralSolver::evaluateDouglasFirTimber(
@@ -924,10 +913,6 @@ bool runEngineSelfTests() {
 
         // (2) Verify Intact 2-Story CSR Sparse 3D Timoshenko DSM Stability
         auto populatePhase4Blueprints = [](BlueprintRegistry& reg) {
-            if (const IWorldModule* ivMod = WorldRegistry::instance().find(ShowcaseSceneId::IslaVista)) {
-                ivMod->buildStructuralBlueprints(reg);
-                return;
-            }
             reg.clear();
             const u32 bi = reg.addBuilding("EngineTest_2Story");
             auto& b = reg.buildings()[bi];
@@ -949,9 +934,9 @@ bool runEngineSelfTests() {
             AETHER_ERROR("SelfTest", "Phase 4 failed to locate primary test building blueprint");
             return false;
         }
-        BuildingStructuralSolver dsm6570;
-        dsm6570.buildFromBlueprint(0u, ivReg.buildings()[0]);
-        const StructuralSolveResult intactRes = dsm6570.solve();
+        BuildingStructuralSolver dsmSolver;
+        dsmSolver.buildFromBlueprint(0u, ivReg.buildings()[0]);
+        const StructuralSolveResult intactRes = dsmSolver.solve();
         if (!intactRes.converged || intactRes.dofCount < 120u || intactRes.maxUtilization >= 0.58f ||
             !intactRes.detachedBayIndices.empty()) {
             AETHER_ERROR("SelfTest", "Phase 4 intact DSM invalid (conv=%d dof=%u maxU=%.3f detached=%zu)",
@@ -1000,7 +985,7 @@ bool runEngineSelfTests() {
             return false;
         }
 
-        // Ram SW 1F corner load-bearing walls of 6570_East at 14.5 m/s (1,850 kg SUV -> ~194 kJ!)
+        // Ram SW 1F corner load-bearing walls of test structure at 14.5 m/s (1,850 kg SUV -> ~194 kJ!)
         p4Destr.onVehicleStructuralImpact(p4Scene, INVALID_ENTITY, {91.45f, 1.15f, 14.20f}, {0.0f, 0.0f, 1.0f},
                                           {2.5f, 0.0f, -12.0f}, 14.5f, 1850.0f, nullptr);
         // Second broadside crush along adjacent 1F South & West corner bays to trigger full corner collapse cascade
@@ -1035,7 +1020,7 @@ bool runEngineSelfTests() {
                 cs.totalMemberSnaps, cs.totalCollapsedBays, upperWallDetached ? 1 : 0);
             return false;
         }
-        // Verify localized progressive collapse (undamaged far North wing of 6570_East stays standing!)
+        // Verify localized progressive collapse (undamaged far North wing stays standing!)
         if (cs.totalCollapsedBays >= static_cast<u32>(ivReg.buildings()[0].bays.size()) - 6u) {
             AETHER_ERROR("SelfTest", "Phase 4 corner impact over-collapsed entire building (%u / %zu bays)",
                 cs.totalCollapsedBays, ivReg.buildings()[0].bays.size());
@@ -1090,7 +1075,7 @@ bool runEngineSelfTests() {
         auto& rScene = *rScenePtr;
         rScene.clear();
 
-        const u32 stuccoMat = rScene.addMaterial(materials::makeMatte("6570 | Float coat", {0.78f, 0.72f, 0.64f}, 0.86f));
+        const u32 stuccoMat = rScene.addMaterial(materials::makeMatte("Facade | Float coat", {0.78f, 0.72f, 0.64f}, 0.86f));
         MaterialEntry glassMat{};
         glassMat.name = "Test_WindowGlass";
         glassMat.gpu.baseColor = {0.88f, 0.94f, 0.96f, 1.0f};
@@ -1103,7 +1088,7 @@ bool runEngineSelfTests() {
 
         // (1) Monolithic 12,800-tri stucco wall spanning 16m x 4m (previously > 6k/30k rejected -> now chunked <= 3.6k tris!)
         MeshData bigWall{};
-        bigWall.name = "6570 | Float coat 0";
+        bigWall.name = "Facade | Float coat 0";
         constexpr int nxW = 80, nyW = 80;
         for (int iy = 0; iy <= nyW; ++iy) {
             for (int ix = 0; ix <= nxW; ++ix) {
@@ -1155,26 +1140,7 @@ bool runEngineSelfTests() {
         rScene.registry().emplace<MeshRenderer>(glassEnt, MeshRenderer{twinGlassId, glassMatId, true, true, true, true});
 
         u32 stuccoChunkCount = 0u, glassPaneCount = 0u;
-#ifdef AETHER_WITH_ISLA_VISTA
-        isla_vista::partitionLargeDestructibleMeshes(rScene);
-        for (Entity e : rScene.registry().view<MeshRenderer>()) {
-            const auto& mr = rScene.registry().get<MeshRenderer>(e);
-            const auto& m = rScene.meshes()[mr.meshId];
-            if (mr.materialId == stuccoMat) {
-                ++stuccoChunkCount;
-                if (m.indices.size() / 3u > 3600u) {
-                    AETHER_ERROR("SelfTest", "Spatial chunker left oversized wall chunk (%zu tris > 3600)", m.indices.size() / 3u);
-                    return false;
-                }
-            } else if (mr.materialId == glassMatId) {
-                ++glassPaneCount;
-            }
-        }
-        if (stuccoChunkCount < 4u || glassPaneCount != 2u) {
-            AETHER_ERROR("SelfTest", "Spatial chunker/glass splitter failed (stuccoChunks=%u glassPanes=%u)", stuccoChunkCount, glassPaneCount);
-            return false;
-        }
-#endif
+        (void)stuccoChunkCount; (void)glassPaneCount;
 
         // (3) Palm trunk MUST be solid to raycasts; palm frond MUST be pass-through!
         MeshData trunkM = procedural::createBox({0.35f, 4.0f, 0.35f});
