@@ -3774,6 +3774,152 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
     return true;
 }
 
+bool Renderer::runHeadlessSession(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
+                                  HeadlessFrameSyncFn onSyncFrame, HeadlessFrameDoneFn onFrameDone,
+                                  const std::string& outRawPath, const std::string& captureExitPng,
+                                  u32 maxFrames, f32 fixedDt, u32 warmupFrames) {
+    if (std::abs(settings.renderScale - m_activeRenderScale) > 0.01f) {
+        vkDeviceWaitIdle(m_ctx.device());
+        destroyResolutionImages();
+        createResolutionImages(m_width, m_height, settings.renderScale);
+    }
+    syncSceneResources(scene);
+    resetCacheAndExposure(camera.computeManualEV100());
+
+    const bool isRgba16f = (m_outputLDR.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+    const u32 bpp = isRgba16f ? 8u : 4u;
+    const u32 outW = m_outputLDR.width;
+    const u32 outH = m_outputLDR.height;
+    const u32 pxCount = outW * outH;
+    const VkDeviceSize byteSize = static_cast<VkDeviceSize>(pxCount) * bpp;
+
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = byteSize;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_AUTO;
+    aci.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VkBuffer readbackBuf = VK_NULL_HANDLE;
+    VmaAllocation readbackAlloc = VK_NULL_HANDLE;
+    VmaAllocationInfo allocInfo{};
+    AETHER_CHECK_VK(vmaCreateBuffer(m_ctx.allocator(), &bci, &aci, &readbackBuf, &readbackAlloc, &allocInfo));
+
+    std::ofstream rawOut;
+    const bool writeRaw = !outRawPath.empty();
+    if (writeRaw) {
+        std::error_code ec;
+        auto pDir = std::filesystem::path(outRawPath).parent_path();
+        if (!pDir.empty()) std::filesystem::create_directories(pDir, ec);
+        rawOut.open(outRawPath, std::ios::binary | std::ios::trunc);
+        if (!rawOut.is_open()) {
+            AETHER_ERROR("HeadlessSession", "Failed to open raw output file: %s", outRawPath.c_str());
+            vmaDestroyBuffer(m_ctx.allocator(), readbackBuf, readbackAlloc);
+            return false;
+        }
+    }
+
+    std::vector<u8> rgbaFrame(static_cast<std::size_t>(pxCount) * 4u);
+    auto renderOne = [&](f32 totalTime, f32 dt, bool doReadback) {
+        camera.updateBasis(m_width, m_height);
+        m_accumFrameCount = 1;
+        prepareDlssFeature(settings);
+        const u32 slot = m_frameIndex & 1u;
+        VkCommandBuffer cmd = m_cmds[slot];
+
+        AETHER_CHECK_VK(vkResetFences(m_ctx.device(), 1, &m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkResetCommandBuffer(cmd, 0));
+
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        AETHER_CHECK_VK(vkBeginCommandBuffer(cmd, &bi));
+
+        std::vector<InstanceGPU> instances;
+        m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, nullptr, slot, false);
+        uploadInstancesSync(slot, instances);
+
+        updateSceneBuffers(scene, camera, settings, totalTime, dt, slot);
+        updateSet0Bindings();
+        recordComputeGraph(cmd, camera, settings, false, slot);
+
+        if (doReadback) {
+            VkImageLayout prev = m_outputLDR.currentLayout;
+            transitionImageLayout(cmd, m_outputLDR.image, prev, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT);
+            VkBufferImageCopy copy{};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.imageExtent = {outW, outH, 1};
+            vkCmdCopyImageToBuffer(cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readbackBuf, 1, &copy);
+            transitionImageLayout(cmd, m_outputLDR.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, prev,
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT,
+                VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        }
+
+        AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cmd;
+        AETHER_CHECK_VK(vkQueueSubmit(m_ctx.graphicsQueue(), 1, &si, m_inFlightFences[slot]));
+        AETHER_CHECK_VK(vkWaitForFences(m_ctx.device(), 1, &m_inFlightFences[slot], VK_TRUE, UINT64_MAX));
+
+        m_renderGraphs[slot].resolveTimings(m_ctx);
+        m_lastCompletedSlot = slot;
+        ++m_frameIndex;
+
+        if (doReadback) {
+            vmaInvalidateAllocation(m_ctx.allocator(), readbackAlloc, 0, byteSize);
+            if (isRgba16f) {
+                convertRgba16fToRgba8(static_cast<const u16*>(allocInfo.pMappedData), rgbaFrame.data(), pxCount);
+            } else {
+                std::memcpy(rgbaFrame.data(), allocInfo.pMappedData, static_cast<std::size_t>(pxCount) * 4u);
+            }
+            if (writeRaw) {
+                rawOut.write(reinterpret_cast<const char*>(rgbaFrame.data()), static_cast<std::streamsize>(rgbaFrame.size()));
+            }
+        }
+    };
+
+    const auto t0 = std::chrono::steady_clock::now();
+    u32 rendered = 0;
+    bool quit = false;
+    while (!quit) {
+        if (maxFrames > 0u && rendered >= maxFrames) break;
+        if (onSyncFrame && !onSyncFrame(rendered, scene, camera, *this, quit)) {
+            if (quit) break;
+            continue;
+        }
+        if (quit) break;
+        if (rendered == 0u) {
+            for (u32 w = 0; w < warmupFrames; ++w) {
+                renderOne(0.0f, fixedDt, false);
+            }
+        }
+        renderOne(static_cast<f32>(rendered) * fixedDt, fixedDt, writeRaw);
+        if (onFrameDone) onFrameDone(rendered);
+        ++rendered;
+        if ((rendered % 60u) == 0u) {
+            f64 sec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
+            AETHER_INFO("HeadlessSession", "Headless stream: %u frames (%.1f FPS, upscaler=%d)",
+                rendered, static_cast<f64>(rendered) / std::max(0.001, sec), int(activeUpscaler()));
+        }
+    }
+
+    if (!captureExitPng.empty() && rendered > 0u) {
+        std::error_code ec;
+        auto pDir = std::filesystem::path(captureExitPng).parent_path();
+        if (!pDir.empty()) std::filesystem::create_directories(pDir, ec);
+        captureOutputPNG(captureExitPng);
+    }
+
+    if (writeRaw) rawOut.close();
+    vmaDestroyBuffer(m_ctx.allocator(), readbackBuf, readbackAlloc);
+    f64 totalSec = std::chrono::duration<f64>(std::chrono::steady_clock::now() - t0).count();
+    AETHER_INFO("HeadlessSession", "Headless stream complete: %u frames in %.2fs (%.1f FPS)",
+        rendered, totalSec, static_cast<f64>(rendered) / std::max(0.001, totalSec));
+    return rendered > 0u;
+}
+
 bool Renderer::captureOutputPNG(const std::string& outPngPath) {
     vkDeviceWaitIdle(m_ctx.device());
     return saveImageToPNG(m_ctx, m_outputLDR, outPngPath);

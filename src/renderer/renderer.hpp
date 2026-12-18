@@ -293,6 +293,15 @@ public:
                            const std::string& camMotionMode = "default",
                            const std::string& courseConfigPath = "");
 
+    // Generic callback-driven headless streaming loop for external simulation/SHM hosts.
+    // onSyncFrame returns true when a frame is ready to render, or sets outQuit=true to stop.
+    using HeadlessFrameSyncFn = std::function<bool(u32 frameIdx, Scene&, PhysicalCamera&, Renderer&, bool& outQuit)>;
+    using HeadlessFrameDoneFn = std::function<void(u32 frameIdx)>;
+    bool runHeadlessSession(Scene& scene, PhysicalCamera& camera, const RendererSettings& settings,
+                            HeadlessFrameSyncFn onSyncFrame, HeadlessFrameDoneFn onFrameDone,
+                            const std::string& outRawPath, const std::string& captureExitPng,
+                            u32 maxFrames, f32 fixedDt = 1.0f / 24.0f, u32 warmupFrames = 10u);
+
     bool captureOutputPNG(const std::string& outPngPath);
 
     ExposureStateGPU readExposureState() const;
