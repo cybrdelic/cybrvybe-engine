@@ -2425,25 +2425,50 @@ void Renderer::renderInteractiveFrame(Scene& scene, PhysicalCamera& camera, cons
     street_perf::split("instances");
 
     if(overlap) m_accel.streamGeometry(m_ctx,cmd,camera.position,slot,m_localPressure);
-    const bool growMetadata = instances.size() > m_instanceCap[slot];
-    if (growMetadata) {
-        m_instanceCap[slot] = static_cast<u32>(instances.size() * 2);
-        destroyBuffer(m_ctx, m_instanceSSBO[slot]);
-        m_instanceSSBO[slot] = createBuffer(m_ctx, m_instanceCap[slot] * sizeof(InstanceGPU), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
-    }
-    const bool forceFullMeta = growMetadata || !useStaged || !m_instanceSlotSynced[slot];
-    const bool alreadyUploaded = !forceFullMeta && staged.valid && staged.allStaticUnchanged && (!dualStaged || !staged.prevAnyChanged);
-    if (!alreadyUploaded && !instances.empty()) {
-        VkDeviceSize metaMinOff = 0, metaMaxEnd = 0;
-        const auto written = staged.upload(m_instanceSSBO[slot].mapped, instances, forceFullMeta, dualStaged, 0x02u, &metaMinOff, &metaMaxEnd);
-        if(street_perf::enabled) street_perf::append("metadataBytes", double(written));
-        if (metaMaxEnd > metaMinOff) {
-            vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO[slot].allocation, metaMinOff, metaMaxEnd - metaMinOff);
+    if (!useStaged) {
+        // Non-staged interactive frames wait on both fences above and may take VkAccelManager's
+        // static TLAS skip on subsequent frames (which returns an empty instances vector).
+        // Mirror freshly collected metadata to both frame-slot SSBOs so the opposite slot never
+        // binds an uninitialized / zero-BDA instance buffer on the next static frame.
+        if (!instances.empty()) {
+            const VkDeviceSize fullBytes = static_cast<VkDeviceSize>(instances.size()) * sizeof(InstanceGPU);
+            for (u32 s = 0; s < 2u; ++s) {
+                if (instances.size() > m_instanceCap[s]) {
+                    m_instanceCap[s] = static_cast<u32>(instances.size() * 2);
+                    destroyBuffer(m_ctx, m_instanceSSBO[s]);
+                    m_instanceSSBO[s] = createBuffer(m_ctx, m_instanceCap[s] * sizeof(InstanceGPU),
+                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+                    m_boundScene[s] = {};
+                }
+                std::memcpy(m_instanceSSBO[s].mapped, instances.data(), static_cast<std::size_t>(fullBytes));
+                vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO[s].allocation, 0, fullBytes);
+                m_instanceSlotSynced[s] = false;
+            }
+            if (street_perf::enabled) street_perf::append("metadataBytes", double(fullBytes * 2u));
         }
-    }
-    m_instanceSlotSynced[slot] = (useStaged && staged.valid);
-    if (useStaged && staged.valid) {
-        staged.commitSlotChanges();
+    } else {
+        const bool growMetadata = instances.size() > m_instanceCap[slot];
+        if (growMetadata) {
+            m_instanceCap[slot] = static_cast<u32>(instances.size() * 2);
+            destroyBuffer(m_ctx, m_instanceSSBO[slot]);
+            m_instanceSSBO[slot] = createBuffer(m_ctx, m_instanceCap[slot] * sizeof(InstanceGPU),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, true);
+            m_boundScene[slot] = {};
+        }
+        const bool forceFullMeta = growMetadata || !m_instanceSlotSynced[slot];
+        const bool alreadyUploaded = !forceFullMeta && staged.valid && staged.allStaticUnchanged && (!dualStaged || !staged.prevAnyChanged);
+        if (!alreadyUploaded && !instances.empty()) {
+            VkDeviceSize metaMinOff = 0, metaMaxEnd = 0;
+            const auto written = staged.upload(m_instanceSSBO[slot].mapped, instances, forceFullMeta, dualStaged, 0x02u, &metaMinOff, &metaMaxEnd);
+            if(street_perf::enabled) street_perf::append("metadataBytes", double(written));
+            if (metaMaxEnd > metaMinOff) {
+                vmaFlushAllocation(m_ctx.allocator(), m_instanceSSBO[slot].allocation, metaMinOff, metaMaxEnd - metaMinOff);
+            }
+        }
+        m_instanceSlotSynced[slot] = staged.valid;
+        if (staged.valid) {
+            staged.commitSlotChanges();
+        }
     }
 
     updateSceneBuffers(scene, camera, settings, totalTime, dt, slot);

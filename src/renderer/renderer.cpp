@@ -2052,6 +2052,7 @@ void Renderer::uploadInstancesSync(u32 /*slot*/, const std::vector<InstanceGPU>&
             destroyBuffer(m_ctx, m_instanceSSBO[s]);
             m_instanceSSBO[s] = createBuffer(m_ctx, m_instanceCap[s] * sizeof(InstanceGPU),
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, true);
+            m_boundScene[s] = {};
         }
         if (!instances.empty()) {
             std::memcpy(m_instanceSSBO[s].mapped, instances.data(), instances.size() * sizeof(InstanceGPU));
@@ -2103,6 +2104,7 @@ void Renderer::syncSceneResources(Scene& scene) {
             for (auto& t : m_sceneTextures) destroyImage(m_ctx, t);
             m_sceneTextures.clear();
             m_fluidNeedsWarmup = true;
+            m_instanceSlotSynced = {false, false};
         }
 
         auto& mutTexs = scene.mutableTextures();
