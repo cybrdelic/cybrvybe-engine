@@ -246,6 +246,7 @@ public:
     // Spawn articulated 15-bone skinned Cyber-Knight Sentinel (continuous 4-bone LBS + real-time BLAS refit)
     struct SkinnedCharacterHandle {
         Entity armorEntity = INVALID_ENTITY;
+        Entity undersuitEntity = INVALID_ENTITY;
         Entity visorEntity = INVALID_ENTITY;
         u32 skeletonId = 0;
     };

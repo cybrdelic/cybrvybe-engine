@@ -835,8 +835,9 @@ void Renderer::recordComputeGraph(VkCommandBuffer cmd, const PhysicalCamera& cam
 
                 if (runBrazier) {
                     // Cap interactive FireFluidSim to 1 substep (eliminates the >19ms 2-substep feedback spiral into 6.5 FPS!).
-                    const int substeps = doBrazierWarmup ? 16 : 1;
-                    const f32 subDt = doBrazierWarmup ? 0.018f : std::min(frameDt, 0.033f);
+                    // On initial cold warmup, simulate ~1.06 s of real 3D Navier-Stokes buoyancy & vortex shedding so frame 0 has organic turbulent flames!
+                    const int substeps = doBrazierWarmup ? 44 : 1;
+                    const f32 subDt = doBrazierWarmup ? 0.024f : std::min(frameDt, 0.033f);
                     const u32 gxF = (m_activeBrazierCount <= 1u) ? (FLUID_W / 16u) : (FLUID_W / 8u);
                     const u32 gyF = FLUID_H / 8u;
                     const u32 gzF = (m_activeBrazierCount <= 2u) ? (FLUID_D / 16u) : (FLUID_D / 8u);

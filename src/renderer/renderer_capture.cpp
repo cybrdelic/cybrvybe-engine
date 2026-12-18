@@ -66,7 +66,8 @@ bool Renderer::renderHeadlessToPNG(Scene& scene, PhysicalCamera& camera, const R
         m_accel.updateDynamicMeshesAndBuildTLAS(m_ctx, cmd, scene, instances, nullptr, slot, false);
         uploadInstancesSync(slot, instances);
 
-        updateSceneBuffers(scene, camera, passSettings, 1.8f, 0.016f, slot);
+        const f32 simTime = 2.4f + static_cast<f32>(pass) * 0.022f;
+        updateSceneBuffers(scene, camera, passSettings, simTime, 0.022f, slot);
         updateSet0Bindings();
         recordComputeGraph(cmd, camera, passSettings, false, slot);
         AETHER_CHECK_VK(vkEndCommandBuffer(cmd));
@@ -2573,6 +2574,7 @@ bool Renderer::recordRealtimeRaw(Scene& scene, PhysicalCamera& camera, const Ren
                     tf.position = charPos;
                 };
                 updateSentinelTf(sentinel.armorEntity);
+                updateSentinelTf(sentinel.undersuitEntity);
                 updateSentinelTf(sentinel.visorEntity);
             } else {
                 glm::mat4 charRoot = glm::translate(glm::mat4(1.0f), charPos) * extCharRotScale;

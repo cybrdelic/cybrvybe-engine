@@ -1043,38 +1043,44 @@ Scene::SkinnedCharacterHandle Scene::spawnSkinnedSentinel(glm::vec3 startPos, f3
     armor.mesh.name = "Sentinel_TitaniumArmor";
     armor.mesh.dynamic = true;
 
-    // Continuous sculpted pelvis -> waist -> broad armored chest -> collar -> neck -> sculpted knight helmet
-    armor.appendLoftCapsule({0.0f, 0.86f, 0.0f}, {0.0f, 1.18f, 0.0f}, 0.172f, 0.130f, 0.152f, 0.122f, Hips, Spine, 0.25f, 0.85f, 12, 24);
-    armor.appendLoftCapsule({0.0f, 1.10f, 0.0f}, {0.0f, 1.56f, 0.0f}, 0.155f, 0.126f, 0.232f, 0.162f, Spine, Chest, 0.15f, 0.70f, 14, 24);
-    armor.appendEllipsoid({0.0f, 1.52f, 0.0f}, {0.205f, 0.068f, 0.145f}, Chest, Neck, 0.12f, 10, 22); // Sculpted clavicle/collar cowl
-    armor.appendLoftCapsule({0.0f, 1.51f, 0.0f}, {0.0f, 1.67f, 0.01f}, 0.072f, 0.072f, 0.062f, 0.064f, Chest, Neck, 0.20f, 0.80f, 8, 16);
-    armor.appendEllipsoid({0.0f, 1.72f, 0.01f}, {0.104f, 0.130f, 0.120f}, Head, Neck, 0.08f, 14, 24); // Helmet
-    armor.appendEllipsoid({0.0f, 1.81f, -0.01f}, {0.022f, 0.048f, 0.118f}, Head);                     // Helmet crest
-    // Sculpted armored pauldrons (shoulders) + elbow & hip joint spheres for seamless silhouette
-    armor.appendEllipsoid({-0.23f, 1.50f, 0.0f}, {0.102f, 0.092f, 0.104f}, Chest, L_UpperArm, 0.55f, 10, 18);
-    armor.appendEllipsoid({ 0.23f, 1.50f, 0.0f}, {0.102f, 0.092f, 0.104f}, Chest, R_UpperArm, 0.55f, 10, 18);
-    armor.appendEllipsoid({-0.105f, 0.91f, 0.0f}, {0.092f, 0.088f, 0.094f}, Hips, L_Thigh, 0.50f, 8, 16);
-    armor.appendEllipsoid({ 0.105f, 0.91f, 0.0f}, {0.092f, 0.088f, 0.094f}, Hips, R_Thigh, 0.50f, 8, 16);
-    // Arms (smooth shoulder->upperArm->elbow->forearm->gauntlet hand)
-    armor.appendLoftCapsule({-0.22f, 1.50f, 0.0f}, {-0.25f, 1.17f, 0.0f}, 0.072f, 0.072f, 0.058f, 0.058f, L_UpperArm, L_Forearm, 0.72f, 1.0f, 10, 18);
-    armor.appendEllipsoid({-0.25f, 1.19f, 0.0f}, {0.058f, 0.058f, 0.060f}, L_UpperArm, L_Forearm, 0.50f, 8, 14);
-    armor.appendLoftCapsule({-0.25f, 1.21f, 0.0f}, {-0.26f, 0.90f, 0.0f}, 0.060f, 0.060f, 0.048f, 0.050f, L_Forearm, L_Hand, 0.78f, 1.0f, 10, 18);
+    SkinnedBuilder undersuit{};
+    undersuit.mesh.name = "Sentinel_CarbonUndersuit";
+    undersuit.mesh.dynamic = true;
+
+    // Armored gunmetal chestplate, helmet, pauldrons, forearms, thighs, knee guards & boots
+    armor.appendLoftCapsule({0.0f, 1.18f, 0.0f}, {0.0f, 1.56f, 0.0f}, 0.162f, 0.132f, 0.236f, 0.166f, Spine, Chest, 0.15f, 0.70f, 14, 24);
+    armor.appendEllipsoid({0.0f, 1.52f, 0.0f}, {0.208f, 0.068f, 0.148f}, Chest, Neck, 0.12f, 10, 22); // Sculpted clavicle/collar cowl
+    armor.appendEllipsoid({0.0f, 1.72f, 0.01f}, {0.106f, 0.132f, 0.122f}, Head, Neck, 0.08f, 14, 24); // Helmet
+    armor.appendEllipsoid({0.0f, 1.81f, -0.01f}, {0.024f, 0.048f, 0.120f}, Head);                     // Helmet crest
+    // Sculpted armored pauldrons (shoulders)
+    armor.appendEllipsoid({-0.23f, 1.50f, 0.0f}, {0.106f, 0.094f, 0.106f}, Chest, L_UpperArm, 0.55f, 10, 18);
+    armor.appendEllipsoid({ 0.23f, 1.50f, 0.0f}, {0.106f, 0.094f, 0.106f}, Chest, R_UpperArm, 0.55f, 10, 18);
+    // Forearm gauntlets & armored leg greaves / knee plates / boots
+    armor.appendLoftCapsule({-0.25f, 1.21f, 0.0f}, {-0.26f, 0.90f, 0.0f}, 0.062f, 0.062f, 0.050f, 0.052f, L_Forearm, L_Hand, 0.78f, 1.0f, 10, 18);
     armor.appendEllipsoid({-0.26f, 0.88f, 0.01f}, {0.046f, 0.070f, 0.054f}, L_Hand, L_Forearm, 0.15f, 8, 14);
-    armor.appendLoftCapsule({ 0.22f, 1.50f, 0.0f}, { 0.25f, 1.17f, 0.0f}, 0.072f, 0.072f, 0.058f, 0.058f, R_UpperArm, R_Forearm, 0.72f, 1.0f, 10, 18);
-    armor.appendEllipsoid({ 0.25f, 1.19f, 0.0f}, {0.058f, 0.058f, 0.060f}, R_UpperArm, R_Forearm, 0.50f, 8, 14);
-    armor.appendLoftCapsule({ 0.25f, 1.21f, 0.0f}, { 0.26f, 0.90f, 0.0f}, 0.060f, 0.060f, 0.048f, 0.050f, R_Forearm, R_Hand, 0.78f, 1.0f, 10, 18);
+    armor.appendLoftCapsule({ 0.25f, 1.21f, 0.0f}, { 0.26f, 0.90f, 0.0f}, 0.062f, 0.062f, 0.050f, 0.052f, R_Forearm, R_Hand, 0.78f, 1.0f, 10, 18);
     armor.appendEllipsoid({ 0.26f, 0.88f, 0.01f}, {0.046f, 0.070f, 0.054f}, R_Hand, R_Forearm, 0.15f, 8, 14);
-    // Legs (thighs, armored knee guards, greaves, boots resting cleanly at y = 0.0)
-    armor.appendLoftCapsule({-0.105f, 0.94f, 0.0f}, {-0.105f, 0.45f, 0.0f}, 0.098f, 0.102f, 0.074f, 0.078f, L_Thigh, L_Shin, 0.74f, 1.0f, 12, 20);
-    armor.appendEllipsoid({-0.105f, 0.47f, 0.052f}, {0.064f, 0.072f, 0.056f}, L_Thigh, L_Shin, 0.50f, 8, 14);
-    armor.appendLoftCapsule({-0.105f, 0.49f, 0.0f}, {-0.105f, 0.04f, 0.0f}, 0.076f, 0.080f, 0.058f, 0.064f, L_Shin, L_Shin, 0.0f, 1.0f, 12, 20);
-    armor.appendEllipsoid({-0.105f, 0.052f, 0.048f}, {0.064f, 0.052f, 0.128f}, L_Shin);
-    armor.appendLoftCapsule({ 0.105f, 0.94f, 0.0f}, { 0.105f, 0.45f, 0.0f}, 0.098f, 0.102f, 0.074f, 0.078f, R_Thigh, R_Shin, 0.74f, 1.0f, 12, 20);
-    armor.appendEllipsoid({ 0.105f, 0.47f, 0.052f}, {0.064f, 0.072f, 0.056f}, R_Thigh, R_Shin, 0.50f, 8, 14);
-    armor.appendLoftCapsule({ 0.105f, 0.49f, 0.0f}, { 0.105f, 0.04f, 0.0f}, 0.076f, 0.080f, 0.058f, 0.064f, R_Shin, R_Shin, 0.0f, 1.0f, 12, 20);
-    armor.appendEllipsoid({ 0.105f, 0.052f, 0.048f}, {0.064f, 0.052f, 0.128f}, R_Shin);
+    armor.appendLoftCapsule({-0.105f, 0.92f, 0.0f}, {-0.105f, 0.48f, 0.0f}, 0.098f, 0.102f, 0.076f, 0.080f, L_Thigh, L_Shin, 0.74f, 1.0f, 12, 20);
+    armor.appendEllipsoid({-0.105f, 0.47f, 0.054f}, {0.066f, 0.074f, 0.058f}, L_Thigh, L_Shin, 0.50f, 8, 14);
+    armor.appendLoftCapsule({-0.105f, 0.46f, 0.0f}, {-0.105f, 0.04f, 0.0f}, 0.078f, 0.082f, 0.060f, 0.066f, L_Shin, L_Shin, 0.0f, 1.0f, 12, 20);
+    armor.appendEllipsoid({-0.105f, 0.052f, 0.048f}, {0.066f, 0.052f, 0.130f}, L_Shin);
+    armor.appendLoftCapsule({ 0.105f, 0.92f, 0.0f}, { 0.105f, 0.48f, 0.0f}, 0.098f, 0.102f, 0.076f, 0.080f, R_Thigh, R_Shin, 0.74f, 1.0f, 12, 20);
+    armor.appendEllipsoid({ 0.105f, 0.47f, 0.054f}, {0.066f, 0.074f, 0.058f}, R_Thigh, R_Shin, 0.50f, 8, 14);
+    armor.appendLoftCapsule({ 0.105f, 0.46f, 0.0f}, { 0.105f, 0.04f, 0.0f}, 0.078f, 0.082f, 0.060f, 0.066f, R_Shin, R_Shin, 0.0f, 1.0f, 12, 20);
+    armor.appendEllipsoid({ 0.105f, 0.052f, 0.048f}, {0.066f, 0.052f, 0.130f}, R_Shin);
+
+    // Matte dark carbon-weave ballistic undersuit (pelvis/abdomen waist, neck flex sleeve, upper arms, elbow & hip joints)
+    undersuit.appendLoftCapsule({0.0f, 0.86f, 0.0f}, {0.0f, 1.24f, 0.0f}, 0.170f, 0.128f, 0.148f, 0.118f, Hips, Spine, 0.25f, 0.85f, 12, 24);
+    undersuit.appendLoftCapsule({0.0f, 1.51f, 0.0f}, {0.0f, 1.67f, 0.01f}, 0.070f, 0.070f, 0.060f, 0.062f, Chest, Neck, 0.20f, 0.80f, 8, 16);
+    undersuit.appendEllipsoid({-0.105f, 0.91f, 0.0f}, {0.092f, 0.088f, 0.094f}, Hips, L_Thigh, 0.50f, 8, 16);
+    undersuit.appendEllipsoid({ 0.105f, 0.91f, 0.0f}, {0.092f, 0.088f, 0.094f}, Hips, R_Thigh, 0.50f, 8, 16);
+    undersuit.appendLoftCapsule({-0.22f, 1.50f, 0.0f}, {-0.25f, 1.17f, 0.0f}, 0.070f, 0.070f, 0.056f, 0.056f, L_UpperArm, L_Forearm, 0.72f, 1.0f, 10, 18);
+    undersuit.appendEllipsoid({-0.25f, 1.19f, 0.0f}, {0.058f, 0.058f, 0.060f}, L_UpperArm, L_Forearm, 0.50f, 8, 14);
+    undersuit.appendLoftCapsule({ 0.22f, 1.50f, 0.0f}, { 0.25f, 1.17f, 0.0f}, 0.070f, 0.070f, 0.056f, 0.056f, R_UpperArm, R_Forearm, 0.72f, 1.0f, 10, 18);
+    undersuit.appendEllipsoid({ 0.25f, 1.19f, 0.0f}, {0.058f, 0.058f, 0.060f}, R_UpperArm, R_Forearm, 0.50f, 8, 14);
 
     recomputeNormalsAndTangents(armor.mesh);
+    recomputeNormalsAndTangents(undersuit.mesh);
 
     // Emissive visor + chest arc-reactor core + subtle shoulder/forearm energy strips sharing the same 15-bone skeleton
     SkinnedBuilder visor{};
@@ -1086,20 +1092,32 @@ Scene::SkinnedCharacterHandle Scene::spawnSkinnedSentinel(glm::vec3 startPos, f3
     visor.appendEllipsoid({ 0.258f, 1.04f, 0.050f}, {0.016f, 0.055f, 0.016f}, R_Forearm);
     recomputeNormalsAndTangents(visor.mesh);
 
-    // Polished Brushed Titanium Cyber-Knight material (catches crisp Sponza reflections!)
+    // Anodized Gunmetal Brushed Titanium Armor (rich dark contrast in bright daylight & crisp studio highlights!)
     MaterialEntry armorMat{};
     armorMat.name = "Sentinel_Titanium";
-    armorMat.gpu.baseColor = glm::vec4(0.74f, 0.78f, 0.84f, 1.0f);
-    armorMat.gpu.metallic = 0.92f;
-    armorMat.gpu.roughness = 0.22f;
-    armorMat.gpu.clearcoat = 0.35f;
-    armorMat.gpu.clearcoatRoughness = 0.08f;
+    armorMat.gpu.baseColor = glm::vec4(0.14f, 0.165f, 0.21f, 1.0f);
+    armorMat.gpu.metallic = 0.88f;
+    armorMat.gpu.roughness = 0.25f;
+    armorMat.gpu.anisotropy = 0.35f;
+    armorMat.gpu.clearcoat = 0.45f;
+    armorMat.gpu.clearcoatRoughness = 0.06f;
+    armorMat.gpu.proceduralType = static_cast<u32>(ProceduralMaterialType::BrushedMetal);
+    armorMat.gpu.proceduralScale = 6.0f;
     u32 armorMatId = addMaterial(armorMat);
+
+    // Matte Dark Carbon-Fiber Ballistic Undersuit
+    MaterialEntry undersuitMat{};
+    undersuitMat.name = "Sentinel_CarbonUndersuit";
+    undersuitMat.gpu.baseColor = glm::vec4(0.032f, 0.036f, 0.044f, 1.0f);
+    undersuitMat.gpu.metallic = 0.10f;
+    undersuitMat.gpu.roughness = 0.62f;
+    undersuitMat.gpu.sheen = 0.25f;
+    u32 undersuitMatId = addMaterial(undersuitMat);
 
     MaterialEntry visorMat{};
     visorMat.name = "Sentinel_CyanCore";
     visorMat.gpu.baseColor = glm::vec4(0.10f, 0.92f, 1.0f, 1.0f);
-    visorMat.gpu.emissive = glm::vec4(0.08f, 0.88f, 1.0f, 9000.0f);
+    visorMat.gpu.emissive = glm::vec4(0.08f, 0.88f, 1.0f, 26000.0f);
     visorMat.gpu.roughness = 0.10f;
     u32 visorMatId = addMaterial(visorMat);
 
@@ -1139,6 +1157,7 @@ Scene::SkinnedCharacterHandle Scene::spawnSkinnedSentinel(glm::vec3 startPos, f3
     SkinnedCharacterHandle handle{};
     handle.skeletonId = skelId;
     handle.armorEntity = attachSkinned(armor, armorMatId, true);
+    handle.undersuitEntity = attachSkinned(undersuit, undersuitMatId, true);
     handle.visorEntity = attachSkinned(visor, visorMatId, false);
     AETHER_INFO("Scene", "Spawned 15-bone Skinned Cyber-Knight Sentinel (%zu armor tris, 1 clip: Sentinel_PatrolWalk)",
         m_meshes[m_registry.get<SkinnedMesh>(handle.armorEntity).meshId].indices.size() / 3u);

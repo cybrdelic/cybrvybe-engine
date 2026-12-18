@@ -505,7 +505,15 @@ void main() {
     if (pc.stage == 0) {
         // Stage 0 (Read=A -> Write=B): 2nd-Order Clamped MacCormack Velocity Advection + Buoyancy + Boundary Momentum Injection
         if (pc.stepIdx == 1) {
-            imageStore(uVelWrite, p, vec4(0.0));
+            // Seed subtle divergence-free lateral draft/curl inside brazier chambers so frame 0 breaks symmetry into organic flame tongues immediately
+            vec3 vSeed = vec3(0.0);
+            if (pc.gridId == 0 && !isHearthSeptum(p)) {
+                vec3 lp = vec3((chUvw.x - 0.5) * CHAMBER_DOM.x, chUvw.y * CHAMBER_DOM.y, (chUvw.z - 0.5) * CHAMBER_DOM.z);
+                float ph = float(chamber) * 1.73 + 0.6;
+                float env = smoothstep(0.04, 0.20, lp.y) * smoothstep(1.35, 0.25, lp.y) * exp(-dot(lp.xz, lp.xz) * 7.5);
+                vSeed = vec3(sin(lp.y * 7.5 + ph) * 0.28, 0.22 * env, cos(lp.y * 6.8 - ph) * 0.28) * env;
+            }
+            imageStore(uVelWrite, p, vec4(vSeed, 0.0));
             return;
         }
         vec3 uvwSrc = uvw + scrollUvw;
