@@ -31,6 +31,7 @@ renders/*
 !renders/motion_before_after.png
 !renders/realtime_gameplay_showcase.png
 renders/videos/
+examples/out/
 *.raw
 *.mp4
 *.aether

@@ -185,6 +185,31 @@ cmake --build build --config Release --target cybrvybe_engine cybrvybe_studio --
 python scripts/verify_rtx.py
 ```
 
+### Standalone Engine Module Examples (`examples/`)
+
+Zero-asset, world-agnostic C++20 examples demonstrating each core subsystem (interactive live Vulkan 1.3 RT Studio when double-clicked, or `--headless --render-frame` for automated GPU verification):
+
+| # | Executable / Source | Subsystem Exercised | Mode |
+|---:|---|---|---|
+| 01 | `cybrvybe_ex01_minimal_world_plugin` (`examples/01_minimal_world_plugin.cpp`) | `IWorldModule` + `WorldRegistry` + custom catalog entry | Interactive RT / Headless PNG |
+| 02 | `cybrvybe_ex02_pbr_materials_and_camera` (`examples/02_pbr_materials_and_camera.cpp`) | OpenPBR BSDFs (matte/metal/glass/clearcoat/SSS) + ISO 2720 `PhysicalCamera` | Interactive RT / Headless PNG |
+| 03 | `cybrvybe_ex03_headless_stream_callback` (`examples/03_headless_stream_callback.cpp`) | Callback-driven `Renderer::runHeadlessSession(...)` external simulation streaming | Headless RT Stream -> PNG |
+| 04 | `cybrvybe_ex04_structural_dsm_jolt_collapse` (`examples/04_structural_dsm_jolt_collapse.cpp`) | `BlueprintRegistry` + CSR 3D Timoshenko DSM + Jolt v5.2.0 6-DOF hinge collapse | Pure-CPU (< 1 s) |
+| 05 | `cybrvybe_ex05_volumetric_fire_fluid` (`examples/05_volumetric_fire_fluid.cpp`) | 3D Navier-Stokes fire braziers, dark smoke & froxel volumetric fog | Interactive RT / Headless PNG |
+| 06 | `cybrvybe_ex06_skeletal_and_spawner` (`examples/06_skeletal_and_spawner.cpp`) | 15-bone 4-bone LBS skinned Sentinel + `spawnCatalogAsset` + BVH ray pick | Interactive RT / Headless PNG |
+
+```powershell
+# Configure & build all 6 standalone examples
+cmake -S . -B build-examples -G Ninja -DCMAKE_BUILD_TYPE=Release -DAETHER_BUILD_APPS=OFF -DAETHER_BUILD_EXAMPLES=ON
+cmake --build build-examples --parallel
+
+# Run all 6 examples headlessly and verify outputs in examples/out/
+pwsh -File examples/run_all.ps1
+
+# Optional (Windows): install branded Desktop shortcuts under Desktop\CYBR Examples\03 Cybrvybe-Engine\
+pwsh -File examples/install_desktop_shortcuts.ps1
+```
+
 ### Studio Controls
 | Key / Action | Function |
 | --- | --- |

@@ -495,3 +495,25 @@ if (AETHER_BUILD_APPS)
     endif()
     aether_stage_runtime_deps(cybrvybe_studio)
 endif()
+
+# Optional standalone C++20 engine module examples (world-agnostic)
+option(AETHER_BUILD_EXAMPLES "Build standalone CYBRVYBE Engine module examples" OFF)
+if (AETHER_BUILD_EXAMPLES)
+    set(_AETHER_EX_LIST
+        01_minimal_world_plugin
+        02_pbr_materials_and_camera
+        03_headless_stream_callback
+        04_structural_dsm_jolt_collapse
+        05_volumetric_fire_fluid
+        06_skeletal_and_spawner
+    )
+    foreach(_ex_slug ${_AETHER_EX_LIST})
+        set(_ex_tgt "cybrvybe_ex${_ex_slug}")
+        add_executable(${_ex_tgt} "examples/${_ex_slug}.cpp")
+        target_link_libraries(${_ex_tgt} PRIVATE aether_core)
+        if (MSVC)
+            target_link_options(${_ex_tgt} PRIVATE /INCREMENTAL)
+        endif()
+        aether_stage_runtime_deps(${_ex_tgt})
+    endforeach()
+endif()
